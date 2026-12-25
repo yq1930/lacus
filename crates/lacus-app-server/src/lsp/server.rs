@@ -74,6 +74,7 @@ pub(super) struct WorkspaceSymbol {
     pub kind: u64,
     pub uri: String,
     pub line: u64,
+    pub container_name: Option<String>,
 }
 
 /// The start of a result range, zero-based as the server sent it.
@@ -89,6 +90,8 @@ pub(super) struct Symbol {
     pub kind: u64,
     pub start_line: u64,
     pub end_line: u64,
+    pub selection_line: u64,
+    pub selection_character: u64,
     pub children: Vec<Symbol>,
 }
 
@@ -394,8 +397,23 @@ impl Server {
                 let parsed = report_diagnostics(&outcome).ok_or_else(|| {
                     LspError::failed(format!("{id} sent a malformed diagnostics result."))
                 })?;
-                self.store_diagnostics(key.clone(), Some(doc_version), parsed.clone());
-                parsed
+                // Merge pull results with pushed `publishDiagnostics` (e.g. rust-analyzer
+                // checkOnSave cargo diagnostics) so neither diagnostic channel erases the other.
+                let mut merged = parsed;
+                if let Some(pushed) = self.cached_diagnostics(&key) {
+                    for item in pushed {
+                        let duplicate = merged.iter().any(|existing| {
+                            existing.line == item.line
+                                && existing.character == item.character
+                                && existing.severity == item.severity
+                                && existing.message == item.message
+                        });
+                        if !duplicate {
+                            merged.push(item);
+                        }
+                    }
+                }
+                merged
             };
             return Ok(Answer::Diagnostics(diagnostics));
         }
@@ -431,6 +449,34 @@ impl Server {
         Ok(Answer::Diagnostics(
             self.cached_diagnostics(&key).unwrap_or_default(),
         ))
+    }
+
+    /// Warms up the server by completing `initialize` and sending `didOpen`+`didSave`
+    /// for the triggering file so tsserver/rust-analyzer immediately index the project.
+    pub async fn warm_open(
+        &self,
+        uri: &str,
+        language: &str,
+        text: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) {
+        let _turn = tokio::select! {
+            turn = self.turn.read() => turn,
+            () = sleep_until(deadline) => return,
+            () = cancel.cancelled() => return,
+        };
+        if self.ready(deadline, cancel).await.is_err() {
+            return;
+        }
+        let query = Query {
+            operation: Operation::Diagnostics,
+            uri,
+            language,
+            text,
+            position: (0, 0),
+        };
+        let _ = self.sync_document(&query, deadline, cancel).await;
     }
 
     /// Queries `workspace/symbol` across this already-running server.
@@ -574,6 +620,18 @@ impl Server {
             )
             .await
             .map_err(|fault| self.failure(fault))?;
+            // Synced text comes straight from disk after edit/write; send didSave
+            // so servers like rust-analyzer (`checkOnSave: true`) run real checks.
+            let _ = self
+                .notify_before(
+                    "textDocument/didSave",
+                    json!({
+                        "textDocument": { "uri": query.uri },
+                        "text": query.text,
+                    }),
+                    Some(deadline),
+                )
+                .await;
             document.version = version;
             document.hash = hash;
             return Ok((guard, true, u64::try_from(version).unwrap_or(0)));
@@ -610,6 +668,16 @@ impl Server {
         )
         .await
         .map_err(|fault| self.failure(fault))?;
+        let _ = self
+            .notify_before(
+                "textDocument/didSave",
+                json!({
+                    "textDocument": { "uri": query.uri },
+                    "text": query.text,
+                }),
+                Some(deadline),
+            )
+            .await;
         documents.insert(
             query.uri.to_owned(),
             OpenDoc {
@@ -1113,7 +1181,8 @@ fn client_capabilities() -> Value {
             "symbol": { "dynamicRegistration": false },
         },
         "textDocument": {
-            "synchronization": { "dynamicRegistration": false },
+            "synchronization": { "dynamicRegistration": false, "didSave": true },
+            "publishDiagnostics": { "versionSupport": true, "relatedInformation": true },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "definition": { "linkSupport": true },
             "implementation": { "linkSupport": true },
@@ -1149,6 +1218,15 @@ fn parse_symbol(item: &Value) -> Option<Symbol> {
         .or_else(|| item.pointer("/location/range"))?;
     let start_line = range.pointer("/start/line")?.as_u64()?;
     let end_line = range.pointer("/end/line")?.as_u64()?;
+    let sel = item.get("selectionRange").unwrap_or(range);
+    let selection_line = sel
+        .pointer("/start/line")
+        .and_then(Value::as_u64)
+        .unwrap_or(start_line);
+    let selection_character = sel
+        .pointer("/start/character")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let children = match item.get("children") {
         Some(Value::Array(children)) => children
             .iter()
@@ -1161,6 +1239,8 @@ fn parse_symbol(item: &Value) -> Option<Symbol> {
         kind,
         start_line,
         end_line,
+        selection_line,
+        selection_character,
         children,
     })
 }
@@ -1206,11 +1286,18 @@ fn parse_workspace_symbol(item: &Value) -> Option<WorkspaceSymbol> {
         .pointer("/range/start/line")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let container_name = item
+        .get("containerName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     Some(WorkspaceSymbol {
         name,
         kind,
         uri,
         line,
+        container_name,
     })
 }
 

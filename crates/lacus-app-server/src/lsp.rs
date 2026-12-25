@@ -958,13 +958,13 @@ struct ServerSlot {
 
 const WARMUP_NEGATIVE_TTL: Duration = Duration::from_secs(300);
 
-/// A Session's servers, one per server id, started at their first call,
-/// retired after [`IDLE_CLOSE`] without use, and stopped when this part
-/// unloads.
+/// A Session's servers, keyed by `(server_id, project_root)` so monorepo
+/// subprojects coexist without clobbering each other, retired after
+/// [`IDLE_CLOSE`] without use, and stopped when this part unloads.
 struct SessionState {
     settings: Arc<SettingsService>,
     cwd: String,
-    servers: Arc<Mutex<HashMap<String, ServerSlot>>>,
+    servers: Arc<Mutex<HashMap<(String, PathBuf), ServerSlot>>>,
     /// Negative cache of extensions whose background warmup found no usable LSP
     /// server, preventing repeated spawn attempts on every single edit.
     unavailable_warmup: Mutex<HashMap<String, Instant>>,
@@ -1070,6 +1070,7 @@ impl SessionState {
                 };
                 let extensions: std::collections::HashSet<String> =
                     config.extension_to_language.keys().cloned().collect();
+                let project_root = detect_project_root(&file, &root, &extension);
                 self.server(
                     Launch {
                         id,
@@ -1077,7 +1078,7 @@ impl SessionState {
                         args: config.args,
                         env: config.env,
                         initialization_options: config.initialization_options,
-                        root: root.clone(),
+                        root: project_root,
                     },
                     extensions,
                 )?
@@ -1098,11 +1099,33 @@ impl SessionState {
                         None
                     }
                 };
-                warm.ok_or_else(|| {
-                    LspError::unavailable(
-                        "No running language server yet; pass a representative file path to start the right server for workspaceSymbol.",
-                    )
-                })?
+                match warm {
+                    Some(server) => server,
+                    None => {
+                        let detected_ext = detect_workspace_extension(&root);
+                        if let Some(ext) = detected_ext
+                            && let Some((id, config)) = select(document, &plugins.document, ext)?
+                        {
+                            let extensions: std::collections::HashSet<String> =
+                                config.extension_to_language.keys().cloned().collect();
+                            self.server(
+                                Launch {
+                                    id,
+                                    command: config.command,
+                                    args: config.args,
+                                    env: config.env,
+                                    initialization_options: config.initialization_options,
+                                    root: root.clone(),
+                                },
+                                extensions,
+                            )?
+                        } else {
+                            return Err(LspError::unavailable(
+                                "No running language server yet; pass a representative file path to start the right server for workspaceSymbol.",
+                            ));
+                        }
+                    }
+                }
             };
             let answer = server.workspace_symbols(query_text, deadline, stop).await?;
             return Ok(render(answer, &root, server.health()));
@@ -1139,6 +1162,7 @@ impl SessionState {
         };
         let extensions: std::collections::HashSet<String> =
             config.extension_to_language.keys().cloned().collect();
+        let project_root = detect_project_root(&file, &root, &extension);
         let server = self.server(
             Launch {
                 id,
@@ -1146,7 +1170,7 @@ impl SessionState {
                 args: config.args,
                 env: config.env,
                 initialization_options: config.initialization_options,
-                root: root.clone(),
+                root: project_root,
             },
             extensions,
         )?;
@@ -1167,11 +1191,12 @@ impl SessionState {
         launch: Launch,
         extensions: std::collections::HashSet<String>,
     ) -> Result<Arc<Server>, LspError> {
+        let slot_key = (launch.id.clone(), launch.root.clone());
         let mut servers = self
             .servers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(slot) = servers.get_mut(&launch.id)
+        if let Some(slot) = servers.get_mut(&slot_key)
             && slot.server.launch == launch
             && !slot.server.failed()
         {
@@ -1179,13 +1204,13 @@ impl SessionState {
             slot.extensions = extensions;
             return Ok(slot.server.clone());
         }
-        if let Some(stale) = servers.remove(&launch.id) {
+        if let Some(stale) = servers.remove(&slot_key) {
             self.inflight
                 .spawn(async move { stale.server.retire().await });
         }
         let server = Server::start(launch)?;
         servers.insert(
-            server.launch.id.clone(),
+            slot_key.clone(),
             ServerSlot {
                 server: server.clone(),
                 last_used: Instant::now(),
@@ -1195,12 +1220,11 @@ impl SessionState {
         let watched = server.clone();
         let servers = self.servers.clone();
         let closing = self.closing.clone();
-        let server_id = server.launch.id.clone();
         self.inflight.spawn(async move {
             loop {
                 let wait = {
                     let servers = servers.lock().unwrap_or_else(|error| error.into_inner());
-                    let Some(slot) = servers.get(&server_id) else {
+                    let Some(slot) = servers.get(&slot_key) else {
                         return;
                     };
                     if !Arc::ptr_eq(&slot.server, &watched) {
@@ -1216,12 +1240,12 @@ impl SessionState {
                 }
                 let stale = {
                     let mut servers = servers.lock().unwrap_or_else(|error| error.into_inner());
-                    match servers.get(&server_id) {
+                    match servers.get(&slot_key) {
                         Some(slot)
                             if Arc::ptr_eq(&slot.server, &watched)
                                 && slot.last_used.elapsed() >= IDLE_CLOSE =>
                         {
-                            servers.remove(&server_id).map(|slot| slot.server)
+                            servers.remove(&slot_key).map(|slot| slot.server)
                         }
                         _ => None,
                     }
@@ -1251,16 +1275,18 @@ impl SessionState {
             return None;
         }
         let text = read_text(&file, &file.to_string_lossy()).await.ok()?;
-
-        // Instant zero-LSP syntax check for formats with fast deterministic parsers.
-        let quick_syntax = quick_syntax_check(&file, &extension, &text).await;
+        let project_root = detect_project_root(&file, &root, &extension);
 
         let has_matching_warm = self
             .servers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .values()
-            .any(|slot| !slot.server.failed() && slot.extensions.contains(&extension));
+            .iter()
+            .any(|((_, slot_root), slot)| {
+                !slot.server.failed()
+                    && slot_root == &project_root
+                    && slot.extensions.contains(&extension)
+            });
 
         if !has_matching_warm {
             let recently_unavailable = self
@@ -1271,51 +1297,67 @@ impl SessionState {
                 .is_some_and(|at| at.elapsed() < WARMUP_NEGATIVE_TTL);
             if !recently_unavailable {
                 // Silently warm up a matching installed LSP server in the background
-                // so subsequent edits get real type/compiler diagnostics without
-                // requiring the model to call `lsp` manually first.
+                // and immediately `didOpen` the edited file so tsserver/rust-analyzer
+                // begin project indexing before the next edit.
                 let state = Arc::clone(self);
                 let ext_bg = extension.clone();
-                let root_bg = root.clone();
+                let root_bg = project_root.clone();
+                let file_bg = file.clone();
+                let text_bg = text.clone();
                 self.inflight.spawn(async move {
                     let bg_stop = state.closing.child_token();
-                    state.warmup_for_extension(&ext_bg, &root_bg, &bg_stop).await;
+                    state
+                        .warmup_for_extension(&ext_bg, &root_bg, &file_bg, &text_bg, &bg_stop)
+                        .await;
                 });
             }
-            return quick_syntax;
+            return quick_syntax_check(&file, &extension, &text).await;
         }
 
-        let snapshot = self
+        let snapshot = match self
             .settings
             .read_declared("lsp", SettingsScope::User, stop)
             .await
-            .ok()?;
-        let plugins = self
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => return quick_syntax_check(&file, &extension, &text).await,
+        };
+        let plugins = match self
             .settings
             .read::<LspPlugins>(SettingsScope::User, stop)
             .await
-            .ok()?;
-        let document: LspDocument = serde_json::from_value(snapshot.document).ok()?;
-        let (id, config) = match select(document, &plugins.document, &extension).ok()? {
+        {
+            Ok(plugins) => plugins,
+            Err(_) => return quick_syntax_check(&file, &extension, &text).await,
+        };
+        let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
+            return quick_syntax_check(&file, &extension, &text).await;
+        };
+        let (id, config) = match select(document, &plugins.document, &extension).ok().flatten() {
             Some(found) => found,
-            None => return quick_syntax,
+            None => return quick_syntax_check(&file, &extension, &text).await,
         };
         let server = {
             let mut servers = self
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            match servers.get_mut(&id) {
+            match servers.get_mut(&(id, project_root)) {
                 Some(slot) if !slot.server.failed() => {
                     slot.last_used = Instant::now();
-                    slot.server.clone()
+                    Some(slot.server.clone())
                 }
-                _ => return quick_syntax,
+                _ => None,
             }
         };
-        let uri = Url::from_file_path(&file).ok()?;
-        let language = match config.extension_to_language.get(&extension) {
-            Some(lang) => lang,
-            None => return quick_syntax,
+        let Some(server) = server else {
+            return quick_syntax_check(&file, &extension, &text).await;
+        };
+        let Ok(uri) = Url::from_file_path(&file) else {
+            return quick_syntax_check(&file, &extension, &text).await;
+        };
+        let Some(language) = config.extension_to_language.get(&extension) else {
+            return quick_syntax_check(&file, &extension, &text).await;
         };
         let query = Query {
             operation: Operation::Diagnostics,
@@ -1329,15 +1371,16 @@ impl SessionState {
             .diagnostics_best_effort(&query, deadline, stop)
             .await
         else {
-            return quick_syntax;
+            return quick_syntax_check(&file, &extension, &text).await;
         };
-        let errors: Vec<&Diagnostic> = diagnostics
+        let mut errors: Vec<&Diagnostic> = diagnostics
             .iter()
             .filter(|item| item.severity == "error")
             .collect();
         if errors.is_empty() {
-            return quick_syntax;
+            return None;
         }
+        errors.sort_by_key(|item| (item.line, item.character));
         let mut lines: Vec<String> = errors
             .iter()
             .take(MAX_POST_EDIT_ERRORS)
@@ -1357,7 +1400,14 @@ impl SessionState {
         Some(format!("\n\nLSP errors after edit:\n{}", lines.join("\n")))
     }
 
-    async fn warmup_for_extension(&self, extension: &str, root: &Path, stop: &CancellationToken) {
+    async fn warmup_for_extension(
+        &self,
+        extension: &str,
+        root: &Path,
+        file: &Path,
+        text: &str,
+        stop: &CancellationToken,
+    ) {
         let Ok(snapshot) = self
             .settings
             .read_declared("lsp", SettingsScope::User, stop)
@@ -1382,15 +1432,17 @@ impl SessionState {
                 .insert(extension.to_owned(), Instant::now());
             return;
         };
+        let slot_key = (id.clone(), root.to_path_buf());
         {
             let servers = self
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if servers.contains_key(&id) {
+            if servers.contains_key(&slot_key) {
                 return;
             }
         }
+        let language = config.extension_to_language.get(extension).cloned();
         let launch = Launch {
             id,
             command: config.command,
@@ -1400,11 +1452,23 @@ impl SessionState {
             initialization_options: config.initialization_options,
         };
         let extensions = config.extension_to_language.into_keys().collect();
-        if self.server(launch, extensions).is_err() {
-            self.unavailable_warmup
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(extension.to_owned(), Instant::now());
+        match self.server(launch, extensions) {
+            Ok(server) => {
+                if let Some(language) = language
+                    && let Ok(uri) = Url::from_file_path(file)
+                {
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    server
+                        .warm_open(uri.as_str(), &language, text, deadline, stop)
+                        .await;
+                }
+            }
+            Err(_) => {
+                self.unavailable_warmup
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(extension.to_owned(), Instant::now());
+            }
         }
     }
 
@@ -1435,21 +1499,249 @@ impl PostEditDiagnostics for PostEditLspHook {
     }
 }
 
+/// Finds the nearest project manifest root strictly inside `workspace_root` so
+/// monorepo subprojects (e.g. `web/tsconfig.json`, `backend/Cargo.toml`) boot
+/// their language server with the right root instead of the top workspace folder.
+fn detect_project_root(file: &Path, workspace_root: &Path, extension: &str) -> PathBuf {
+    let mut dir = file.parent();
+    let mut best_cargo: Option<PathBuf> = None;
+    let mut best_workspace_cargo: Option<PathBuf> = None;
+    let mut best_other: Option<PathBuf> = None;
+    while let Some(current) = dir {
+        if !current.starts_with(workspace_root) {
+            break;
+        }
+        match extension {
+            ".rs" => {
+                let manifest = current.join("Cargo.toml");
+                if manifest.is_file() {
+                    if best_cargo.is_none() {
+                        best_cargo = Some(current.to_path_buf());
+                    }
+                    if std::fs::read_to_string(&manifest)
+                        .is_ok_and(|content| content.contains("[workspace]"))
+                    {
+                        best_workspace_cargo = Some(current.to_path_buf());
+                    }
+                }
+            }
+            ".go" => {
+                if current.join("go.work").is_file() {
+                    return current.to_path_buf();
+                }
+                if best_other.is_none() && current.join("go.mod").is_file() {
+                    best_other = Some(current.to_path_buf());
+                }
+            }
+            ".ts" | ".tsx" | ".mts" | ".cts" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".vue" => {
+                if best_other.is_none()
+                    && (current.join("tsconfig.json").is_file()
+                        || current.join("jsconfig.json").is_file()
+                        || current.join("package.json").is_file())
+                {
+                    best_other = Some(current.to_path_buf());
+                }
+            }
+            ".py" | ".pyi" => {
+                if best_other.is_none()
+                    && (current.join("pyproject.toml").is_file()
+                        || current.join("pyrightconfig.json").is_file()
+                        || current.join("setup.py").is_file())
+                {
+                    best_other = Some(current.to_path_buf());
+                }
+            }
+            ".c" | ".cc" | ".cpp" | ".cxx" | ".h" | ".hpp" => {
+                if best_other.is_none()
+                    && (current.join("compile_commands.json").is_file()
+                        || current.join("CMakeLists.txt").is_file())
+                {
+                    best_other = Some(current.to_path_buf());
+                }
+            }
+            _ => {}
+        }
+        if current == workspace_root {
+            break;
+        }
+        dir = current.parent();
+    }
+    best_workspace_cargo
+        .or(best_cargo)
+        .or(best_other)
+        .unwrap_or_else(|| workspace_root.to_path_buf())
+}
+
+fn detect_workspace_extension(root: &Path) -> Option<&'static str> {
+    if root.join("Cargo.toml").is_file() {
+        Some(".rs")
+    } else if root.join("tsconfig.json").is_file() || root.join("package.json").is_file() {
+        Some(".ts")
+    } else if root.join("go.mod").is_file() || root.join("go.work").is_file() {
+        Some(".go")
+    } else if root.join("pyproject.toml").is_file() || root.join("setup.py").is_file() {
+        Some(".py")
+    } else {
+        None
+    }
+}
+
+fn is_jsonc_file(file: &Path, extension: &str) -> bool {
+    if extension == ".jsonc" {
+        return true;
+    }
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.starts_with("tsconfig")
+        || name.starts_with("jsconfig")
+        || matches!(
+            name.as_str(),
+            "biome.json"
+                | ".eslintrc.json"
+                | "devcontainer.json"
+                | "settings.json"
+                | "keybindings.json"
+                | "launch.json"
+                | "tasks.json"
+                | "extensions.json"
+        )
+    {
+        return true;
+    }
+    file.ancestors().any(|ancestor| {
+        ancestor
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".vscode"))
+    })
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas
+/// before `}` / `]` outside string literals so valid JSONC configs (like
+/// `tsconfig.json`) never trigger false syntax errors.
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_string {
+            let next_char = input[i..].chars().next().unwrap();
+            no_comments.push(next_char);
+            if ch == b'\\' && i + 1 < bytes.len() {
+                i += next_char.len_utf8();
+                let escaped = input[i..].chars().next().unwrap();
+                no_comments.push(escaped);
+                i += escaped.len_utf8();
+                continue;
+            }
+            if ch == b'"' {
+                in_string = false;
+            }
+            i += next_char.len_utf8();
+            continue;
+        }
+        if ch == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            }
+            continue;
+        }
+        let next_char = input[i..].chars().next().unwrap();
+        no_comments.push(next_char);
+        i += next_char.len_utf8();
+    }
+
+    // Second pass: drop trailing commas immediately preceding `}` or `]`.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    while j < nb.len() {
+        let ch = nb[j];
+        if in_str {
+            let next_char = no_comments[j..].chars().next().unwrap();
+            out.push(next_char);
+            if ch == b'\\' && j + 1 < nb.len() {
+                j += next_char.len_utf8();
+                let escaped = no_comments[j..].chars().next().unwrap();
+                out.push(escaped);
+                j += escaped.len_utf8();
+                continue;
+            }
+            if ch == b'"' {
+                in_str = false;
+            }
+            j += next_char.len_utf8();
+            continue;
+        }
+        if ch == b'"' {
+            in_str = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if ch == b',' {
+            let mut k = j + 1;
+            while k < nb.len() && nb[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < nb.len() && (nb[k] == b'}' || nb[k] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let next_char = no_comments[j..].chars().next().unwrap();
+        out.push(next_char);
+        j += next_char.len_utf8();
+    }
+    out
+}
+
 /// Fast, read-only, zero-LSP syntax verification fallback after `edit`/`write`
-/// so malformed JSON, JS, Python, or Shell edits are caught immediately even
-/// before any language server warms up.
+/// so malformed JSON, JS, Python, Shell, TOML, Go, YAML, Ruby, or PHP edits
+/// are caught immediately even before any language server warms up.
 async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<String> {
     const SYNTAX_CHECK_TIMEOUT: Duration = Duration::from_millis(1_200);
     match extension {
-        ".json" => match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(_) => None,
-            Err(error) => Some(format!(
-                "\n\nSyntax check error after edit:\nL{}:{} [json] {}",
-                error.line(),
-                error.column(),
-                error
-            )),
-        },
+        ".json" | ".jsonc" => {
+            let normalized = if is_jsonc_file(file, extension) {
+                std::borrow::Cow::Owned(strip_jsonc_comments_and_trailing_commas(text))
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
+            match serde_json::from_str::<serde_json::Value>(&normalized) {
+                Ok(_) => None,
+                Err(error) => Some(format!(
+                    "\n\nSyntax check error after edit:\nL{}:{} [json] {}",
+                    error.line(),
+                    error.column(),
+                    error
+                )),
+            }
+        }
         ".py" => {
             run_quick_checker(
                 "python3",
@@ -1483,7 +1775,22 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             )
             .await
         }
+        ".yaml" | ".yml" => {
+            run_quick_checker(
+                "python3",
+                &[
+                    "-c",
+                    "import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\nyaml.safe_load(open(sys.argv[1], encoding='utf-8'))",
+                ],
+                file,
+                "yaml",
+                SYNTAX_CHECK_TIMEOUT,
+            )
+            .await
+        }
         ".go" => run_quick_checker("gofmt", &["-e"], file, "go", SYNTAX_CHECK_TIMEOUT).await,
+        ".rb" => run_quick_checker("ruby", &["-c"], file, "ruby", SYNTAX_CHECK_TIMEOUT).await,
+        ".php" => run_quick_checker("php", &["-l"], file, "php", SYNTAX_CHECK_TIMEOUT).await,
         _ => None,
     }
 }
@@ -1595,10 +1902,12 @@ fn collect_symbols(symbols: &[Symbol], depth: usize, lines: &mut Vec<String>, om
             continue;
         }
         lines.push(format!(
-            "{}{} {} (L{}-{})",
+            "{}{} {} (L{}:{}, L{}-{})",
             "  ".repeat(depth),
             symbol_kind(symbol.kind),
             symbol.name,
+            symbol.selection_line + 1,
+            symbol.selection_character + 1,
             symbol.start_line + 1,
             symbol.end_line + 1
         ));
@@ -1657,10 +1966,16 @@ fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String 
                         .replace('\\', "/")
                 })
                 .unwrap_or_else(|| symbol.uri.clone());
+            let container = symbol
+                .container_name
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default();
             format!(
-                "{} {} — {}:L{}",
+                "{} {}{} — {}:L{}",
                 symbol_kind(symbol.kind),
                 symbol.name,
+                container,
                 path,
                 symbol.line + 1
             )
