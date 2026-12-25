@@ -63,7 +63,25 @@ const renamingId = ref<string>()
 const renameText = ref("")
 const renameInput = ref<HTMLInputElement[]>()
 const renameComposing = ref(false)
+const unseenActivity = ref<Record<string, boolean>>({})
 const menuTitle = computed(() => menuTarget.value === undefined ? "" : terminals.aliases[menuTarget.value.terminalId] ?? menuTarget.value.title)
+
+function onTerminalActivity(terminalId: string): void {
+  if (terminalId === active.value || unseenActivity.value[terminalId]) return
+  unseenActivity.value = { ...unseenActivity.value, [terminalId]: true }
+}
+
+function terminalExitCode(terminal: TerminalSummary): number | undefined {
+  return terminal.exited ? terminals.exitCodeOf(terminal.terminalId) : undefined
+}
+
+watch(active, (terminalId) => {
+  if (terminalId !== undefined && unseenActivity.value[terminalId]) {
+    const { [terminalId]: _, ...rest } = unseenActivity.value
+    unseenActivity.value = rest
+  }
+})
+watch(() => props.sessionId, () => { unseenActivity.value = {} })
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -377,9 +395,10 @@ onBeforeUnmount(() => {
             @dblclick.stop
           >
           <button v-else type="button" role="tab" class="panel-tab" :aria-selected="terminal.terminalId === active" :data-ended="terminal.exited" :title="terminal.cwd" @click="terminals.activate(sessionId, terminal.terminalId)" @dblclick.prevent.stop="startRename(terminal)">
-            <span class="terminal-tab-dot" :data-state="terminalState(terminal)" aria-hidden="true" />
+            <span class="terminal-tab-dot" :data-state="terminalState(terminal)" :data-activity="unseenActivity[terminal.terminalId] && terminal.terminalId !== active ? '' : undefined" aria-hidden="true" />
             <SquareTerminal :size="14" aria-hidden="true" />
             <span class="panel-tab-title">{{ terminalTitle(terminal, index) }}</span>
+            <span v-if="terminalExitCode(terminal) !== undefined && terminalExitCode(terminal) !== 0" class="terminal-tab-exit" :title="t('terminal.exitAbnormal', { code: terminalExitCode(terminal) })">{{ terminalExitCode(terminal) }}</span>
           </button>
           <button type="button" class="panel-tab-close" :aria-label="t('terminal.close')" @click="closeTerminal(terminal.terminalId)"><X :size="12" aria-hidden="true" /></button>
         </div>
@@ -419,6 +438,7 @@ onBeforeUnmount(() => {
         @exited="onTerminalExited"
         @gone="terminals.forget(sessionId, $event)"
         @restart="reopenTerminal()"
+        @activity="onTerminalActivity"
       />
     </template>
     <div v-else-if="!opening" class="terminal-empty">
@@ -442,8 +462,10 @@ onBeforeUnmount(() => {
 .terminal-exit-diagnose { flex: none; gap: 5px; }
 .terminal-tab-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--muted-foreground); }
 .terminal-tab-dot[data-state="running"] { background: var(--primary); }
+.terminal-tab-dot[data-activity] { box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 35%, transparent); }
 .terminal-tab-dot[data-state="success"] { background: var(--success); }
 .terminal-tab-dot[data-state="danger"] { background: var(--danger); }
+.terminal-tab-exit { flex: none; padding: 0 4px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--danger) 14%, transparent); color: var(--danger); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.4; }
 .terminal-tab-rename { width: 120px; height: 28px; margin: 0 2px 0 4px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); color: var(--foreground); font: inherit; font-size: var(--text-sm); outline: none; }
 .terminal-tab-rename:focus-visible { border-color: var(--primary); box-shadow: var(--focus-ring); }
 </style>

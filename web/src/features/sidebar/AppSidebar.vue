@@ -30,6 +30,7 @@ import { groupByDate, groupByState, sortSessions } from "./sidebar-list"
 import { useMinuteClock } from "../session/transcript/minute-clock"
 import { sessionContextPressure } from "./session-metrics"
 import { useAttentionItems } from "../attention/attention-items"
+import { fuzzyMatch } from "../../fuzzy-match"
 
 const emit = defineEmits<{ navigate: [] }>()
 const { t } = useI18n()
@@ -209,16 +210,17 @@ async function locateActive(): Promise<void> {
   }, 900)
 }
 
-const query = computed(() => search.value.trim().toLocaleLowerCase())
-const titled = (session: SessionSummary) => [session.title, session.preview].some((value) => value?.toLocaleLowerCase().includes(query.value))
+const query = computed(() => search.value.trim())
+const fuzzyHit = (value: string | undefined): boolean => query.value === "" || (value !== undefined && fuzzyMatch(query.value, value) !== null)
+const titled = (session: SessionSummary) => fuzzyHit(session.title) || fuzzyHit(session.preview)
 const filterMatchCount = computed(() => {
   if (query.value === "") return 0
-  return sessions.listed.filter((session) => focusMatches(session) && (titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))).length
+  return sessions.listed.filter((session) => focusMatches(session) && (titled(session) || fuzzyHit(session.cwd))).length
 })
 /** Pinned Sessions head the sidebar instead of sitting in their workspace. */
 const pinned = computed(() => ui.pinnedSessions
   .map((sessionId) => sessions.byId.get(sessionId))
-  .filter((session): session is SessionSummary => session !== undefined && focusMatches(session) && (query.value === "" || titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))))
+  .filter((session): session is SessionSummary => session !== undefined && focusMatches(session) && (query.value === "" || titled(session) || fuzzyHit(session.cwd))))
 /** The operator's own groups follow the pinned Sessions; a pinned Session stays pinned. */
 const groupedIds = computed(() => new Set(ui.sessionGroups.flatMap((group) => group.sessionIds).filter((sessionId) => !ui.pinnedSessions.includes(sessionId))))
 const custom = computed(() => ui.sessionGroups.flatMap((group) => {
@@ -228,8 +230,8 @@ const custom = computed(() => ui.sessionGroups.flatMap((group) => {
     .filter((session): session is SessionSummary => session !== undefined && focusMatches(session))
   const sorted = sortSessions(members, ui.sidebarSortBy)
   if (sorted.length === 0 && (!ui.sidebarShowEmpty || focusFilter.value !== "all")) return []
-  if (query.value === "" || group.name.toLocaleLowerCase().includes(query.value)) return [{ ...group, sessions: sorted }]
-  const matching = sorted.filter((session) => titled(session) || session.cwd.toLocaleLowerCase().includes(query.value))
+  if (query.value === "" || fuzzyHit(group.name)) return [{ ...group, sessions: sorted }]
+  const matching = sorted.filter((session) => titled(session) || fuzzyHit(session.cwd))
   return matching.length === 0 ? [] : [{ ...group, sessions: matching }]
 }))
 /** Workspaces whose Sessions sit pinned or grouped above them, matched as the store files them (a worktree under its repository, no folder under none). */
@@ -242,7 +244,7 @@ const visible = computed(() => {
     const unpinned = sortSessions(workspace.sessions.filter((session) => !ui.pinnedSessions.includes(session.sessionId) && !groupedIds.value.has(session.sessionId) && focusMatches(session)), ui.sidebarSortBy)
     if (unpinned.length === 0 && (!ui.sidebarShowEmpty || focusFilter.value !== "all")) return []
     if (query.value === "") return [{ ...workspace, sessions: unpinned }]
-    const matched = workspace.name.toLocaleLowerCase().includes(query.value) || workspace.cwd.toLocaleLowerCase().includes(query.value)
+    const matched = fuzzyHit(workspace.name) || fuzzyHit(workspace.cwd)
     const matching = matched ? unpinned : unpinned.filter(titled)
     return !matched && matching.length === 0 ? [] : [{ ...workspace, sessions: matching }]
   })

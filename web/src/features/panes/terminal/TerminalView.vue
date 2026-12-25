@@ -26,7 +26,7 @@ import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-searc
  * kept, then long-polls `terminal.read`, and sends keystrokes and its size.
  */
 const props = withDefaults(defineProps<{ terminalId: string; sessionId: string; visible?: boolean }>(), { visible: true })
-const emit = defineEmits<{ exited: [terminalId: string, exitCode?: number]; gone: [terminalId: string]; restart: [] }>()
+const emit = defineEmits<{ exited: [terminalId: string, exitCode?: number]; gone: [terminalId: string]; restart: []; activity: [terminalId: string] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
 const panes = usePanesStore()
@@ -91,7 +91,7 @@ let decoratedEnd = 0
 
 const TERMINAL_URL = /(?:(?:https?:\/\/)?(?:localhost|127\.0\.0\.1):\d+(?:[/?#][^\s"'<>]*)?|https?:\/\/[^\s"'<>]+)/gi
 const TERMINAL_PATH = /(?<![\w./-])((?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)*[\w.@+-]+\.[A-Za-z0-9][A-Za-z0-9-]*):(\d+)(?::(\d+))?/g
-type TerminalLinkTarget = { kind: "url"; url: string } | { kind: "file"; path: string; line: number }
+type TerminalLinkTarget = { kind: "url"; url: string } | { kind: "external-url"; url: string } | { kind: "file"; path: string; line: number }
 type TerminalLink = { start: number; end: number; text: string; target: TerminalLinkTarget }
 
 function trimUrl(url: string): string {
@@ -109,8 +109,11 @@ function findTerminalLinks(text: string): TerminalLink[] {
     urlRanges.push({ start, end })
     const trimmed = trimUrl(match[0])
     const local = localUrl(trimmed)
-    if (local === undefined) continue
-    links.push({ start, end: start + trimmed.length, text: trimmed, target: { kind: "url", url: local } })
+    if (local !== undefined) {
+      links.push({ start, end: start + trimmed.length, text: trimmed, target: { kind: "url", url: local } })
+    } else if (/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) {
+      links.push({ start, end: start + trimmed.length, text: trimmed, target: { kind: "external-url", url: trimmed } })
+    }
   }
   for (const match of text.matchAll(TERMINAL_PATH)) {
     const start = match.index ?? 0
@@ -135,6 +138,10 @@ function openTerminalLink(target: TerminalLinkTarget): void {
     void previews.show(props.sessionId, target.url).catch((cause: unknown) => {
       toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
     })
+    return
+  }
+  if (target.kind === "external-url") {
+    window.open(target.url, "_blank", "noopener,noreferrer")
     return
   }
   void files.open(props.sessionId, resolveWorkspacePath(target.path), { line: target.line, endLine: target.line }).then((opened) => {
@@ -386,6 +393,7 @@ async function pump(): Promise<void> {
       }
       if (chunk.data !== "") {
         terminals.appendRecent(props.terminalId, chunk.data, chunk.reset)
+        if (!props.visible) emit("activity", props.terminalId)
         if (chunk.reset) terminal.write(chunk.data, () => { if (!disposed && terminal !== undefined && findOpen.value) runSearch() })
         else terminal.write(chunk.data)
       } else if (chunk.reset) {

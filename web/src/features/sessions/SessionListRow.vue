@@ -18,7 +18,8 @@ import { formatTurnTime } from "../session/transcript/timeline-time"
  * restored or deleted from its row.
  */
 const props = defineProps<{ session: SessionSummary; archived: boolean; selecting: boolean; selected: boolean; now: number; busy?: boolean }>()
-const emit = defineEmits<{ toggle: [selected: boolean]; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string]; restore: [session: SessionSummary]; remove: [session: SessionSummary] }>()
+const emit = defineEmits<{ toggle: [selected: boolean, shiftKey: boolean]; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string]; restore: [session: SessionSummary]; remove: [session: SessionSummary] }>()
+const shiftPressed = ref(false)
 const { t, locale } = useI18n()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
@@ -44,6 +45,19 @@ function context(event: MouseEvent): void {
   menu.value.open(event)
 }
 
+function onRowPointerDown(event: MouseEvent): void {
+  if (!props.selecting) return
+  shiftPressed.value = event.shiftKey
+  if (event.shiftKey) event.preventDefault()
+}
+
+function onCheckChange(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const shift = shiftPressed.value
+  shiftPressed.value = false
+  emit("toggle", checked, shift)
+}
+
 function archive(event?: MouseEvent): void {
   event?.stopPropagation?.()
   emit("action", "archive", props.session)
@@ -52,8 +66,8 @@ function archive(event?: MouseEvent): void {
 
 <template>
   <li class="sessions-row" :data-selected="selected || undefined" :data-locked="(selecting && locked) || undefined" :data-archived="archived || undefined" @contextmenu="context">
-    <component :is="target" class="sessions-open" v-bind="link" :title="selecting && locked ? t('sessions.locked') : session.title ?? session.preview">
-      <input v-if="selecting" type="checkbox" class="ui-check sessions-check" :checked="selected" :disabled="locked" :aria-label="t('sessions.pick', { name })" @change="emit('toggle', ($event.target as HTMLInputElement).checked)">
+    <component :is="target" class="sessions-open" v-bind="link" :title="selecting && locked ? t('sessions.locked') : session.title ?? session.preview" @mousedown="onRowPointerDown">
+      <input v-if="selecting" type="checkbox" class="ui-check sessions-check" :checked="selected" :disabled="locked" :aria-label="t('sessions.pick', { name })" @change="onCheckChange">
       <span class="sessions-state" aria-hidden="true">
         <LoaderCircle v-if="state === 'running'" class="is-spinning" :size="14" />
         <TriangleAlert v-else-if="state === 'waiting'" class="sessions-warn" :size="14" />

@@ -605,19 +605,79 @@ function pathSummary(files: readonly GitChangedFile[]): string {
   return listed.join(", ")
 }
 
-function askAiToCommit(): void {
+const generatingCommit = ref(false)
+
+function cleanGeneratedCommit(raw: string): string {
+  let text = raw.trim()
+  const fenced = /^```(?:text|git|commit|markdown)?\s*\n([\s\S]*?)\n```$/i.exec(text)
+  if (fenced !== null) text = fenced[1]!.trim()
+  if ((text.startsWith("\"") && text.endsWith("\"")) || (text.startsWith("`") && text.endsWith("`"))) {
+    text = text.slice(1, -1).trim()
+  }
+  return text
+}
+
+async function askAiToCommit(): Promise<void> {
   const tree = workingTree.value
-  if (tree === undefined) return
-  const prompt = t("git.aiCommitPrompt", {
-    branch: status.value?.branch ?? t("git.detached"),
-    staged: tree.staged.length,
-    stagedFiles: pathSummary(tree.staged),
-    unstaged: tree.unstaged.length,
-    unstagedFiles: pathSummary(tree.unstaged),
-    untracked: tree.untracked.length,
-    untrackedFiles: pathSummary(tree.untracked),
-  })
-  ui.requestComposerInsert(props.sessionId, prompt)
+  if (tree === undefined || generatingCommit.value) return
+  const view = chat.views[props.sessionId]
+  const directory = cwd.value ?? status.value?.root
+  const canAside = view?.status === "ready" && view.methods.includes("session.btw.ask") && connection.phase === "connected"
+  if (!canAside) {
+    const prompt = t("git.aiCommitPrompt", {
+      branch: status.value?.branch ?? t("git.detached"),
+      staged: tree.staged.length,
+      stagedFiles: pathSummary(tree.staged),
+      unstaged: tree.unstaged.length,
+      unstagedFiles: pathSummary(tree.unstaged),
+      untracked: tree.untracked.length,
+      untrackedFiles: pathSummary(tree.untracked),
+    })
+    ui.requestComposerInsert(props.sessionId, prompt)
+    return
+  }
+  const targetFiles = tree.staged.length > 0 ? tree.staged : tree.unstaged
+  const useStaged = tree.staged.length > 0
+  if (targetFiles.length === 0 && tree.untracked.length === 0) {
+    toast.push({ tone: "info", title: t("git.clean") })
+    return
+  }
+  generatingCommit.value = true
+  const sessionId = props.sessionId
+  try {
+    let diffExcerpt = ""
+    if (directory !== undefined && targetFiles.length > 0) {
+      const sample = targetFiles.filter((file) => !file.binary).slice(0, 4)
+      const fetched = await Promise.all(sample.map((file) => git.diff(directory, file.path, useStaged).catch(() => undefined)))
+      const blocks = fetched
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined && entry.diff.trim() !== "")
+        .map((entry) => `# ${entry.path}\n${entry.diff.trim()}`)
+      const joined = blocks.join("\n\n")
+      diffExcerpt = joined.length > 6000 ? `${joined.slice(0, 6000)}\n…` : joined
+    }
+    const sidePrompt = t("git.aiCommitAsidePrompt", {
+      branch: status.value?.branch ?? t("git.detached"),
+      scope: useStaged ? t("git.staged") : t("git.unstaged"),
+      files: pathSummary(targetFiles.length > 0 ? targetFiles : tree.untracked),
+      diff: diffExcerpt || t("git.aiCommitEmpty"),
+    })
+    const answer = await chat.askAside(sessionId, sidePrompt)
+    if (sessionId !== props.sessionId) return
+    const cleaned = cleanGeneratedCommit(answer)
+    if (cleaned === "") {
+      toast.push({ tone: "info", title: t("git.aiCommitFailed") })
+      return
+    }
+    commitMessage.value = cleaned
+    toast.push({ tone: "success", title: t("git.aiCommitGenerated") })
+    void nextTick(() => commitInput.value?.focus())
+  } catch (cause) {
+    if (sessionId === props.sessionId) {
+      toast.push({ tone: "danger", title: t("git.aiCommitFailed"), description: message(cause) })
+    }
+  } finally {
+    if (sessionId === props.sessionId) generatingCommit.value = false
+  }
 }
 
 async function syncUpstream(kind: "push" | "pull"): Promise<void> {
@@ -1216,8 +1276,10 @@ async function removeWorktree(): Promise<void> {
             <button v-if="needsStageAll" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || connection.phase !== 'connected'" @click="stageAllAndCommit">
               {{ t("git.stageAllAndCommit") }}
             </button>
-            <button type="button" class="ui-button git-ai-commit" data-variant="ghost" data-size="sm" :disabled="busy || connection.phase !== 'connected'" v-tooltip="t('git.aiCommit')" @click="askAiToCommit">
-              <Sparkles aria-hidden="true" />{{ t("git.aiCommit") }}
+            <button type="button" class="ui-button git-ai-commit" data-variant="ghost" data-size="sm" :disabled="busy || generatingCommit || connection.phase !== 'connected'" :aria-busy="generatingCommit || undefined" v-tooltip="t('git.aiCommit')" @click="askAiToCommit">
+              <LoaderCircle v-if="generatingCommit" class="is-spinning" aria-hidden="true" />
+              <Sparkles v-else aria-hidden="true" />
+              {{ t(generatingCommit ? "git.aiCommitGenerating" : "git.aiCommit") }}
             </button>
           </div>
         </form>

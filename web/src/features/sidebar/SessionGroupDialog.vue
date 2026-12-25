@@ -17,6 +17,7 @@ const dialog = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
 const mode = ref<"move" | "rename" | "create">("move")
 const target = ref("")
+const targets = ref<string[]>([])
 const choice = ref("")
 const name = ref("")
 const initial = ref("")
@@ -25,7 +26,7 @@ const NEW = "new"
 const naming = computed(() => mode.value !== "move" || choice.value === NEW)
 const ready = computed(() => naming.value
   ? name.value.trim() !== "" && name.value.trim() !== initial.value
-  : choice.value !== "" && choice.value !== ui.sessionGroupOf(target.value)?.id)
+  : choice.value !== "" && (targets.value.length > 1 || choice.value !== ui.sessionGroupOf(target.value)?.id))
 
 async function show(): Promise<void> {
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
@@ -33,11 +34,14 @@ async function show(): Promise<void> {
   if (naming.value) field.value?.select()
 }
 
-/** Asks where `sessionId` goes: its own group is chosen, else the first one, else a new one. */
-async function openMove(sessionId: string): Promise<void> {
+/** Asks where one or more Sessions go: its own group is chosen, else the first one, else a new one. */
+async function openMove(sessionIds: string | readonly string[]): Promise<void> {
+  const list = typeof sessionIds === "string" ? [sessionIds] : [...sessionIds]
+  if (list.length === 0) return
   mode.value = "move"
-  target.value = sessionId
-  choice.value = ui.sessionGroupOf(sessionId)?.id ?? ui.sessionGroups[0]?.id ?? NEW
+  targets.value = list
+  target.value = list[0]!
+  choice.value = ui.sessionGroupOf(target.value)?.id ?? ui.sessionGroups[0]?.id ?? NEW
   name.value = initial.value = ""
   await show()
 }
@@ -70,8 +74,12 @@ function save(): void {
   if (!ready.value) return
   if (mode.value === "rename") ui.renameSessionGroup(target.value, name.value.trim())
   else if (mode.value === "create") ui.createSessionGroup(name.value.trim())
-  else if (choice.value === NEW) ui.createSessionGroup(name.value.trim(), target.value)
-  else ui.moveToSessionGroup(target.value, choice.value)
+  else if (choice.value === NEW) {
+    const created = ui.createSessionGroup(name.value.trim(), targets.value[0])
+    if (created) for (const sessionId of targets.value.slice(1)) ui.moveToSessionGroup(sessionId, created)
+  } else {
+    for (const sessionId of targets.value) ui.moveToSessionGroup(sessionId, choice.value)
+  }
   close()
 }
 

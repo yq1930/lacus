@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { AtSign, CaseSensitive, Check, ChevronDown, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Search, Sparkles, Undo2, WrapText, X } from "lucide-vue-next"
+import { AtSign, CaseSensitive, Check, ChevronDown, ChevronRight, ChevronUp, Code, Copy, ExternalLink, Eye, FolderOpen, ListTree, MessageSquarePlus, Pencil, RefreshCw, Regex, Replace, ReplaceAll, Search, Sparkles, Undo2, WrapText, X } from "lucide-vue-next"
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
@@ -408,6 +408,9 @@ const findMatchCase = ref(false)
 const findRegex = ref(false)
 const findIndex = ref(0)
 const findInput = ref<HTMLInputElement>()
+const replaceOpen = ref(false)
+const replaceQuery = ref("")
+const replaceInput = ref<HTMLInputElement>()
 const jumpLine = ref<number>()
 const jumpSeq = ref(0)
 const canFind = computed(() => activeText.value !== undefined && (editing.value ? draftView.value === "edit" : mode.value === "source" && fileMode.value === "code"))
@@ -495,6 +498,7 @@ watch(editing, (now) => {
     codeJump.value = undefined
   } else {
     draftView.value = "edit"
+    replaceOpen.value = false
   }
   selected.value = undefined
 })
@@ -614,10 +618,102 @@ async function openFind(): Promise<void> {
 function closeFind(): void {
   const restoreLine = editing.value ? currentFindLine.value : undefined
   findOpen.value = false
+  replaceOpen.value = false
   findQuery.value = ""
   findIndex.value = 0
   jumpLine.value = undefined
   if (restoreLine !== undefined) void nextTick(() => editor.value?.focusLine(restoreLine))
+}
+
+async function openReplace(): Promise<void> {
+  if (!editing.value || activeText.value === undefined) return
+  if (draftView.value !== "edit") draftView.value = "edit"
+  findOpen.value = true
+  replaceOpen.value = true
+  await nextTick()
+  if (findQuery.value !== "") {
+    replaceInput.value?.focus()
+    replaceInput.value?.select?.()
+  } else {
+    findInput.value?.focus()
+    findInput.value?.select?.()
+  }
+}
+
+function buildReplaceRegex(global: boolean): RegExp | null {
+  const query = findQuery.value
+  if (query === "" || lineJumpNumber(query) !== undefined || findInvalid.value) return null
+  const flags = `${global ? "g" : ""}${findMatchCase.value ? "" : "i"}`
+  try {
+    return new RegExp(findRegex.value ? query : escapeRegExp(query), flags)
+  } catch {
+    return null
+  }
+}
+
+function replaceCurrent(): void {
+  if (!editing.value || findMatches.value.length === 0) return
+  const lineNumber = currentFindLine.value ?? findMatches.value[0]
+  if (lineNumber === undefined) return
+  const regex = buildReplaceRegex(false)
+  if (regex === null) return
+  const allLines = editorText.value.split("\n")
+  const lineIndex = lineNumber - 1
+  const currentLine = allLines[lineIndex]
+  if (currentLine === undefined) return
+  const replacement = replaceQuery.value
+  const replaced = findRegex.value
+    ? currentLine.replace(regex, replacement)
+    : currentLine.replace(regex, () => replacement)
+  if (replaced === currentLine) return
+  allLines[lineIndex] = replaced
+  files.setDraft(props.sessionId, props.file.path, allLines.join("\n"))
+}
+
+function replaceAll(): void {
+  if (!editing.value || findMatches.value.length === 0) return
+  const regex = buildReplaceRegex(true)
+  if (regex === null) return
+  const source = editorText.value
+  const replacement = replaceQuery.value
+  let count = 0
+  let result = ""
+  let lastIndex = 0
+  for (;;) {
+    const match = regex.exec(source)
+    if (match === null) break
+    if (match[0].length === 0) {
+      regex.lastIndex += 1
+      if (regex.lastIndex > source.length) break
+      continue
+    }
+    count++
+    result += source.slice(lastIndex, match.index)
+    if (findRegex.value) {
+      const single = buildReplaceRegex(false)
+      result += single === null ? replacement : match[0].replace(single, replacement)
+    } else {
+      result += replacement
+    }
+    lastIndex = match.index + match[0].length
+  }
+  if (count === 0) return
+  result += source.slice(lastIndex)
+  files.setDraft(props.sessionId, props.file.path, result)
+  toast.push({ tone: "success", title: t("files.replacedCount", { count }, count) })
+}
+
+function onReplaceKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === "Enter") {
+    event.preventDefault()
+    if (event.metaKey || event.ctrlKey) replaceAll()
+    else replaceCurrent()
+  } else if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closeFind()
+  }
 }
 
 watch(fileMode, (current) => {
@@ -668,15 +764,24 @@ function onFindKeydown(event: KeyboardEvent): void {
   }
 }
 
-/** ⌘G and ⇧⌘G while the file or its find bar holds the keyboard. */
+/** ⌘G/⇧⌘G for find stepping and ⌘H/Ctrl+H for edit-mode find & replace while this file holds focus. */
 function onWindowKey(event: KeyboardEvent): void {
   if (root.value?.isConnected !== true) return
-  if (!findOpen.value || event.defaultPrevented || event.isComposing || event.keyCode === 229 || !isFindStep(event)) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   const active = document.activeElement
   const inside = active !== null && active !== undefined && root.value.contains(active)
   const bodyOwned = panes?.focused === true && active === document.body
   if (!inside && !bodyOwned) return
+  const isReplace = editing.value && draftView.value === "edit"
+    && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+    && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h"
+  if (isReplace) {
+    event.preventDefault()
+    void openReplace()
+    return
+  }
+  if (!findOpen.value || !isFindStep(event)) return
   event.preventDefault()
   stepFind(event.shiftKey ? -1 : 1)
 }
@@ -1150,6 +1255,10 @@ defineExpose({ openFind, openOutline })
     </div>
     <div v-if="findOpen" class="file-find" role="search" :aria-label="t('files.findInFile')" :data-empty="(lineJumpTarget !== undefined ? lineJumpTarget > searchLines.length : findQuery !== '' && findMatches.length === 0 && !findInvalid) ? '' : undefined">
       <div class="file-find-row">
+        <button v-if="editing" type="button" class="ui-icon-button file-replace-toggle" data-variant="ghost" data-size="xs" :aria-expanded="replaceOpen" :aria-label="t('files.toggleReplace')" v-tooltip="{ text: t('files.toggleReplace'), keys: mac ? '⌘H' : 'Ctrl+H' }" @mousedown.prevent @click="replaceOpen = !replaceOpen">
+          <ChevronDown v-if="replaceOpen" aria-hidden="true" />
+          <ChevronRight v-else aria-hidden="true" />
+        </button>
         <Search :size="14" class="file-find-icon" aria-hidden="true" />
         <input ref="findInput" v-model="findQuery" class="file-find-input" type="text" :placeholder="t('files.findInFile')" :aria-label="t('files.findInFile')" :aria-invalid="findInvalid ? 'true' : undefined" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onFindKeydown">
         <span class="file-find-count" aria-live="polite">{{ findCount }}</span>
@@ -1167,6 +1276,16 @@ defineExpose({ openFind, openOutline })
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="{ text: t('find.close'), keys: 'Esc' }" @mousedown.prevent @click="closeFind">
           <X aria-hidden="true" />
+        </button>
+      </div>
+      <div v-if="editing && replaceOpen" class="file-replace-row">
+        <Replace :size="14" class="file-find-icon" aria-hidden="true" />
+        <input ref="replaceInput" v-model="replaceQuery" class="file-find-input" type="text" :placeholder="t('files.replacePlaceholder')" :aria-label="t('files.replacePlaceholder')" autocomplete="off" autocapitalize="off" spellcheck="false" @keydown="onReplaceKeydown">
+        <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0 || findInvalid" :title="t('files.replaceOne')" @mousedown.prevent @click="replaceCurrent">
+          {{ t("files.replaceOne") }}
+        </button>
+        <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0 || findInvalid" :title="t('files.replaceAll')" @mousedown.prevent @click="replaceAll">
+          <ReplaceAll :size="13" aria-hidden="true" />{{ t("files.replaceAll") }}
         </button>
       </div>
       <p v-if="findError" class="file-find-error" role="alert">{{ findError }}</p>
@@ -1312,6 +1431,8 @@ defineExpose({ openFind, openOutline })
 .file-find { flex: none; border-bottom: 1px solid var(--border); font-size: var(--text-sm); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .file-find:focus-within { border-color: color-mix(in oklab, var(--ring) 60%, var(--border)); }
 .file-find-row { display: flex; min-width: 0; align-items: center; gap: 2px; padding: 3px var(--space-2) 3px var(--space-3); }
+.file-replace-row { display: flex; min-width: 0; align-items: center; gap: 4px; padding: 3px var(--space-2) 4px calc(var(--space-3) + 24px); border-top: 1px solid color-mix(in oklab, var(--border) 70%, transparent); }
+.file-replace-toggle { flex: none; margin-left: -6px; color: var(--muted-foreground); }
 .file-find-icon { flex: none; margin-right: var(--space-1); color: var(--muted-foreground); }
 .file-find-input { min-width: 0; flex: 1; height: var(--control-sm); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; outline: none; }
 .file-find-input::placeholder { color: var(--muted-foreground); }

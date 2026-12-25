@@ -2381,6 +2381,20 @@ const en = {
   "markdown.mermaidExportFailed": "Could not export diagram",
   "queue.moveUp": "Move up",
   "queue.moveDown": "Move down",
+  "files.toggleReplace": "Toggle replace",
+  "files.replacePlaceholder": "Replace with…",
+  "files.replaceOne": "Replace",
+  "files.replaceAll": "All",
+  "files.replacedCount": "Replaced {count} occurrence | Replaced {count} occurrences",
+  "git.aiCommitGenerating": "Generating…",
+  "git.aiCommitGenerated": "Commit message drafted",
+  "git.aiCommitFailed": "Could not draft commit message",
+  "git.aiCommitAsidePrompt": "Write a concise, clear Git commit message (imperative subject line <= 72 chars; optional short bullet body if needed) for these {scope} changes on branch `{branch}`. Output ONLY the commit message text with no markdown fences or explanation.\n\nFiles: {files}\n\nDiff:\n{diff}",
+  "sessions.bulkPin": "Pin",
+  "sessions.bulkUnpin": "Unpin",
+  "sessions.bulkGroup": "Move to group",
+  "sessions.bulkPinned": "Pinned {count} session | Pinned {count} sessions",
+  "sessions.bulkUnpinned": "Unpinned {count} session | Unpinned {count} sessions",
 } as const
 
 export type TranslationKey = keyof typeof en

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Archive, ArchiveRestore, Folder, ListChecks, LoaderCircle, Menu, MessagesSquare, Plus, Search, Trash2 } from "lucide-vue-next"
+import { Archive, ArchiveRestore, Folder, FolderInput, ListChecks, LoaderCircle, Menu, MessagesSquare, Pin, Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { readSavedSessions, type SavedSessions } from "../../rpc/general-settings"
@@ -11,6 +11,8 @@ import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { sessionName, useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useUiStore, type SidebarSortBy } from "../../stores/ui"
+import { useToastStore } from "../../stores/toast"
+import { fuzzyMatch } from "../../fuzzy-match"
 import SessionGroupDialog from "../sidebar/SessionGroupDialog.vue"
 import SessionRenameDialog from "../sidebar/SessionRenameDialog.vue"
 import { useSessionActions, type SessionAction } from "../sidebar/session-actions"
@@ -37,6 +39,7 @@ const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const git = useGitStore()
 const ui = useUiStore()
+const toast = useToastStore()
 const stateOf = useSessionState()
 const actions = useSessionActions()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
@@ -121,10 +124,10 @@ async function loadArchived(more = false): Promise<void> {
   }
 }
 
-const needle = computed(() => query.value.trim().toLocaleLowerCase())
+const needle = computed(() => query.value.trim())
 function matches(session: SessionSummary): boolean {
   if (needle.value === "") return true
-  return [sessionName(session), session.preview, session.cwd, workspaceName(folderOf(session))].some((value) => value?.toLocaleLowerCase().includes(needle.value))
+  return [sessionName(session), session.preview, session.cwd, workspaceName(folderOf(session))].some((value) => value !== undefined && fuzzyMatch(needle.value, value) !== null)
 }
 
 /** The rows the tabs, search and folder leave, in the chosen order. */
@@ -161,19 +164,55 @@ const membersExist = computed(() => sessions.members.length > 0 || ui.sidebarSho
 const selectable = computed(() => rows.value.filter((session) => !session.running))
 const picked = computed(() => selectable.value.filter((session) => selected.value.includes(session.sessionId)))
 const allPicked = computed(() => selectable.value.length > 0 && picked.value.length === selectable.value.length)
+const allPickedPinned = computed(() => picked.value.length > 0 && picked.value.every((session) => ui.pinnedSessions.includes(session.sessionId)))
+const lastSelectedId = ref<string>()
 watch(selectable, (shown) => {
   const ids = new Set(shown.map((session) => session.sessionId))
   if (selected.value.some((sessionId) => !ids.has(sessionId))) selected.value = selected.value.filter((sessionId) => ids.has(sessionId))
 })
-function pick(session: SessionSummary, on: boolean): void {
+function pick(session: SessionSummary, on: boolean, shiftKey = false): void {
+  if (shiftKey && lastSelectedId.value !== undefined) {
+    const order = selectable.value.map((item) => item.sessionId)
+    const from = order.indexOf(lastSelectedId.value)
+    const to = order.indexOf(session.sessionId)
+    if (from !== -1 && to !== -1) {
+      const range = order.slice(Math.min(from, to), Math.max(from, to) + 1)
+      selected.value = on
+        ? [...new Set([...selected.value, ...range])]
+        : selected.value.filter((id) => !range.includes(id))
+      lastSelectedId.value = session.sessionId
+      return
+    }
+  }
+  lastSelectedId.value = session.sessionId
   selected.value = on ? [...new Set([...selected.value, session.sessionId])] : selected.value.filter((sessionId) => sessionId !== session.sessionId)
 }
 function pickAll(): void {
+  lastSelectedId.value = undefined
   selected.value = allPicked.value ? [] : selectable.value.map((session) => session.sessionId)
 }
 function setSelecting(on: boolean): void {
   selecting.value = on
   selected.value = []
+  lastSelectedId.value = undefined
+}
+function bulkPin(): void {
+  const ids = picked.value.map((session) => session.sessionId)
+  if (ids.length === 0) return
+  const unpin = allPickedPinned.value
+  for (const sessionId of ids) {
+    if (unpin) ui.unpin(sessionId)
+    else if (!ui.pinnedSessions.includes(sessionId)) ui.togglePinSession(sessionId)
+  }
+  toast.push({
+    tone: "success",
+    title: t(unpin ? "sessions.bulkUnpinned" : "sessions.bulkPinned", { count: ids.length }, ids.length),
+  })
+}
+async function bulkGroup(): Promise<void> {
+  const ids = picked.value.map((session) => session.sessionId)
+  if (ids.length === 0) return
+  await groupDialog.value?.openMove(ids)
 }
 
 /** Archives, restores or deletes the picked Sessions; archiving and deleting ask first. */
@@ -345,7 +384,7 @@ onBeforeUnmount(() => {
                 :selected="selected.includes(session.sessionId)"
                 :now="now"
                 :busy="busy"
-                @toggle="pick(session, $event)"
+                @toggle="(checked, shift) => pick(session, checked, shift)"
                 @action="action"
                 @copy="copyPath"
                 @restore="restore"
@@ -361,6 +400,10 @@ onBeforeUnmount(() => {
         <input type="checkbox" class="ui-check" :checked="allPicked" :indeterminate="picked.length > 0 && !allPicked" :disabled="selectable.length === 0" :aria-label="t('sessions.selectAll')" @change="pickAll">
         <span class="sessions-picked" aria-live="polite">{{ t("sessions.selected", { count: picked.length }, picked.length) }}</span>
         <span class="sessions-selection-actions">
+          <template v-if="filter !== 'archived'">
+            <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="picked.length === 0 || busy" @click="bulkPin"><Pin aria-hidden="true" />{{ t(allPickedPinned ? "sessions.bulkUnpin" : "sessions.bulkPin") }}</button>
+            <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="picked.length === 0 || busy" @click="bulkGroup"><FolderInput aria-hidden="true" />{{ t("sessions.bulkGroup") }}</button>
+          </template>
           <button v-if="filter === 'archived'" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="picked.length === 0 || busy" @click="bulk('unarchive')"><ArchiveRestore aria-hidden="true" />{{ t("sessions.unarchive") }}</button>
           <button v-else-if="archiveSupported" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="picked.length === 0 || busy" @click="bulk('archive')"><Archive aria-hidden="true" />{{ t("sessions.archive") }}</button>
           <button v-if="connection.supports('session.delete')" type="button" class="ui-button" data-variant="danger-ghost" data-size="sm" :disabled="picked.length === 0 || busy" @click="bulk('delete')"><Trash2 aria-hidden="true" />{{ t("sessions.delete") }}</button>

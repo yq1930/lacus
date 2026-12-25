@@ -2383,6 +2383,20 @@ const zhCN: Messages = {
   "markdown.mermaidExportFailed": "导出图表失败",
   "queue.moveUp": "上移优先级",
   "queue.moveDown": "下移优先级",
+  "files.toggleReplace": "展开 / 收起替换",
+  "files.replacePlaceholder": "替换为…",
+  "files.replaceOne": "替换",
+  "files.replaceAll": "全部",
+  "files.replacedCount": "已替换 {count} 处",
+  "git.aiCommitGenerating": "正在生成…",
+  "git.aiCommitGenerated": "已生成提交说明",
+  "git.aiCommitFailed": "未能生成提交说明",
+  "git.aiCommitAsidePrompt": "请根据分支 `{branch}` 的以下{scope}改动，撰写一条简洁准确的中文 Git 提交说明（标题一行概括，必要时附 2-3 条简短要点）。只输出提交说明正文，不要代码块或额外解释。\n\n文件：{files}\n\n差异：\n{diff}",
+  "sessions.bulkPin": "置顶",
+  "sessions.bulkUnpin": "取消置顶",
+  "sessions.bulkGroup": "移至分组",
+  "sessions.bulkPinned": "已置顶 {count} 个会话",
+  "sessions.bulkUnpinned": "已取消置顶 {count} 个会话",
 }
 
 export default zhCN
