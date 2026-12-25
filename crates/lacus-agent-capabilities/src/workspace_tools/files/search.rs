@@ -48,16 +48,18 @@ const GREP_MAX_CONTEXT_LINE_LENGTH: usize = 300;
 const GREP_MAX_REGEX_LENGTH: usize = 512;
 const GREP_MAX_NESTING_DEPTH: usize = 32;
 const EXCLUDED_DIRS: [&str; 7] = [".git", ".svn", ".hg", ".bzr", ".jj", ".sl", "node_modules"];
-const BUILD_DIRS: [&str; 8] = [
-    "target",
-    "dist",
-    "build",
-    ".next",
+const ALWAYS_CACHE_DIRS: [&str; 9] = [
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
     ".venv",
     ".turbo",
     ".cache",
+    ".next",
+    ".nuxt",
 ];
+const BUILD_DIRS: [&str; 3] = ["target", "dist", "build"];
 const LOCKFILES: [&str; 13] = [
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -432,6 +434,14 @@ fn walk_builder(
             };
             overrides.add(&format!("!{actual}")).map_err(backend)?;
         }
+    }
+    for dir in ALWAYS_CACHE_DIRS {
+        let explicit = first.is_some_and(|(glob, _)| glob_targets_dir(glob, dir));
+        if explicit {
+            continue;
+        }
+        overrides.add(&format!("!{dir}")).map_err(backend)?;
+        overrides.add(&format!("!{dir}/**")).map_err(backend)?;
     }
     if !root.ancestors().any(|dir| dir.join(".git").exists()) {
         for dir in BUILD_DIRS {
@@ -967,22 +977,54 @@ fn glob_targets_lockfile(glob: &str) -> bool {
     LOCKFILES.iter().any(|file| matcher.is_match(file))
 }
 
-fn is_test_or_fixture_path(path: &str) -> bool {
+/// Ranks search results: 0 = primary source code, 1 = generated/type-def/docs,
+/// 2 = tests, specs, mocks, fixtures, and snapshots. Preserves alphabetical
+/// ordering within each tier.
+fn path_priority(path: &str) -> u8 {
     let lower = path.to_ascii_lowercase();
-    lower.split(['/', '\\']).any(|segment| {
+    let segments: Vec<&str> = lower.split(['/', '\\']).collect();
+    let is_test = segments.iter().any(|segment| {
         matches!(
-            segment,
-            "test" | "tests" | "__tests__" | "spec" | "specs" | "fixtures" | "__snapshots__"
+            *segment,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "fixtures"
+                | "testdata"
+                | "__mocks__"
+                | "__snapshots__"
         ) || segment.ends_with(".test.ts")
             || segment.ends_with(".test.tsx")
             || segment.ends_with(".test.js")
             || segment.ends_with(".test.mjs")
             || segment.ends_with(".spec.ts")
+            || segment.ends_with(".spec.tsx")
             || segment.ends_with(".spec.js")
             || segment.ends_with("_test.rs")
             || segment.ends_with("_test.go")
+            || segment.ends_with("_test.py")
+            || segment.contains(".mock.")
+            || segment.contains(".stories.")
             || segment.starts_with("test_")
-    })
+    });
+    if is_test {
+        return 2;
+    }
+    let is_generated_or_doc = segments.iter().any(|segment| {
+        matches!(*segment, "docs" | "doc")
+            || segment.ends_with(".d.ts")
+            || segment.ends_with(".pb.go")
+            || segment.contains(".generated.")
+    });
+    if is_generated_or_doc { 1 } else { 0 }
+}
+
+fn has_regex_metachars(pattern: &str) -> bool {
+    pattern
+        .chars()
+        .any(|c| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '+' | '?' | '$' | '^'))
 }
 
 fn glob_targets_dir(glob: &str, dir: &str) -> bool {
@@ -1148,9 +1190,14 @@ fn run_grep(
     } else {
         builder.line_terminator(Some(b'\n'));
     }
-    let matcher = builder
-        .build(&request.pattern)
-        .map_err(|error| input_error(format!("Invalid regex pattern: {error}")))?;
+    let matcher = builder.build(&request.pattern).map_err(|error| {
+        let hint = if request.literal {
+            ""
+        } else {
+            " Hint: pass literal: true for plain-text search."
+        };
+        input_error(format!("Invalid regex pattern: {error}{hint}"))
+    })?;
     let scope = resolve_scope(cwd, home, request.path.as_deref())?;
     let started = Instant::now();
     let active = Active {
@@ -1299,8 +1346,8 @@ fn run_grep(
             outcomes.sort_by(|left, right| {
                 let left_file = left.file();
                 let right_file = right.file();
-                (is_test_or_fixture_path(left_file), left_file)
-                    .cmp(&(is_test_or_fixture_path(right_file), right_file))
+                (path_priority(left_file), left_file)
+                    .cmp(&(path_priority(right_file), right_file))
             });
             for mut outcome in outcomes {
                 outcome
@@ -1341,7 +1388,7 @@ fn run_grep(
     }
     active.check()?;
     let duration = started.elapsed().as_millis() as u64;
-    let (content, structured) = match request.mode {
+    let (mut content, structured) = match request.mode {
         OutputMode::Content => (
             format_content(&results.matches, request.line_numbers, results.truncated),
             json!({
@@ -1361,6 +1408,15 @@ fn run_grep(
             }),
         ),
     };
+    if !request.literal
+        && results.matches.is_empty()
+        && results.files.is_empty()
+        && has_regex_metachars(&request.pattern)
+    {
+        content.push_str(
+            "\nHint: pattern contains regex metacharacters; retry with literal: true for plain-text search.",
+        );
+    }
     let mut fields = match structured {
         Value::Object(fields) => fields,
         _ => unreachable!("grep structured content is an object"),

@@ -72,6 +72,11 @@ struct Turn {
     /// One-shot `max_tokens` override applied on the next fresh preparation
     /// after a partial-output `max_tokens` truncation.
     max_tokens_override: Option<f64>,
+    /// One-shot reasoning step-down flag applied on the next fresh preparation.
+    step_down_reasoning: bool,
+    /// One-shot cache-safe trailing user nudge appended after `prefix_len`
+    /// (not persisted to timeline) to guide recovery from empty/malformed output.
+    retry_nudge: Option<String>,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -246,6 +251,8 @@ impl AgentLoop {
             malformed_tool_retries: 0,
             empty_reply_retries: 0,
             max_tokens_override: None,
+            step_down_reasoning: false,
+            retry_nudge: None,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -602,6 +609,8 @@ impl AgentLoop {
                         malformed_tool_retries: 0,
                         empty_reply_retries: 0,
                         max_tokens_override: None,
+                        step_down_reasoning: false,
+                        retry_nudge: None,
                     });
                 }
                 EventKind::TurnEnd(_) => *slot = None,
@@ -741,6 +750,8 @@ impl AgentLoop {
         request_id: String,
         recovery: Option<ContextPrepareData>,
         max_tokens_override: Option<f64>,
+        step_down_reasoning: bool,
+        retry_nudge: Option<String>,
     ) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
@@ -889,6 +900,14 @@ impl AgentLoop {
                         .get_or_insert_default()
                         .extensions
                         .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
+                }
+                if step_down_reasoning {
+                    step_down_request_reasoning(&mut model_request);
+                }
+                if let Some(nudge) = retry_nudge {
+                    model_request
+                        .messages
+                        .push(Arc::new(Message::text(Role::User, nudge)));
                 }
                 let source = ContextPrepareData {
                     turn_id: turn_id.clone(),
@@ -1228,6 +1247,8 @@ impl AgentLoop {
                     request.id.clone(),
                     request.source.clone(),
                     turn.max_tokens_override.take(),
+                    std::mem::take(&mut turn.step_down_reasoning),
+                    turn.retry_nudge.take(),
                 ));
             }
             EventKind::Text(_) if request.stage == Stage::Model => {
@@ -1259,7 +1280,6 @@ impl AgentLoop {
                             self.next_model(turn, Some(source), event.sequence)?;
                             recovered = true;
                         } else if self.policy.is_some()
-                            && request.calls.is_empty()
                             && turn.max_tokens_retries < MAX_TOKENS_ESCALATION_RETRIES
                             && presentation
                                 .as_ref()
@@ -1268,7 +1288,7 @@ impl AgentLoop {
                         {
                             let next_max =
                                 escalated_max_tokens(&source.request, turn.max_tokens_retries);
-                            if request.started.is_empty() && !request.has_text {
+                            if request.calls.is_empty() && request.started.is_empty() && !request.has_text {
                                 if let Some(next_max) = next_max {
                                     let req = Arc::make_mut(&mut source.request);
                                     req.config.get_or_insert_default().max_tokens = Some(next_max);
@@ -1303,8 +1323,15 @@ impl AgentLoop {
                             } else if source.request.capability_snapshot.is_some() {
                                 // Partial text or truncated tool calls have already been closed
                                 // cleanly on the timeline; continue from the updated history with
-                                // an escalated output limit when available.
+                                // an escalated output limit (or stepped-down reasoning if already
+                                // at max ceiling) and a concise continuation nudge.
                                 turn.max_tokens_override = next_max;
+                                if next_max.is_none() {
+                                    turn.step_down_reasoning = true;
+                                }
+                                turn.retry_nudge = Some(
+                                    "Your previous response hit the output token limit before finishing. Continue directly from where you left off with concise output or smaller atomic tool calls.".into(),
+                                );
                                 turn.max_tokens_retries += 1;
                                 self.binding.release(&request.id);
                                 self.next_model(turn, None, event.sequence)?;
@@ -1317,8 +1344,15 @@ impl AgentLoop {
                             && turn.empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
                         {
                             // Self-heal thinking-only empty replies (common on high-effort
-                            // thinking models) instead of aborting the entire turn.
+                            // thinking models). Keep reasoning intact on retry #1 for cache hit;
+                            // step down reasoning on retry #2 so output tokens are not starved.
                             turn.empty_reply_retries += 1;
+                            if turn.empty_reply_retries >= 2 {
+                                turn.step_down_reasoning = true;
+                            }
+                            turn.retry_nudge = Some(
+                                "Your previous attempt produced no visible text or tool calls. Emit the next concrete tool call or your concise final answer now.".into(),
+                            );
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
@@ -1326,9 +1360,14 @@ impl AgentLoop {
                             && turn.malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES
                             && is_recoverable_malformed_tool_error(error)
                         {
-                            // Self-heal transient malformed/incomplete tool calls instead of
-                            // aborting a long multi-step workflow.
+                            // Self-heal transient malformed/incomplete tool calls with the
+                            // exact failure reason so the model fixes schema/tool name instead
+                            // of blindly repeating the same mistake.
                             turn.malformed_tool_retries += 1;
+                            let brief_err: String = error.chars().take(240).collect();
+                            turn.retry_nudge = Some(format!(
+                                "Your previous tool call could not be executed ({brief_err}). Retry using ONLY a declared tool name with valid JSON object arguments matching its schema."
+                            ));
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
@@ -1448,6 +1487,7 @@ struct LoopRecord {
     is_error: bool,
     error_head: String,
     output: String,
+    zero_progress: Option<&'static str>,
 }
 
 impl LoopGuard {
@@ -1455,32 +1495,59 @@ impl LoopGuard {
         self.recent.clear();
     }
 
-    /// Pre-execution hard circuit-breaker: if this exact call has already
-    /// repeatedly failed with the same error across the recent window, refuse
-    /// to run it again so the model is forced to pivot strategy instead of
-    /// burning turns in an infinite retry spiral.
+    /// Pre-execution hard circuit-breaker: blocks both identical failing calls
+    /// and repeated same-target/same-error-code failures (e.g. `edit` hitting
+    /// `oldtext_not_found` 6+ times on the same file).
     pub(crate) fn precheck(&self, call: &ToolCall) -> Option<String> {
         let args = hash_text(&canonical_args(&call.input));
-        let last_error = self
+        if let Some(last_error) = self
             .recent
             .iter()
             .rev()
-            .find(|record| record.tool == call.name && record.args == args && record.is_error)?;
-        let exact_failures = self
-            .recent
-            .iter()
-            .filter(|record| {
+            .find(|record| record.tool == call.name && record.args == args && record.is_error)
+        {
+            let exact_failures = self
+                .recent
+                .iter()
+                .filter(|record| {
+                    record.tool == call.name
+                        && record.args == args
+                        && record.is_error
+                        && record.error_head == last_error.error_head
+                })
+                .count();
+            if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
+                return Some(format!(
+                    "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: these exact arguments have already failed {exact_failures} times with the same error. Stop retrying this call, inspect the underlying root cause, and try a fundamentally different approach (or report the blocker).",
+                    call.name
+                ));
+            }
+        }
+        let target_key = extract_target_key(&call.input);
+        if !target_key.is_empty()
+            && let Some(last_target_err) = self.recent.iter().rev().find(|record| {
                 record.tool == call.name
-                    && record.args == args
+                    && record.target_key == target_key
                     && record.is_error
-                    && record.error_head == last_error.error_head
+                    && !record.error_head.is_empty()
             })
-            .count();
-        if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
-            return Some(format!(
-                "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: these exact arguments have already failed {exact_failures} times with the same error. Stop retrying this call, inspect the underlying root cause, and try a fundamentally different approach (or report the blocker).",
-                call.name
-            ));
+        {
+            let target_failures = self
+                .recent
+                .iter()
+                .filter(|record| {
+                    record.tool == call.name
+                        && record.target_key == target_key
+                        && record.is_error
+                        && record.error_head == last_target_err.error_head
+                })
+                .count();
+            if target_failures >= LOOP_GUARD_HARD_STOP_FAILURES {
+                return Some(format!(
+                    "[LOOP_GUARD] Circuit-breaker blocked `{}` on `{target_key}`: this target has already failed {target_failures} times with `{}`. Re-read the full current file/state or pivot strategy before retrying.",
+                    call.name, last_target_err.error_head
+                ));
+            }
         }
         None
     }
@@ -1493,10 +1560,37 @@ impl LoopGuard {
             let args = hash_text(&canonical_args(&call.input));
             let target_key = extract_target_key(&call.input);
             let is_error = item.result.is_error == Some(true);
+            let body_text = result_text(&item.result.content);
+            // Prefer stable structured error code (e.g. `oldtext_not_found`) so
+            // dynamic `closest_lines` snippets never cause fingerprint drift.
             let error_head = if is_error {
-                normalized_error_head(&result_text(&item.result.content))
+                item.result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|map| map.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|code| !code.trim().is_empty())
+                    .map(|code| format!("code:{code}"))
+                    .unwrap_or_else(|| normalized_error_head(&body_text))
             } else {
                 String::new()
+            };
+            let zero_progress = if !is_error {
+                if matches!(call.name.as_str(), "grep" | "glob")
+                    && (body_text.starts_with("Matched 0 ")
+                        || body_text.starts_with("0 files")
+                        || body_text.trim() == "No files matched.")
+                {
+                    Some("empty_search")
+                } else if call.name == "read"
+                    && body_text.starts_with("[Unchanged since previous read")
+                {
+                    Some("unchanged_read")
+                } else {
+                    None
+                }
+            } else {
+                None
             };
             let output =
                 hash_text(&serde_json::to_string(&item.result.content).unwrap_or_default());
@@ -1593,6 +1687,28 @@ impl LoopGuard {
                 0
             };
             let exact_failures = consec_failures.max(window_exact_failures);
+            let recent_empty_searches = if zero_progress == Some("empty_search") {
+                1 + self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .filter(|record| record.zero_progress == Some("empty_search"))
+                    .count()
+            } else {
+                0
+            };
+            let recent_unchanged_reads = if zero_progress == Some("unchanged_read") {
+                1 + self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .filter(|record| record.zero_progress == Some("unchanged_read"))
+                    .count()
+            } else {
+                0
+            };
             let note = if exact_failures >= LOOP_GUARD_HARD_STOP_FAILURES
                 || window_target_failures >= LOOP_GUARD_HARD_STOP_FAILURES
             {
@@ -1636,6 +1752,14 @@ impl LoopGuard {
                     "[Hint] `{}` on `{target_key}` has failed {window_target_failures} times with the same error. Re-read the current file or precondition instead of repeating similar edits.",
                     call.name
                 ))
+            } else if recent_empty_searches >= 4 {
+                Some(
+                    "[Hint] Multiple recent searches returned 0 matches. Try listing the directory structure with `ls`/`glob`, broadening the query, or passing `literal: true`.".into(),
+                )
+            } else if recent_unchanged_reads >= 3 {
+                Some(
+                    "[Hint] Multiple `read` calls returned unchanged stubs because those lines are already in context. Proceed with the content already loaded, or pass `force: true` only if you truly need to re-print.".into(),
+                )
             } else {
                 None
             };
@@ -1649,6 +1773,7 @@ impl LoopGuard {
                 is_error,
                 error_head,
                 output,
+                zero_progress,
             });
             if self.recent.len() > LOOP_GUARD_WINDOW {
                 self.recent.pop_front();
@@ -1664,6 +1789,8 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error == "Provider left incomplete tool arguments"
         || error == "Model finished with incomplete blocks or tool calls"
         || error.starts_with("Tool was not offered in this request:")
+        || error.starts_with("no_such_tool:")
+        || error.starts_with("json_parse:")
 }
 
 fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<String> {

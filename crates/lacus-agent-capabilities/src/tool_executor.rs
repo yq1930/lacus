@@ -442,6 +442,8 @@ impl DynPlugin for ToolExecutorPlugin {
                                             }
                                         }
                                         let mut errors = Vec::new();
+                                        let mut failed_write_paths: std::collections::HashSet<String> =
+                                            std::collections::HashSet::new();
                                         let mut index = 0;
                                         while index < count {
                                             if ordered[index].is_some() {
@@ -486,13 +488,43 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 }
                                                 index += len;
                                             } else {
+                                                let call = batch.calls[index].clone();
+                                                let write_target = matches!(
+                                                    call.name.as_str(),
+                                                    "edit" | "write"
+                                                )
+                                                .then(|| {
+                                                    call.input
+                                                        .get("path")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .map(|p| p.trim().trim_start_matches("./").to_owned())
+                                                        .filter(|p| !p.is_empty())
+                                                })
+                                                .flatten();
+                                                if let Some(path) = write_target.as_ref()
+                                                    && failed_write_paths.contains(path)
+                                                {
+                                                    ordered[index] = Some(ToolCallResult {
+                                                        call_id: call.id.clone(),
+                                                        result: ToolResult::error(format!(
+                                                            "Skipped: an earlier edit/write to `{path}` in this batch failed; fix the earlier failure before applying dependent edits."
+                                                        )),
+                                                    });
+                                                    index += 1;
+                                                    continue;
+                                                }
                                                 let (call_index, result, failures) = run_call(
                                                     runtime.clone(),
                                                     index,
-                                                    batch.calls[index].clone(),
+                                                    call,
                                                     false,
                                                 )
                                                 .await;
+                                                if result.result.is_error == Some(true)
+                                                    && let Some(path) = write_target
+                                                {
+                                                    failed_write_paths.insert(path);
+                                                }
                                                 ordered[call_index] = Some(result);
                                                 errors.extend(failures);
                                                 index += 1;

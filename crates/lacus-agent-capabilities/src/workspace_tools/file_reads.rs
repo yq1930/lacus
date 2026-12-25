@@ -188,6 +188,10 @@ struct State {
     bindings: HashMap<PathBuf, Binding>,
     superseded_calls: HashSet<String>,
     pruned_calls: HashSet<String>,
+    /// Last externally-modified stat already reported to the model per path,
+    /// preventing unrelated subsequent `exec` commands from re-reporting the
+    /// same stale modification notice forever.
+    reported_external_stats: HashMap<PathBuf, FileStat>,
     compaction_checked_seq: u64,
     latest_compaction: Option<(u64, Option<u64>)>,
     hydrated: bool,
@@ -198,6 +202,7 @@ impl State {
     /// revision is unchanged; otherwise the replaced windows' calls become
     /// superseded.
     fn install_binding(&mut self, path: PathBuf, text: TextFileBinding, established: u64) {
+        self.reported_external_stats.remove(&path);
         let previous = self.bindings.remove(&path);
         let (windows, stat, total_lines) = match previous {
             Some(binding) if binding.text.raw_revision == text.raw_revision => {
@@ -257,6 +262,7 @@ impl FileReads {
                 bindings: HashMap::new(),
                 superseded_calls: HashSet::new(),
                 pruned_calls: HashSet::new(),
+                reported_external_stats: HashMap::new(),
                 compaction_checked_seq: 0,
                 latest_compaction: None,
                 hydrated: false,
@@ -500,6 +506,7 @@ impl FileReads {
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         for path in paths {
+            state.reported_external_stats.remove(path);
             if let Some(binding) = state.bindings.remove(path) {
                 for window in binding.windows {
                     state.superseded_calls.extend(window.source_calls);
@@ -612,42 +619,69 @@ impl FileReads {
         }
         binding.stat = Some(stat);
         binding.total_lines = Some(total_lines);
+        state.reported_external_stats.remove(path);
     }
     /// Detects previously read files whose on-disk metadata changed externally
-    /// (for example, formatted or rewritten by an `exec` command), returning up
-    /// to 8 compact display paths so the model knows to re-read before editing.
-    pub(crate) fn externally_modified_paths(&self, cwd: &Path) -> Vec<String> {
+    /// (for example, formatted or rewritten by an `exec` command), reporting
+    /// each distinct on-disk modification only once via `spawn_blocking`.
+    pub(crate) async fn externally_modified_paths(&self, cwd: &Path) -> Vec<String> {
         const MAX_REPORTED: usize = 8;
-        let tracked: Vec<(PathBuf, FileStat)> = {
+        let tracked: Vec<(PathBuf, FileStat, Option<FileStat>)> = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state
                 .bindings
                 .iter()
-                .filter_map(|(path, binding)| binding.stat.map(|stat| (path.clone(), stat)))
+                .filter_map(|(path, binding)| {
+                    binding.stat.map(|stat| {
+                        (
+                            path.clone(),
+                            stat,
+                            state.reported_external_stats.get(path).copied(),
+                        )
+                    })
+                })
                 .collect()
         };
-        let mut changed = Vec::new();
-        for (path, old_stat) in tracked {
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            let Some(now_stat) = FileStat::from_metadata(&meta) else {
-                continue;
-            };
-            if now_stat != old_stat {
-                let display = path
-                    .strip_prefix(cwd)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .into_owned();
-                changed.push(display);
-                if changed.len() >= MAX_REPORTED {
-                    break;
+        if tracked.is_empty() {
+            return Vec::new();
+        }
+        let cwd = cwd.to_path_buf();
+        let found: Vec<(PathBuf, FileStat, String)> = tokio::task::spawn_blocking(move || {
+            let mut changed = Vec::new();
+            for (path, old_stat, last_reported) in tracked {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                let Some(now_stat) = FileStat::from_metadata(&meta) else {
+                    continue;
+                };
+                if now_stat != old_stat && last_reported != Some(now_stat) {
+                    let display = path
+                        .strip_prefix(&cwd)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned();
+                    changed.push((path, now_stat, display));
+                    if changed.len() >= MAX_REPORTED {
+                        break;
+                    }
                 }
             }
+            changed
+        })
+        .await
+        .unwrap_or_default();
+        if found.is_empty() {
+            return Vec::new();
         }
-        changed.sort();
-        changed
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut display_paths = Vec::with_capacity(found.len());
+        for (path, now_stat, display) in found {
+            state.reported_external_stats.insert(path, now_stat);
+            display_paths.push(display);
+        }
+        display_paths.sort();
+        display_paths
     }
     /// Whether the unchanged large file at `stat` already has the requested
     /// window in context and may return its unchanged stub without opening it.

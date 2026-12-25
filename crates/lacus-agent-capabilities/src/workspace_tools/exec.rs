@@ -3432,7 +3432,7 @@ async fn run_process(
     let completed = exit.success();
     let mut note = (!completed).then(|| process.format_exit_failure_note(exit, &settled));
     if let Ok(reads) = branch.service::<super::FileReads>() {
-        let externally_changed = reads.externally_modified_paths(&tools.cwd);
+        let externally_changed = reads.externally_modified_paths(&tools.cwd).await;
         if !externally_changed.is_empty() {
             let notice = format!(
                 "[Files modified on disk during command (re-read before editing): {}]",

@@ -181,6 +181,15 @@ fn todo_summary(todos: &[TodoItem]) -> String {
     if !active.is_empty() {
         summary.push_str(&format!(" In progress: {}.", active.join("; ")));
     }
+    let pending = todos
+        .iter()
+        .filter(|item| item.status == TodoStatus::Pending)
+        .count();
+    if active.len() > 1 {
+        summary.push_str(" (Tip: keep at most one item in_progress at a time to stay focused.)");
+    } else if active.is_empty() && pending > 0 {
+        summary.push_str(" (Mark the next item in_progress when starting it.)");
+    }
     summary
 }
 
@@ -207,6 +216,28 @@ impl PlanState {
                 .and_then(|preset| serde_json::from_value(Value::from(preset)).ok()),
         }
     }
+}
+
+const APPROVED_PLAN_KEY: &str = "plan:approved";
+const MAX_APPROVED_PLAN_PERSIST_CHARS: usize = 8_000;
+
+fn plan_approved_block(plan: &str) -> InputMessageData {
+    let body = if plan.chars().count() <= MAX_APPROVED_PLAN_PERSIST_CHARS {
+        plan.to_owned()
+    } else {
+        let mut clipped: String = plan.chars().take(MAX_APPROVED_PLAN_PERSIST_CHARS).collect();
+        clipped.push_str("\n...(plan truncated for baseline retention)");
+        clipped
+    };
+    block_input(
+        format!("<lacus-approved-plan>\n{body}\n</lacus-approved-plan>"),
+        APPROVED_PLAN_KEY,
+        false,
+    )
+}
+
+fn retire_approved_plan() -> InputMessageData {
+    block_input(String::new(), APPROVED_PLAN_KEY, true)
 }
 
 fn plan_on(restore: PermissionPreset) -> InputMessageData {
@@ -392,6 +423,10 @@ impl Planning {
             let _ = self.set_preset(branch, restore).await;
             return Err(error.into());
         }
+        let _ = self
+            .tree
+            .input(branch.to_owned(), retire_approved_plan())
+            .await;
         Ok(true)
     }
 
@@ -524,6 +559,12 @@ impl Planning {
                 self.leave(&branch)
                     .await
                     .map_err(|error| HostError::failed(error.message))?;
+                // Persist approved plan in keyed context baseline so it survives
+                // auto-compaction during multi-step implementation.
+                let _ = self
+                    .tree
+                    .input(branch.clone(), plan_approved_block(&plan))
+                    .await;
                 Ok(ToolResult {
                     structured_content: json!({ "approved": true }).as_object().cloned(),
                     ..ToolResult::text(APPROVED)
