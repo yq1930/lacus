@@ -649,6 +649,11 @@ pub struct AuxiliaryRequest {
     /// for. The request carries it as the Session's own requests do: a
     /// provider may require it (OpenCode Go refuses a request without one).
     pub session_id: Option<String>,
+    /// Optional preferred reasoning effort (e.g. `"high"` or `"max"` for deep
+    /// Critic verification passes). `None` preserves the default low/quiet
+    /// auxiliary policy used for titles, summaries, and quick suggestions.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -2,9 +2,10 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
-import { Check, ChevronDown, ChevronRight, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert } from "lucide-vue-next"
+import { Check, ChevronDown, ChevronRight, LoaderCircle, Pin, Search, Settings, Star, TriangleAlert, Zap } from "lucide-vue-next"
 import { adopt, onStoredElsewhere } from "../../../stores/storage-sync"
 import type { ModelId, ProviderModel } from "../../../rpc/protocol"
+import type { BoostLevelSetting } from "../../../rpc/general-settings"
 import { useModelsStore } from "../../../stores/models"
 import { useConnectionStore } from "../../../stores/connection"
 import { useToastStore } from "../../../stores/toast"
@@ -13,6 +14,7 @@ import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
 import { fuzzyMatch, fuzzySegments } from "../../../fuzzy-match"
 import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } from "./model-meta"
+import { currentIntelligenceBoost, editIntelligenceBoost, hydrateIntelligenceBoost, supportsIntelligenceBoost } from "../../settings/intelligence-boost"
 
 /**
  * The model picker, after Claude Code Desktop: two-line model rows, cascading
@@ -23,7 +25,7 @@ import { formatModelPriceMeta, formatModelPriceTooltip, type ModelPriceLabels } 
  */
 type Option = { providerId: string; providerName: string; modelId: string; name: string; efforts: string[]; meta?: string; model: ProviderModel }
 type PinnedModel = { providerId: string; modelId: string }
-type SubmenuKind = "effort" | "tier"
+type SubmenuKind = "effort" | "tier" | "boost"
 type SubmenuPlacement = "right" | "left" | "inline"
 type SubmenuAlign = "top" | "bottom"
 
@@ -95,6 +97,30 @@ const submenuPlacement = ref<SubmenuPlacement>("right")
 const submenuAlign = ref<SubmenuAlign>("top")
 const effortRow = ref<HTMLButtonElement>()
 const tierRow = ref<HTMLButtonElement>()
+const boostRow = ref<HTMLButtonElement>()
+const savingBoost = ref(false)
+const BOOST_LEVELS: readonly BoostLevelSetting[] = ["off", "balanced", "max"]
+const boostAvailable = computed(() => supportsIntelligenceBoost() && connection.phase === "connected")
+const boostLevel = computed<BoostLevelSetting>(() => currentIntelligenceBoost.value?.level ?? "balanced")
+function boostLabel(level: BoostLevelSetting): string {
+  if (level === "off") return t("composer.boostOff")
+  if (level === "max") return t("composer.boostMax")
+  return t("composer.boostBalanced")
+}
+const boostValueLabel = computed(() => boostLabel(boostLevel.value))
+async function chooseBoostLevel(level: BoostLevelSetting): Promise<void> {
+  closeToTrigger()
+  if (savingBoost.value || level === boostLevel.value) return
+  savingBoost.value = true
+  try {
+    await editIntelligenceBoost({ level })
+    useToastStore().push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLabel(level) }) })
+  } catch (cause) {
+    useToastStore().push({ tone: "danger", title: t("composer.boostFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    savingBoost.value = false
+  }
+}
 let submenuCloseTimer: ReturnType<typeof setTimeout> | undefined
 let openedByHover = false
 
@@ -373,6 +399,7 @@ async function focusSubmenuOption(kind: SubmenuKind): Promise<void> {
 async function showSubmenu(kind: SubmenuKind, focus: boolean): Promise<void> {
   if (kind === "effort" && efforts.value.length === 0) return
   if (kind === "tier" && serviceTiers.value.length === 0) return
+  if (kind === "boost" && !boostAvailable.value) return
   clearSubmenuClose()
   if (openSubmenu.value === kind) {
     if (focus) await focusSubmenuOption(kind)
@@ -389,7 +416,7 @@ function closeSubmenu(kind?: SubmenuKind, restoreFocus = false): void {
   const closing = kind ?? openSubmenu.value
   openSubmenu.value = null
   if (!restoreFocus || closing === null) return
-  const target = closing === "tier" ? tierRow.value : effortRow.value
+  const target = closing === "tier" ? tierRow.value : closing === "boost" ? boostRow.value : effortRow.value
   void nextTick(() => target?.focus())
 }
 
@@ -435,9 +462,10 @@ function onSubmenuKey(event: KeyboardEvent, kind: SubmenuKind): void {
   }
 }
 
-watch(() => [efforts.value.length, serviceTiers.value.length] as const, () => {
+watch(() => [efforts.value.length, serviceTiers.value.length, boostAvailable.value] as const, () => {
   if (openSubmenu.value === "effort" && efforts.value.length === 0) closeSubmenu("effort")
   if (openSubmenu.value === "tier" && serviceTiers.value.length === 0) closeSubmenu("tier")
+  if (openSubmenu.value === "boost" && !boostAvailable.value) closeSubmenu("boost")
 })
 
 async function toggleMore(): Promise<void> {
@@ -477,6 +505,7 @@ async function onToggle(): Promise<void> {
     shiftX.value = 0
     return
   }
+  if (currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
   if (models.providers === undefined) await models.load()
   await nextTick()
   if (details.value?.open !== true) return
@@ -615,6 +644,7 @@ defineExpose({ open: () => {
       <span class="model-trigger-label">{{ triggerLabel }}</span>
       <span v-if="effortLabel && efforts.length === 0" class="model-trigger-effort" :data-highest="highestEffort || undefined">{{ effortLabel }}</span>
       <span v-if="tierBadge" class="model-trigger-tier">{{ tierBadge }}</span>
+      <span v-if="boostAvailable && boostLevel === 'max'" class="model-trigger-boost"><Zap :size="11" aria-hidden="true" />{{ t("composer.boostUltraBadge") }}</span>
       <ChevronDown class="model-trigger-chevron" aria-hidden="true" />
     </summary>
     <div ref="content" class="composer-popover-content is-end ui-popover model-content" :data-more-open="moreOpen || undefined" :style="contentStyle" role="menu" :aria-label="t('composer.command.models')" @keydown="onKey">
@@ -861,6 +891,63 @@ defineExpose({ open: () => {
               </div>
             </div>
           </template>
+          <template v-if="boostAvailable">
+            <hr class="ui-menu-separator">
+            <div
+              class="model-submenu-host"
+              data-submenu="boost"
+              @mouseenter="hoverSubmenu('boost')"
+              @mouseleave="scheduleSubmenuClose"
+            >
+              <button
+                ref="boostRow"
+                type="button"
+                role="menuitem"
+                class="ui-menu-item model-submenu-trigger"
+                data-submenu-row="boost"
+                aria-haspopup="menu"
+                :aria-expanded="openSubmenu === 'boost'"
+                :aria-controls="`${id}-boost-submenu`"
+                @click="toggleSubmenu('boost')"
+              >
+                <span class="model-submenu-label">{{ t("composer.intelligenceBoost") }}</span>
+                <span class="model-submenu-value" :data-ultra="boostLevel === 'max' || undefined">{{ boostValueLabel }}</span>
+                <ChevronRight :size="14" class="model-submenu-chevron" :class="{ 'is-open': openSubmenu === 'boost' && submenuPlacement === 'inline' }" aria-hidden="true" />
+              </button>
+              <div
+                v-if="openSubmenu === 'boost'"
+                :id="`${id}-boost-submenu`"
+                class="model-submenu-panel"
+                data-submenu-panel="boost"
+                :data-placement="submenuPlacement"
+                :data-align="submenuAlign"
+                role="menu"
+                :aria-label="t('composer.intelligenceBoost')"
+                :style="submenuPlacement === 'inline' ? undefined : { width: `${SUBMENU_WIDTH}px` }"
+                @mouseenter="clearSubmenuClose"
+                @keydown="onSubmenuKey($event, 'boost')"
+              >
+                <p class="model-submenu-hint">{{ t("composer.boostHint") }}</p>
+                <div class="model-submenu-list">
+                  <button
+                    v-for="level in BOOST_LEVELS"
+                    :key="level"
+                    type="button"
+                    role="menuitemradio"
+                    class="model-submenu-option"
+                    :aria-checked="boostLevel === level"
+                    :disabled="savingBoost"
+                    @click="chooseBoostLevel(level)"
+                  >
+                    <span class="model-submenu-option-label">{{ boostLabel(level) }}</span>
+                    <span v-if="level === 'balanced'" class="model-submenu-badge" data-tone="neutral">{{ t("composer.effortRecommended") }}</span>
+                    <span v-else-if="level === 'max'" class="model-submenu-badge" data-tone="warning"><Zap aria-hidden="true" />{{ t("composer.boostUltraBadge") }}</span>
+                    <Check v-if="boostLevel === level" :size="15" class="model-submenu-check" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
           <template v-if="others.length">
             <hr class="ui-menu-separator">
             <button
@@ -958,6 +1045,8 @@ defineExpose({ open: () => {
 .model-trigger-effort { display: inline-flex; flex: none; align-items: center; gap: 3px; color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-regular); line-height: 1.2; white-space: nowrap; }
 .model-trigger-effort[data-highest] { color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
 .model-trigger-tier { flex: none; color: var(--muted-foreground); font-size: var(--text-xs); line-height: 1.2; white-space: nowrap; }
+.model-trigger-boost { display: inline-flex; flex: none; align-items: center; gap: 2px; height: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; white-space: nowrap; }
+.model-submenu-value[data-ultra] { color: var(--primary-ink); font-weight: var(--weight-medium); }
 .model-trigger-chevron { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .model-menu[open] .model-trigger { background: var(--hover); color: var(--foreground); }
 .model-menu[open] .model-trigger-chevron { transform: rotate(180deg); }

@@ -2194,6 +2194,9 @@ fn contains_failure_signal(text: &str) -> bool {
         || text.contains("fatal:")
         || text.contains("FAIL")
         || text.contains("FAILED")
+        || text.contains("× ")
+        || text.contains("✕ ")
+        || text.contains("● ")
         || text.contains("panicked at")
         || text.contains("Traceback (most recent")
 }
@@ -3289,6 +3292,15 @@ async fn run_process(
             }
             Some(126) => {
                 "Command exited with code 126 (permission denied or target is not executable).".to_owned()
+            }
+            Some(124) => {
+                "Command exited with code 124 (timed out: consider scoping tests/checks or raising timeout).".to_owned()
+            }
+            Some(137) => {
+                "Command exited with code 137 (killed via SIGKILL, often OOM or external termination).".to_owned()
+            }
+            Some(139) => {
+                "Command exited with code 139 (segmentation fault / SIGSEGV).".to_owned()
             }
             Some(code) => format!("Command exited with code {code}."),
             None => exit_failure_summary(exit),

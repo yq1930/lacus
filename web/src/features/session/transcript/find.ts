@@ -114,6 +114,10 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
     ]
     case "source-message": return part(shown(row.body))
     case "compaction": return part(compactionLabel(row, context.t))
+    case "intelligence-audit": return [
+      ...part(intelligenceAuditLabel(row, context.t)),
+      ...part(shown(row.body)),
+    ]
     default: return []
   }
 }
@@ -137,6 +141,19 @@ export function compactionLabel(row: Extract<TimelineRow, { kind: "compaction" }
   if (row.state === "skipped") return t("timeline.compaction.skipped", { reason: row.reason ?? "" })
   if (row.state === "failed") return row.error === undefined || row.error === "" ? t("timeline.compaction.failed") : t("timeline.compaction.failedReason", { error: row.error })
   return t("timeline.compaction.cancelled")
+}
+
+/** The Intelligence Boost audit divider's label, matching the text its `data-find` span shows. */
+export function intelligenceAuditLabel(row: Extract<TimelineRow, { kind: "intelligence-audit" }>, t: Translate): string {
+  const count = row.items.length
+  if (row.stage === "verification-gate") {
+    return count > 0
+      ? t("timeline.audit.gateCount", { count })
+      : t("timeline.audit.gate")
+  }
+  return count > 0
+    ? t("timeline.audit.criticCount", { count })
+    : t("timeline.audit.critic")
 }
 
 /**

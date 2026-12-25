@@ -170,6 +170,7 @@ fn request(max_output_tokens: Option<u32>) -> AuxiliaryRequest {
         messages: vec![Message::text(Role::User, "hello")],
         max_output_tokens,
         session_id: None,
+        reasoning_effort: None,
     }
 }
 

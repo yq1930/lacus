@@ -1948,20 +1948,70 @@ fn is_symlink_loop(error: &std::io::Error) -> bool {
     };
 }
 
-/// Case-insensitive siblings of a missing file, at most three.
+/// Suggests at most three likely sibling filenames when a path is missing:
+/// 1) exact case-insensitive matches, 2) same stem with a different extension
+/// (e.g. `.ts` vs `.tsx`), 3) short edit distance (<= 2) in the same directory.
 fn similar_files(path: &Path) -> Vec<String> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Vec::new();
     };
     let name = name.to_string_lossy();
     let lower = name.to_lowercase();
+    let stem_lower = Path::new(name.as_ref())
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase());
     let Ok(entries) = std::fs::read_dir(parent) else {
         return Vec::new();
     };
-    entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|entry| entry.to_lowercase() == lower && *entry != name)
-        .take(3)
-        .collect()
+    let mut ranked: Vec<(u8, String)> = Vec::new();
+    for entry in entries.filter_map(Result::ok).take(512) {
+        let candidate = entry.file_name().to_string_lossy().into_owned();
+        if candidate == name {
+            continue;
+        }
+        let cand_lower = candidate.to_lowercase();
+        if cand_lower == lower {
+            ranked.push((0, candidate));
+            continue;
+        }
+        if let Some(ref stem) = stem_lower
+            && !stem.is_empty()
+            && Path::new(&candidate)
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().to_lowercase() == *stem)
+        {
+            ranked.push((1, candidate));
+            continue;
+        }
+        if let Some(dist) = bounded_edit_distance(&lower, &cand_lower, 2) {
+            ranked.push((1 + dist as u8, candidate));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(3).map(|(_, name)| name).collect()
+}
+
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > max_dist || a.is_empty() || b.is_empty() {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[b.len()];
+    (dist <= max_dist).then_some(dist)
 }

@@ -1290,6 +1290,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
                 messages: vec![Message::text(Role::User, "hello")],
                 max_output_tokens: None,
                 session_id: None,
+                reasoning_effort: None,
             },
             cancel.clone(),
         )

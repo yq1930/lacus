@@ -86,6 +86,8 @@ export type TimelineRow =
   | { kind: "loop-ended"; key: string; reason: LoopEnd; note?: string }
   /** A context compaction started, completed, was skipped, failed or was cancelled. */
   | { kind: "compaction"; key: string; state: "running" | "completed" | "skipped" | "failed" | "cancelled"; strategy?: string; trigger?: string; reason?: string; error?: string; beforeTokens?: number; afterTokens?: number; entriesReplaced?: number; durationMs?: number }
+  /** An automated pre-completion verification gate or independent Critic review finding from Intelligence Boost. */
+  | { kind: "intelligence-audit"; key: string; stage: "verification-gate" | "critic-review"; items: readonly string[]; body: string }
   /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
   | ({ kind: "budget"; key: string } & BudgetNotice)
   /** A member's result came back: the request it answers, by the task's first line, with its result summary, duration and worktree mark. */
@@ -322,6 +324,11 @@ export class Projection {
         const budget = budgetNotice(content.blocks)
         if (budget !== undefined) {
           if (visible) this.push({ kind: "budget", key: `budget-${event.sequence}`, ...budget })
+          break
+        }
+        const audit = intelligenceAuditNotice(content.blocks)
+        if (audit !== undefined) {
+          if (visible) this.push({ kind: "intelligence-audit", key: `audit-${event.sequence}`, ...audit })
           break
         }
         const notice = branchNotice(content.text, content.mode) ?? rewindNotice(content.text)
@@ -654,6 +661,54 @@ function rewindNotice(text: string): { kind: "files-rewound"; count: number } | 
   if (!text.startsWith("<lacus-file-rewind>")) return undefined
   const lines = elementBody(text, "</lacus-file-rewind>").split("\n").filter((line) => line.trim() !== "")
   return { kind: "files-rewound", count: lines.length }
+}
+
+type IntelligenceAuditNotice = {
+  stage: "verification-gate" | "critic-review"
+  items: readonly string[]
+  body: string
+}
+
+/** Extracts an automated Intelligence Boost verification gate or Critic review block, stripping raw XML tags and boilerplate. */
+function intelligenceAuditNotice(blocks: readonly { text: string }[]): IntelligenceAuditNotice | undefined {
+  for (const block of blocks) {
+    const trimmed = block.text.trim()
+    let stage: "verification-gate" | "critic-review" | undefined
+    let closeTag = ""
+    if (trimmed.startsWith("<lacus-verification-gate>")) {
+      stage = "verification-gate"
+      closeTag = "</lacus-verification-gate>"
+    } else if (trimmed.startsWith("<lacus-critic-review>")) {
+      stage = "critic-review"
+      closeTag = "</lacus-critic-review>"
+    }
+    if (stage === undefined) continue
+    const rawBody = elementBody(trimmed, closeTag).trim()
+    const lines = rawBody.split("\n")
+    const filtered = lines.filter((line, index) => {
+      const t = line.trim()
+      if (index === 0 && (
+        t.startsWith("Pre-completion verification gate paused finalization")
+        || t.startsWith("An independent pre-delivery audit flagged potential issues")
+      )) return false
+      if (t.startsWith("Resolve these items, verify with real command output")
+        || t.startsWith("Inspect the actual files to verify each finding")) return false
+      return true
+    })
+    const body = filtered.join("\n").trim()
+    if (body === "") continue
+    const items: string[] = []
+    for (const line of body.split("\n")) {
+      const numbered = line.match(/^\s*\d+\.\s+(.*)$/)
+      if (numbered !== null) {
+        items.push(numbered[1]!.trim())
+      } else if (items.length > 0 && line.trim() !== "") {
+        items[items.length - 1] = `${items[items.length - 1]}\n${line.trimEnd()}`
+      }
+    }
+    return { stage, items, body }
+  }
+  return undefined
 }
 
 function branchNotice(text: string, mode: string | undefined): BranchNotice | undefined {

@@ -527,6 +527,7 @@ impl Owner {
                         messages: vec![Message::text(Role::User, text)],
                         max_output_tokens: Some(64),
                         session_id: Some(self.id.clone()),
+                        reasoning_effort: None,
                     },
                     cancel.clone(),
                 )

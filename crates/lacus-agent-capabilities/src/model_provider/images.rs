@@ -165,6 +165,7 @@ pub(super) async fn adapt_with_vision_fallback(
             }],
             max_output_tokens: Some(2048),
             session_id: Some(session_id.to_owned()),
+            reasoning_effort: None,
         };
         match auxiliary
             .0

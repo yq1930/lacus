@@ -1403,6 +1403,33 @@ impl Connection {
                         }
                     }
                 };
+                let mut model = model;
+                if startup_admission.is_none()
+                    && model
+                        .metadata
+                        .as_ref()
+                        .and_then(|meta| meta.startup.as_ref())
+                        .and_then(|startup| startup.auto_compact_window)
+                        .is_none()
+                    && let Some(settings) = rpc.ctx.get::<crate::settings::SettingsService>()
+                {
+                    let efficiency = crate::model_efficiency_settings::configured(
+                        &settings,
+                        &rpc.unloading,
+                    )
+                    .await;
+                    let boost =
+                        crate::intelligence_boost::configured(&settings, &rpc.unloading).await;
+                    crate::model_efficiency_settings::apply_auto_compact_window(
+                        &mut model,
+                        efficiency.auto_compact_window,
+                    );
+                    crate::intelligence_boost::apply_smart_context_ceiling(
+                        &mut model,
+                        efficiency.auto_compact_window,
+                        &boost,
+                    );
+                }
                 let id = lacus_agent_types::ModelId {
                     provider_id: model.provider_id.clone(),
                     model_id: model.model_id.clone(),

@@ -116,6 +116,7 @@ pub async fn complete(
         &model_request,
         &resolved.connection,
         request.max_output_tokens,
+        request.reasoning_effort.as_deref(),
         limit,
     );
     invoke_with_recovery(
@@ -152,18 +153,29 @@ fn quiet(
     request: &Arc<ModelRequest>,
     connection: &ModelConnection,
     asked: Option<u32>,
+    requested_effort: Option<&str>,
     limit: u64,
 ) -> Arc<ModelRequest> {
     let base = request.config.clone().unwrap_or_default();
     let snapshot = request.capability_snapshot.as_ref();
-    let efforts: &[&str] = if asked.is_some_and(|tokens| tokens < 1024) {
-        &SHORT_QUIET_EFFORTS
-    } else {
-        &QUIET_EFFORTS
+    let effort_cascade: Vec<&str> = match requested_effort.map(str::trim).filter(|s| !s.is_empty())
+    {
+        Some("max") => vec!["max", "high", "medium", "low"],
+        Some("high") => vec!["high", "medium", "low"],
+        Some("medium") => vec!["medium", "low"],
+        Some("low") => vec!["low", "none"],
+        Some("none") => vec!["none", "low"],
+        Some(other) => vec![other, "high", "medium", "low"],
+        None if asked.is_some_and(|tokens| tokens < 1024) => SHORT_QUIET_EFFORTS.to_vec(),
+        None => QUIET_EFFORTS.to_vec(),
     };
+    let explicit_high_reasoning = matches!(
+        requested_effort.map(str::trim),
+        Some("max" | "high" | "medium")
+    );
     let lowered = match (connection, snapshot) {
         (ModelConnection::Http(http), Some(snapshot)) if snapshot.capabilities.reasoning => {
-            efforts.iter().find_map(|effort| {
+            effort_cascade.iter().find_map(|effort| {
                 reasoning_config(&base, snapshot, http.protocol, effort)
                     .ok()
                     .map(|config| (*effort, config))
@@ -172,10 +184,11 @@ fn quiet(
         _ => None,
     };
     let reasons = snapshot.is_none_or(|snapshot| snapshot.capabilities.reasoning);
-    let lowered_effort = lowered.as_ref().map(|(effort, _)| *effort);
+    let selected_effort = lowered.as_ref().map(|(effort, _)| *effort);
     let (mut config, output) = match lowered {
         Some(("none", config)) => (config, SHORT_OUTPUT_TOKENS),
-        Some((_, config)) => (config, LOW_EFFORT_OUTPUT_TOKENS),
+        Some(("low", config)) => (config, LOW_EFFORT_OUTPUT_TOKENS),
+        Some((_, config)) => (config, REASONING_OUTPUT_TOKENS),
         None if !reasons => (base, SHORT_OUTPUT_TOKENS),
         None => (base, REASONING_OUTPUT_TOKENS),
     };
@@ -187,14 +200,21 @@ fn quiet(
         // entirely inside thinking.
         max_tokens = max_tokens.max(budget.saturating_add(requested).min(limit));
     } else if reasons
-        && lowered_effort != Some("none")
+        && selected_effort != Some("none")
         && reasoning_is_active(&config, snapshot)
     {
         // Effort-based and default-on reasoning models (OpenAI o3/GPT-5,
-        // Anthropic adaptive, Bedrock reasoning, DeepSeek-R1, Gemini 2.5+)
-        // have no numeric `budget_tokens`; reserve headroom so tiny caller
-        // caps (e.g. 64/256 for titles/reviews) are not spent solely on thinking.
-        let headroom = if lowered_effort.is_some() {
+        // Anthropic adaptive, Bedrock reasoning, DeepSeek-R1/V4, Gemini 2.5+)
+        // have no numeric `budget_tokens`; reserve headroom so caller caps are
+        // not spent solely inside thinking before the final answer/verdict.
+        let headroom = if explicit_high_reasoning
+            && !matches!(selected_effort, Some("low" | "none"))
+        {
+            match selected_effort {
+                Some("medium") => 16_384u64.max(requested),
+                _ => REASONING_OUTPUT_TOKENS.max(requested),
+            }
+        } else if selected_effort.is_some() {
             1024u64
                 .saturating_add(requested)
                 .min(LOW_EFFORT_OUTPUT_TOKENS)

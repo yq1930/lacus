@@ -806,20 +806,36 @@ fn match_locations(
     positions: impl IntoIterator<Item = usize>,
 ) -> Vec<(usize, String)> {
     let lines: Vec<&str> = source_lines.split('\n').collect();
-    positions
+    let collected: Vec<usize> = positions
         .into_iter()
         .take(MULTIPLE_MATCH_MAX_LOCATIONS)
+        .collect();
+    let with_context = collected.len() <= 5;
+    collected
+        .into_iter()
         .map(|position| {
             let line = line_number_at(matched_in, position);
-            let preview = lines
-                .get(line.saturating_sub(1))
-                .map(|text| {
-                    text.chars()
-                        .take(MULTIPLE_MATCH_PREVIEW_CHARS)
-                        .collect::<String>()
-                })
-                .unwrap_or_default();
-            (line, preview)
+            let idx = line.saturating_sub(1);
+            let clip = |text: &str| {
+                text.chars()
+                    .take(MULTIPLE_MATCH_PREVIEW_CHARS)
+                    .collect::<String>()
+            };
+            let current = lines.get(idx).map(|text| clip(text)).unwrap_or_default();
+            if !with_context {
+                return (line, current);
+            }
+            let mut block = Vec::with_capacity(3);
+            if idx > 0
+                && let Some(prev) = lines.get(idx - 1)
+            {
+                block.push(format!("{}: {}", line - 1, clip(prev)));
+            }
+            block.push(format!("> {line}: {current}"));
+            if let Some(next) = lines.get(idx + 1) {
+                block.push(format!("{}: {}", line + 1, clip(next)));
+            }
+            (line, block.join("\n    "))
         })
         .collect()
 }
@@ -1318,7 +1334,24 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
             .then_with(|| left.0.cmp(&right.0))
     });
     anchors.truncate(3);
-    let start = closest_window_start(&lines, &anchors)?;
+    let start = match closest_window_start(&lines, &anchors) {
+        Some(start) => start,
+        None if lines.len() <= 2_000 => {
+            let lower_file = lf_file.to_ascii_lowercase();
+            let lower_lines: Vec<&str> = lower_file.split('\n').collect();
+            let lower_anchors: Vec<(usize, HashSet<String>)> = anchors
+                .iter()
+                .map(|(idx, set)| {
+                    (
+                        *idx,
+                        set.iter().map(|token| token.to_ascii_lowercase()).collect(),
+                    )
+                })
+                .collect();
+            closest_window_start(&lower_lines, &lower_anchors)?
+        }
+        None => return None,
+    };
     let block_end = (start + old_lines.len()).min(lines.len());
     let context_start = start.saturating_sub(CLOSEST_CONTEXT_LINES);
     let context_end = (block_end + CLOSEST_CONTEXT_LINES).min(lines.len());

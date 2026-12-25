@@ -1694,23 +1694,79 @@ fn result_text(content: &ToolContent) -> String {
 }
 
 fn normalized_error_head(text: &str) -> String {
-    // Strip volatile numeric tokens (line/col numbers, timings, hex addresses,
-    // timestamps) so shifting line offsets cannot evade loop detection.
+    // When large exec outputs are offloaded (`Output saved to: .../exec-<uuid>.log`),
+    // the leading metadata changes on every run. Anchor the fingerprint on high-signal
+    // failure lines first so LoopGuard still detects large-output compile/test loops.
+    let focused = if let Some(pos) = text.find("Key failure lines:\n") {
+        &text[pos + "Key failure lines:\n".len()..]
+    } else if let Some(pos) = first_error_anchor_offset(text) {
+        &text[pos..]
+    } else {
+        text
+    };
+    // Strip volatile numeric/UUID tokens (line/col numbers, timings, hex addresses,
+    // offloaded log filenames) so shifting offsets cannot evade loop detection.
     let mut normalized = String::with_capacity(LOOP_ERROR_HEAD_CHARS);
-    for token in text.split_whitespace() {
+    for line in focused.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Output saved to:")
+            || trimmed.starts_with("Output bytes:")
+        {
+            continue;
+        }
+        for token in trimmed.split_whitespace() {
+            if normalized.len() >= LOOP_ERROR_HEAD_CHARS {
+                break;
+            }
+            if !normalized.is_empty() {
+                normalized.push(' ');
+            }
+            let cleaned = normalize_volatile_token(token);
+            normalized.push_str(&cleaned);
+        }
         if normalized.len() >= LOOP_ERROR_HEAD_CHARS {
             break;
         }
-        if !normalized.is_empty() {
-            normalized.push(' ');
-        }
-        let cleaned = normalize_volatile_token(token);
-        normalized.push_str(&cleaned);
     }
     normalized.chars().take(LOOP_ERROR_HEAD_CHARS).collect()
 }
 
+fn first_error_anchor_offset(text: &str) -> Option<usize> {
+    const ANCHORS: &[&str] = &[
+        "LSP errors after edit:",
+        "Syntax check error after edit",
+        "error[",
+        "error TS",
+        "Error:",
+        "SyntaxError",
+        "TypeError",
+        "FAILED",
+        "Traceback (most recent",
+        "panicked at",
+        "Command exited with code",
+    ];
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("Output saved to:")
+            && !trimmed.starts_with("Output bytes:")
+            && ANCHORS.iter().any(|anchor| trimmed.contains(anchor))
+        {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 fn normalize_volatile_token(token: &str) -> String {
+    if token.contains("exec-") && token.ends_with(".log") {
+        return "exec-#.log".into();
+    }
+    if is_uuid_like(token) {
+        return "<uuid>".into();
+    }
     if token.starts_with("0x") && token.len() > 4 && token[2..].chars().all(|c| c.is_ascii_hexdigit())
     {
         return "0x#".into();
@@ -1736,6 +1792,20 @@ fn normalize_volatile_token(token: &str) -> String {
         return "#".into();
     }
     token.to_owned()
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let bytes = trimmed.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| matches!(idx, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
 }
 
 fn append_hint(result: &mut ToolResult, note: &str) {

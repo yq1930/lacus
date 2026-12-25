@@ -936,6 +936,7 @@ impl SessionImageTools {
             }],
             max_output_tokens: Some(4096),
             session_id: Some(self.session_id.clone()),
+            reasoning_effort: None,
         };
 
         let reply = self

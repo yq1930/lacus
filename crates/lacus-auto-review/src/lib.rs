@@ -523,6 +523,7 @@ impl ReviewAsk for Reviewer {
                         )],
                         max_output_tokens: Some(256),
                         session_id: Some(self.session_id.clone()),
+                        reasoning_effort: None,
                     },
                     token.clone(),
                 ),

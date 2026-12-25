@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, SlidersHorizontal, Square, TextQuote, Volume2 } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2 } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -35,7 +35,7 @@ import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-a
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { COMMAND_PLACE } from "./live-output"
 import { EXPANDED_SECTIONS, sectionStateKey } from "./tool-panel"
-import { compactionLabel as compactionDividerLabel, compactionTokenText } from "./find"
+import { compactionLabel as compactionDividerLabel, compactionTokenText, intelligenceAuditLabel as auditDividerLabel } from "./find"
 import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../composer/usage-format"
 import { cacheSavings, costOf } from "../../stats/stats"
 import { purposeText } from "../../panes/lines/line-state"
@@ -285,6 +285,7 @@ const expandedGroups = ref<Record<string, boolean>>({ ...place?.groups })
 const expandedItems = ref<Record<string, boolean>>({ ...place?.items })
 const expandedSections = ref<Record<string, boolean>>({})
 const expandedCompactions = ref<Record<string, boolean>>({})
+const expandedAudits = ref<Record<string, boolean>>({})
 provide(EXPANDED_SECTIONS, expandedSections)
 const panes = usePanesStore()
 const files = useFilesStore()
@@ -318,7 +319,7 @@ function matchesContentFilter(entry: DisplayRow, mode: ContentFilter): boolean {
     if (entry.kind === "chapter") return true
     if (entry.kind !== "row") return false
     const kind = entry.row.kind
-    return kind === "user" || kind === "assistant" || kind === "turn-summary" || kind === "compaction"
+    return kind === "user" || kind === "assistant" || kind === "turn-summary" || kind === "compaction" || kind === "intelligence-audit"
   }
   if (mode === "edits") {
     if (entry.kind === "work") return entry.items.some((item) => item.kind === "tool" && item.category === "edit")
@@ -444,6 +445,7 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   contentFilter.value = "all"
   lastAdjacentJump = undefined
   expandedCompactions.value = {}
+  expandedAudits.value = {}
   clearQuoteCheck()
   hideQuotePill()
   noteSettledArrivals()
@@ -567,6 +569,16 @@ function compactionHasDetails(row: CompactionRow): boolean {
 
 function toggleCompaction(key: string): void {
   expandedCompactions.value = { ...expandedCompactions.value, [key]: expandedCompactions.value[key] !== true }
+}
+
+type IntelligenceAuditRow = Extract<TimelineRow, { kind: "intelligence-audit" }>
+
+function toggleAudit(key: string): void {
+  expandedAudits.value = { ...expandedAudits.value, [key]: expandedAudits.value[key] !== true }
+}
+
+function auditLabel(row: IntelligenceAuditRow): string {
+  return auditDividerLabel(row, t)
 }
 
 function compactionTriggerLabel(trigger: string): string {
@@ -1720,6 +1732,30 @@ onBeforeUnmount(() => {
                 <p v-if="entry.row.durationMs !== undefined" class="compaction-panel-note">{{ t("timeline.compaction.duration", { duration: formatElapsedSeconds(entry.row.durationMs, locale) }) }}</p>
                 <p v-if="entry.row.reason" class="compaction-panel-text">{{ entry.row.reason }}</p>
                 <p v-if="entry.row.error" class="compaction-panel-text">{{ entry.row.error }}</p>
+              </div>
+            </div>
+            <div v-else-if="entry.row.kind === 'intelligence-audit'" class="timeline-audit" :data-stage="entry.row.stage">
+              <div class="compaction-divider-line">
+                <span aria-hidden="true" />
+                <button
+                  type="button"
+                  class="compaction-divider-label"
+                  :aria-expanded="expandedAudits[entry.row.key] === true"
+                  :aria-label="auditLabel(entry.row)"
+                  @click="toggleAudit(entry.row.key)"
+                >
+                  <ShieldAlert v-if="entry.row.stage === 'verification-gate'" :size="13" class="is-warning" aria-hidden="true" />
+                  <Sparkles v-else :size="13" class="is-audit-critic" aria-hidden="true" />
+                  <span data-find>{{ auditLabel(entry.row) }}</span>
+                  <ChevronRight :size="12" :class="{ 'is-open': expandedAudits[entry.row.key] === true }" aria-hidden="true" />
+                </button>
+                <span aria-hidden="true" />
+              </div>
+              <div v-if="expandedAudits[entry.row.key] === true" class="compaction-panel audit-panel">
+                <ol v-if="entry.row.items.length > 0" class="audit-items">
+                  <li v-for="(item, idx) in entry.row.items" :key="idx" class="compaction-panel-text" data-find>{{ shown(item) }}</li>
+                </ol>
+                <p v-else class="compaction-panel-text" data-find>{{ shown(entry.row.body) }}</p>
               </div>
             </div>
             <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />

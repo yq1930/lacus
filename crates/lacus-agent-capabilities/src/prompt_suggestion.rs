@@ -1293,6 +1293,7 @@ impl Part {
             )],
             max_output_tokens: Some(128),
             session_id: Some(self.session_id.clone()),
+            reasoning_effort: None,
         };
         let reply = match auxiliary.0.complete(model, request, token.clone()).await {
             Ok(reply) => reply,

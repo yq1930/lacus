@@ -368,6 +368,7 @@ button.timeline-work-file:hover > svg { color: var(--primary-ink); }
 .compaction-divider-label > span { overflow: hidden; text-overflow: ellipsis; }
 .compaction-divider-label > svg { flex: none; transition: transform var(--duration-press) var(--ease-out); }
 .compaction-divider-label > svg.is-warning { color: var(--warning); }
+.compaction-divider-label > svg.is-audit-critic { color: var(--primary); }
 .compaction-divider-label > svg.is-open { transform: rotate(90deg); }
 button.compaction-divider-label { min-height: 28px; cursor: pointer; transition: color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
 button.compaction-divider-label:hover { color: var(--foreground); }
@@ -375,6 +376,8 @@ button.compaction-divider-label:focus-visible { outline: none; box-shadow: var(-
 .compaction-divider-label > span.is-running { background: linear-gradient(90deg, currentcolor 0%, currentcolor 40%, var(--foreground) 50%, currentcolor 60%, currentcolor 100%); background-size: 200% 100%; background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; animation: timeline-work-shimmer 2s linear infinite; }
 /* Desktop: bounded, selectable plain text; newlines kept, no Markdown. */
 .compaction-panel { max-height: min(45vh, 480px); overflow-y: auto; margin-top: var(--space-2); padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--muted); font-size: var(--text-md); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
+.audit-items { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; padding-left: 1.35em; }
+.audit-items > li { line-height: var(--leading-normal); }
 .compaction-panel-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .compaction-panel-code { margin-bottom: var(--space-2); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
 .compaction-panel-note { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--muted-foreground); }

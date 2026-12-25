@@ -15,6 +15,7 @@ export type IntelligenceBoostPatch = {
 }
 
 export const currentIntelligenceBoost = ref<IntelligenceBoostSettings>()
+let hydratePromise: Promise<void> | undefined
 
 export function supportsIntelligenceBoost(): boolean {
   const connection = useConnectionStore()
@@ -29,6 +30,17 @@ export async function readIntelligenceBoost(): Promise<IntelligenceBoostSettings
   )
   currentIntelligenceBoost.value = value
   return value
+}
+
+/** Hydrates the shared Intelligence Boost settings once on cold connect. */
+export function hydrateIntelligenceBoost(): Promise<void> {
+  if (!supportsIntelligenceBoost()) return Promise.resolve()
+  if (currentIntelligenceBoost.value !== undefined) return Promise.resolve()
+  if (hydratePromise !== undefined) return hydratePromise
+  hydratePromise = readIntelligenceBoost().then(() => undefined).catch(() => undefined).finally(() => {
+    hydratePromise = undefined
+  })
+  return hydratePromise
 }
 
 let writeQueue: Promise<unknown> = Promise.resolve()

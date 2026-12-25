@@ -8,6 +8,8 @@ import { settingsMessages } from "../i18n/settings"
 import { useSettingsText } from "../i18n/settings-general"
 import { SETTINGS, SETTINGS_PAGES, type Bilingual, type SettingOption } from "../features/settings/registry"
 import { applyEfficiencyPreset, supportsModelEfficiency } from "../features/settings/model-efficiency"
+import { currentIntelligenceBoost, editIntelligenceBoost, supportsIntelligenceBoost } from "../features/settings/intelligence-boost"
+import type { BoostLevelSetting } from "../rpc/general-settings"
 import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useModelsStore } from "../stores/models"
@@ -226,6 +228,28 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
               await applyEfficiencyPreset(preset, { promptSuggestion })
               announce(t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: label }))
             })().catch(failed)
+          },
+        })
+      }
+    }
+    if (supportsIntelligenceBoost()) {
+      const BOOST_LABELS: Record<BoostLevelSetting, TranslationKey> = {
+        off: "composer.boostOff",
+        balanced: "composer.boostBalanced",
+        max: "composer.boostMax",
+      }
+      for (const level of ["off", "balanced", "max"] as const) {
+        const label = t(BOOST_LABELS[level])
+        efficiencyActions.push({
+          key: `efficiency:boost:${level}`, icon: Sparkles,
+          label: t("switcher.boostOption", { level: label }),
+          current: currentIntelligenceBoost.value?.level === level,
+          aliases: `intelligence boost ${level} ${label} ultra critic gate 智能增幅 提智 极限超频 关闭`,
+          keywords: "intelligence boost critic verification gate anti rot ultra 智能增幅 提智 极限超频",
+          run: () => {
+            void editIntelligenceBoost({ level })
+              .then(() => announce(t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: label })))
+              .catch(failed)
           },
         })
       }

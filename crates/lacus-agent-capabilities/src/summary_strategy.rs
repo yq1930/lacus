@@ -740,6 +740,7 @@ impl SummaryStrategy {
             messages: vec![Message::text(Role::User, summary_user_text(earlier, chunk))],
             max_output_tokens: Some(4096),
             session_id: self.session_id.clone(),
+            reasoning_effort: None,
         };
         match auxiliary.0.complete(model, request, cancel.clone()).await {
             Ok(reply) => {

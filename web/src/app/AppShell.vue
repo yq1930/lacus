@@ -36,6 +36,7 @@ import { matchShortcut, shortcutContext, withKeys, type ShortcutCommand } from "
 import { useToolPanes } from "./tool-panes"
 import { moveRunningCommands } from "../features/session/transcript/live-output"
 import { hydrateModelEfficiency } from "../features/settings/model-efficiency"
+import { hydrateIntelligenceBoost } from "../features/settings/intelligence-boost"
 
 const route = useRoute()
 const router = useRouter()
@@ -472,7 +473,10 @@ function onFocus(): void {
 }
 
 onMounted(() => {
-  if (connection.phase === "connected") void hydrateModelEfficiency()
+  if (connection.phase === "connected") {
+    void hydrateModelEfficiency()
+    void hydrateIntelligenceBoost()
+  }
   if (root.value !== undefined) {
     observer = new ResizeObserver(([entry]) => {
       if (entry !== undefined) ui.setShellWidth(entry.contentRect.width)
@@ -489,7 +493,10 @@ onMounted(() => {
 })
 
 watch(() => connection.phase, (phase) => {
-  if (phase === "connected") void hydrateModelEfficiency()
+  if (phase === "connected") {
+    void hydrateModelEfficiency()
+    void hydrateIntelligenceBoost()
+  }
 })
 
 onBeforeUnmount(() => {
