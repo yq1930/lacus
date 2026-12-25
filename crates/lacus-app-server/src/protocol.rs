@@ -351,6 +351,7 @@ pub const WEB_SETTINGS_SOURCES: &[&str] = &[
     "workflow",
     "prompt-suggestion",
     "model-efficiency",
+    "intelligence-boost",
 ];
 /// Sources the web entry reaches through `settings.view` and `settings.edit`,
 /// which never return a `writeOnly` member.
@@ -368,6 +369,7 @@ pub const WEB_PROJECTED_SETTINGS_SOURCES: &[&str] = &[
     "output-styles",
     "agents",
     "model-efficiency",
+    "intelligence-boost",
 ];
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [

@@ -13,7 +13,7 @@ import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { messageFrom, reloadSettingsOnReconnect } from "./context"
 import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
-import { EFFICIENCY_PRESETS, currentEfficiency, editModelEfficiency, readModelEfficiency, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
+import { EFFICIENCY_PRESETS, currentEfficiency, editModelEfficiency, efficiencyCustomMode, readModelEfficiency, setEfficiencyCustomMode, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
 import { currentIntelligenceBoost, editIntelligenceBoost, readIntelligenceBoost } from "./intelligence-boost"
 import type { BoostLevelSetting, IntelligenceBoostSettings } from "../../rpc/general-settings"
 
@@ -111,6 +111,7 @@ const efficiencyPresetOptions = computed<Array<{ value: EfficiencyPreset; label:
   { value: "custom", label: s("Custom", "自定义") },
 ])
 const currentEfficiencyPreset = computed<EfficiencyPreset>(() => {
+  if (efficiencyCustomMode.value) return "custom"
   const current = efficiency.value
   if (current === undefined) return "custom"
   const suggestion = promptSuggestion.setting?.enabled
@@ -317,13 +318,29 @@ function chooseSubagentEffort(value: string): void {
 }
 
 function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
-  if (preset === "custom") return
+  if (preset === "custom") {
+    setEfficiencyCustomMode(true)
+    return
+  }
   const target = EFFICIENCY_PRESETS[preset]
+  const current = efficiency.value
+  const suggestionMatches = promptSuggestion.setting === undefined || promptSuggestion.setting.enabled === target.suggestion
+  if (
+    current !== undefined
+    && current.cacheRetention === target.cacheRetention
+    && efficiencyWindow.value === target.autoCompactWindow
+    && current.subagentEffort === target.subagentEffort
+    && suggestionMatches
+  ) {
+    setEfficiencyCustomMode(false)
+    return
+  }
   void runEfficiencyWrite(async () => {
     if (!await writeEfficiency(target)) return
     if (promptSuggestion.setting !== undefined && promptSuggestion.setting.enabled !== target.suggestion) {
       await promptSuggestion.setEnabled(target.suggestion)
     }
+    setEfficiencyCustomMode(false)
   })
 }
 
@@ -520,7 +537,7 @@ onBeforeUnmount(() => { mounted = false })
           <p>{{ s('One-click presets and cost controls for new sessions and subagents. Changes apply immediately.', '一键预设与成本控制，对新会话和子代理立即生效。') }}</p>
         </div>
         <div v-if="efficiency" class="ui-segmented efficiency-presets" role="group" :aria-label="s('Efficiency preset', '效率预设')">
-          <button v-for="option in efficiencyPresetOptions" :key="option.value" type="button" :aria-pressed="currentEfficiencyPreset === option.value" :disabled="option.value === 'custom' || efficiencyBusy || !connection.supports('settings.edit')" @click="chooseEfficiencyPreset(option.value)">{{ option.label }}</button>
+          <button v-for="option in efficiencyPresetOptions" :key="option.value" type="button" :aria-pressed="currentEfficiencyPreset === option.value" :disabled="efficiencyBusy || !connection.supports('settings.edit')" @click="chooseEfficiencyPreset(option.value)">{{ option.label }}</button>
         </div>
       </div>
       <p v-if="efficiencyError" class="ui-banner efficiency-error" data-tone="danger" role="alert">{{ efficiencyError }}</p>

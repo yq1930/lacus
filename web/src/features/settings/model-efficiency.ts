@@ -30,6 +30,26 @@ export type ModelEfficiencyPatch = {
 
 /** The latest `model-efficiency` document every surface shares, so reads and writes agree on its revision. */
 export const currentEfficiency = ref<ModelEfficiencySettings>()
+const CUSTOM_MODE_KEY = "lacus.efficiency.customMode"
+function readStoredCustomMode(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(CUSTOM_MODE_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+/** Tracks whether the user explicitly selected the Custom efficiency tab before modifying individual controls. */
+export const efficiencyCustomMode = ref<boolean>(readStoredCustomMode())
+export function setEfficiencyCustomMode(enabled: boolean): void {
+  efficiencyCustomMode.value = enabled
+  try {
+    if (typeof localStorage === "undefined") return
+    if (enabled) localStorage.setItem(CUSTOM_MODE_KEY, "1")
+    else localStorage.removeItem(CUSTOM_MODE_KEY)
+  } catch {
+    // Ignore storage quota or privacy-mode failures.
+  }
+}
 let hydratePromise: Promise<void> | undefined
 
 function rememberEfficiency(value: ModelEfficiencySettings): ModelEfficiencySettings {

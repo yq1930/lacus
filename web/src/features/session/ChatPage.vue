@@ -56,7 +56,7 @@ import { classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "..
 import { totalPendingMemberApprovals } from "../panes/members/member-live"
 import { sessionEstimatedCost } from "../sidebar/session-metrics"
 import { formatUsd } from "./composer/usage-format"
-import { EFFICIENCY_PRESETS, editModelEfficiency, supportsModelEfficiency } from "../settings/model-efficiency"
+import { EFFICIENCY_PRESETS, editModelEfficiency, setEfficiencyCustomMode, supportsModelEfficiency } from "../settings/model-efficiency"
 
 defineOptions({ name: "ChatPage" })
 
@@ -529,6 +529,7 @@ watch([() => props.sessionId, sessionCostUsd, () => preferences?.sessionBudgetUs
     ? {
         label: t("usage.budgetSwitchEconomy"),
         run: () => {
+          setEfficiencyCustomMode(false)
           void editModelEfficiency(EFFICIENCY_PRESETS.economy)
             .then(() => toast.push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.efficiencyPreset"), option: t("switcher.presetEconomy") }) }))
             .catch(failure)
