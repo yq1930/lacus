@@ -363,6 +363,7 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update, mut guar
             app.request_restart();
         }
         Err(error) => {
+            guard.disarm();
             let message = format!("无法替换应用：{error}\n\nLacus 将以当前版本重新启动。");
             window::show(&app);
             match sheet(&app, MessageDialogKind::Error, "Lacus 更新失败", message) {

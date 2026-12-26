@@ -169,7 +169,15 @@ pub fn toggle(app: &AppHandle) {
         window::show(app);
         return;
     };
+    if desktop.quick.generation.load(Ordering::Acquire) != generation {
+        let _ = quick.destroy();
+        return;
+    }
     make_panel(app, &quick);
+    if desktop.quick.generation.load(Ordering::Acquire) != generation {
+        let _ = quick.destroy();
+        return;
+    }
     let hider = quick.clone();
     quick.on_window_event(move |event| {
         // Clicking elsewhere puts the box away, as Spotlight does; the draft stays.

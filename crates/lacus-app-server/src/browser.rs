@@ -1641,7 +1641,7 @@ fn remote_text(value: &Value) -> String {
 }
 
 const SNAPSHOT_SCRIPT: &str = r#"(() => {
-  const clean = (value) => (value || "").replace(/\s+/g, " ").trim();
+  const clean = (value) => (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
   const controls = [];
   for (const el of document.querySelectorAll('a[href], button, input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"]')) {
     const box = el.getBoundingClientRect();
@@ -1655,7 +1655,7 @@ const SNAPSHOT_SCRIPT: &str = r#"(() => {
 })()"#;
 
 const FIND_SCRIPT: &str = r#"(selector, label, action) => {
-  const clean = (value) => (value || "").replace(/\s+/g, " ").trim();
+  const clean = (value) => (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
   const names = (node) => [node.getAttribute("aria-label"), node.innerText, node.value, node.placeholder, node.title, node.name].map((name) => clean(name).toLowerCase());
   const visible = (node) => { const box = node.getBoundingClientRect(); return box.width > 0 || box.height > 0; };
   let el = null;

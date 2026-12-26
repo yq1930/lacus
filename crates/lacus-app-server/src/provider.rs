@@ -1384,6 +1384,8 @@ pub struct ResolvedModalityConnection {
     pub headers: HashMap<String, String>,
     pub network: ModelNetwork,
     pub bedrock: Option<BedrockModelConnection>,
+    /// Keeps any managed provider lease alive until the caller finishes its request.
+    pub(crate) _lease: Option<Arc<crate::managed_provider::CredentialLease>>,
 }
 
 fn raw_string_list(
@@ -1813,6 +1815,42 @@ impl ProviderService {
         self.check(cancel)?;
         let provider_id = target.provider_id.clone();
         let model_id = target.model_id.clone();
+        if self.oauth.contains(&provider_id, cancel).await.map_err(failure)? {
+            if let Some(catalog) = self.catalog_for(provider_id.clone(), cancel).await?
+                && catalog.disabled_model_ids.iter().any(|id| id == &model_id)
+            {
+                return Err(failure("Model is disabled"));
+            }
+            let lease = self
+                .oauth
+                .credential(&provider_id, &model_id, cancel)
+                .await
+                .map_err(failure)?;
+            let driver_kind = match lease.protocol {
+                ModelProtocol::OpenaiResponses => "openai-responses",
+                ModelProtocol::Anthropic => "anthropic",
+                ModelProtocol::Gemini => "gemini",
+                ModelProtocol::Bedrock => "amazon-bedrock",
+                ModelProtocol::Xai => "xai",
+                ModelProtocol::XaiResponses => "xai-responses",
+                _ => "openai-compatible",
+            }
+            .to_owned();
+            let base_url = lease.base_url.clone();
+            let bearer = Some(lease.bearer.clone());
+            let headers = lease.headers.clone();
+            return Ok(ResolvedModalityConnection {
+                provider_id,
+                model_id,
+                driver_kind,
+                base_url,
+                bearer,
+                headers,
+                network: ModelNetwork::default(),
+                bedrock: None,
+                _lease: Some(Arc::new(lease)),
+            });
+        }
         let pid_lookup = provider_id.clone();
         let db = self.db.clone();
         let record = self
@@ -1853,6 +1891,7 @@ impl ProviderService {
                     headers: http.headers,
                     network: http.network,
                     bedrock: None,
+                    _lease: None,
                 });
             }
             let credential = self
@@ -1920,6 +1959,7 @@ impl ProviderService {
                             headers,
                             auth,
                         }),
+                        _lease: None,
                     });
                 }
             }
@@ -1956,6 +1996,7 @@ impl ProviderService {
                 headers,
                 network: record.network,
                 bedrock: None,
+                _lease: None,
             });
         }
         let lease = self
@@ -1965,6 +2006,7 @@ impl ProviderService {
             .map_err(failure)?;
         let driver_kind = match lease.protocol {
             ModelProtocol::OpenaiResponses => "openai-responses",
+            ModelProtocol::Anthropic => "anthropic",
             ModelProtocol::Gemini => "gemini",
             ModelProtocol::Bedrock => "amazon-bedrock",
             ModelProtocol::Xai => "xai",
@@ -1972,15 +2014,19 @@ impl ProviderService {
             _ => "openai-compatible",
         }
         .to_owned();
+        let base_url = lease.base_url.clone();
+        let bearer = Some(lease.bearer.clone());
+        let headers = lease.headers.clone();
         Ok(ResolvedModalityConnection {
             provider_id,
             model_id,
             driver_kind,
-            base_url: lease.base_url,
-            bearer: Some(lease.bearer),
-            headers: lease.headers,
+            base_url,
+            bearer,
+            headers,
             network: ModelNetwork::default(),
             bedrock: None,
+            _lease: Some(Arc::new(lease)),
         })
     }
 

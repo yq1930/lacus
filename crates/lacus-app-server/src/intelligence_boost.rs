@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -737,6 +737,72 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         _ => None,
                                     })
                                 });
+                            // Also resolve inherited `plan:mode` along the ancestor Chain so
+                            // branches forked from a plan-mode parent keep read-only plan
+                            // suppression until the child branch itself leaves plan mode.
+                            let mut inherited_plan_mode = false;
+                            let mut cursor: Option<String> = None;
+                            const PLAN_PAGE: u64 = 128;
+                            'plan_scan: loop {
+                                let page_size = if cursor.is_some() {
+                                    PLAN_PAGE + 1
+                                } else {
+                                    PLAN_PAGE
+                                };
+                                let Ok(plan_reply) = owner
+                                    .timeline
+                                    .query(TimelineQuery {
+                                        omit_request_bodies: true,
+                                        scope: TimelineQueryScope::Chain,
+                                        from_event: cursor.clone(),
+                                        from_sequence: None,
+                                        order_by: TimelineQueryOrderBy::Sequence,
+                                        direction: TimelineQueryDirection::Descending,
+                                        include_publishing: true,
+                                        kinds: vec!["input/message".into()],
+                                        flags: Vec::new(),
+                                        event_id: None,
+                                        predicate: None,
+                                        limit: std::num::NonZeroU64::new(page_size)
+                                            .expect("nonzero page"),
+                                        offset: 0,
+                                    })
+                                    .await
+                                else {
+                                    break;
+                                };
+                                let boundary = cursor.as_deref().is_some_and(|boundary| {
+                                    plan_reply
+                                        .events
+                                        .first()
+                                        .is_some_and(|event| event.id == boundary)
+                                });
+                                let events = if boundary {
+                                    &plan_reply.events[1..]
+                                } else {
+                                    plan_reply.events.as_slice()
+                                };
+                                for event in events {
+                                    let EventKind::InputMessage(data) = &event.kind else {
+                                        continue;
+                                    };
+                                    for block in data.blocks.iter().rev() {
+                                        let InputBlock::Raw { text, key, retire } = block;
+                                        if key.as_deref() == Some("plan:mode") {
+                                            inherited_plan_mode = !*retire
+                                                && text.starts_with("<lacus-plan status=\"active\"");
+                                            break 'plan_scan;
+                                        }
+                                    }
+                                }
+                                if (events.len() as u64) < PLAN_PAGE {
+                                    break;
+                                }
+                                let Some(last) = events.last() else {
+                                    break;
+                                };
+                                cursor = Some(last.id.clone());
+                            }
                             let reply =
                                 rebuild_facts_without_request_bodies(&owner.timeline, KEYS).await?;
                             let restored_model = {
@@ -744,6 +810,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                 let base_model = inherited_model
                                     .unwrap_or_else(|| state.active_model.clone());
                                 *state = BranchFold::new(base_model, owner.cwd.clone());
+                                state.plan_mode_active = inherited_plan_mode;
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
@@ -839,6 +906,9 @@ struct BranchFold {
     pending_calls: HashMap<String, ToolCall>,
     /// Running background `exec` tasks keyed by `task_id` -> `(command, started_seq)`.
     pending_bg_execs: HashMap<String, (String, u64)>,
+    /// Background `exec` task IDs that have already emitted `ExecEnded`, so a
+    /// `ToolResult("running")` arriving later in the same batch cannot resurrect them.
+    ended_bg_execs: HashSet<String>,
     /// Queued operator inputs not yet applied to a turn (`input_id` -> prompt text).
     pending_queued_operator_inputs: HashMap<String, String>,
     /// Set when a new queued operator prompt is applied so the next `turn/start`
@@ -865,6 +935,7 @@ impl BranchFold {
             critic_follow_ups: 0,
             pending_calls: HashMap::new(),
             pending_bg_execs: HashMap::new(),
+            ended_bg_execs: HashSet::new(),
             pending_queued_operator_inputs: HashMap::new(),
             reset_task_on_next_turn: false,
             turn: TurnTelemetry::default(),
@@ -1311,6 +1382,7 @@ impl BranchFold {
                                 if let Some(task_id) = structured
                                     .and_then(|map| map.get("taskId"))
                                     .and_then(serde_json::Value::as_str)
+                                    && !self.ended_bg_execs.contains(task_id)
                                 {
                                     self.pending_bg_execs.insert(
                                         task_id.to_owned(),
@@ -1341,19 +1413,22 @@ impl BranchFold {
                 }
             }
             EventKind::ExecStarted(data) => {
-                let command = self
-                    .pending_calls
-                    .get(&data.call_id)
-                    .and_then(|call| call.input.get("command"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|cmd| !cmd.is_empty())
-                    .unwrap_or(data.description.as_str())
-                    .to_owned();
-                self.pending_bg_execs
-                    .insert(data.task_id.clone(), (command, event.sequence));
+                if !self.ended_bg_execs.contains(&data.task_id) {
+                    let command = self
+                        .pending_calls
+                        .get(&data.call_id)
+                        .and_then(|call| call.input.get("command"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|cmd| !cmd.is_empty())
+                        .unwrap_or(data.description.as_str())
+                        .to_owned();
+                    self.pending_bg_execs
+                        .insert(data.task_id.clone(), (command, event.sequence));
+                }
             }
             EventKind::ExecEnded(data) => {
+                self.ended_bg_execs.insert(data.task_id.clone());
                 let (command, _) = self
                     .pending_bg_execs
                     .remove(&data.task_id)
@@ -1963,24 +2038,33 @@ fn update_introduced_stubs(
     is_created_file: bool,
 ) {
     if let Some(diff) = diff {
-        let entry = stubs.entry(path.to_owned()).or_default();
+        let mut delta: BTreeMap<String, isize> = BTreeMap::new();
         for line in diff.lines() {
             if let Some(removed) = line.strip_prefix('-')
                 && !line.starts_with("---")
                 && let Some(sig) = detect_stub_marker(removed)
             {
-                if let Some(count) = entry.get_mut(&sig) {
-                    if *count <= 1 {
-                        entry.remove(&sig);
-                    } else {
-                        *count -= 1;
-                    }
-                }
+                *delta.entry(sig).or_insert(0) -= 1;
             } else if let Some(added) = line.strip_prefix('+')
                 && !line.starts_with("+++")
                 && let Some(sig) = detect_stub_marker(added)
             {
-                *entry.entry(sig).or_insert(0) += 1;
+                *delta.entry(sig).or_insert(0) += 1;
+            }
+        }
+        let entry = stubs.entry(path.to_owned()).or_default();
+        for (sig, change) in delta {
+            if change > 0 {
+                *entry.entry(sig).or_insert(0) += change as usize;
+            } else if change < 0
+                && let Some(count) = entry.get_mut(&sig)
+            {
+                let dec = change.unsigned_abs();
+                if *count <= dec {
+                    entry.remove(&sig);
+                } else {
+                    *count -= dec;
+                }
             }
         }
         if entry.is_empty() {

@@ -2164,8 +2164,15 @@ impl CollaborationSession {
             .flatten();
         let Some(hold) = hold else {
             if new {
+                let worktree = {
+                    let Peer { worktree, .. } = peer;
+                    worktree
+                };
                 self.collaboration.remove(&member);
-                self.discard_worktree(&peer).await;
+                if let Err(cleanup) = self.collaboration.index.delete(&member).await {
+                    tracing::error!(%cleanup, "Member Session cleanup failed");
+                }
+                self.discard_worktree(worktree.as_ref()).await;
             }
             return Err(covered.unwrap_or(Refusal::Closed).into());
         };
@@ -2203,8 +2210,15 @@ impl CollaborationSession {
             Err(error) => {
                 self.state.lock().unwrap().requests.remove(&member);
                 if new {
+                    let worktree = {
+                        let Peer { worktree, .. } = peer;
+                        worktree
+                    };
                     self.collaboration.remove(&member);
-                    self.discard_worktree(&peer).await;
+                    if let Err(cleanup) = self.collaboration.index.delete(&member).await {
+                        tracing::error!(%cleanup, "Member Session cleanup failed");
+                    }
+                    self.discard_worktree(worktree.as_ref()).await;
                     return Err(member_create_failed(error.to_string()));
                 }
                 return Err(Refusal::MemberClosed.into());
@@ -2263,11 +2277,9 @@ impl CollaborationSession {
     }
 
     /// Removes the worktree made for a new member its request never reached.
-    async fn discard_worktree(&self, peer: &Peer) {
+    async fn discard_worktree(&self, worktree: Option<&worktree::Made>) {
         if let Some(leader) = self.cwd() {
-            self.collaboration
-                .discard(peer.worktree.as_ref(), &leader)
-                .await;
+            self.collaboration.discard(worktree, &leader).await;
         }
     }
 

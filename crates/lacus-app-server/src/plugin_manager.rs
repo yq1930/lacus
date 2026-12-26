@@ -1763,7 +1763,15 @@ impl Manager {
                         tracing::warn!(%row, %error, "plugin reload refused");
                     }
                 } else {
+                    let same_module = current
+                        .as_ref()
+                        .is_some_and(|entry| entry.options["name"] == json!(module));
                     self.apply().await;
+                    if same_module
+                        && let Err(error) = self.loader.reload(&row).await
+                    {
+                        tracing::warn!(%row, %error, "plugin reload refused");
+                    }
                 }
             }
         }
@@ -1991,7 +1999,27 @@ impl Manager {
         phase("load");
         let mut reply = Map::new();
         if change.after == Some(Use::Installed(id.clone())) {
-            reply = self.switch(&entry.name, change).await.into_map();
+            let row = row_id(&entry.name);
+            let previous_module = self
+                .loader
+                .get(&row)
+                .and_then(|loaded| loaded.options.get("name").cloned());
+            let mut outcome = self.switch(&entry.name, change).await;
+            if manifest.code.is_some()
+                && !outcome.restart_required
+                && previous_module.is_some()
+                && self
+                    .loader
+                    .get(&row)
+                    .and_then(|loaded| loaded.options.get("name").cloned())
+                    == previous_module
+            {
+                if let Err(error) = self.loader.reload(&row).await {
+                    tracing::warn!(%row, %error, "plugin reload refused after update");
+                }
+                outcome.status = Some(self.status(&row));
+            }
+            reply = outcome.into_map();
         }
         let _ = self.state.dirs.delete_async(&entry.dir).await;
         reply.insert("commit".into(), json!(commit));

@@ -1933,16 +1933,55 @@ impl PtyProcessTree {
     /// Terminates every process of the tree and confirms that none is left.
     pub async fn terminate(&mut self) -> io::Result<()> {
         if !self.terminated {
+            if self.released() {
+                self.terminated = true;
+                return Ok(());
+            }
             self.terminating = true;
             #[cfg(unix)]
             {
+                let mut fg_groups: Vec<libc::pid_t> = Vec::new();
+                if let Some(pgid) = self
+                    .master
+                    .process_group_leader()
+                    .filter(|&pgid| pgid > 0 && pgid != self.pid as libc::pid_t)
+                {
+                    fg_groups.push(pgid);
+                }
                 native::signal(self.pid, libc::SIGKILL);
+                for &pgid in &fg_groups {
+                    native::signal(pgid as u32, libc::SIGKILL);
+                }
+                let group_gone = |pid: u32| -> bool {
+                    // SAFETY: signal 0 only probes whether any member of the process group exists.
+                    let probe = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+                    probe == -1
+                        && matches!(
+                            io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ESRCH | libc::EPERM)
+                        )
+                };
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 while tokio::time::Instant::now() < deadline {
-                    match self.try_wait()? {
-                        Some(_) => break,
-                        None => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    if !self.reaped {
+                        let _ = self.try_wait()?;
+                        if !self.reaped
+                            && let Some(current_fg) = self
+                                .master
+                                .process_group_leader()
+                                .filter(|&pgid| pgid > 0 && pgid != self.pid as libc::pid_t)
+                            && !fg_groups.contains(&current_fg)
+                        {
+                            native::signal(current_fg as u32, libc::SIGKILL);
+                            fg_groups.push(current_fg);
+                        }
                     }
+                    let shell_gone = self.reaped && group_gone(self.pid);
+                    let fg_gone = fg_groups.iter().all(|&pgid| group_gone(pgid as u32));
+                    if shell_gone && fg_gone {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
             }
             #[cfg(windows)]
@@ -1970,6 +2009,13 @@ impl PtyProcessTree {
 impl Drop for PtyProcessTree {
     fn drop(&mut self) {
         if !self.terminated && !self.released() {
+            if let Some(fg) = self
+                .master
+                .process_group_leader()
+                .filter(|&pgid| pgid > 0 && pgid != self.pid as libc::pid_t)
+            {
+                native::signal(fg as u32, libc::SIGKILL);
+            }
             native::signal(self.pid, libc::SIGKILL);
         }
     }

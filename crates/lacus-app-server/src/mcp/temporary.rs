@@ -22,7 +22,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -67,6 +70,13 @@ struct Binding {
     view: FiberView,
     deadline: Mutex<Instant>,
     ready: watch::Receiver<Option<Result<(), RpcError>>>,
+    waiters: AtomicUsize,
+}
+struct WaiterGuard(Arc<Binding>);
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 type Bindings = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Binding>>>>;
 fn failed() -> RpcError {
@@ -203,15 +213,18 @@ impl DynPlugin for TemporaryMcp {
                                 let (ready, received) = watch::channel(None);
                                 let plugin = BindingPlugin { id: input.binding_id, session, servers: input.servers.clone(), tools, lifecycle, ready, changed: changed.clone() };
                                 let view = ctx.plugin(Box::new(plugin) as Box<dyn DynPlugin>);
-                                let binding = Arc::new(Binding { servers: input.servers, view, ready: received, deadline: Mutex::new(Instant::now()+LEASE) });
+                                let binding = Arc::new(Binding { servers: input.servers, view, ready: received, deadline: Mutex::new(Instant::now()+LEASE), waiters: AtomicUsize::new(0) });
                                 bindings.insert(input.binding_id, binding.clone());
                                 binding
                             }
                         };
+                        binding.waiters.fetch_add(1, Ordering::AcqRel);
+                        let waiter_guard = WaiterGuard(binding.clone());
                         changed.notify_one();
                         let loaded = (&binding.view).await.map_err(|_| failed());
                         drop(guard);
                         let mut ready = binding.ready.clone();
+                        let load_failed = loaded.is_err();
                         let result = async {
                           loaded?;
                           loop {
@@ -224,9 +237,15 @@ impl DynPlugin for TemporaryMcp {
                         }.await;
                         if result.is_err() {
                             let _guard = mutation.lock().await;
-                            { let mut entries = bindings.lock().unwrap();
-                            if entries.get(&input.binding_id).is_some_and(|current| Arc::ptr_eq(current,&binding)) { entries.remove(&input.binding_id); } }
-                            let _ = binding.view.shutdown().await;
+                            drop(waiter_guard);
+                            let init_failed = load_failed || binding.ready.borrow().as_ref().is_some_and(Result::is_err);
+                            let already_ready = binding.ready.borrow().as_ref().is_some_and(Result::is_ok);
+                            let should_destroy = init_failed || (!already_ready && binding.waiters.load(Ordering::Acquire) == 0);
+                            if should_destroy {
+                                { let mut entries = bindings.lock().unwrap();
+                                if entries.get(&input.binding_id).is_some_and(|current| Arc::ptr_eq(current,&binding)) { entries.remove(&input.binding_id); } }
+                                let _ = binding.view.shutdown().await;
+                            }
                         }
                         return result.map(|()| json!({}));
                     }

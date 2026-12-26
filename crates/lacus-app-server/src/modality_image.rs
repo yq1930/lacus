@@ -95,6 +95,7 @@ impl ModalityAdapter for AimuxModalityAdapter {
                 .resolve_modality_connection(&target, &cancel)
                 .await
                 .map_err(|error| error.to_string())?;
+            let _lease = resolved._lease;
             let connection = ImageConnection {
                 provider_id: resolved.provider_id,
                 model_id: resolved.model_id,

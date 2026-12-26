@@ -438,28 +438,42 @@ pub fn hide(app: &AppHandle) {
 fn capture_state(app: &AppHandle) -> Option<(WindowState, std::path::PathBuf)> {
     let window = app.get_webview_window(MAIN)?;
     let desktop = app.state::<Arc<Desktop>>();
-    let mut state = desktop.window_state.lock().unwrap();
+    // Read all window properties before locking `window_state`: on macOS,
+    // `window` getters dispatch synchronously to the main thread, so holding
+    // `window_state` across them can AB-BA deadlock against main-thread callers
+    // (`zoom`, `hide`, `remember_sync`).
     let maximized = window.is_maximized().unwrap_or(false);
     let normal = !maximized
         && !window.is_fullscreen().unwrap_or(false)
         && !window.is_minimized().unwrap_or(false);
-    if normal {
-        if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
-            // macOS can report a point more than the size the window opened
-            // with; keeping such a difference would grow the window each launch.
-            let size = size.to_logical::<f64>(scale);
-            if (size.width - state.width).abs() > 1.0 || (size.height - state.height).abs() > 1.0 {
-                state.width = size.width;
-                state.height = size.height;
+    let (logical_size, logical_position) = if normal {
+        let size = match (window.inner_size(), window.scale_factor()) {
+            (Ok(size), Ok(scale)) => Some(size.to_logical::<f64>(scale)),
+            _ => None,
+        };
+        let position = match (window.outer_position(), window.scale_factor()) {
+            (Ok(position), Ok(scale)) => {
+                let position = position.to_logical::<f64>(scale);
+                (position.x.is_finite() && position.y.is_finite()).then_some(position)
             }
+            _ => None,
+        };
+        (size, position)
+    } else {
+        (None, None)
+    };
+    let mut state = desktop.window_state.lock().unwrap();
+    if let Some(size) = logical_size {
+        // macOS can report a point more than the size the window opened
+        // with; keeping such a difference would grow the window each launch.
+        if (size.width - state.width).abs() > 1.0 || (size.height - state.height).abs() > 1.0 {
+            state.width = size.width;
+            state.height = size.height;
         }
-        if let (Ok(position), Ok(scale)) = (window.outer_position(), window.scale_factor()) {
-            let position = position.to_logical::<f64>(scale);
-            if position.x.is_finite() && position.y.is_finite() {
-                state.x = Some(position.x);
-                state.y = Some(position.y);
-            }
-        }
+    }
+    if let Some(position) = logical_position {
+        state.x = Some(position.x);
+        state.y = Some(position.y);
     }
     state.maximized = maximized;
     *state = state.normalized();
@@ -517,11 +531,12 @@ pub fn zoom(app: &AppHandle, zoom: Zoom) {
     };
     *state = state.normalized();
     let saved = *state;
+    let zoom_factor = state.zoom_factor();
+    drop(state);
     for (label, window) in app.webview_windows() {
         if shows_workspace(&label) || label.starts_with(crate::ssh::PREFIX) {
-            let _ = window.set_zoom(state.zoom_factor());
+            let _ = window.set_zoom(zoom_factor);
         }
     }
-    drop(state);
     WindowState::save_in_background(saved, desktop.service.home().to_path_buf());
 }

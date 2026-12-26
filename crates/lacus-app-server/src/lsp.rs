@@ -1443,7 +1443,10 @@ impl SessionState {
                 .servers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if servers.contains_key(&slot_key) {
+            if servers
+                .get(&slot_key)
+                .is_some_and(|slot| !slot.server.failed())
+            {
                 return;
             }
         }
@@ -1466,6 +1469,12 @@ impl SessionState {
                     server
                         .warm_open(uri.as_str(), &language, text, deadline, stop)
                         .await;
+                }
+                if server.failed() {
+                    self.unavailable_warmup
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(extension.to_owned(), Instant::now());
                 }
             }
             Err(_) => {

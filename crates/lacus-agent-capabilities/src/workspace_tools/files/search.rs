@@ -925,6 +925,8 @@ fn validate_regex_safety(pattern: &str) -> Result<(), SearchError> {
 struct ContentMatch {
     file: String,
     line: u64,
+    #[serde(skip)]
+    end_line: Option<u64>,
     column: usize,
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1682,9 +1684,13 @@ impl FileSearch<'_> {
                 text.ceil_char_boundary(found_match.end())
             };
             let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+            let start_line = text[..start].matches('\n').count() as u64 + 1;
+            let end_body = text[..end].strip_suffix('\n').unwrap_or(&text[..end]);
+            let end_line = (end_body.matches('\n').count() as u64 + 1).max(start_line);
             found.push(ContentMatch {
                 file: cached_relative(&mut file, root, path),
-                line: text[..start].matches('\n').count() as u64 + 1,
+                line: start_line,
+                end_line: (end_line > start_line).then_some(end_line),
                 column: js_len(&text[line_start..start]) + 1,
                 content: truncate_multiline_content(&text[start..end]),
                 before_start_line: None,
@@ -1718,11 +1724,12 @@ impl FileSearch<'_> {
         let (before, after) = (self.request.before as u64, self.request.after as u64);
         let mut last_output = 0u64;
         for mut record in found {
+            let match_end = record.end_line.unwrap_or(record.line);
             if before > 0 || after > 0 {
                 let start = (record.line.saturating_sub(before))
                     .max(1)
                     .max(last_output + 1);
-                let after_end = (record.line + after).min(lines.len() as u64);
+                let after_end = (match_end + after).min(lines.len() as u64);
                 let range = |from: u64, to: u64| -> Vec<String> {
                     (from..=to)
                         .filter(|line| *line >= 1)
@@ -1734,12 +1741,12 @@ impl FileSearch<'_> {
                 } else {
                     Vec::new()
                 };
-                let after_lines = if record.line < after_end {
-                    range(record.line + 1, after_end)
+                let after_lines = if match_end < after_end {
+                    range(match_end + 1, after_end)
                 } else {
                     Vec::new()
                 };
-                last_output = last_output.max(after_end);
+                last_output = last_output.max(match_end.max(after_end));
                 if !before_lines.is_empty() || !after_lines.is_empty() {
                     if !before_lines.is_empty() {
                         record.before_start_line = Some(start);
@@ -1749,6 +1756,8 @@ impl FileSearch<'_> {
                         after: after_lines,
                     });
                 }
+            } else {
+                last_output = last_output.max(match_end);
             }
             if results.add_match(record)? {
                 return Ok(());
@@ -1872,6 +1881,7 @@ impl FileSink<'_, '_> {
             let mut record = ContentMatch {
                 file,
                 line,
+                end_line: None,
                 column,
                 content,
                 before_start_line: None,
@@ -2153,6 +2163,8 @@ fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool)
     for file in shown {
         lines.push(file.to_owned());
         let mut last_rendered_line = 0u64;
+        let mut last_entry_line = 0u64;
+        let mut last_entry_is_context = false;
         let has_context = grouped[file].iter().any(|record| {
             record
                 .context
@@ -2165,44 +2177,64 @@ fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool)
             let before_start = record
                 .before_start_line
                 .unwrap_or(record.line - context.before.len() as u64);
-            let emit = |line: u64, text: &str, lines: &mut Vec<String>, last: &mut u64| {
-                if line <= *last {
+            let emit_context = |line: u64,
+                                text: &str,
+                                lines: &mut Vec<String>,
+                                last_rendered: &mut u64,
+                                last_entry: &mut u64,
+                                is_context: &mut bool| {
+                if line <= *last_rendered {
                     return;
                 }
-                if has_context && *last > 0 && line > *last + 1 {
+                if has_context && *last_rendered > 0 && line > *last_rendered + 1 {
                     lines.push("--".to_owned());
                 }
                 lines.push(render(line, text));
-                *last = line;
+                *last_rendered = line;
+                *last_entry = line;
+                *is_context = true;
             };
             for (index, text) in context.before.iter().enumerate() {
-                emit(
+                emit_context(
                     before_start + index as u64,
                     text,
                     &mut lines,
                     &mut last_rendered_line,
+                    &mut last_entry_line,
+                    &mut last_entry_is_context,
                 );
             }
+            let match_end = record.end_line.unwrap_or(record.line);
             if record.line <= last_rendered_line {
-                if record.line == last_rendered_line
+                if record.line == last_entry_line
+                    && (last_entry_is_context
+                        || (record.end_line.is_none() && last_rendered_line == record.line))
                     && let Some(last) = lines.last_mut()
                 {
                     *last = render(record.line, &record.content);
+                    last_entry_is_context = false;
+                } else {
+                    lines.push(render(record.line, &record.content));
+                    last_entry_line = record.line;
+                    last_entry_is_context = false;
                 }
             } else {
-                emit(
-                    record.line,
-                    &record.content,
-                    &mut lines,
-                    &mut last_rendered_line,
-                );
+                if has_context && last_rendered_line > 0 && record.line > last_rendered_line + 1 {
+                    lines.push("--".to_owned());
+                }
+                lines.push(render(record.line, &record.content));
+                last_entry_line = record.line;
+                last_entry_is_context = false;
             }
+            last_rendered_line = last_rendered_line.max(match_end);
             for (index, text) in context.after.iter().enumerate() {
-                emit(
-                    record.line + index as u64 + 1,
+                emit_context(
+                    match_end + index as u64 + 1,
                     text,
                     &mut lines,
                     &mut last_rendered_line,
+                    &mut last_entry_line,
+                    &mut last_entry_is_context,
                 );
             }
         }

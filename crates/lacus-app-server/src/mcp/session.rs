@@ -541,13 +541,15 @@ impl McpSession {
         let mut seen: HashSet<&str> = HashSet::new();
         for wanted in &requested {
             let normalized = normalize_tool_name(wanted);
+            let wanted_has_alnum = normalized.chars().any(|c| c.is_ascii_alphanumeric());
             for tool in &candidates {
                 if (tool.name == *wanted
                     || tool.original == *wanted
                     || tool.name.eq_ignore_ascii_case(wanted)
                     || tool.original.eq_ignore_ascii_case(wanted)
-                    || normalize_tool_name(&tool.name) == normalized
-                    || normalize_tool_name(&tool.original) == normalized)
+                    || (wanted_has_alnum
+                        && (normalize_tool_name(&tool.name) == normalized
+                            || normalize_tool_name(&tool.original) == normalized)))
                     && seen.insert(tool.name.as_str())
                 {
                     matched.push(tool);

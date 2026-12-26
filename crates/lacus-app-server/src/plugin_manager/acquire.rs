@@ -696,7 +696,7 @@ pub async fn fetch(
     let target = sha.unwrap_or("HEAD");
     run(
         in_work(&["checkout", "--quiet", "--detach", target]),
-        LOCAL_TIMEOUT,
+        NETWORK_TIMEOUT,
     )
     .await?;
     let commit = run(in_work(&["rev-parse", "HEAD"]), LOCAL_TIMEOUT).await?;
@@ -746,7 +746,7 @@ pub async fn fetch_sparse(
     set_sparse(&hooks, &work, patterns).await?;
     run(
         in_work(&["checkout", "--quiet", "--detach", "HEAD"]),
-        LOCAL_TIMEOUT,
+        NETWORK_TIMEOUT,
     )
     .await?;
     let commit = run(in_work(&["rev-parse", "HEAD"]), LOCAL_TIMEOUT).await?;

@@ -346,13 +346,18 @@ impl InputQueue {
         Ok((answer, replacement))
     }
 
-    async fn edit(&self, input_id: String, replacement: InputMessageData) -> Result<Withdrawal> {
+    async fn edit(
+        &self,
+        input_id: String,
+        replacement: InputMessageData,
+    ) -> Result<(Withdrawal, String)> {
         replacement
             .validate()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+        let replacement_id = uuid::Uuid::new_v4().to_string();
         let data = serde_json::to_value(Edit {
             input_id,
-            replacement_id: uuid::Uuid::new_v4().to_string(),
+            replacement_id: replacement_id.clone(),
             replacement,
         })
         .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
@@ -376,7 +381,8 @@ impl InputQueue {
                     return Err(error);
                 }
             };
-        self.wait_for_answer(event.sequence, receiver).await
+        let outcome = self.wait_for_answer(event.sequence, receiver).await?;
+        Ok((outcome, replacement_id))
     }
 
     async fn wait_for_answer(
@@ -720,9 +726,14 @@ impl DynPlugin for InputMethodsPlugin {
                                 },
                                 &cancel,
                             ).await?;
-                            let outcome = queue.edit(p.input_id, replacement).await?;
+                            let (outcome, replacement_id) =
+                                queue.edit(p.input_id, replacement).await?;
                             return reply(match outcome {
-                                Withdrawal::Deleted { sequence } => serde_json::json!({"status": "edited", "sequence": sequence}),
+                                Withdrawal::Deleted { sequence } => serde_json::json!({
+                                    "status": "edited",
+                                    "sequence": sequence,
+                                    "inputId": replacement_id,
+                                }),
                                 Withdrawal::NotHeld => serde_json::json!({"status": "notHeld"}),
                             });
                         }

@@ -894,6 +894,9 @@ impl ShellSession {
                     .map(|result| ran(result, command, None));
             }
             tokio::select! {
+                _ = self.lifecycle.cancelled() => {
+                    return Err("shell session closed".into());
+                }
                 _ = cancel.cancelled() => {
                     return self
                         .interrupt(&start_marker, &end_marker)
@@ -960,6 +963,9 @@ impl ShellSession {
                 ));
             }
             tokio::select! {
+                _ = self.lifecycle.cancelled() => {
+                    return Err("shell session closed".into());
+                }
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {}
             }
@@ -1203,6 +1209,7 @@ impl ShellSession {
                 break;
             }
             tokio::select! {
+                _ = self.lifecycle.cancelled() => break,
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {}
             }
@@ -1567,6 +1574,7 @@ impl DynPlugin for ShellSessionPlugin {
                         let _ = queued.done.send(Err("shell session closed".into()));
                     }
                 }
+                service.output_notify.notify_waiters();
                 let tasks = service.tasks.lock().await.clone();
                 tasks.close();
                 tasks.wait().await;
@@ -1595,7 +1603,7 @@ impl DynPlugin for ShellSessionPlugin {
 fn shell_args(dialect: ShellDialect) -> Vec<std::ffi::OsString> {
     match dialect {
         ShellDialect::Posix => vec!["-i".into()],
-        ShellDialect::Pwsh => vec!["-NoLogo".into(), "-NoProfile".into(), "-Command".into()],
+        ShellDialect::Pwsh => vec!["-NoLogo".into(), "-NoProfile".into()],
     }
 }
 
@@ -1943,7 +1951,9 @@ fn pwsh_background(
     out.push_str(&encoded);
     out.push_str("\"))); $__lacus_ok = $?; $__lacus_code = $LASTEXITCODE; $__lacus_exit = $(if ($__lacus_code -ne $__lacus_before) { $__lacus_code } elseif (-not $__lacus_ok) { 'failed' } else { 0 }); Add-Content ''",
     );
-    out.push_str(&pwsh_single_quote(&result_path.to_string_lossy()));
+    out.push_str(&pwsh_single_quote(&pwsh_single_quote(
+        &result_path.to_string_lossy(),
+    )));
     out.push_str("'' (''");
     out.push_str(completion.first());
     out.push_str("'' + ''");

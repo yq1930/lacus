@@ -184,6 +184,9 @@ struct KeyState {
     /// Notified on every change to the key's record; the value says whether
     /// the record holds tokens.
     usable: watch::Sender<bool>,
+    /// Whether the server has rejected this key with a `401` (even without a
+    /// `WWW-Authenticate` header).
+    challenged: bool,
     /// The last `WWW-Authenticate` of a `401` or `403` from the server.
     challenge: Option<String>,
     /// Scopes a `403 insufficient_scope` asked for.
@@ -193,6 +196,7 @@ impl Default for KeyState {
     fn default() -> Self {
         Self {
             usable: watch::Sender::new(false),
+            challenged: false,
             challenge: None,
             missing_scopes: Vec::new(),
         }
@@ -334,7 +338,7 @@ impl McpAuth {
                 .map(|(key, state)| {
                     (
                         key.clone(),
-                        (state.challenge.is_some(), state.missing_scopes.clone()),
+                        (state.challenged, state.missing_scopes.clone()),
                     )
                 })
                 .collect(),
@@ -565,11 +569,27 @@ impl McpAuth {
                 return Err(McpAuthError::Closed);
             }
         };
-        let mut locked = self
-            .store
-            .lock(&CancellationToken::new())
-            .await
-            .map_err(closed)?;
+        let mut locked = match self.store.lock(&CancellationToken::new()).await {
+            Ok(locked) => locked,
+            Err(error) => {
+                {
+                    let mut attempts = self.attempts.lock().await;
+                    if let Some(slot) = attempts.get_mut(&key).filter(|slot| slot.is(attempt_id)) {
+                        if matches!(response, Err(oauth::TokenError::Unavailable)) {
+                            if let Some(attempt) = &mut slot.current {
+                                attempt.exchanging = false;
+                            }
+                        } else {
+                            slot.current = None;
+                        }
+                    }
+                }
+                if let (Ok(tokens), Some(endpoint)) = (&response, &binding.revocation_endpoint) {
+                    self.revoke(endpoint, &client, tokens).await;
+                }
+                return Err(closed(error));
+            }
+        };
         let mut attempts = self.attempts.lock().await;
         let Some(slot) = attempts.get_mut(&key).filter(|slot| slot.is(attempt_id)) else {
             drop(attempts);
@@ -596,6 +616,7 @@ impl McpAuth {
                 let written = locked.write().await;
                 if written.is_ok() {
                     self.key(&key, |state| {
+                        state.challenged = false;
                         state.challenge = None;
                         state.missing_scopes.clear();
                     });
@@ -708,6 +729,7 @@ impl McpAuth {
                     slot.current = None;
                     slot.signouts += 1;
                     auth.key(&target, |state| {
+                        state.challenged = false;
                         state.challenge = None;
                         state.missing_scopes.clear();
                     });
@@ -1007,10 +1029,12 @@ impl Credential {
     }
 
     fn challenge(&self, challenge: Option<String>) {
-        if let Some(challenge) = challenge {
-            self.auth
-                .key(&self.key, |state| state.challenge = Some(challenge));
-        }
+        self.auth.key(&self.key, |state| {
+            state.challenged = true;
+            if let Some(challenge) = challenge {
+                state.challenge = Some(challenge);
+            }
+        });
     }
 
     /// Runs one HTTP request with the bearer. On `401` it refreshes, or takes

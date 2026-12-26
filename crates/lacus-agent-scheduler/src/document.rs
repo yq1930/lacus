@@ -303,8 +303,9 @@ impl Schedule {
 }
 
 /// How many DST-shifted or repeated occurrences a cron search passes over
-/// before giving up; each skip is at least one minute.
-const MAX_CRON_SKIPS: usize = 8;
+/// before giving up; each skip is at least one minute, so 256 comfortably
+/// spans even a 2-hour fall-back repeat window (120 minutes) for `* * * * *`.
+const MAX_CRON_SKIPS: usize = 256;
 
 impl ParsedCron {
     /// Whether `instant` is a real window (A.4): its wall time in the zone

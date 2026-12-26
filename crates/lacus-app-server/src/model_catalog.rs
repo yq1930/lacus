@@ -843,6 +843,7 @@ pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>,
                 nested
                     .and_then(|(outer, inner)| input.get(outer).and_then(|value| value.get(inner))),
             )
+            .filter(|value| !value.is_null())
             .collect()
     }
     (
