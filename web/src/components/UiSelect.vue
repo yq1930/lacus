@@ -159,7 +159,7 @@ function focusOption(element: HTMLElement | undefined): void {
 async function open(): Promise<void> {
   if (props.disabled || expanded.value) return
   const element = dialog.value
-  if (!element) return
+  if (!element || element.isConnected === false) return
   const win = typeof window !== "undefined" ? window : undefined
   const viewportWidth = typeof win?.innerWidth === "number" && win.innerWidth > 0 ? win.innerWidth : 1024
   const viewportHeight = typeof win?.innerHeight === "number" && win.innerHeight > 0 ? win.innerHeight : 768
@@ -176,18 +176,25 @@ async function open(): Promise<void> {
   top.value = rect.bottom + 4
   query.value = ""
   ime.composing.value = false
+  const nativeModal = typeof element.showModal === "function"
   try {
     if (!element.open) {
-      if (typeof element.showModal === "function") element.showModal()
+      if (nativeModal) element.showModal()
       else if (typeof element.setAttribute === "function") element.setAttribute("open", "")
     }
   } catch {
     // A dialog already removed from the document cannot enter the top layer.
+    return
   }
+  if (nativeModal && element.open !== true) return
   expanded.value = true
   if (typeof win?.addEventListener === "function") win.addEventListener("resize", onResize)
   await nextTick()
-  if (!expanded.value || element.open !== true) return
+  if (!expanded.value) return
+  if (element.open !== true) {
+    if (nativeModal) close()
+    return
+  }
   let height = typeof element.offsetHeight === "number" ? element.offsetHeight : 0
   if (height === 0 && typeof element.getBoundingClientRect === "function") height = element.getBoundingClientRect().height ?? 0
   const roomAbove = rect.top - 4 - 8

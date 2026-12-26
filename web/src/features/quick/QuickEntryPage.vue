@@ -253,7 +253,7 @@ async function onOpened(): Promise<void> {
     effort.value = undefined
   }
   seedFolder()
-  void sessions.refresh()
+  void sessions.refresh().then(() => { if (mounted) seedFolder() })
   void models.load().then(resolveModel)
   await nextTick()
   const element = field.value

@@ -1,4 +1,5 @@
 import { ref } from "vue"
+import { RpcError } from "../../rpc/client"
 import {
   readModelEfficiencySettings,
   readPromptSuggestionSetting,
@@ -52,6 +53,7 @@ export function setEfficiencyCustomMode(enabled: boolean): void {
   }
 }
 let hydratePromise: Promise<void> | undefined
+let hydrateDirty = false
 
 function rememberEfficiency(value: ModelEfficiencySettings): ModelEfficiencySettings {
   currentEfficiency.value = value
@@ -79,14 +81,24 @@ export async function readModelEfficiency(): Promise<ModelEfficiencySettings> {
   return rememberEfficiency(value)
 }
 
-/** Hydrates the shared document once on cold connect, so every surface starts from the same revision. */
-export function hydrateModelEfficiency(): Promise<void> {
+/** Hydrates the shared document on cold connect or forced reconnect refresh, so every surface agrees on revision. */
+export function hydrateModelEfficiency(force = false): Promise<void> {
   if (!supportsModelEfficiency()) return Promise.resolve()
-  if (currentEfficiency.value !== undefined) return Promise.resolve()
-  if (hydratePromise !== undefined) return hydratePromise
-  hydratePromise = readModelEfficiency().then(() => undefined).catch(() => undefined).finally(() => {
-    hydratePromise = undefined
-  })
+  if (!force && currentEfficiency.value !== undefined) return Promise.resolve()
+  if (hydratePromise !== undefined) {
+    if (force) hydrateDirty = true
+    return hydratePromise
+  }
+  hydratePromise = (async () => {
+    try {
+      do {
+        hydrateDirty = false
+        await readModelEfficiency().catch(() => undefined)
+      } while (hydrateDirty && supportsModelEfficiency())
+    } finally {
+      hydratePromise = undefined
+    }
+  })()
   return hydratePromise
 }
 
@@ -98,8 +110,7 @@ let writeQueue: Promise<unknown> = Promise.resolve()
  */
 export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: ModelEfficiencySettings): Promise<ModelEfficiencySettings> {
   const connection = useConnectionStore()
-  const run = writeQueue.then(async () => {
-    const base = currentEfficiency.value ?? current ?? await readModelEfficiency()
+  const writeOnce = async (base: ModelEfficiencySettings): Promise<ModelEfficiencySettings> => {
     const nextWindow = patch.autoCompactWindow !== undefined ? patch.autoCompactWindow : base.autoCompactWindow
     const updated = await connection.client.call("settings.edit", {
       source: "model-efficiency",
@@ -113,6 +124,18 @@ export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: Model
       clear: [],
     }, readModelEfficiencySettings)
     return rememberEfficiency(updated)
+  }
+  const run = writeQueue.then(async () => {
+    const base = currentEfficiency.value ?? current ?? await readModelEfficiency()
+    try {
+      return await writeOnce(base)
+    } catch (cause) {
+      if (cause instanceof RpcError && cause.appError === "settings_conflict") {
+        const fresh = await readModelEfficiency()
+        return await writeOnce(fresh)
+      }
+      throw cause
+    }
   })
   writeQueue = run.catch(() => undefined)
   return run

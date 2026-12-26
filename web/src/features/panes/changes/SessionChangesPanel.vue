@@ -295,6 +295,7 @@ watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.l
   const file = files.value.find((candidate) => workspacePath(candidate.path, cwd.value) === wanted) ?? (named.length === 1 ? named[0] : undefined)
   if (file === undefined) return
   if (hideReviewed.value && isTurnReviewed(file.path)) hideReviewed.value = false
+  if (quickFilter.value !== "all") quickFilter.value = "all"
   folded.value = { ...folded.value, [file.path]: false }
   void nextTick(() => body.value?.querySelector(`[data-path="${escapeSelector(file.path)}"]`)?.scrollIntoView({ block: "start" }))
 }, { immediate: true })

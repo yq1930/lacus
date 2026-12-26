@@ -73,7 +73,7 @@ export function useToolPanes(): void {
         if (path === undefined || !files.readable(sessionId)) return
         const line = lineNumber(input, "line")
         const endLine = lineNumber(input, "endLine")
-        await files.open(sessionId, path, line === undefined ? undefined : { line, ...(endLine === undefined ? {} : { endLine }) })
+        await files.open(sessionId, path, line === undefined ? undefined : { line, ...(endLine === undefined ? {} : { endLine }) }, false, false)
         return
       }
       case "terminal":
@@ -86,7 +86,7 @@ export function useToolPanes(): void {
         const url = text(input, "url")
         const page = url === undefined ? undefined : localUrl(url)
         if (page === undefined) panes.reveal(sessionId, "preview")
-        else await previews.show(sessionId, page)
+        else await previews.show(sessionId, page, undefined, false)
         return
       }
       default: {
@@ -97,12 +97,10 @@ export function useToolPanes(): void {
   }
 
   chat.setPaneOpener((sessionId, input) => {
-    // A file and a page open as a link's do, which marks the panel focused: put back what the user had.
-    const focused = panes.focused
     void open(sessionId, input).catch((cause: unknown) => {
       // A terminal list or a preview that fails leaves its pane as it is, as a link's does.
       if (input.pane === "file") toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
-    }).finally(() => { panes.focused = focused })
+    })
   })
   onBeforeUnmount(() => chat.setPaneOpener(undefined))
 }

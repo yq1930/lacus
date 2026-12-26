@@ -33,6 +33,7 @@ const requestedOnce = ref<Record<Permission, boolean>>({ accessibility: false, s
 const restarting = ref(false)
 let mounted = false
 let refreshSeq = 0
+let permSeq = 0
 let activeRequest = false
 
 const permissions: { id: Permission; label: [string, string] }[] = [
@@ -49,6 +50,7 @@ async function readDesktopInfo(): Promise<DesktopPermissionInfo | undefined> {
 async function load(): Promise<void> {
   if (busy.value || activeRequest) return
   const seq = ++refreshSeq
+  permSeq += 1
   busy.value = true
   error.value = ""
   try {
@@ -66,19 +68,19 @@ async function load(): Promise<void> {
   finally { if (mounted) busy.value = false }
 }
 async function refreshPermissions(): Promise<void> {
-  if (!mounted || activeRequest || connection.phase !== "connected" || !status.value) return
-  const seq = ++refreshSeq
+  if (!mounted || busy.value || activeRequest || connection.phase !== "connected" || !status.value) return
+  const seq = ++permSeq
   error.value = ""
   try {
     const [state, info] = await Promise.all([
       connection.client.call("computer.status", {}, readComputerStatus),
       readDesktopInfo(),
     ])
-    if (!mounted || seq !== refreshSeq) return
+    if (!mounted || seq !== permSeq) return
     status.value = state
     desktopInfo.value = info
   } catch (cause) {
-    if (!mounted || seq !== refreshSeq) return
+    if (!mounted || seq !== permSeq) return
     error.value = messageFrom(cause)
   }
 }
@@ -138,6 +140,7 @@ const adHocGuidance = computed(() => {
 async function request(permission: Permission): Promise<void> {
   if (!mounted || activeRequest) return
   const seq = ++refreshSeq
+  permSeq += 1
   activeRequest = true
   error.value = ""
   requestedOnce.value[permission] = true
@@ -187,6 +190,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   mounted = false
   refreshSeq += 1
+  permSeq += 1
   window.removeEventListener("focus", onFocus)
   document.removeEventListener("visibilitychange", onVisibilityChange)
 })

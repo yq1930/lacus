@@ -20,6 +20,8 @@ export const useGitStore = defineStore("git", () => {
   /** Per-scope (staged vs unstaged/untracked) status maps so AM/MD/RM/CM diffs keep exact scope status. */
   const stagedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
   const unstagedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
+  /** Maps cwd-relative paths back to repository-root-relative paths returned by `git.changes`, for nested cwds. */
+  const repoPathByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
   /** Bumped whenever a directory's changed files were invalidated by a Git write. */
   const changesRevision = ref<Record<string, number>>({})
   /** Latest `changes` request per normalized directory, so an older reply cannot overwrite a newer one. */
@@ -46,9 +48,11 @@ export const useGitStore = defineStore("git", () => {
     const map: Record<string, string> = {}
     const stagedMap: Record<string, string> = {}
     const unstagedMap: Record<string, string> = {}
+    const repoPaths: Record<string, string> = {}
     const addTo = (target: Record<string, string>, file: GitChangedFile): void => {
       const path = relativeToCwd(found.root, cwd, file.path)
       if (path === undefined || path === "") return
+      repoPaths[path] = file.path
       const existing = target[path]
       if (existing === undefined || (STATUS_PRIORITY[file.status] ?? 0) > (STATUS_PRIORITY[existing] ?? 0)) target[path] = file.status
     }
@@ -59,6 +63,7 @@ export const useGitStore = defineStore("git", () => {
     changedByRoot.value = { ...changedByRoot.value, [key]: map }
     stagedByRoot.value = { ...stagedByRoot.value, [key]: stagedMap }
     unstagedByRoot.value = { ...unstagedByRoot.value, [key]: unstagedMap }
+    repoPathByRoot.value = { ...repoPathByRoot.value, [key]: repoPaths }
   }
 
   /** The changed files last read under `cwd`, keyed by `normalizeDir(cwd)`. */
@@ -71,6 +76,11 @@ export const useGitStore = defineStore("git", () => {
     const key = normalizeDir(cwd)
     const scoped = staged ? stagedByRoot.value[key] : unstagedByRoot.value[key]
     return scoped?.[relative]
+  }
+
+  /** Repository-root-relative path corresponding to `relative` (cwd-relative), when known from `git.changes`. */
+  function repoPath(cwd: string, relative: string): string | undefined {
+    return repoPathByRoot.value[normalizeDir(cwd)]?.[relative]
   }
 
   function invalidateChanges(cwd: string): void {
@@ -87,6 +97,10 @@ export const useGitStore = defineStore("git", () => {
     if (unstagedByRoot.value[key] !== undefined) {
       const { [key]: _, ...rest } = unstagedByRoot.value
       unstagedByRoot.value = rest
+    }
+    if (repoPathByRoot.value[key] !== undefined) {
+      const { [key]: _, ...rest } = repoPathByRoot.value
+      repoPathByRoot.value = rest
     }
   }
 
@@ -190,5 +204,5 @@ export const useGitStore = defineStore("git", () => {
     places.value = rest
   }
 
-  return { places, changedByRoot, changesRevision, changesFor, changeStatus, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
+  return { places, changedByRoot, changesRevision, changesFor, changeStatus, repoPath, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
 })

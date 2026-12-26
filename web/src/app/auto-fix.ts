@@ -6,6 +6,7 @@ import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useGitStore } from "../stores/git"
 import { sessionName, useSessionsStore } from "../stores/sessions"
+import { adopt, onStoredElsewhere } from "../stores/storage-sync"
 import { useToastStore } from "../stores/toast"
 
 /**
@@ -41,6 +42,7 @@ const watched = ref<Record<string, Watch>>(readWatched())
 watch(watched, (value) => {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(value)) } catch { /* best effort */ }
 }, { deep: true })
+onStoredElsewhere(STORAGE_KEY, () => { adopt(watched, readWatched()) })
 
 export function autoFixOn(sessionId: string): boolean {
   return watched.value[sessionId] !== undefined
@@ -96,11 +98,19 @@ export function useCiFix() {
     return logs === "" ? ask : `${ask}\n\n${t("autoFix.logsMr")}\n\n${logs}`
   }
 
-  async function requestFix(sessionId: string, pullRequest: GitPullRequest, failed: readonly GitCheck[]): Promise<void> {
+  async function requestFix(
+    sessionId: string,
+    pullRequest: GitPullRequest,
+    failed: readonly GitCheck[],
+    canSubmit?: () => boolean,
+  ): Promise<boolean> {
     const checks = failed.map((check) => check.name).join(t("autoFix.separator"))
-    await chat.submit(sessionId, MAIN_BRANCH, await prompt(sessionId, pullRequest, checks))
+    const message = await prompt(sessionId, pullRequest, checks)
+    if (canSubmit !== undefined && !canSubmit()) return false
+    await chat.submit(sessionId, MAIN_BRANCH, message)
     const current = watched.value[sessionId]
     if (current !== undefined) watched.value = { ...watched.value, [sessionId]: { ...current, handled: signature(failed) } }
+    return true
   }
 
   return { requestFix }
@@ -148,10 +158,27 @@ export function useAutoFix(): void {
           continue
         }
         const failed = failedChecks(pullRequest)
-        if (failed === undefined || signature(failed) === watched.value[sessionId]?.handled) continue
-        if (sessions.byId.get(sessionId)?.running) continue
+        const sig = failed === undefined ? undefined : signature(failed)
+        if (failed === undefined || sig === watched.value[sessionId]?.handled) continue
+        const live = sessions.byId.get(sessionId)
+        if (live === undefined || live.archived === true || live.running) continue
         try {
-          await requestFix(sessionId, pullRequest, failed)
+          const sent = await requestFix(
+            sessionId,
+            pullRequest,
+            failed,
+            () => {
+              const currentSession = sessions.byId.get(sessionId)
+              return !unmounted
+                && enabled.value
+                && watched.value[sessionId] !== undefined
+                && watched.value[sessionId]?.handled !== sig
+                && currentSession !== undefined
+                && currentSession.archived !== true
+                && !currentSession.running
+            },
+          )
+          if (!sent) continue
           if (unmounted || !enabled.value) break
           toast.push({ tone: "info", title: t(pullRequest.provider === "gitlab" ? "autoFix.sentMr" : "autoFix.sent", { number: pullRequest.number, name: sessionName(session) }) })
         } catch { /* asked again next round */ }

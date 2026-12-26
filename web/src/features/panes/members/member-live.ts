@@ -1,4 +1,6 @@
-import type { SessionMember, SessionView } from "../../../stores/chat"
+import { computed, onBeforeUnmount, reactive, watch } from "vue"
+import type { MemberApprovalDescriptor } from "../../../rpc/protocol"
+import { useChatStore, type SessionMember, type SessionView } from "../../../stores/chat"
 
 type Translate = (key: string, params?: Record<string, unknown>, plural?: number) => string
 
@@ -43,21 +45,90 @@ export function memberStepCountOf(memberView: SessionView | undefined): number {
   return count
 }
 
+/** Lazily resolves forwarded `member_approval_allow` requests on `sessionId` to their target member descriptors. */
+export function useMemberApprovalDescriptors(sessionId: () => string): Map<string, MemberApprovalDescriptor> {
+  const chat = useChatStore()
+  const descriptors = reactive(new Map<string, MemberApprovalDescriptor>())
+  const fetching = new Set<string>()
+  let seq = 0
+  let unmounted = false
+
+  const forwarded = computed(() =>
+    (chat.views[sessionId()]?.approvals ?? []).filter((approval) => approval.call.name === "member_approval_allow"),
+  )
+
+  watch([sessionId, forwarded], ([currentSession, list], [prevSession]) => {
+    if (currentSession !== prevSession) {
+      ++seq
+      descriptors.clear()
+      fetching.clear()
+    }
+    const activeKeys = new Set(list.map((approval) => `${approval.branchId}:${approval.requestId}`))
+    for (const key of [...descriptors.keys()]) {
+      if (!activeKeys.has(key)) descriptors.delete(key)
+    }
+    if (typeof chat.memberApproval !== "function") return
+    const currentSeq = seq
+    for (const approval of list) {
+      const key = `${approval.branchId}:${approval.requestId}`
+      if (descriptors.has(key) || fetching.has(key)) continue
+      fetching.add(key)
+      void chat.memberApproval(currentSession, approval).then((detail) => {
+        if (unmounted || currentSeq !== seq || detail.state !== "pending") return
+        const stillActive = (chat.views[currentSession]?.approvals ?? []).some(
+          (item) => item.call.name === "member_approval_allow" && `${item.branchId}:${item.requestId}` === key,
+        )
+        if (stillActive) descriptors.set(key, detail.descriptor)
+      }).catch(() => undefined).finally(() => {
+        if (currentSeq === seq) fetching.delete(key)
+      })
+    }
+  }, { immediate: true })
+
+  onBeforeUnmount(() => {
+    unmounted = true
+    ++seq
+  })
+
+  return descriptors
+}
+
 /** Pending approvals waiting on this member (inside its own view or forwarded via its leader). */
 export function memberPendingApprovals(
   member: SessionMember,
   leaderView: SessionView | undefined,
   memberView: SessionView | undefined,
+  descriptors?: ReadonlyMap<string, MemberApprovalDescriptor>,
 ): number {
-  let count = memberView?.approvals.length ?? 0
-  if (leaderView !== undefined && member.sessionId !== undefined) {
+  const own = memberView?.approvals.length ?? 0
+  let forwarded = 0
+  if (leaderView !== undefined) {
+    // Touch reactive Map size so Vue tracks updates as descriptors resolve.
+    void descriptors?.size
     for (const approval of leaderView.approvals) {
       if (approval.call.name !== "member_approval_allow") continue
-      const target = approval.call.input.memberSessionId ?? approval.call.input.sessionId
-      if (typeof target === "string" && target === member.sessionId) count++
+      const descriptor = descriptors?.get(`${approval.branchId}:${approval.requestId}`)
+      if (descriptor !== undefined) {
+        if (descriptor.delegationId === member.requestId
+          || (member.sessionId !== undefined && descriptor.member.sessionId === member.sessionId)) {
+          forwarded++
+        }
+        continue
+      }
+      if (member.sessionId !== undefined) {
+        const target = approval.call.input.memberSessionId ?? approval.call.input.sessionId
+        if (typeof target === "string" && target === member.sessionId) forwarded++
+      }
+    }
+  } else if (descriptors !== undefined && descriptors.size > 0) {
+    for (const descriptor of descriptors.values()) {
+      if (descriptor.delegationId === member.requestId
+        || (member.sessionId !== undefined && descriptor.member.sessionId === member.sessionId)) {
+        forwarded++
+      }
     }
   }
-  return count
+  return Math.max(own, forwarded)
 }
 
 /** Total pending approvals across all active members (including forwarded `member_approval_allow` requests). */

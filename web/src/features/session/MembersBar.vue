@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import { LoaderCircle, Square } from "lucide-vue-next"
 import { useMemberStop } from "../panes/members/stop-members"
 import { memberTask } from "../panes/members/member-state"
-import { memberActivityOf, memberPendingApprovals, memberStepCountOf } from "../panes/members/member-live"
+import { memberActivityOf, memberPendingApprovals, memberStepCountOf, useMemberApprovalDescriptors } from "../panes/members/member-live"
 import { useChatStore, type SessionMember } from "../../stores/chat"
 
 /**
@@ -16,13 +16,14 @@ const emit = defineEmits<{ open: [requestId?: string] }>()
 const { t } = useI18n()
 const chat = useChatStore()
 const { working, stoppable, stopping, stopAll } = useMemberStop(() => props.sessionId)
+const approvalDescriptors = useMemberApprovalDescriptors(() => props.sessionId)
 const visible = computed(() => working.value.slice(0, 3).map((member) => {
   const leaderView = chat.views[props.sessionId]
   const memberView = member.sessionId === undefined ? undefined : chat.views[member.sessionId]
   const name = labelOf(member)
   const activity = memberActivityOf(member, memberView, t)
   const steps = memberStepCountOf(memberView)
-  const pendingApprovals = memberPendingApprovals(member, leaderView, memberView)
+  const pendingApprovals = memberPendingApprovals(member, leaderView, memberView, approvalDescriptors)
   return { member, name, activity, steps, pendingApprovals }
 }))
 

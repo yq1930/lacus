@@ -109,7 +109,8 @@ const relativePath = computed(() => {
 })
 const gitChanges = computed(() => cwd.value === undefined ? undefined : git.changesFor(cwd.value))
 const gitStatus = computed(() => relativePath.value === undefined || gitChanges.value === undefined ? undefined : gitChanges.value[relativePath.value])
-const diffAvailable = computed(() => git.changesAvailable && view.value?.kind === "text" && text.value !== undefined && cwd.value !== undefined && relativePath.value !== undefined && gitStatus.value !== undefined)
+const repoRelativePath = computed(() => cwd.value === undefined || relativePath.value === undefined ? undefined : git.repoPath(cwd.value, relativePath.value) ?? relativePath.value)
+const diffAvailable = computed(() => git.changesAvailable && view.value?.kind === "text" && text.value !== undefined && cwd.value !== undefined && repoRelativePath.value !== undefined && gitStatus.value !== undefined)
 const fileMode = ref<"code" | "diff">("code")
 const diffStaged = ref(false)
 const diffLines = ref<DiffLine[]>()
@@ -128,15 +129,15 @@ const changesRevision = computed(() => {
 const codeJump = ref<{ line: number; endLine?: number; seq: number }>()
 let codeJumpSeq = 0
 
-async function loadGitDiff(): Promise<void> {
+async function loadGitDiff(explicitTarget?: string): Promise<void> {
   const root = cwd.value
-  const relative = relativePath.value
-  if (root === undefined || relative === undefined) return
+  const target = explicitTarget ?? repoRelativePath.value
+  if (root === undefined || target === undefined) return
   const request = ++diffSeq
   diffLoading.value = true
   diffError.value = ""
   try {
-    const found = await git.diff(root, relative, diffStaged.value)
+    const found = await git.diff(root, target, diffStaged.value)
     if (request !== diffSeq || unmounted) return
     diffBinary.value = found.binary
     diffTruncated.value = found.truncated
@@ -163,7 +164,7 @@ const fileHunkActions = computed<readonly ("stage" | "unstage" | "discard")[]>((
 })
 
 function hunkFilePatch(hunk: { header: string; patch: string }): string {
-  const relative = relativePath.value ?? label.value
+  const relative = repoRelativePath.value ?? relativePath.value ?? label.value
   const status = diffScopeStatus.value ?? gitStatus.value
   let oldHeader = status === "A" || status === "?" ? "/dev/null" : `a/${relative}`
   let newHeader = status === "D" ? "/dev/null" : `b/${relative}`
@@ -178,21 +179,27 @@ function hunkFilePatch(hunk: { header: string; patch: string }): string {
 async function applyFileHunk(modeAction: "stage" | "unstage" | "discard", hunk: { header: string; patch: string }): Promise<void> {
   const root = cwd.value
   const relative = relativePath.value
-  if (root === undefined || relative === undefined || !git.applyPatchAvailable || hunkBusy.value || connection.phase !== "connected") return
+  const target = repoRelativePath.value
+  if (root === undefined || relative === undefined || target === undefined || !git.applyPatchAvailable || hunkBusy.value || connection.phase !== "connected") return
   if (modeAction === "discard") {
     const ok = await confirm.value?.open(t("diff.discardHunkConfirm"), { confirmLabel: t("git.discard"), variant: "danger" })
-    if (!ok || unmounted || cwd.value !== root || relativePath.value !== relative || hunkBusy.value) return
+    if (!ok || unmounted || cwd.value !== root || relativePath.value !== relative || repoRelativePath.value !== target || hunkBusy.value) return
   }
   hunkBusy.value = true
   try {
-    await git.applyPatch(root, relative, hunkFilePatch(hunk), modeAction)
+    await git.applyPatch(root, target, hunkFilePatch(hunk), modeAction)
     if (unmounted) return
     if (modeAction === "discard") {
       toast.push({ tone: "success", title: t("git.discarded"), description: relative })
       await files.reload(props.sessionId, props.file.path)
     }
-    await git.changes(root).catch(() => undefined)
-    if (!unmounted && fileMode.value === "diff") await loadGitDiff()
+    const refreshed = await git.changes(root).then(() => true, () => false)
+    if (unmounted || cwd.value !== root || relativePath.value !== relative) return
+    if (refreshed && !diffAvailable.value) {
+      fileMode.value = "code"
+      return
+    }
+    if (fileMode.value === "diff") await loadGitDiff(target)
   } catch (cause) {
     if (!unmounted) {
       const titleKey = modeAction === "stage" ? "git.stageFailed" : modeAction === "unstage" ? "git.unstageFailed" : "git.discardFailed"

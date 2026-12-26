@@ -138,7 +138,7 @@ export const useFilesStore = defineStore("files", () => {
    * opens the panel there. False when the path is a directory or lies outside the
    * Session's workspace, which the view does not show.
    */
-  async function open(sessionId: string, path: string, lines?: { line: number; endLine?: number }, keep = false): Promise<boolean> {
+  async function open(sessionId: string, path: string, lines?: { line: number; endLine?: number }, keep = false, focus = true): Promise<boolean> {
     const request = (openSeq.get(sessionId) ?? 0) + 1
     openSeq.set(sessionId, request)
     let view: FileView
@@ -167,7 +167,8 @@ export const useFilesStore = defineStore("files", () => {
     bySession.value = { ...bySession.value, [sessionId]: next }
     active.value = { ...active.value, [sessionId]: view.path }
     remember(sessionId)
-    panes.show(sessionId, "files")
+    if (focus) panes.show(sessionId, "files")
+    else panes.reveal(sessionId, "files")
     return true
   }
 

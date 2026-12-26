@@ -18,13 +18,15 @@ export const recordingShortcut = ref(false)
 export function useQuickEntryShortcut(): void {
   if (!canChooseWorkspace) return
   const preferences = usePreferencesStore()
+  let seq = 0
   watch(() => recordingShortcut.value ? "" : preferences.quickEntry, async (shortcut) => {
+    const current = ++seq
     try {
       await setQuickEntryShortcut(shortcut)
       // Switched off for recording says nothing about the shortcut chosen.
-      if (!recordingShortcut.value) quickEntryFailed.value = false
+      if (current === seq && !recordingShortcut.value) quickEntryFailed.value = false
     } catch {
-      quickEntryFailed.value = true
+      if (current === seq && !recordingShortcut.value && shortcut !== "") quickEntryFailed.value = true
     }
   }, { immediate: true })
 }

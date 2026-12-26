@@ -211,13 +211,14 @@ export const usePreviewsStore = defineStore("previews", () => {
   }
 
   /** Shows `url` (an address on this computer) in the Session's preview, as part of the running server that serves its origin. */
-  async function show(sessionId: string, url: string, serverId?: string): Promise<void> {
+  async function show(sessionId: string, url: string, serverId?: string, focus = true): Promise<void> {
     await showPreview(url)
     const origin = new URL(url).origin
     const owner = serverId ?? servers.value[sessionId]?.find((server) => !server.exited && server.url !== undefined && new URL(server.url).origin === origin)?.terminalId
     previews.value = { ...previews.value, [sessionId]: { url, ...(owner === undefined ? {} : { serverId: owner }), reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
     panes.setPreview(sessionId, owner === undefined ? undefined : { url, serverId: owner })
-    panes.show(sessionId, "preview")
+    if (focus) panes.show(sessionId, "preview")
+    else panes.reveal(sessionId, "preview")
   }
 
   /** Runs HTML or SVG from a reply in the Session's preview. */

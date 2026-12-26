@@ -496,10 +496,11 @@ onMounted(() => {
   document.addEventListener("pointerdown", closeMenusOutside, true)
 })
 
-watch(() => connection.phase, (phase) => {
+watch(() => connection.phase, (phase, previous) => {
   if (phase === "connected") {
-    void hydrateModelEfficiency()
-    void hydrateIntelligenceBoost()
+    const force = previous !== undefined && previous !== "connected"
+    void hydrateModelEfficiency(force)
+    void hydrateIntelligenceBoost(force)
   }
 })
 

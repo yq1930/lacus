@@ -259,7 +259,7 @@ onBeforeUnmount(() => {
                   <button type="button" class="ui-button" data-size="xs" data-variant="ghost" @click="forget(channel.id)">{{ form[channel.id].forget ? s('Undo', '撤销') : s('Remove', '清除') }}</button>
                 </p>
               </div>
-              <input v-model="form[channel.id].webhook" class="ui-field" data-size="md" type="password" autocomplete="off" spellcheck="false" :aria-labelledby="`notify-${channel.id}-webhook`" :placeholder="keepsWebhook(channel.id) ? '••••••••' : channel.placeholder">
+              <input v-model="form[channel.id].webhook" class="ui-field" data-size="md" type="password" autocomplete="off" spellcheck="false" :aria-labelledby="`notify-${channel.id}-webhook`" :disabled="form[channel.id].forget" :placeholder="keepsWebhook(channel.id) ? '••••••••' : form[channel.id].forget ? '' : channel.placeholder">
             </section>
             <section v-if="channel.secret && !form[channel.id].forget" class="settings-control-line" :aria-labelledby="`notify-${channel.id}-secret`">
               <div class="settings-control-label">

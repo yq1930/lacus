@@ -1,4 +1,4 @@
-import { nextTick, ref, type Ref } from "vue"
+import { nextTick, onBeforeUnmount, ref, type Ref } from "vue"
 
 const GAP = 4
 const MARGIN = 8
@@ -62,6 +62,7 @@ export function useSubmenus<Kind extends string>(options: Options) {
   }
 
   function closeSubmenu(restoreFocus = false): void {
+    if (typeof window !== "undefined") window.clearTimeout(hoverTimer)
     const kind = submenu.value
     submenu.value = undefined
     if (restoreFocus && kind !== undefined) options.menu.value?.querySelector<HTMLElement>(`[data-submenu="${kind}"]`)?.focus()
@@ -128,9 +129,11 @@ export function useSubmenus<Kind extends string>(options: Options) {
 
   /** The menu opened or closed: no submenu stays open, nor one about to open. */
   function reset(): void {
-    window.clearTimeout(hoverTimer)
+    if (typeof window !== "undefined") window.clearTimeout(hoverTimer)
     submenu.value = undefined
   }
+
+  onBeforeUnmount(reset)
 
   return { submenu, submenuTop, inline, openSubmenu, closeSubmenu, hover, keepSubmenu, items, onKey, onCancel, reset }
 }

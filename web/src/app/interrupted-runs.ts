@@ -1,4 +1,4 @@
-import { computed, watch } from "vue"
+import { computed, onBeforeUnmount, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { canChooseWorkspace, quitGuard, remoteHost } from "../desktop"
 import { interruptCause } from "../projection"
@@ -93,6 +93,7 @@ export function useInterruptedRuns(): void {
 
   const running = computed(() => sessions.summaries.filter((session) => session.running && session.archived !== true).length)
   if (canChooseWorkspace || remoteHost !== undefined) watch(running, (count) => quitGuard(count), { immediate: true })
+  let unmounted = false
 
   async function latestEnd(sessionId: string): Promise<number | undefined> {
     const page = await connection.client.call("session.history", { sessionId, branchId: MAIN_BRANCH, latestTurn: true }, readHistory)
@@ -103,6 +104,7 @@ export function useInterruptedRuns(): void {
   async function look(since: number): Promise<void> {
     // After a reconnect the list may still show running what the service stopped.
     await sessions.refresh().catch(() => undefined)
+    if (unmounted) return
     const offered = readOffered()
     const recent = sessions.summaries
       .filter((session) => session.archived !== true && !session.running && session.updatedAt > since)
@@ -110,10 +112,12 @@ export function useInterruptedRuns(): void {
       .slice(0, MOST)
     const found: Array<{ session: SessionSummary; end: number }> = []
     for (const session of recent) {
+      if (unmounted) return
       const end = await latestEnd(session.sessionId).catch(() => undefined)
+      if (unmounted) return
       if (end !== undefined && !offered.includes(`${session.sessionId}:${end}`)) found.push({ session, end })
     }
-    if (found.length === 0) return
+    if (unmounted || found.length === 0) return
     writeOffered([...offered, ...found.map(({ session, end }) => `${session.sessionId}:${end}`)])
     const names = found.map(({ session }) => sessionName(session))
     toast.push({
@@ -152,4 +156,9 @@ export function useInterruptedRuns(): void {
     const since = claim()
     if (since !== undefined) void look(since)
   }, { immediate: true })
+
+  onBeforeUnmount(() => {
+    unmounted = true
+    if (canChooseWorkspace || remoteHost !== undefined) quitGuard(0)
+  })
 }

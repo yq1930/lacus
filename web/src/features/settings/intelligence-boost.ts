@@ -1,4 +1,5 @@
 import { ref } from "vue"
+import { RpcError } from "../../rpc/client"
 import {
   readIntelligenceBoostSettings,
   type BoostLevelSetting,
@@ -16,6 +17,7 @@ export type IntelligenceBoostPatch = {
 
 export const currentIntelligenceBoost = ref<IntelligenceBoostSettings>()
 let hydratePromise: Promise<void> | undefined
+let hydrateDirty = false
 
 export function supportsIntelligenceBoost(): boolean {
   const connection = useConnectionStore()
@@ -32,14 +34,24 @@ export async function readIntelligenceBoost(): Promise<IntelligenceBoostSettings
   return value
 }
 
-/** Hydrates the shared Intelligence Boost settings once on cold connect. */
-export function hydrateIntelligenceBoost(): Promise<void> {
+/** Hydrates the shared Intelligence Boost settings on cold connect or forced reconnect refresh. */
+export function hydrateIntelligenceBoost(force = false): Promise<void> {
   if (!supportsIntelligenceBoost()) return Promise.resolve()
-  if (currentIntelligenceBoost.value !== undefined) return Promise.resolve()
-  if (hydratePromise !== undefined) return hydratePromise
-  hydratePromise = readIntelligenceBoost().then(() => undefined).catch(() => undefined).finally(() => {
-    hydratePromise = undefined
-  })
+  if (!force && currentIntelligenceBoost.value !== undefined) return Promise.resolve()
+  if (hydratePromise !== undefined) {
+    if (force) hydrateDirty = true
+    return hydratePromise
+  }
+  hydratePromise = (async () => {
+    try {
+      do {
+        hydrateDirty = false
+        await readIntelligenceBoost().catch(() => undefined)
+      } while (hydrateDirty && supportsIntelligenceBoost())
+    } finally {
+      hydratePromise = undefined
+    }
+  })()
   return hydratePromise
 }
 
@@ -50,8 +62,7 @@ export function editIntelligenceBoost(
   current?: IntelligenceBoostSettings,
 ): Promise<IntelligenceBoostSettings> {
   const connection = useConnectionStore()
-  const run = writeQueue.then(async () => {
-    const base = currentIntelligenceBoost.value ?? current ?? await readIntelligenceBoost()
+  const writeOnce = async (base: IntelligenceBoostSettings): Promise<IntelligenceBoostSettings> => {
     const updated = await connection.client.call(
       "settings.edit",
       {
@@ -71,6 +82,18 @@ export function editIntelligenceBoost(
     )
     currentIntelligenceBoost.value = updated
     return updated
+  }
+  const run = writeQueue.then(async () => {
+    const base = currentIntelligenceBoost.value ?? current ?? await readIntelligenceBoost()
+    try {
+      return await writeOnce(base)
+    } catch (cause) {
+      if (cause instanceof RpcError && cause.appError === "settings_conflict") {
+        const fresh = await readIntelligenceBoost()
+        return await writeOnce(fresh)
+      }
+      throw cause
+    }
   })
   writeQueue = run.catch(() => undefined)
   return run

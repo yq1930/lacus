@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { AlertTriangle, Ban, CircleCheck, CircleX, Copy, FileCode2, GitBranch, LoaderCircle, MessageSquarePlus, Search, ShieldAlert, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
-import type { MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -18,7 +17,7 @@ import { formatTokens, formatUsd } from "../../session/composer/usage-format"
 import { reportCost } from "../../stats/stats"
 import { sessionChanges, workspacePath } from "../changes/session-changes"
 import MemberConversation from "./MemberConversation.vue"
-import { memberActivityOf, memberStepCountOf } from "./member-live"
+import { memberActivityOf, memberStepCountOf, useMemberApprovalDescriptors } from "./member-live"
 import { memberStatus, memberTask } from "./member-state"
 import { useMemberUsageReports } from "./member-usage"
 import { useMemberStop } from "./stop-members"
@@ -303,44 +302,7 @@ async function openMemberFile(member: SessionMember, file: TouchedFile): Promise
 }
 
 /** Pending member approvals forwarded to the parent session, resolved lazily so waiting members stand out. */
-const approvalDescriptors = reactive(new Map<string, MemberApprovalDescriptor>())
-const approvalFetching = new Set<string>()
-let approvalSeq = 0
-let unmounted = false
-
-const parentMemberApprovals = computed(() =>
-  (chat.views[props.sessionId]?.approvals ?? []).filter((approval) => approval.call.name === "member_approval_allow"),
-)
-
-watch([() => props.sessionId, parentMemberApprovals], ([sessionId, list], [prevSession]) => {
-  if (sessionId !== prevSession) {
-    ++approvalSeq
-    approvalDescriptors.clear()
-    approvalFetching.clear()
-  }
-  const activeKeys = new Set(list.map((approval) => `${approval.branchId}:${approval.requestId}`))
-  for (const key of [...approvalDescriptors.keys()]) {
-    if (!activeKeys.has(key)) approvalDescriptors.delete(key)
-  }
-  if (typeof chat.memberApproval !== "function") return
-  const currentSeq = approvalSeq
-  for (const approval of list) {
-    const key = `${approval.branchId}:${approval.requestId}`
-    if (approvalDescriptors.has(key) || approvalFetching.has(key)) continue
-    approvalFetching.add(key)
-    void chat.memberApproval(sessionId, approval).then((detail) => {
-      if (unmounted || currentSeq !== approvalSeq) return
-      if (detail.state === "pending") approvalDescriptors.set(key, detail.descriptor)
-    }).catch(() => undefined).finally(() => {
-      approvalFetching.delete(key)
-    })
-  }
-}, { immediate: true })
-
-onBeforeUnmount(() => {
-  unmounted = true
-  ++approvalSeq
-})
+const approvalDescriptors = useMemberApprovalDescriptors(() => props.sessionId)
 
 const awaitingApprovalIds = computed(() => {
   const waiting = new Set<string>()

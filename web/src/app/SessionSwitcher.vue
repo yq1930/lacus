@@ -137,10 +137,8 @@ const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).fi
 
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
 const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
-const current = computed(() => {
-  const routeSessionId = typeof route.params.sessionId === "string" ? route.params.sessionId : undefined
-  return props.pane === "split" ? (ui.visibleSplitSessionId ?? routeSessionId) : routeSessionId
-})
+const routeSessionId = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+const current = computed(() => props.pane === "split" ? (ui.visibleSplitSessionId ?? routeSessionId.value) : routeSessionId.value)
 const canPrefixedSearch = computed(() => route.name === "chat-session" && current.value !== undefined)
 const filePrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("@"))
 const turnPrefixed = computed(() => canPrefixedSearch.value && query.value.trimStart().startsWith("#"))
@@ -435,13 +433,20 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
 }
 
 function openSessionFile(entry: SessionFileEntry): void {
+  const ensureRouted = (): void => {
+    if (entry.sessionId !== routeSessionId.value) {
+      void router.push({ name: "chat-session", params: { sessionId: entry.sessionId } })
+    }
+  }
   if (entry.open) {
+    ensureRouted()
     filesStore.activate(entry.sessionId, entry.path)
     panes.show(entry.sessionId, "files")
     return
   }
   void filesStore.open(entry.sessionId, entry.path, undefined, true).then((opened) => {
-    if (!opened) toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: entry.relative })
+    if (opened) ensureRouted()
+    else toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: entry.relative })
   }, (cause: unknown) => {
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   })
@@ -674,8 +679,10 @@ watch(() => ui.switcherOpen, async (open) => {
 }, { immediate: true })
 
 function selectCategory(value: Category): void {
-  // Another category than the actions a leading `>` chose keeps the words typed after it.
+  // Another category than a prefixed search (`>`, `@`, `#`) keeps the words typed after the prefix.
   if (actionMode.value && value !== "actions") query.value = queryText.value
+  else if (filePrefixed.value) query.value = filePrefixText.value
+  else if (turnPrefixed.value) query.value = turnPrefixText.value
   category.value = value
   activeKey.value = undefined
   field.value?.focus()
@@ -753,7 +760,11 @@ function goAlt(row: Row): void {
 }
 
 function canSplitRow(row: Row | undefined): boolean {
-  return row?.sessionId !== undefined && ui.splitAvailable && route.name === "chat-session" && row.sessionId !== current.value
+  return row?.sessionId !== undefined
+    && ui.splitAvailable
+    && route.name === "chat-session"
+    && row.sessionId !== routeSessionId.value
+    && row.sessionId !== ui.visibleSplitSessionId
 }
 
 /** Opens a Session beside the routed one in split view, where the shell has room and a chat is routed. */
