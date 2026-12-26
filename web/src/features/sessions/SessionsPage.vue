@@ -88,8 +88,8 @@ function pathsOf(path: string): string[] {
 const archived = ref<SavedSessions>()
 const archivedBusy = ref(false)
 const archivedError = ref("")
-/** What the shown pages were asked with, so a further page asks the same. */
-let archivedAsked = { search: "", folder: ALL }
+/** What the shown pages were asked with, so a further page asks the same, with the resolved cwd frozen. */
+let archivedAsked: { search: string; cwd: string | string[] | undefined } = { search: "", cwd: undefined }
 let archivedQueued = false
 let unmounted = false
 let archivedGeneration = 0
@@ -100,17 +100,31 @@ async function loadArchived(more = false): Promise<void> {
   archivedBusy.value = true
   archivedError.value = ""
   try {
-    const asked = more ? archivedAsked : { search: query.value.trim(), folder: folder.value }
-    const path = asked.folder === ALL || asked.folder === "" ? undefined : asked.folder
+    let asked = archivedAsked
+    if (!more) {
+      const path = folder.value === ALL || folder.value === "" ? undefined : folder.value
+      asked = {
+        search: query.value.trim(),
+        cwd: path === undefined ? undefined : connection.supports("session.catalog.workspaces") ? pathsOf(path) : path,
+      }
+    }
     const result = await connection.client.call("session.catalog", {
       limit: 50,
       archived: true,
       ...(asked.search ? { query: asked.search } : {}),
-      ...(path === undefined ? {} : { cwd: connection.supports("session.catalog.workspaces") ? pathsOf(path) : path }),
+      ...(asked.cwd === undefined ? {} : { cwd: asked.cwd }),
       ...(more && archived.value?.nextCursor ? { cursor: archived.value.nextCursor } : {}),
     }, readSavedSessions)
     if (unmounted || request !== archivedGeneration) return
-    archived.value = { sessions: more ? [...(archived.value?.sessions ?? []), ...result.sessions] : result.sessions, nextCursor: result.nextCursor }
+    const previous = more ? archived.value?.sessions ?? [] : []
+    const seen = new Set(previous.map((session) => session.sessionId))
+    const sessions = [...previous]
+    for (const session of result.sessions) {
+      if (seen.has(session.sessionId)) continue
+      seen.add(session.sessionId)
+      sessions.push(session)
+    }
+    archived.value = { sessions, nextCursor: result.nextCursor }
     archivedAsked = asked
     void git.inspect(result.sessions.map((session) => session.cwd)).catch(() => undefined)
   } catch (cause) {
@@ -370,8 +384,8 @@ onBeforeUnmount(() => {
           <p>{{ t("sessions.empty") }}</p>
           <RouterLink class="ui-button" data-variant="primary" data-size="sm" :to="{ name: 'chat-new' }"><Plus aria-hidden="true" />{{ t("sessions.new") }}</RouterLink>
         </div>
-        <p v-else-if="rows.length === 0" class="sessions-none" role="status">{{ needle ? t("sessions.noMatch", { query: query.trim() }) : filter === "archived" ? t("sessions.noArchived") : t("sessions.noneHere") }}</p>
-        <template v-else>
+        <p v-else-if="rows.length === 0 && !(filter === 'archived' && archived?.nextCursor)" class="sessions-none" role="status">{{ needle ? t("sessions.noMatch", { query: query.trim() }) : filter === "archived" ? t("sessions.noArchived") : t("sessions.noneHere") }}</p>
+        <template v-else-if="rows.length > 0">
           <section v-for="group in groups" :key="group.key" class="sessions-group" :aria-label="group.label">
             <h2 v-if="group.label" class="sessions-group-label">{{ group.label }}</h2>
             <ul class="sessions-rows">
@@ -392,8 +406,8 @@ onBeforeUnmount(() => {
               />
             </ul>
           </section>
-          <button v-if="filter === 'archived' && archived?.nextCursor" type="button" class="ui-button sessions-more" data-variant="secondary" data-size="sm" :disabled="archivedBusy" @click="loadArchived(true)">{{ t("sessions.loadMore") }}</button>
         </template>
+        <button v-if="filter === 'archived' && archived?.nextCursor" type="button" class="ui-button sessions-more" data-variant="secondary" data-size="sm" :disabled="archivedBusy" @click="loadArchived(true)">{{ t("sessions.loadMore") }}</button>
       </div>
 
       <div v-if="selecting" class="sessions-selection" role="toolbar" :aria-label="t('sessions.select')">

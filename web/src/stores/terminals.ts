@@ -113,11 +113,16 @@ export const useTerminalsStore = defineStore("terminals", () => {
 
   async function open(sessionId: string, cwd: string): Promise<void> {
     bumpMutation(sessionId)
+    const instanceId = connection.hello?.instanceId
     const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd, cols: 80, rows: 24 }, readOpenedTerminal)
-    const seq = bumpMutation(sessionId)
-    localOpenedSeq.set(terminalKey(sessionId, terminal.terminalId), seq)
+    if (connection.hello?.instanceId !== instanceId) return
+    const key = terminalKey(sessionId, terminal.terminalId)
+    if (closedTerminals.has(key)) return
     const terminals = bySession.value[sessionId] ?? []
     const existing = terminals.findIndex((item) => item.terminalId === terminal.terminalId)
+    if (existing !== -1 && terminals[existing]?.exited === true) return
+    const seq = bumpMutation(sessionId)
+    localOpenedSeq.set(key, seq)
     const next = existing === -1 ? [...terminals, terminal] : terminals.map((item, index) => index === existing ? terminal : item)
     bySession.value = { ...bySession.value, [sessionId]: next }
     activate(sessionId, terminal.terminalId)

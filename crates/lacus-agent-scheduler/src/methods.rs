@@ -525,17 +525,21 @@ pub(crate) fn window_after(job: &Job, runs: &[Run]) -> DateTime<Utc> {
     if last.is_none() && matches!(job.schedule, Schedule::At(_)) {
         return DateTime::<Utc>::MIN_UTC;
     }
-    let enabled_bound = job
-        .enabled_at
-        .as_deref()
-        .and_then(canonical_instant)
-        .map(|anchor| match job.schedule {
-            Schedule::Every(_) => anchor,
-            _ => anchor - Duration::milliseconds(1),
-        });
+    let enabled_bound =
+        job.enabled_at
+            .as_deref()
+            .and_then(canonical_instant)
+            .map(|anchor| match job.schedule {
+                Schedule::Every(_) => anchor,
+                _ => anchor - Duration::milliseconds(1),
+            });
     match (last, enabled_bound) {
         (Some(last), Some(bound)) if !matches!(job.schedule, Schedule::At(_)) => last.max(bound),
-        (Some(last), _) => last,
+        // Same stored millisecond means this one-shot target was already consumed.
+        (Some(last), _) => match &job.schedule {
+            Schedule::At(at) if last.timestamp_millis() == at.at.timestamp_millis() => at.at,
+            _ => last,
+        },
         (None, Some(bound)) => bound,
         (None, None) => Utc::now(),
     }

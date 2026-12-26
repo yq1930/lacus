@@ -128,28 +128,34 @@ pub(crate) async fn post(
 }
 
 /// WeCom and DingTalk answer `{errcode, errmsg}`, Feishu `{code, msg}` or,
-/// from older bots, `{StatusCode, StatusMessage}`; 0 is success.
+/// from older bots, `{StatusCode, StatusMessage}`. Every provided status must
+/// be integer 0 or a decimal integer string parsing to 0.
 fn accepted(reply: &Value) -> Result<(), Failure> {
-    let answer = [
-        ("errcode", "errmsg"),
-        ("code", "msg"),
-        ("StatusCode", "StatusMessage"),
-    ]
-    .into_iter()
-    .find_map(|(code, message)| {
-        let code = reply.get(code)?.as_i64()?;
-        Some((
-            code,
-            reply.get(message).and_then(Value::as_str).unwrap_or(""),
-        ))
-    });
-    match answer {
-        None | Some((0, _)) => Ok(()),
-        Some((code, message)) => Err(Failure::new(
-            RATE_LIMITED.contains(&code),
-            format!("{code} {message}").trim_end().to_owned(),
-        )),
+    let mut failure_code = None;
+    for field in ["errcode", "code", "StatusCode"] {
+        let Some(value) = reply.get(field) else {
+            continue;
+        };
+        let code = value
+            .as_i64()
+            .or_else(|| value.as_str()?.trim().parse::<i64>().ok());
+        match code {
+            Some(0) => {}
+            Some(code) => {
+                if failure_code.is_none() {
+                    failure_code = Some(code);
+                }
+            }
+            None => return Err(Failure::new(false, "Invalid webhook response code")),
+        }
     }
+    if let Some(code) = failure_code {
+        return Err(Failure::new(
+            RATE_LIMITED.contains(&code),
+            format!("Webhook error {code}"),
+        ));
+    }
+    Ok(())
 }
 
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {

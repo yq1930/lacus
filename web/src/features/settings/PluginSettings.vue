@@ -145,18 +145,22 @@ async function run(method: string, params: Record<string, unknown>): Promise<voi
 }
 const actions = pluginActions(s, async (text, options) => await confirm.value?.open(text, options) === true, run)
 
+let marketRefreshRequest = 0
 /** Reads the marketplaces into the page; failures go to their own banner. */
 async function refreshMarkets(): Promise<void> {
+  const request = ++marketRefreshRequest
   try {
     const next = await connection.client.call("plugin.market.list", {}, readMarkets)
-    if (unmounted) return
+    if (unmounted || request !== marketRefreshRequest) return
     markets.value = next
     marketsError.value = ""
-  } catch (cause) { if (!unmounted) marketsError.value = pluginErrorMessage(cause, s) }
+  } catch (cause) {
+    if (!unmounted && request === marketRefreshRequest) marketsError.value = pluginErrorMessage(cause, s)
+  }
 }
 /** Keeps the marketplace entries' installed state current after plugin changes, once the user has opened Discover or Marketplaces. */
 async function refreshMarketsIfLoaded(): Promise<void> {
-  if (!unmounted && markets.value !== undefined) await refreshMarkets()
+  if (!unmounted && (markets.value !== undefined || (hasMarkets.value && (tab.value === "discover" || tab.value === "markets")))) await refreshMarkets()
 }
 async function loadMarkets(): Promise<void> {
   if (unmounted || loadingMarkets.value) return

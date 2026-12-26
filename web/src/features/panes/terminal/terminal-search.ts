@@ -81,7 +81,7 @@ export function searchTerminalBuffer(buffer: TerminalSearchBuffer, query: string
   if (query === "") return { matches: [] }
   let pattern: RegExp
   try {
-    pattern = new RegExp(options.regex === true ? query : escapeRegExp(query), options.matchCase === true ? "g" : "gi")
+    pattern = new RegExp(options.regex === true ? query : escapeRegExp(query), options.matchCase === true ? "gu" : "giu")
   } catch {
     return { matches: [], error: "invalid-regex" }
   }
@@ -96,7 +96,8 @@ export function searchTerminalBuffer(buffer: TerminalSearchBuffer, query: string
     while ((match = pattern.exec(text)) !== null) {
       if (match[0].length === 0) {
         if (pattern.lastIndex >= text.length) break
-        pattern.lastIndex++
+        const codePoint = text.codePointAt(pattern.lastIndex)
+        pattern.lastIndex += codePoint !== undefined && codePoint > 0xffff ? 2 : 1
         continue
       }
       const start = match.index

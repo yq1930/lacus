@@ -13,6 +13,8 @@ export type ScheduleForm = {
   intervalUnit: "minutes" | "hours"
   /** A `datetime-local` value for a single run. */
   at: string
+  /** The stored `at` value verbatim, so an unchanged minute keeps its exact precision and offset. */
+  originalAt?: string
   cron: string
   /** The IANA zone a stored cron schedule runs in, kept through an edit of its
    *  time or days; empty for the service's own. */
@@ -26,7 +28,23 @@ function pad(value: number): string {
 }
 
 function localInput(date: Date): string {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return `${String(date.getFullYear()).padStart(4, "0")}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/** Parses a `datetime-local` minute value, rejecting any date or local time that Date would roll over. */
+function parseLocalInput(value: string): Date | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value)
+  if (match === null) return undefined
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const hour = Number(match[4])
+  const minute = Number(match[5])
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) return undefined
+  const date = new Date(0)
+  date.setFullYear(year, month - 1, day)
+  date.setHours(hour, minute, 0, 0)
+  return localInput(date) === value ? date : undefined
 }
 
 /** The editor's fields for a stored schedule, or a daily 09:00 run for a new job. */
@@ -38,7 +56,7 @@ export function formFrom(spec: ScheduleSpec | undefined, now = new Date()): Sche
     const hours = spec.every_minutes % 60 === 0
     return { ...form, frequency: "interval", interval: hours ? spec.every_minutes / 60 : spec.every_minutes, intervalUnit: hours ? "hours" : "minutes" }
   }
-  if ("at" in spec) return { ...form, frequency: "once", at: localInput(new Date(spec.at)) }
+  if ("at" in spec) return { ...form, frequency: "once", at: localInput(new Date(spec.at)), originalAt: spec.at }
   const tz = spec.tz ?? ""
   const match = SIMPLE_CRON.exec(spec.cron)
   if (match === null || Number(match[1]) > 59 || Number(match[2]) > 23) return { ...form, frequency: "cron", cron: spec.cron, tz }
@@ -56,19 +74,28 @@ export function zoned(frequency: Frequency): boolean {
 /** The schedule the fields describe, or undefined while they are incomplete. */
 export function specFrom(form: ScheduleForm): ScheduleSpec | undefined {
   const clock = /^(\d{2}):(\d{2})$/.exec(form.time)
-  const daily = clock === null ? undefined : `${Number(clock[2])} ${Number(clock[1])} * *`
+  const hour = clock === null ? NaN : Number(clock[1])
+  const minute = clock === null ? NaN : Number(clock[2])
+  const daily = hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 ? `${minute} ${hour} * *` : undefined
   const zone = form.tz === "" ? {} : { tz: form.tz }
   switch (form.frequency) {
     case "daily": return daily === undefined ? undefined : { cron: `${daily} *`, ...zone }
     case "weekdays": return daily === undefined ? undefined : { cron: `${daily} 1-5`, ...zone }
-    case "weekly": return daily === undefined ? undefined : { cron: `${daily} ${form.weekday}`, ...zone }
+    case "weekly":
+      if (daily === undefined || !Number.isInteger(form.weekday) || form.weekday < 0 || form.weekday > 6) return undefined
+      return { cron: `${daily} ${form.weekday}`, ...zone }
     case "interval": {
-      const minutes = Math.round(form.interval) * (form.intervalUnit === "hours" ? 60 : 1)
-      return Number.isFinite(minutes) && minutes >= 1 ? { every_minutes: minutes } : undefined
+      if (!Number.isSafeInteger(form.interval) || form.interval < 1) return undefined
+      const minutes = form.interval * (form.intervalUnit === "hours" ? 60 : 1)
+      return minutes <= 4294967295 ? { every_minutes: minutes } : undefined
     }
     case "once": {
-      const at = new Date(form.at)
-      return Number.isNaN(at.getTime()) ? undefined : { at: at.toISOString() }
+      if (form.originalAt !== undefined) {
+        const original = new Date(form.originalAt)
+        if (!Number.isNaN(original.getTime()) && form.at === localInput(original)) return { at: form.originalAt }
+      }
+      const at = parseLocalInput(form.at)
+      return at === undefined ? undefined : { at: at.toISOString() }
     }
     case "cron": {
       const fields = form.cron.trim().split(/\s+/)

@@ -126,8 +126,10 @@ function cronFieldCount(field: string, min: number, max: number, dow = false): n
     }
     if (!Number.isFinite(start) || !Number.isFinite(end)) continue
     if (dow && start > end) {
-      for (let value = start; value <= max; value += step) values.add(value)
-      for (let value = min; value <= end; value += step) values.add(value)
+      const from = Math.min(max, Math.max(min, Math.floor(start)))
+      const to = Math.min(max, Math.max(min, Math.floor(end)))
+      for (let value = from; value <= max; value += step) values.add(value)
+      for (let value = min; value <= to; value += step) values.add(value)
       continue
     }
     const low = Math.max(min, Math.min(start, end))
@@ -144,8 +146,9 @@ function hourFieldCount(field: string): number {
 }
 const highFrequency = computed(() => {
   if (form.value.frequency === "interval") {
-    const minutes = Math.round(form.value.interval) * (form.value.intervalUnit === "hours" ? 60 : 1)
-    return Number.isFinite(minutes) && minutes >= 1 && minutes <= 60
+    const interval = spec.value
+    const minutes = interval !== undefined && "every_minutes" in interval ? interval.every_minutes : 0
+    return minutes >= 1 && minutes <= 60
   }
   if (form.value.frequency === "cron") {
     const fields = form.value.cron.trim().split(/\s+/)
