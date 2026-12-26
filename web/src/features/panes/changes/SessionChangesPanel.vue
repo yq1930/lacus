@@ -921,19 +921,20 @@ async function copyTreeDiff(row: TreeRow, staged: boolean): Promise<void> {
   await copyDiff(unifiedDiffText(row.file.path, lines))
 }
 
-async function runAction(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+async function runAction(action: "stage" | "unstage", options: { files?: GitChangedFile[]; all?: boolean }, key: string): Promise<void> {
   const directory = cwd.value
   if (unmounted || directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = key
   try {
     const apply = (opts: { paths?: string[]; all?: boolean }) => action === "stage" ? git.stage(directory, opts) : git.unstage(directory, opts)
-    if (options.paths !== undefined && options.paths.length > 0) {
-      await runStageBatched(options.paths, async (batch) => {
+    const { files, ...rest } = options
+    if (files !== undefined && files.length > 0) {
+      await runStageBatched(files, async (batch) => {
         if (unmounted || cwd.value !== directory) return
         await apply({ paths: batch })
       })
     } else {
-      await apply(options)
+      await apply(rest)
     }
     if (unmounted) return
     await loadTree()
@@ -945,18 +946,18 @@ async function runAction(action: "stage" | "unstage", options: { paths?: string[
 }
 
 function stageFile(file: GitChangedFile): void {
-  void runAction("stage", { paths: [file.path] }, `stage:${file.path}`)
+  void runAction("stage", { files: [file] }, `stage:${file.path}`)
 }
 
 function unstageFile(file: GitChangedFile): void {
-  void runAction("unstage", { paths: [file.path] }, `unstage:${file.path}`)
+  void runAction("unstage", { files: [file] }, `unstage:${file.path}`)
 }
 
 function groupAction(group: TreeGroup): void {
-  const paths = group.files.map((row) => row.file.path)
-  if (paths.length === 0) return
+  const files = group.files.map((row) => row.file)
+  if (files.length === 0) return
   const useAll = group.key === "staged" && !treeFiltered.value && tree.value?.truncated === true
-  void runAction(group.action, useAll ? { all: true } : { paths }, `${group.action}:${group.key}`)
+  void runAction(group.action, useAll ? { all: true } : { files }, `${group.action}:${group.key}`)
 }
 
 watch(treeModeAvailable, (available) => { if (!available && mode.value === "tree") mode.value = "turn" })

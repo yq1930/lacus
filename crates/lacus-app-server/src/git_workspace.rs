@@ -952,14 +952,24 @@ async fn read_status_records(
 /// Where a worktree on `branch` of the repository whose main worktree is
 /// `main` goes under `worktrees`: one directory per repository, named after
 /// it and a hash of its path, holding one directory per branch.
+///
+/// Components are capped at 255 UTF-8 bytes. The repository prefix keeps its
+/// path hash. Branches keep their readable form unless escaping changes them,
+/// they are `.`/`..`, or they exceed the cap; those get a readable prefix and
+/// a `~`-separated SHA-256 suffix. `~` is not kept in readable names.
 pub(crate) fn worktree_path(worktrees: &Path, main: &str, branch: &str) -> PathBuf {
+    const MAX_COMPONENT_BYTES: usize = 255;
+
     let repository = Path::new(main)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repository".into());
     let digest = Sha256::digest(main.as_bytes());
-    let group = format!("{repository}-{}", hex(&digest[..4]));
-    let leaf: String = branch
+    let group_suffix = format!("-{}", hex(&digest[..4]));
+    let repository_prefix =
+        &repository[..repository.floor_char_boundary(MAX_COMPONENT_BYTES - group_suffix.len())];
+    let group = format!("{repository_prefix}{group_suffix}");
+    let readable: String = branch
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -969,6 +979,17 @@ pub(crate) fn worktree_path(worktrees: &Path, main: &str, branch: &str) -> PathB
             }
         })
         .collect();
+    let leaf = if readable != branch
+        || readable.len() > MAX_COMPONENT_BYTES
+        || matches!(readable.as_str(), "" | "." | "..")
+    {
+        let branch_digest = Sha256::digest(branch.as_bytes());
+        let suffix = format!("~{}", hex(&branch_digest[..8]));
+        let prefix = &readable[..readable.floor_char_boundary(MAX_COMPONENT_BYTES - suffix.len())];
+        format!("{prefix}{suffix}")
+    } else {
+        readable
+    };
     worktrees.join(group).join(leaf)
 }
 
@@ -1634,23 +1655,25 @@ impl GitWorkspace {
         }
         let dir = Path::new(&root);
         if request.all {
-            let mut head = git(dir);
-            head.args(["rev-parse", "--verify", "HEAD"]);
-            let has_head = match run(head, GIT_TIMEOUT).await {
-                Ok(_) => true,
-                Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
-                Err(Failure::Failed(_)) => false,
-            };
-            let has_index = if has_head {
-                true
-            } else {
-                let mut listed = git(dir);
-                listed.args(["ls-files", "-z"]);
-                !run(listed, GIT_TIMEOUT)
-                    .await
-                    .map_err(git_failed)?
-                    .is_empty()
-            };
+            // Only emptiness matters, so cap output while keeping useful errors.
+            // `truncated` covers either stream; only nonempty stdout proves the
+            // index has entries.
+            let mut listed = git(dir);
+            listed.args(["ls-files", "-z"]);
+            let listed = run_bounded(listed, GIT_TIMEOUT, 4096, None)
+                .await
+                .map_err(git_failed)?;
+            if (listed.truncated && listed.stdout.is_empty())
+                || (!listed.truncated && listed.code != Some(0))
+            {
+                let message = String::from_utf8_lossy(&listed.stderr).trim().to_owned();
+                return Err(git_failed(Failure::Failed(if message.is_empty() {
+                    "git ls-files failed".to_owned()
+                } else {
+                    message
+                })));
+            }
+            let has_index = !listed.stdout.is_empty();
             if has_index {
                 let mut command = git(dir);
                 command.args(["checkout", "--", "."]);
@@ -1725,10 +1748,12 @@ impl GitWorkspace {
             "-c",
             "core.quotepath=false",
             "log",
+            "--no-show-signature",
+            "-z",
             "-n",
             &limit,
             "--date=iso-strict",
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e",
+            "--format=%H%x00%h%x00%s%x00%an%x00%aI",
         ]);
         let output = match run_cancelled(command, GIT_TIMEOUT, cancel).await {
             Ok(output) => output,
@@ -1742,22 +1767,20 @@ impl GitWorkspace {
             Err(Failure::Failed(message)) => return Err(git_failed(Failure::Failed(message))),
         };
         let mut commits = Vec::new();
-        for record in output.split('\x1e') {
-            let record = record.trim_matches('\n');
-            if record.is_empty() {
-                continue;
+        let mut fields = output.split('\0');
+        let mut next_record = || {
+            Some((
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            ))
+        };
+        while let Some((hash, short_hash, subject, author, date)) = next_record() {
+            if hash.is_empty() {
+                break;
             }
-            let mut fields = record.split('\x1f');
-            let (Some(hash), Some(short_hash), Some(subject), Some(author), Some(date), None) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                continue;
-            };
             commits.push(GitCommitEntry {
                 hash: hash.to_owned(),
                 short_hash: short_hash.to_owned(),

@@ -733,7 +733,7 @@ async function stageAllAndCommit(): Promise<void> {
   }
 }
 
-async function runStage(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+async function runStage(action: "stage" | "unstage", options: { files?: GitChangedFile[]; all?: boolean }, key: string): Promise<void> {
   const sessionId = props.sessionId
   const directory = cwd.value
   const token = sessionGeneration
@@ -741,13 +741,14 @@ async function runStage(action: "stage" | "unstage", options: { paths?: string[]
   pending.value = key
   try {
     const apply = (opts: { paths?: string[]; all?: boolean }) => action === "stage" ? git.stage(directory, opts) : git.unstage(directory, opts)
-    if (options.paths !== undefined && options.paths.length > 0) {
-      await runStageBatched(options.paths, async (batch) => {
+    const { files, ...rest } = options
+    if (files !== undefined && files.length > 0) {
+      await runStageBatched(files, async (batch) => {
         if (!stillCurrent(sessionId, directory, token)) return
         await apply({ paths: batch })
       })
     } else {
-      await apply(options)
+      await apply(rest)
     }
     if (!stillCurrent(sessionId, directory, token)) return
     await reloadAfterChange()
@@ -759,11 +760,11 @@ async function runStage(action: "stage" | "unstage", options: { paths?: string[]
 }
 
 function stageFile(file: GitChangedFile): void {
-  void runStage("stage", { paths: [file.path] }, `stage:${file.path}`)
+  void runStage("stage", { files: [file] }, `stage:${file.path}`)
 }
 
 function unstageFile(file: GitChangedFile): void {
-  void runStage("unstage", { paths: [file.path] }, `unstage:${file.path}`)
+  void runStage("unstage", { files: [file] }, `unstage:${file.path}`)
 }
 
 async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void> {
@@ -789,10 +790,10 @@ async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void
 }
 
 function groupAction(group: TreeGroup): void {
-  const paths = group.files.map((row) => row.file.path)
-  if (paths.length === 0) return
+  const files = group.files.map((row) => row.file)
+  if (files.length === 0) return
   const useAll = group.key === "staged" && treeFilterQuery.value === "" && workingTree.value?.truncated === true
-  void runStage(group.action, useAll ? { all: true } : { paths }, `${group.action}:${group.key}`)
+  void runStage(group.action, useAll ? { all: true } : { files }, `${group.action}:${group.key}`)
 }
 
 async function loadDiff(key: string, staged: boolean, path: string): Promise<void> {

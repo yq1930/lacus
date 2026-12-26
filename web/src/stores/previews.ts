@@ -86,7 +86,7 @@ export function localUrl(input: string): string | undefined {
     return undefined
   }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || !LOCAL_HOSTS.has(url.hostname)) return undefined
-  if (url.hostname !== "localhost" && url.hostname !== "127.0.0.1") url.hostname = "localhost"
+  if (url.hostname === "0.0.0.0" || url.hostname === "[::]") url.hostname = "localhost"
   return url.href
 }
 
@@ -124,7 +124,11 @@ export function cleanLog(text: string): string {
 export function servedUrl(logs: string, port?: number): string | undefined {
   for (const match of logs.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d+)?[^\s'"<>)\]]*/g)) {
     const url = localUrl(match[0])
-    if (url !== undefined && (port === undefined || new URL(url).port === String(port))) return url
+    if (url === undefined) continue
+    if (port === undefined) return url
+    const parsed = new URL(url)
+    const effectivePort = parsed.port !== "" ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80
+    if (effectivePort === port) return url
   }
   return undefined
 }
@@ -151,6 +155,13 @@ export const usePreviewsStore = defineStore("previews", () => {
   const discovering = new Map<string, Promise<void>>()
   /** The Sessions whose preview showed the model's browser in this window. */
   const browserShown = new Set<string>()
+  // Per-Session tokens let only the latest config read or preview action commit.
+  const configTokens = new Map<string, symbol>()
+  /** The latest preview action still waiting on async work. */
+  const pendingPreviews = new Map<string, symbol>()
+
+  /** Whether the service instance captured for an operation has since restarted. */
+  const restartedSince = (instanceId: string | undefined) => instanceId !== undefined && connection.hello?.instanceId !== instanceId
 
   // A restarted service has none of the terminals.
   watch(() => connection.hello?.instanceId, (next, previous) => {
@@ -158,6 +169,8 @@ export const usePreviewsStore = defineStore("previews", () => {
     servers.value = {}
     following.clear()
     discovering.clear()
+    configTokens.clear()
+    pendingPreviews.clear()
     const nextPreviews: Record<string, Preview> = {}
     for (const [sessionId, preview] of Object.entries(previews.value)) {
       if (preview.serverId === undefined) nextPreviews[sessionId] = preview
@@ -176,13 +189,20 @@ export const usePreviewsStore = defineStore("previews", () => {
 
   /** Reads the project's launch file; a missing one declares no servers. */
   async function loadConfigs(sessionId: string): Promise<void> {
+    const token = Symbol()
+    const instanceId = connection.hello?.instanceId
+    configTokens.set(sessionId, token)
     try {
       const view = await chat.readFile(sessionId, LAUNCH_FILE)
+      if (configTokens.get(sessionId) !== token || restartedSince(instanceId)) return
       const list = view.kind === "text" ? parseLaunch(view.text) : []
       configs.value = { ...configs.value, [sessionId]: { list } }
     } catch (cause) {
+      if (configTokens.get(sessionId) !== token || restartedSince(instanceId)) return
       const missing = cause instanceof RpcError && cause.appError === "file_not_found"
       configs.value = { ...configs.value, [sessionId]: missing ? { list: [] } : { error: message(cause) } }
+    } finally {
+      if (configTokens.get(sessionId) === token) configTokens.delete(sessionId)
     }
   }
 
@@ -212,16 +232,28 @@ export const usePreviewsStore = defineStore("previews", () => {
 
   /** Shows `url` (an address on this computer) in the Session's preview, as part of the running server that serves its origin. */
   async function show(sessionId: string, url: string, serverId?: string): Promise<void> {
-    await showPreview(url)
-    const origin = new URL(url).origin
-    const owner = serverId ?? servers.value[sessionId]?.find((server) => !server.exited && server.url !== undefined && new URL(server.url).origin === origin)?.terminalId
-    previews.value = { ...previews.value, [sessionId]: { url, ...(owner === undefined ? {} : { serverId: owner }), reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
-    panes.setPreview(sessionId, owner === undefined ? undefined : { url, serverId: owner })
-    panes.show(sessionId, "preview")
+    const token = Symbol()
+    const instanceId = connection.hello?.instanceId
+    pendingPreviews.set(sessionId, token)
+    try {
+      await showPreview(url)
+      if (pendingPreviews.get(sessionId) !== token || restartedSince(instanceId)) return
+      const origin = new URL(url).origin
+      const owner = serverId ?? servers.value[sessionId]?.find((server) => !server.exited && server.url !== undefined && new URL(server.url).origin === origin)?.terminalId
+      previews.value = { ...previews.value, [sessionId]: { url, ...(owner === undefined ? {} : { serverId: owner }), reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
+      panes.setPreview(sessionId, owner === undefined ? undefined : { url, serverId: owner })
+      panes.show(sessionId, "preview")
+    } catch (cause) {
+      if (pendingPreviews.get(sessionId) !== token || restartedSince(instanceId)) return
+      throw cause
+    } finally {
+      if (pendingPreviews.get(sessionId) === token) pendingPreviews.delete(sessionId)
+    }
   }
 
   /** Runs HTML or SVG from a reply in the Session's preview. */
   function showArtifact(sessionId: string, artifact: Artifact): void {
+    pendingPreviews.delete(sessionId)
     previews.value = { ...previews.value, [sessionId]: { artifact, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
     panes.setPreview(sessionId, undefined)
     panes.show(sessionId, "preview")
@@ -236,7 +268,8 @@ export const usePreviewsStore = defineStore("previews", () => {
   function showBrowser(sessionId: string, byModel = false): void {
     if (!connection.supports("browser.view")) return
     const preview = previews.value[sessionId]
-    if (byModel && (browserShown.has(sessionId) || preview?.url !== undefined || preview?.serverId !== undefined || preview?.artifact !== undefined)) return
+    if (byModel && (browserShown.has(sessionId) || preview?.url !== undefined || preview?.serverId !== undefined || preview?.artifact !== undefined || pendingPreviews.has(sessionId))) return
+    pendingPreviews.delete(sessionId)
     browserShown.add(sessionId)
     if (!preview?.browser) previews.value = { ...previews.value, [sessionId]: { browser: true, reload: (preview?.reload ?? 0) + 1 } }
     panes.setPreview(sessionId, undefined)
@@ -247,7 +280,7 @@ export const usePreviewsStore = defineStore("previews", () => {
   /** Shows the server the Session's panes remember, once its servers are found, where it still runs and nothing else was shown. */
   async function restore(sessionId: string): Promise<void> {
     const saved = panes.of(sessionId).preview
-    if (saved === undefined || previews.value[sessionId] !== undefined) return
+    if (saved === undefined || previews.value[sessionId] !== undefined || pendingPreviews.has(sessionId)) return
     const server = find(sessionId, saved.serverId)
     if (server === undefined || server.exited) panes.setPreview(sessionId, undefined)
     else await show(sessionId, saved.url, saved.serverId)
@@ -255,11 +288,15 @@ export const usePreviewsStore = defineStore("previews", () => {
 
   function reload(sessionId: string): void {
     const preview = previews.value[sessionId]
-    if (preview !== undefined) previews.value = { ...previews.value, [sessionId]: { ...preview, reload: preview.reload + 1 } }
+    if (preview !== undefined) {
+      pendingPreviews.delete(sessionId)
+      previews.value = { ...previews.value, [sessionId]: { ...preview, reload: preview.reload + 1 } }
+    }
   }
 
   /** Back to the server list; running servers keep running. */
   function leave(sessionId: string): void {
+    pendingPreviews.delete(sessionId)
     previews.value = { ...previews.value, [sessionId]: { reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
     panes.setPreview(sessionId, undefined)
   }
@@ -267,14 +304,27 @@ export const usePreviewsStore = defineStore("previews", () => {
   /** Starts a launch file's server in a terminal of the Session and shows it once it serves. */
   async function start(sessionId: string, cwd: string, config: LaunchConfig): Promise<void> {
     const folder = config.cwd === undefined ? cwd : config.cwd.startsWith("/") ? config.cwd : `${cwd.replace(/\/+$/, "")}/${config.cwd}`
-    const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd: folder, cols: 120, rows: 40, command: config.command, title: config.name }, readOpenedTerminal)
-    const url = config.url ?? (config.port === undefined ? undefined : `http://localhost:${config.port}/`)
-    servers.value = { ...servers.value, [sessionId]: [...(servers.value[sessionId] ?? []), { terminalId: terminal.terminalId, name: config.name, ...(url === undefined ? {} : { url }), ready: false, exited: false, logs: "" }] }
-    void follow(sessionId, terminal.terminalId, config.port)
-    if (url !== undefined) await show(sessionId, url, terminal.terminalId)
-    else {
-      previews.value = { ...previews.value, [sessionId]: { serverId: terminal.terminalId, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
-      logsOpen.value = true
+    const token = Symbol()
+    const instanceId = connection.hello?.instanceId
+    pendingPreviews.set(sessionId, token)
+    try {
+      const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd: folder, cols: 120, rows: 40, command: config.command, title: config.name }, readOpenedTerminal).catch((cause) => {
+        if (pendingPreviews.get(sessionId) !== token || restartedSince(instanceId)) return undefined
+        throw cause
+      })
+      if (terminal === undefined) return
+      if (restartedSince(instanceId)) return
+      const url = config.url ?? (config.port === undefined ? undefined : `http://localhost:${config.port}/`)
+      servers.value = { ...servers.value, [sessionId]: [...(servers.value[sessionId] ?? []), { terminalId: terminal.terminalId, name: config.name, ...(url === undefined ? {} : { url }), ready: false, exited: false, logs: "" }] }
+      void follow(sessionId, terminal.terminalId, config.port)
+      if (pendingPreviews.get(sessionId) !== token) return
+      if (url !== undefined) await show(sessionId, url, terminal.terminalId)
+      else {
+        previews.value = { ...previews.value, [sessionId]: { serverId: terminal.terminalId, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
+        logsOpen.value = true
+      }
+    } finally {
+      if (pendingPreviews.get(sessionId) === token) pendingPreviews.delete(sessionId)
     }
   }
 

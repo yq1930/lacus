@@ -15,6 +15,7 @@ export const useAccountStore = defineStore("account", () => {
   const plan = ref<string>()
   const loaded = ref(false)
   let refreshSeq = 0
+  let planOwner: string | undefined
 
   /** Reads the account provider's identity and plan. A setup without one, or signed out, leaves them unset. */
   async function refresh(): Promise<void> {
@@ -32,7 +33,17 @@ export const useAccountStore = defineStore("account", () => {
       // a failed read leaves the plan unknown, not the operator signed out.
       if (nextName === undefined || provider === undefined) {
         plan.value = undefined
+        planOwner = undefined
         return
+      }
+      const identity = state?.identity
+      const owner = identity !== undefined
+        ? JSON.stringify(["identity", provider.providerId, identity.issuer, identity.subject])
+        : JSON.stringify(["display", provider.providerId, nextName, email.value])
+      // A plan belongs to one account; do not show the previous one while the new usage is loading.
+      if (planOwner !== owner) {
+        plan.value = undefined
+        planOwner = owner
       }
       const usage = await connection.client.call("account.usage", { providerId: provider.providerId }, readUsage).then(
         (value) => ({ ok: true as const, plan: value.plan?.name }),
@@ -48,6 +59,7 @@ export const useAccountStore = defineStore("account", () => {
         name.value = undefined
         email.value = undefined
         plan.value = undefined
+        planOwner = undefined
       }
     } finally { if (seq === refreshSeq) loaded.value = true }
   }

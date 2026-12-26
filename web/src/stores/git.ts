@@ -90,18 +90,21 @@ export const useGitStore = defineStore("git", () => {
     }
   }
 
-  /** Looks up the directories not known yet; one request for all of them. */
+  /** Looks up the directories not known yet; requests are sent in order, batched by the limit. */
   async function inspect(paths: readonly string[]): Promise<void> {
     const unknown = [...new Set(paths)].filter((path) => places.value[path] === undefined && !asking.has(path))
     if (!available.value || unknown.length === 0) return
     for (const path of unknown) asking.add(path)
-    try {
-      const found = await connection.client.call("git.inspect", { paths: unknown }, readPlaces)
-      places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
-    } catch {
-      // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
-    } finally {
-      for (const path of unknown) asking.delete(path)
+    for (let start = 0; start < unknown.length; start += 200) {
+      const batch = unknown.slice(start, start + 200)
+      try {
+        const found = await connection.client.call("git.inspect", { paths: batch }, readPlaces)
+        places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
+      } catch {
+        // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
+      } finally {
+        for (const path of batch) asking.delete(path)
+      }
     }
   }
 

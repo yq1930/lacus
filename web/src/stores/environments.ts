@@ -52,10 +52,11 @@ export const useEnvironmentsStore = defineStore("environments", () => {
     if (!connection.supports("environment.list")) return Promise.resolve()
     if (refreshing !== undefined) return refreshing
     const mySeq = ++seq
-    refreshing = connection.client.call("environment.list", {}, readList)
+    const request = connection.client.call("environment.list", {}, readList)
       .then((environments) => { if (mySeq === seq) list.value = environments })
       .catch(() => { /* the list stays as it was */ })
-      .finally(() => { refreshing = undefined })
+      .finally(() => { if (refreshing === request) refreshing = undefined })
+    refreshing = request
     return refreshing
   }
 
@@ -68,6 +69,9 @@ export const useEnvironmentsStore = defineStore("environments", () => {
   async function save(environment: Environment): Promise<Environment> {
     ++seq
     const saved = await useConnectionStore().client.call("environment.save", environment, (value) => readEnvironment(value, "environment.save"))
+    // Invalidate any list that was requested while the save was in flight.
+    ++seq
+    refreshing = undefined
     list.value = [...list.value.filter((other) => other.folder !== saved.folder), saved]
     return saved
   }
@@ -75,6 +79,9 @@ export const useEnvironmentsStore = defineStore("environments", () => {
   async function remove(folder: string): Promise<void> {
     ++seq
     await useConnectionStore().client.call("environment.delete", { folder }, () => undefined)
+    // Invalidate any list that was requested while the delete was in flight.
+    ++seq
+    refreshing = undefined
     list.value = list.value.filter((other) => other.folder !== folder)
   }
 

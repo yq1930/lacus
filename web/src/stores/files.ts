@@ -180,7 +180,8 @@ export const useFilesStore = defineStore("files", () => {
       update(sessionId, path, (file) => {
         if (view.kind === "directory") return file
         const same = sameContent(file.view, view)
-        if (file.error === undefined && same) return file
+        // A matching disk view resolves a prior conflict, so do not short-circuit stale files.
+        if (file.error === undefined && same && !file.stale) return file
         if (file.draft !== undefined) return { ...file, error: undefined, stale: !same }
         return { ...file, view, error: undefined, stale: false }
       })
@@ -221,7 +222,9 @@ export const useFilesStore = defineStore("files", () => {
     let shouldReload = false
     update(sessionId, path, (file) => {
       const saved = file.view?.kind === "text" ? normalize(file.view.text) : undefined
-      if (text === saved) {
+      // Keep the latest input while saving, even when it matches the old baseline.
+      if (file.saving) return { ...file, draft: text }
+      if (normalize(text) === saved) {
         const { draft: _, ...rest } = file
         if (file.stale) {
           shouldReload = true
@@ -271,10 +274,12 @@ export const useFilesStore = defineStore("files", () => {
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
         const { draft: _, ...rest } = current
-        const unchanged = current.draft === text
+        const latest = current.draft
+        // Rebase the latest draft on the text that was actually written.
+        const unchanged = latest === undefined || normalize(latest) === normalize(text)
         return {
           ...rest,
-          ...(unchanged ? {} : { draft: current.draft }),
+          ...(latest !== undefined && !unchanged ? { draft: latest } : {}),
           saving: false,
           stale: false,
           view: { ...current.view, text, size: saved.size, revision: saved.revision, ...(saved.modified === undefined ? {} : { modified: saved.modified }) },
@@ -282,7 +287,17 @@ export const useFilesStore = defineStore("files", () => {
       })
     } catch (cause) {
       const changed = cause instanceof RpcError && cause.appError === "file_changed"
-      if (saveSeq.get(key) === saveId) update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))
+      if (saveSeq.get(key) === saveId) {
+        update(sessionId, path, (current) => {
+          const backAtBaseline = current.draft !== undefined && current.view?.kind === "text" && normalize(current.draft) === normalize(current.view.text)
+          // Without a conflict, returning to the local baseline leaves no draft.
+          if (!changed && current.stale !== true && backAtBaseline) {
+            const { draft: _, ...rest } = current
+            return { ...rest, saving: false, stale: false }
+          }
+          return { ...current, saving: false, stale: current.stale === true || changed }
+        })
+      }
       throw cause
     } finally {
       if (saveSeq.get(key) === saveId) {

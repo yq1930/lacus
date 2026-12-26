@@ -63,12 +63,14 @@ export class RpcClient {
   private pending = new Map<number, Pending>()
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private retry: ReturnType<typeof setTimeout> | undefined
+  private connectTimer: ReturnType<typeof setTimeout> | undefined
   private attempt = 0
   private connectedOnce = false
   private stopped = false
   /** `hello` succeeded on the current socket. */
   private handshaken = false
   private probing = false
+  private diagnosis: AbortController | undefined
 
   constructor(private readonly handlers: ClientHandlers) {}
 
@@ -79,10 +81,14 @@ export class RpcClient {
 
   stop(): void {
     this.stopped = true
+    this.cancelDiagnosis()
     clearTimeout(this.retry)
+    clearTimeout(this.connectTimer)
+    this.connectTimer = undefined
     clearInterval(this.heartbeat)
     this.heartbeat = undefined
-    this.socket?.close()
+    const socket = this.socket
+    if (socket !== undefined) this.abandon(socket)
   }
 
   /** Reconnects now instead of waiting out the backoff. */
@@ -137,23 +143,37 @@ export class RpcClient {
 
   private open(): void {
     if (this.socket !== undefined || this.stopped) return
+    this.cancelDiagnosis()
     this.handlers.phase(this.connectedOnce ? "reconnecting" : "connecting")
     const scheme = location.protocol === "https:" ? "wss:" : "ws:"
     const socket = new WebSocket(`${scheme}//${location.host}/ws`)
     this.socket = socket
     let opened = false
+    clearTimeout(this.connectTimer)
+    this.connectTimer = setTimeout(() => this.abandon(socket), REQUEST_TIMEOUT_MS)
     socket.onopen = () => {
+      if (this.socket !== socket) return
       opened = true
+      clearTimeout(this.connectTimer)
+      this.connectTimer = undefined
       void this.handshake()
     }
-    socket.onmessage = (event) => this.receive(event.data)
-    socket.onclose = () => this.closed(socket, opened)
+    socket.onmessage = (event) => {
+      if (this.socket !== socket) return
+      this.receive(event.data)
+    }
+    socket.onclose = () => {
+      if (this.socket !== socket) return
+      this.closed(socket, opened)
+    }
   }
 
   private closed(socket: WebSocket, opened: boolean): void {
     if (this.socket !== socket) return
     this.socket = undefined
     this.handshaken = false
+    clearTimeout(this.connectTimer)
+    this.connectTimer = undefined
     clearInterval(this.heartbeat)
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
@@ -172,7 +192,9 @@ export class RpcClient {
    */
   private abandon(socket: WebSocket): void {
     if (this.socket !== socket) return
+    socket.onopen = null
     socket.onmessage = null
+    socket.onclose = null
     socket.close()
     this.closed(socket, true)
   }
@@ -191,6 +213,7 @@ export class RpcClient {
     try {
       hello = await this.call("hello", { protocolVersion: PROTOCOL_VERSION, clientKind: "web", clientName: "lacus-web" }, readHello)
     } catch (error) {
+      if (this.stopped || this.socket !== socket) return
       if (error instanceof RpcError && error.appError === "protocol_version") {
         this.stopped = true
         this.handlers.phase("version-mismatch")
@@ -215,18 +238,31 @@ export class RpcClient {
     this.handlers.ready(hello, reconnected)
   }
 
+  private cancelDiagnosis(): void {
+    this.diagnosis?.abort()
+    this.diagnosis = undefined
+  }
+
   /**
    * A browser does not expose why an upgrade failed, so ask the entry whether
-   * the access cookie is still valid. Any other outcome (entry down, closing)
-   * is retried.
+   * the access cookie is still valid. Any other outcome (entry down, closing,
+   * timeout) is retried. Only the request still marked current may report 401;
+   * reconnecting or stopping cancels it first.
    */
   private async diagnoseRefusal(): Promise<void> {
+    if (this.stopped) return
+    this.cancelDiagnosis()
+    const diagnosis = new AbortController()
+    this.diagnosis = diagnosis
     let signedOut = false
     try {
-      signedOut = (await fetch("/api/auth/session", { cache: "no-store" })).status === 401
+      const response = await fetchWithTimeout("/api/auth/session", { cache: "no-store" }, diagnosis)
+      signedOut = response.status === 401
     } catch {
       signedOut = false
     }
+    if (this.diagnosis !== diagnosis) return
+    this.diagnosis = undefined
     if (this.stopped) return
     if (signedOut) {
       this.stopped = true
@@ -302,11 +338,28 @@ export async function exchangeBootstrapToken(): Promise<void> {
   if (token === null) return
   history.replaceState(history.state, "", `${location.pathname}${location.search}`)
   try {
-    await fetch("/api/auth/exchange", {
+    await fetchWithTimeout("/api/auth/exchange", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token }),
     })
   } catch {
+  }
+}
+
+/**
+ * Runs a fetch with an aborting timeout. A caller may supply its controller to
+ * cancel the request; the timer is cleared once the request settles.
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  controller: AbortController = new AbortController(),
+): Promise<Response> {
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
   }
 }
