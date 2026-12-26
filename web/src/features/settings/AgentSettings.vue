@@ -15,7 +15,7 @@ import { builtInStyles } from "./output-styles"
 import { formatModelPriceMeta } from "../session/composer/model-meta"
 import { EFFICIENCY_PRESETS, applyEfficiencyPreset, currentEfficiency, editModelEfficiency, efficiencyCustomMode, readModelEfficiency, setEfficiencyCustomMode, type EfficiencyPreset as EfficiencyPresetKey } from "./model-efficiency"
 import { currentIntelligenceBoost, editIntelligenceBoost, readIntelligenceBoost } from "./intelligence-boost"
-import type { BoostLevelSetting, IntelligenceBoostSettings } from "../../rpc/general-settings"
+import type { BestOfNSetting, BoostLevelSetting, IntelligenceBoostSettings } from "../../rpc/general-settings"
 
 const s = useSettingsText()
 const connection = useConnectionStore()
@@ -130,6 +130,27 @@ const boostLevelOptions = computed<Array<{ value: BoostLevelSetting; label: stri
   { value: "off", label: s("Off", "关闭") },
   { value: "balanced", label: s("Balanced", "均衡提智") },
   { value: "max", label: s("Max Ultra", "极限超频") },
+])
+const bestOfNOptions = computed<Array<{ value: BestOfNSetting; label: string }>>(() => [
+  { value: 1, label: s("Off (1×)", "关闭 (1×)") },
+  { value: 2, label: s("2× Parallel", "双路择优 (2×)") },
+  { value: 3, label: s("3× Parallel", "三路择优 (3×)") },
+])
+const currentCriticModel = computed(() => boost.value?.criticModel ? JSON.stringify([boost.value.criticModel.providerId, boost.value.criticModel.modelId]) : "")
+const currentEscalationModel = computed(() => boost.value?.escalationModel ? JSON.stringify([boost.value.escalationModel.providerId, boost.value.escalationModel.modelId]) : "")
+const criticModelOptions = computed<UiSelectEntry[]>(() => [
+  { value: "", label: s("Same as session model", "跟随会话模型") },
+  ...(currentCriticModel.value && !options.value.some((option) => option.key === currentCriticModel.value)
+    ? [{ value: currentCriticModel.value, label: `${boost.value?.criticModel?.providerId} / ${boost.value?.criticModel?.modelId} (${s("unavailable", "不可用")})`, disabled: true }]
+    : []),
+  ...modelGroups.value,
+])
+const escalationModelOptions = computed<UiSelectEntry[]>(() => [
+  { value: "", label: s("Follow Critic / session model", "跟随 Critic / 会话模型") },
+  ...(currentEscalationModel.value && !options.value.some((option) => option.key === currentEscalationModel.value)
+    ? [{ value: currentEscalationModel.value, label: `${boost.value?.escalationModel?.providerId} / ${boost.value?.escalationModel?.modelId} (${s("unavailable", "不可用")})`, disabled: true }]
+    : []),
+  ...modelGroups.value,
 ])
 const current = computed(() => snapshot.value ? JSON.stringify([snapshot.value.providerId, snapshot.value.modelId]) : "")
 const currentAuxiliary = computed(() => auxiliary.value?.model ? JSON.stringify([auxiliary.value.model.providerId, auxiliary.value.model.modelId]) : "")
@@ -277,11 +298,50 @@ function chooseBoostLevel(level: BoostLevelSetting): void {
   })
 }
 
-function toggleBoostFlag(key: "preCompletionGate" | "criticReview" | "smartContextCeiling" | "modelAwareGuidance"): void {
+function toggleBoostFlag(
+  key: "preCompletionGate" | "criticReview" | "toolEnabledCritic" | "specVerificationGate" | "autoEscalation" | "smartContextCeiling" | "modelAwareGuidance",
+): void {
   if (boost.value === undefined) return
   const next = !boost.value[key]
   void runBoostWrite(async () => {
     const updated = await editIntelligenceBoost({ [key]: next }, boost.value)
+    if (mounted) boost.value = updated
+  })
+}
+
+function parseModelKey(value: string): { providerId: string; modelId: string } | null {
+  if (value === "") return null
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (Array.isArray(parsed) && typeof parsed[0] === "string" && typeof parsed[1] === "string" && parsed[0] !== "" && parsed[1] !== "") {
+      return { providerId: parsed[0], modelId: parsed[1] }
+    }
+  } catch { /* ignore malformed option key */ }
+  return null
+}
+
+function chooseCriticModel(value: string): void {
+  if (boost.value === undefined || value === currentCriticModel.value) return
+  const next = parseModelKey(value)
+  void runBoostWrite(async () => {
+    const updated = await editIntelligenceBoost({ criticModel: next }, boost.value)
+    if (mounted) boost.value = updated
+  })
+}
+
+function chooseEscalationModel(value: string): void {
+  if (boost.value === undefined || value === currentEscalationModel.value) return
+  const next = parseModelKey(value)
+  void runBoostWrite(async () => {
+    const updated = await editIntelligenceBoost({ escalationModel: next }, boost.value)
+    if (mounted) boost.value = updated
+  })
+}
+
+function chooseBestOfN(value: BestOfNSetting): void {
+  if (boost.value === undefined || boost.value.bestOfN === value) return
+  void runBoostWrite(async () => {
+    const updated = await editIntelligenceBoost({ bestOfN: value }, boost.value)
     if (mounted) boost.value = updated
   })
 }
@@ -507,12 +567,56 @@ onBeforeUnmount(() => { mounted = false })
           </div>
           <button type="button" role="switch" class="ui-switch" :aria-checked="boost.preCompletionGate" aria-labelledby="boost-pre-completion" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('preCompletionGate')" />
         </section>
+        <section v-if="boost.preCompletionGate" class="settings-control-line" data-control="switch" aria-labelledby="boost-spec-gate">
+          <div class="settings-control-label">
+            <h3 id="boost-spec-gate">{{ s('Acceptance checklist & behavioral probe', '需求验收清单与行为探针') }}</h3>
+            <p>{{ s('Cross-checks explicit requirements, blocks unverified pass claims, and requires targeted tests or behavioral probes in Max Ultra instead of build-only checks.', '提取需求清单逐条核验、拦截虚报通过断言，并在极限超频下要求通过行为单测/验证探针而非仅编译检查。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.specVerificationGate" aria-labelledby="boost-spec-gate" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('specVerificationGate')" />
+        </section>
         <section class="settings-control-line" data-control="switch" aria-labelledby="boost-critic-review">
           <div class="settings-control-label">
             <h3 id="boost-critic-review">{{ s('Independent Critic verifier', '独立 Critic 自检复核') }}</h3>
             <p>{{ s('Runs a fresh-perspective audit on diffs and conclusions to catch missed requirements, edge-case bugs, and unverified claims before final delivery (Max Ultra audits every code edit and allows up to 2 repair rounds).', '以独立审查视角复核代码改动与结论，在交付前拦截漏项、边界 Bug 与未证实断言（极限超频对每次代码改动复核，最多 2 轮修复）。') }}</p>
           </div>
           <button type="button" role="switch" class="ui-switch" :aria-checked="boost.criticReview" aria-labelledby="boost-critic-review" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('criticReview')" />
+        </section>
+        <section v-if="boost.criticReview" class="settings-control-line" aria-labelledby="boost-critic-model">
+          <div class="settings-control-label">
+            <h3 id="boost-critic-model">{{ s('Critic verifier model', 'Critic 独立审查模型') }}</h3>
+            <p>{{ s('Optionally route Critic audits and Best-of-N judging to a stronger heterogeneous model to break same-model blind spots while keeping fast models for execution.', '可单独为 Critic 审查与 Best-of-N 裁判指定更强的异构旗舰模型，打破同源盲区的同时保留低价高速主执行模型。') }}</p>
+          </div>
+          <UiSelect :model-value="currentCriticModel" :options="criticModelOptions" size="md" searchable aria-labelledby="boost-critic-model" :disabled="boostBusy || !connection.supports('settings.edit')" @change="chooseCriticModel" />
+        </section>
+        <section v-if="boost.criticReview" class="settings-control-line" data-control="switch" aria-labelledby="boost-tool-critic">
+          <div class="settings-control-label">
+            <h3 id="boost-tool-critic">{{ s('Tool-enabled read-only Critic', '工具化只读 Critic 审查') }}</h3>
+            <p>{{ s('Equips Critic with sandboxed read-only file, code-search, and git-diff tools so it inspects real callers, types, and full files beyond the 20K diff summary.', '为 Critic 配备受控只读读文件、搜代码与查 Diff 工具，使其突破 20K 摘要截断，真实追查调用链与契约回归。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.toolEnabledCritic" aria-labelledby="boost-tool-critic" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('toolEnabledCritic')" />
+        </section>
+        <section class="settings-control-line" data-control="switch" aria-labelledby="boost-auto-escalation">
+          <div class="settings-control-label">
+            <h3 id="boost-auto-escalation">{{ s('Auto-escalation root-cause rescue', '卡壳自动升级与排错救援') }}</h3>
+            <p>{{ s('When consecutive build/test failures stall the session (≥ 2 failures), invokes an independent tool-enabled debugger to diagnose root cause and advise clean rollback.', '当连续编译/测试失败 ≥ 2 次陷入修补死循环时，自动召唤独立工具化排错顾问定位根因并给出回滚与修复方案。') }}</p>
+          </div>
+          <button type="button" role="switch" class="ui-switch" :aria-checked="boost.autoEscalation" aria-labelledby="boost-auto-escalation" :disabled="boostBusy || !connection.supports('settings.edit')" @click="toggleBoostFlag('autoEscalation')" />
+        </section>
+        <section v-if="boost.autoEscalation" class="settings-control-line" aria-labelledby="boost-escalation-model">
+          <div class="settings-control-label">
+            <h3 id="boost-escalation-model">{{ s('Escalation rescue model', '自动升级救援模型') }}</h3>
+            <p>{{ s('Optional flagship model used exclusively when Auto-Escalation triggers; defaults to Critic model or session model.', '仅在触发卡壳自动升级时调用的强模型；留空则复用 Critic 模型或当前会话模型。') }}</p>
+          </div>
+          <UiSelect :model-value="currentEscalationModel" :options="escalationModelOptions" size="md" searchable aria-labelledby="boost-escalation-model" :disabled="boostBusy || !connection.supports('settings.edit')" @change="chooseEscalationModel" />
+        </section>
+        <section class="settings-control-line" aria-labelledby="boost-best-of-n">
+          <div class="settings-control-label">
+            <h3 id="boost-best-of-n">{{ s('Parallel worktree solving (Best-of-N)', '多 Worktree 并行求解（Best-of-N）') }}</h3>
+            <p>{{ s('On complex Git tasks, spawns N isolated worktree candidates with distinct strategies, verifies them identically in parallel via evaluate_candidates, and merges the winner.', '在复杂 Git 编码任务中并行启动 N 个隔离 worktree 候选方案，通过 evaluate_candidates 同口径实测与评审择优后自动合入胜出分支。') }}</p>
+          </div>
+          <div class="ui-segmented efficiency-presets" role="group" :aria-labelledby="'boost-best-of-n'">
+            <button v-for="option in bestOfNOptions" :key="option.value" type="button" :aria-pressed="boost.bestOfN === option.value" :disabled="boostBusy || !connection.supports('settings.edit')" @click="chooseBestOfN(option.value)">{{ option.label }}</button>
+          </div>
         </section>
         <section class="settings-control-line" data-control="switch" aria-labelledby="boost-smart-ceiling">
           <div class="settings-control-label">

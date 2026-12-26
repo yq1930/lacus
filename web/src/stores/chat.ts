@@ -572,6 +572,8 @@ export const useChatStore = defineStore("chat", () => {
                 startedAt: Date.now(),
                 ...(notification.filesCount === undefined ? {} : { filesCount: notification.filesCount }),
                 ...(notification.level === undefined ? {} : { level: notification.level }),
+                ...(notification.model === undefined ? {} : { model: notification.model }),
+                ...(notification.phase === undefined ? {} : { phase: notification.phase }),
               }
             : undefined
         }

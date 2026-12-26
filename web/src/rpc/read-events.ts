@@ -583,7 +583,9 @@ export function readNotification(method: string, value: unknown): Notification |
         return params.kind === "offer" ? { method: "suggestionOffered", sessionId, turnId, text: str(data, "text", method) } : { method: "suggestionCleared", sessionId, turnId }
       }
       if (params.source === "IntelligenceBoost") {
-        if (params.kind !== "critic_started" && params.kind !== "critic_finished") return undefined
+        const isCritic = params.kind === "critic_started" || params.kind === "critic_finished"
+        const isEscalation = params.kind === "escalation_started" || params.kind === "escalation_finished"
+        if (!isCritic && !isEscalation) return undefined
         const data = obj(params.data, method)
         const sessionId = str(params, "sessionId", method)
         const branchId = str(data, "branchId", method)
@@ -591,15 +593,21 @@ export function readNotification(method: string, value: unknown): Notification |
         const level = optStr(data, "level", method)
         const verdict = optStr(data, "verdict", method)
         const durationMs = data.durationMs === undefined ? undefined : num(data, "durationMs", method)
+        const model = optStr(data, "model", method)
+        const toolSteps = data.toolSteps === undefined ? undefined : num(data, "toolSteps", method)
+        const phase: "critic" | "escalation" = isEscalation ? "escalation" : "critic"
         return {
           method: "intelligenceBoostCritic",
           sessionId,
           branchId,
-          active: params.kind === "critic_started",
+          active: params.kind === "critic_started" || params.kind === "escalation_started",
+          phase,
           ...(filesCount === undefined ? {} : { filesCount }),
           ...(level === undefined ? {} : { level }),
           ...(verdict === undefined ? {} : { verdict }),
           ...(durationMs === undefined ? {} : { durationMs }),
+          ...(model === undefined ? {} : { model }),
+          ...(toolSteps === undefined ? {} : { toolSteps }),
         }
       }
       if (params.source !== "Collaboration" || params.kind !== "memberApprovalEnded") return undefined

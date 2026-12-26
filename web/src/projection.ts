@@ -87,7 +87,7 @@ export type TimelineRow =
   /** A context compaction started, completed, was skipped, failed or was cancelled. */
   | { kind: "compaction"; key: string; state: "running" | "completed" | "skipped" | "failed" | "cancelled"; strategy?: string; trigger?: string; reason?: string; error?: string; beforeTokens?: number; afterTokens?: number; entriesReplaced?: number; durationMs?: number }
   /** An automated pre-completion verification gate or independent Critic review finding from Intelligence Boost. */
-  | { kind: "intelligence-audit"; key: string; stage: "verification-gate" | "critic-review"; items: readonly string[]; body: string }
+  | { kind: "intelligence-audit"; key: string; stage: "verification-gate" | "critic-review" | "escalation-rescue"; items: readonly string[]; body: string }
   /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
   | ({ kind: "budget"; key: string } & BudgetNotice)
   /** A member's result came back: the request it answers, by the task's first line, with its result summary, duration and worktree mark. */
@@ -664,16 +664,16 @@ function rewindNotice(text: string): { kind: "files-rewound"; count: number } | 
 }
 
 type IntelligenceAuditNotice = {
-  stage: "verification-gate" | "critic-review"
+  stage: "verification-gate" | "critic-review" | "escalation-rescue"
   items: readonly string[]
   body: string
 }
 
-/** Extracts an automated Intelligence Boost verification gate or Critic review block, stripping raw XML tags and boilerplate. */
+/** Extracts an automated Intelligence Boost verification gate, Critic review, or Escalation rescue block, stripping raw XML tags and boilerplate. */
 function intelligenceAuditNotice(blocks: readonly { text: string }[]): IntelligenceAuditNotice | undefined {
   for (const block of blocks) {
     const trimmed = block.text.trim()
-    let stage: "verification-gate" | "critic-review" | undefined
+    let stage: "verification-gate" | "critic-review" | "escalation-rescue" | undefined
     let closeTag = ""
     if (trimmed.startsWith("<lacus-verification-gate>")) {
       stage = "verification-gate"
@@ -681,6 +681,9 @@ function intelligenceAuditNotice(blocks: readonly { text: string }[]): Intellige
     } else if (trimmed.startsWith("<lacus-critic-review>")) {
       stage = "critic-review"
       closeTag = "</lacus-critic-review>"
+    } else if (trimmed.startsWith("<lacus-escalation-rescue>")) {
+      stage = "escalation-rescue"
+      closeTag = "</lacus-escalation-rescue>"
     }
     if (stage === undefined) continue
     const rawBody = elementBody(trimmed, closeTag).trim()
@@ -689,10 +692,12 @@ function intelligenceAuditNotice(blocks: readonly { text: string }[]): Intellige
       const t = line.trim()
       if (index === 0 && (
         t.startsWith("Pre-completion verification gate paused finalization")
-        || t.startsWith("An independent pre-delivery audit flagged potential issues")
+        || t.startsWith("An independent pre-delivery audit")
+        || t.startsWith("Consecutive verification failures")
       )) return false
       if (t.startsWith("Resolve these items, verify with real command output")
-        || t.startsWith("Inspect the actual files to verify each finding")) return false
+        || t.startsWith("Inspect the actual files to verify each finding")
+        || t.startsWith("Follow the verified root cause above")) return false
       return true
     })
     const body = filtered.join("\n").trim()

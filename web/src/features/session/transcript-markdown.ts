@@ -13,7 +13,7 @@ type ExportEntry =
   | { role: "assistant"; text: string; at?: number }
   | { role: "thinking"; text: string; at?: number }
   | { role: "tool"; name: string; input: Record<string, unknown>; text: string; at?: number }
-  | { role: "audit"; stage: "verification-gate" | "critic-review"; title: string; items: readonly string[]; text: string; at?: number }
+  | { role: "audit"; stage: "verification-gate" | "critic-review" | "escalation-rescue"; title: string; items: readonly string[]; text: string; at?: number }
   | { role: "error"; text: string; at?: number }
   | { role: "chapter"; text: string; summary?: string }
 
@@ -41,7 +41,9 @@ function collectEntries(rows: readonly TimelineRow[], labels: ExportLabels, opti
     } else if (includeTools && row.kind === "intelligence-audit") {
       const title = row.stage === "verification-gate"
         ? (labels.auditGate ?? "Pre-completion verification gate")
-        : (labels.auditCritic ?? "Independent Critic review")
+        : row.stage === "escalation-rescue"
+          ? "Auto-escalation root-cause rescue"
+          : (labels.auditCritic ?? "Independent Critic review")
       entries.push({
         role: "audit",
         stage: row.stage,

@@ -489,7 +489,8 @@ export function readModelEfficiencySettings(value: unknown): ModelEfficiencySett
 }
 
 export type BoostLevelSetting = "off" | "balanced" | "max"
-/** The `intelligence-boost` source: harness-level verification gate, Critic self-review, anti-rot context ceiling and model-aware guidance. */
+export type BestOfNSetting = 1 | 2 | 3
+/** The `intelligence-boost` source: harness-level verification gate, heterogeneous/tool-enabled Critic, Auto-Escalation, anti-rot ceiling and Best-of-N parallel solving. */
 export type IntelligenceBoostSettings = {
   revision: string
   level: BoostLevelSetting
@@ -497,6 +498,19 @@ export type IntelligenceBoostSettings = {
   criticReview: boolean
   smartContextCeiling: boolean
   modelAwareGuidance: boolean
+  criticModel: ModelId | undefined
+  toolEnabledCritic: boolean
+  specVerificationGate: boolean
+  autoEscalation: boolean
+  escalationModel: ModelId | undefined
+  bestOfN: BestOfNSetting
+}
+function readOptionalBoostModel(value: unknown): ModelId | undefined {
+  if (value === undefined || value === null) return undefined
+  const model = object(value)
+  const providerId = string(model.providerId).trim()
+  const modelId = string(model.modelId).trim()
+  return providerId !== "" && modelId !== "" ? { providerId, modelId } : undefined
 }
 export function readIntelligenceBoostSettings(value: unknown): IntelligenceBoostSettings {
   const source = object(value)
@@ -504,6 +518,8 @@ export function readIntelligenceBoostSettings(value: unknown): IntelligenceBoost
   const level = document.level === undefined || document.level === null
     ? "balanced"
     : choice(document.level, ["off", "balanced", "max"])
+  const rawBest = document.bestOfN === undefined || document.bestOfN === null ? 1 : number(document.bestOfN)
+  const bestOfN: BestOfNSetting = rawBest >= 3 ? 3 : rawBest === 2 ? 2 : 1
   return {
     revision: string(source.revision),
     level,
@@ -511,6 +527,12 @@ export function readIntelligenceBoostSettings(value: unknown): IntelligenceBoost
     criticReview: document.criticReview === undefined || document.criticReview === null ? true : boolean(document.criticReview),
     smartContextCeiling: document.smartContextCeiling === undefined || document.smartContextCeiling === null ? true : boolean(document.smartContextCeiling),
     modelAwareGuidance: document.modelAwareGuidance === undefined || document.modelAwareGuidance === null ? true : boolean(document.modelAwareGuidance),
+    criticModel: readOptionalBoostModel(document.criticModel),
+    toolEnabledCritic: document.toolEnabledCritic === undefined || document.toolEnabledCritic === null ? true : boolean(document.toolEnabledCritic),
+    specVerificationGate: document.specVerificationGate === undefined || document.specVerificationGate === null ? true : boolean(document.specVerificationGate),
+    autoEscalation: document.autoEscalation === undefined || document.autoEscalation === null ? true : boolean(document.autoEscalation),
+    escalationModel: readOptionalBoostModel(document.escalationModel),
+    bestOfN,
   }
 }
 

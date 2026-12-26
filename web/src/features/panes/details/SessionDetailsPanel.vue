@@ -62,7 +62,15 @@ const activeBoostFlags = computed(() => {
   const settings = currentIntelligenceBoost.value
   const flags: string[] = []
   if (settings?.preCompletionGate !== false) flags.push(t("details.boostFlagGate"))
-  if (settings?.criticReview !== false) flags.push(t("details.boostFlagCritic"))
+  if (settings?.criticReview !== false) {
+    flags.push(settings?.criticModel !== undefined
+      ? `${t("details.boostFlagCritic")}:${models.nameOf(settings.criticModel)}`
+      : settings?.toolEnabledCritic !== false
+        ? t("details.boostFlagToolCritic")
+        : t("details.boostFlagCritic"))
+  }
+  if (settings?.autoEscalation !== false) flags.push(t("details.boostFlagEscalation"))
+  if (settings !== undefined && settings.bestOfN >= 2) flags.push(`Best-of-${settings.bestOfN}`)
   if (settings?.smartContextCeiling !== false) flags.push(t("details.boostFlagCeiling"))
   if (settings?.modelAwareGuidance !== false) flags.push(t("details.boostFlagGuidance"))
   return flags
@@ -153,14 +161,16 @@ const auditStats = computed(() => {
   const rows = panelActive.value ? (view.value?.structuralRows ?? view.value?.rows ?? []) : frozenRows.value
   let gate = 0
   let critic = 0
+  let escalation = 0
   let latestKey: string | undefined
   for (const row of rows) {
     if (row.kind !== "intelligence-audit") continue
     if (row.stage === "verification-gate") gate++
+    else if (row.stage === "escalation-rescue") escalation++
     else critic++
     latestKey = row.key
   }
-  return { gate, critic, total: gate + critic, latestKey }
+  return { gate, critic, escalation, total: gate + critic + escalation, latestKey }
 })
 function jumpToLatestAudit(): void {
   const key = auditStats.value.latestKey
@@ -380,12 +390,14 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="view?.criticActive" class="details-boost-live" role="status">
           <Sparkles :size="13" aria-hidden="true" />
-          <span>{{ t("timeline.criticRunningShort") }}</span>
+          <span>{{ view.criticActive.phase === "escalation" ? t("timeline.escalationRunningShort") : t("timeline.criticRunningShort") }}</span>
         </div>
         <button v-if="auditStats.total > 0" type="button" class="details-audit-link" @click="jumpToLatestAudit">
-          <ShieldAlert v-if="auditStats.critic === 0" :size="13" class="is-gate" aria-hidden="true" />
+          <ShieldAlert v-if="auditStats.critic === 0 && auditStats.escalation === 0" :size="13" class="is-gate" aria-hidden="true" />
           <Sparkles v-else :size="13" class="is-critic" aria-hidden="true" />
-          <span>{{ t("details.auditSummary", { total: auditStats.total, gate: auditStats.gate, critic: auditStats.critic }) }}</span>
+          <span>{{ auditStats.escalation > 0
+            ? t("details.auditSummaryWithEscalation", { total: auditStats.total, gate: auditStats.gate, critic: auditStats.critic, escalation: auditStats.escalation })
+            : t("details.auditSummary", { total: auditStats.total, gate: auditStats.gate, critic: auditStats.critic }) }}</span>
           <small>{{ t("details.auditJumpLatest") }}</small>
         </button>
       </div>

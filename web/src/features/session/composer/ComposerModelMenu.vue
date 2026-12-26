@@ -122,7 +122,11 @@ const boostPillTooltip = computed(() => {
   const settings = currentIntelligenceBoost.value
   const enabled: string[] = []
   if (settings?.preCompletionGate !== false) enabled.push(t("details.boostFlagGate"))
-  if (settings?.criticReview !== false) enabled.push(t("details.boostFlagCritic"))
+  if (settings?.criticReview !== false) {
+    enabled.push(settings?.toolEnabledCritic !== false ? t("details.boostFlagToolCritic") : t("details.boostFlagCritic"))
+  }
+  if (settings?.autoEscalation !== false) enabled.push(t("details.boostFlagEscalation"))
+  if (settings !== undefined && settings.bestOfN >= 2) enabled.push(`Best-of-${settings.bestOfN}`)
   if (settings?.smartContextCeiling !== false) enabled.push(t("details.boostFlagCeiling"))
   if (settings?.modelAwareGuidance !== false) enabled.push(t("details.boostFlagGuidance"))
   return t("composer.cycleBoostHint", { current: boostValueLabel.value, features: enabled.join(" · ") })

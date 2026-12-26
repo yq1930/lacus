@@ -162,6 +162,9 @@ export function intelligenceAuditLabel(row: Extract<TimelineRow, { kind: "intell
       ? t("timeline.audit.gateCount", { count })
       : t("timeline.audit.gate")
   }
+  if (row.stage === "escalation-rescue") {
+    return t("timeline.audit.escalation")
+  }
   return count > 0
     ? t("timeline.audit.criticCount", { count })
     : t("timeline.audit.critic")

@@ -2,9 +2,11 @@ import { ref } from "vue"
 import { RpcError } from "../../rpc/client"
 import {
   readIntelligenceBoostSettings,
+  type BestOfNSetting,
   type BoostLevelSetting,
   type IntelligenceBoostSettings,
 } from "../../rpc/general-settings"
+import type { ModelId } from "../../rpc/protocol"
 import { useConnectionStore } from "../../stores/connection"
 
 export type IntelligenceBoostPatch = {
@@ -13,6 +15,12 @@ export type IntelligenceBoostPatch = {
   criticReview?: boolean
   smartContextCeiling?: boolean
   modelAwareGuidance?: boolean
+  criticModel?: ModelId | null
+  toolEnabledCritic?: boolean
+  specVerificationGate?: boolean
+  autoEscalation?: boolean
+  escalationModel?: ModelId | null
+  bestOfN?: BestOfNSetting
 }
 
 export const currentIntelligenceBoost = ref<IntelligenceBoostSettings>()
@@ -63,6 +71,8 @@ export function editIntelligenceBoost(
 ): Promise<IntelligenceBoostSettings> {
   const connection = useConnectionStore()
   const writeOnce = async (base: IntelligenceBoostSettings): Promise<IntelligenceBoostSettings> => {
+    const criticModel = patch.criticModel !== undefined ? patch.criticModel : (base.criticModel ?? null)
+    const escalationModel = patch.escalationModel !== undefined ? patch.escalationModel : (base.escalationModel ?? null)
     const updated = await connection.client.call(
       "settings.edit",
       {
@@ -75,6 +85,12 @@ export function editIntelligenceBoost(
           criticReview: patch.criticReview ?? base.criticReview,
           smartContextCeiling: patch.smartContextCeiling ?? base.smartContextCeiling,
           modelAwareGuidance: patch.modelAwareGuidance ?? base.modelAwareGuidance,
+          criticModel,
+          toolEnabledCritic: patch.toolEnabledCritic ?? base.toolEnabledCritic,
+          specVerificationGate: patch.specVerificationGate ?? base.specVerificationGate,
+          autoEscalation: patch.autoEscalation ?? base.autoEscalation,
+          escalationModel,
+          bestOfN: patch.bestOfN ?? base.bestOfN,
         },
         clear: [],
       },
