@@ -49,6 +49,7 @@ struct Instance {
 struct ReserveGuard<'a> {
     host: &'a UiHost,
     ui_id: String,
+    generation: u64,
     armed: bool,
 }
 
@@ -61,7 +62,7 @@ impl ReserveGuard<'_> {
 impl Drop for ReserveGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.host.forget(&self.ui_id);
+            self.host.remove_if_generation(&self.ui_id, self.generation);
         }
     }
 }
@@ -126,7 +127,9 @@ impl UiHost {
             .lock()
             .expect("ui registry")
             .values()
-            .any(|instance| instance.connection.as_deref() == Some(connection_id))
+            .any(|instance| {
+                instance.leaf.is_some() && instance.connection.as_deref() == Some(connection_id)
+            })
     }
     pub(crate) fn is_disposing(&self, connection_id: &str) -> bool {
         self.disposing
@@ -192,6 +195,7 @@ impl UiHost {
         let mut guard = ReserveGuard {
             host: self,
             ui_id: peer.clone(),
+            generation,
             armed: true,
         };
         let ended = {
@@ -212,7 +216,11 @@ impl UiHost {
         };
         let unclaimed = {
             let mut instances = self.instances.lock().expect("ui registry");
-            match instances.get_mut(&peer).and_then(|i| i.leaf.as_mut()) {
+            match instances
+                .get_mut(&peer)
+                .filter(|i| i.generation == generation)
+                .and_then(|i| i.leaf.as_mut())
+            {
                 Some(leaf) => {
                     leaf.view = Some(view);
                     None
@@ -359,6 +367,7 @@ impl UiHost {
                 .lock()
                 .expect("ui registry")
                 .get_mut(&attached.ui_id)
+                .filter(|i| i.generation == attached.generation)
                 .and_then(|i| i.leaf.as_mut())
             {
                 leaf.replaces = None;

@@ -9,7 +9,7 @@ use crate::{
     timeline_tree::TreeCommands,
 };
 use lacus_agent_runtime::{
-    Branch, Names, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
+    AgentError, Branch, Names, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
     TimelineQueryPredicate, TimelineQueryScope,
 };
 use lacus_agent_types::*;
@@ -188,7 +188,7 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
     let mut turns = Turns::default();
     let mut models: HashMap<String, (String, String)> = HashMap::new();
     let mut by_model: BTreeMap<(String, String), Totals> = BTreeMap::new();
-    for info in tree.list() {
+    for info in tree.list_all() {
         let main = info.id == MAIN_BRANCH;
         let mut line = Totals::default();
         let mut after = 0;
@@ -196,7 +196,7 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
             if cancel.is_cancelled() {
                 return Err(RpcError::interrupted());
             }
-            let read = tree
+            let read = match tree
                 .query(
                     info.id.clone(),
                     TimelineQuery {
@@ -215,7 +215,12 @@ async fn usage_report(tree: &TreeCommands, cancel: &CancellationToken) -> Result
                         offset: 0,
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(read) => read,
+                Err(AgentError::UnknownBranch(_)) => break,
+                Err(error) => return Err(error.into()),
+            };
             let page = read.events.len() as u64;
             for event in &read.events {
                 match &event.kind {

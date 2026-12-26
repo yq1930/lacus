@@ -63,13 +63,17 @@ impl DynPlugin for UiLeaf {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
         Box::pin(async move {
-            let channel = dial(&self.address)
+            const LEAF_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+            let channel = tokio::time::timeout(LEAF_CONNECT_TIMEOUT, dial(&self.address))
                 .await
+                .map_err(|_| failed("timed out dialing the leaf".to_owned()))?
                 .map_err(|error| failed(format!("cannot reach the leaf: {error}")))?;
             let isolated = ctx.isolate(catalog_key(), &self.name);
-            let greeted = Session::handshake(&isolated, channel)
-                .await
-                .map_err(|error| failed(format!("the leaf did not greet: {error}")))?;
+            let greeted =
+                tokio::time::timeout(LEAF_CONNECT_TIMEOUT, Session::handshake(&isolated, channel))
+                    .await
+                    .map_err(|_| failed("the leaf handshake timed out".to_owned()))?
+                    .map_err(|error| failed(format!("the leaf did not greet: {error}")))?;
             if greeted.id() != self.peer.as_str() {
                 return Err(failed(format!(
                     "the leaf greeted as {}, not {}",
@@ -105,12 +109,22 @@ impl DynPlugin for UiLeaf {
 async fn dial(address: &str) -> std::io::Result<Channel> {
     if let Some(rest) = address.strip_prefix("tcp:") {
         let (host, token) = rest.split_once('#').ok_or_else(|| incompatible(address))?;
-        let stream = tokio::net::TcpStream::connect(host).await?.into_std()?;
+        let addr: std::net::SocketAddr = host.parse().map_err(|_| incompatible(address))?;
+        if !addr.ip().is_loopback() {
+            return Err(incompatible(address));
+        }
+        if token.is_empty() || token.chars().any(|c| c.is_control()) {
+            return Err(incompatible(address));
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut async_stream = tokio::net::TcpStream::connect(addr).await?;
+        async_stream.set_nodelay(true)?;
+        async_stream
+            .write_all(format!("{token}\n").as_bytes())
+            .await?;
+        async_stream.flush().await?;
+        let stream = async_stream.into_std()?;
         stream.set_nonblocking(false)?;
-        stream.set_nodelay(true)?;
-        let mut writer = stream.try_clone()?;
-        use std::io::Write;
-        writeln!(writer, "{token}")?;
         let reader = stream.try_clone()?;
         let closer = Arc::new(TcpCloser(stream.try_clone()?));
         return Ok(framed(reader, stream, closer));

@@ -279,12 +279,12 @@ impl Screen {
         };
         let text = text.strip_suffix('\n').unwrap_or(text);
         let text = &scrub_keeping_newlines(text);
-        let written = text.split('\n').count() as u16;
+        let written = u16::try_from(text.split('\n').count()).unwrap_or(u16::MAX);
         let before = self.top;
         let _ = emit_to_scrollback(&mut term, text);
         let moved = term.viewport.y;
         self.top = moved;
-        self.note_scroll((before + written).saturating_sub(moved));
+        self.note_scroll(before.saturating_add(written).saturating_sub(moved));
         if term.reset {
             self.painted.fill(None);
         }
@@ -313,11 +313,13 @@ impl Screen {
         else {
             return false;
         };
-        let anchor = self.top + self.tail;
+        let total_rows: usize = laid.iter().map(|row| row.rows).sum();
+        let anchor = self.top.saturating_add(self.tail);
         let pinned = !self.synchronized
             && anchor > 1
             && anchor < self.size.1
             && self.top + self.viewport_height == self.size.1
+            && usize::from(self.viewport_height).saturating_add(total_rows) <= usize::from(u16::MAX)
             && laid.iter().all(|row| row.rows <= anchor as usize);
         let bottom = i64::from(if pinned {
             anchor - 1
@@ -353,8 +355,8 @@ impl Screen {
                         self.tail as usize..self.tail as usize,
                         std::iter::repeat_n(Some(String::new()), by as usize),
                     );
-                    self.tail += by;
-                    self.viewport_height += by;
+                    self.tail = self.tail.saturating_add(by);
+                    self.viewport_height = self.viewport_height.saturating_add(by);
                 }
             }
             push_move(out, 0, (top + offset as i64) as u16);
@@ -372,8 +374,11 @@ impl Screen {
         }
         let kept = (self.viewport_height as usize).saturating_sub(offset);
         self.top = (top + offset as i64).clamp(0, i64::from(self.size.1)) as u16;
-        self.viewport_height = kept as u16;
-        self.tail = self.tail.saturating_sub(offset as u16);
+        self.viewport_height = u16::try_from(kept).unwrap_or(u16::MAX);
+        self.tail = self
+            .tail
+            .saturating_sub(u16::try_from(offset).unwrap_or(u16::MAX))
+            .min(self.viewport_height);
         self.painted.drain(..self.painted.len().min(offset));
         true
     }
@@ -747,7 +752,11 @@ fn escape_sequence(rest: &str) -> (&str, &str) {
     match kind {
         '[' => {
             let (sequence, after) = csi(&rest[1..]);
-            let kept = if sequence.ends_with('m') {
+            let kept = if let Some(params) = sequence.strip_suffix('m')
+                && params
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b';' | b':'))
+            {
                 &rest[..1 + sequence.len()]
             } else {
                 ""
@@ -755,16 +764,22 @@ fn escape_sequence(rest: &str) -> (&str, &str) {
             (kept, after)
         }
         ']' => {
-            let (body, after) = osc(&rest[1..]);
-            let link = body
-                .strip_prefix("8;")
-                .and_then(|params| params.split_once(';'))
-                .map(|(_, target)| target);
+            let (body, after, terminated) = osc(&rest[1..]);
+            let link = terminated
+                .then(|| {
+                    body.strip_prefix("8;")
+                        .and_then(|params| params.split_once(';'))
+                })
+                .flatten();
             let kept = match link {
-                Some(target)
-                    if target.is_empty() || crate::ui::render::markdown::linkable(target) =>
+                Some((params, target))
+                    if !params.chars().any(is_control)
+                        && !target.chars().any(is_control)
+                        && target.len() <= 2048
+                        && (target.is_empty()
+                            || crate::ui::render::markdown::linkable(target)) =>
                 {
-                    &rest[..1 + body.len() + (rest.len() - 1 - body.len() - after.len())]
+                    &rest[..rest.len() - after.len()]
                 }
                 _ => "",
             };
@@ -784,9 +799,9 @@ fn csi(rest: &str) -> (&str, &str) {
     (&rest[..end], &rest[end..])
 }
 
-/// An OSC body (without its terminator) and what follows the BEL or ST
-/// that ends it.
-fn osc(rest: &str) -> (&str, &str) {
+/// An OSC body (without its terminator), what follows the BEL or ST that ends
+/// it, and whether a terminator was actually found.
+fn osc(rest: &str) -> (&str, &str, bool) {
     let mut end = rest.len();
     let mut skip = 0;
     if let Some(bel) = rest.find('\x07') {
@@ -801,7 +816,7 @@ fn osc(rest: &str) -> (&str, &str) {
         end = st;
         skip = '\u{9c}'.len_utf8();
     }
-    (&rest[..end], &rest[end + skip..])
+    (&rest[..end], &rest[end + skip..], skip > 0)
 }
 
 /// CUP with 0-based (column, row).

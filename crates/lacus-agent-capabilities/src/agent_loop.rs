@@ -430,10 +430,12 @@ impl AgentLoop {
         ) else {
             return failed("Context is not configured; adopt a model first".into());
         };
-        let events: Vec<Arc<AgentEvent>> = crate::context_policy::estimate_events_in(&context)
-            .into_iter()
-            .map(|(_, event)| event)
-            .collect();
+        let events: Vec<Arc<AgentEvent>> =
+            crate::context_policy::estimate_events(&self.timeline, Some(policy))
+                .await?
+                .into_iter()
+                .map(|(_, event)| event)
+                .collect();
         let mut view = policy
             .view(
                 request,

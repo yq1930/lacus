@@ -93,11 +93,17 @@ impl QueueState {
                     released: false,
                     blocks: data.blocks.clone(),
                 });
-                let held_queue = self.entries.iter().any(|entry| {
-                    !entry.released && entry.mode == InputMode::Queue && entry.id != event.id
-                });
                 match mode {
-                    InputMode::Queue if self.turn_open || self.starting || held_queue => Vec::new(),
+                    InputMode::Queue if self.turn_open || self.starting => Vec::new(),
+                    InputMode::Queue => {
+                        let next = self
+                            .entries
+                            .iter()
+                            .find(|entry| !entry.released && entry.mode == InputMode::Queue)
+                            .map(|entry| entry.id.clone())
+                            .unwrap_or_else(|| event.id.clone());
+                        self.release(&next)
+                    }
                     _ => self.release(&event.id),
                 }
             }

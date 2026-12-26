@@ -6,6 +6,7 @@
 
 use crate::ui::terminal::{KeyCode, KeyEvent, to_crossterm};
 use crate::ui::text::display_width;
+use unicode_segmentation::UnicodeSegmentation;
 use xai_ratatui_textarea::TextArea;
 
 pub struct LineInput {
@@ -84,22 +85,27 @@ impl LineInput {
 /// is kept for a cursor at the end), and that column within the window.
 pub(crate) fn window(text: &str, cursor: usize, width: usize) -> (String, usize) {
     let width = width.max(1);
+    let cursor = cursor.min(text.len());
     let column = display_width(&text[..cursor]);
-    let start = column.saturating_sub(width - 1);
-    let end = start + width;
+    let mut start = column.saturating_sub(width - 1);
+    let mut end = start + width;
     let mut shown = String::new();
     let mut at = 0;
-    for ch in text.chars() {
-        let w = display_width(&ch.to_string());
+    for grapheme in text.graphemes(true) {
+        let w = display_width(grapheme);
+        if w > 0 && at < start && at + w > start {
+            start = at + w;
+            end = start + width;
+        }
         if at >= start && at + w <= end {
-            shown.push(ch);
+            shown.push_str(grapheme);
         }
         at += w;
         if at >= end {
             break;
         }
     }
-    (shown, column - start)
+    (shown, column.saturating_sub(start))
 }
 
 #[cfg(test)]

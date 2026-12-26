@@ -419,11 +419,17 @@ fn wrap_cells_row(cells: &[Cell], width: usize, code: bool) -> Vec<Vec<Cell>> {
                     flush_row!();
                 }
                 if !gap.is_empty() && (row_width > 0 || rows.is_empty()) {
-                    row_width += gap.len();
-                    row.append(&mut gap);
+                    let avail = budget!().saturating_sub(row_width);
+                    if gap.len() >= avail {
+                        row.extend(gap.drain(..avail));
+                        flush_row!();
+                    } else {
+                        row_width += gap.len();
+                        row.append(&mut gap);
+                    }
                 }
                 gap.clear();
-                while word_width > budget!() {
+                while !word.is_empty() && row_width + word_width > budget!() {
                     let room = budget!().saturating_sub(row_width);
                     let mut used = 0;
                     let mut take = 0;
@@ -432,11 +438,19 @@ fn wrap_cells_row(cells: &[Cell], width: usize, code: bool) -> Vec<Vec<Cell>> {
                         take += 1;
                     }
                     if take == 0 {
-                        break;
+                        if row_width > 0 {
+                            flush_row!();
+                            continue;
+                        }
+                        take = 1;
+                        used = word[0].2;
                     }
                     row.extend(word.drain(..take));
+                    row_width += used;
                     word_width -= used;
-                    flush_row!();
+                    if !word.is_empty() {
+                        flush_row!();
+                    }
                 }
                 row_width += word_width;
                 row.append(&mut word);

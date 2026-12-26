@@ -1647,7 +1647,8 @@ impl Connection {
                 metadata: None,
             };
         }
-        if !explicit_auto_compact_window
+        if source.is_none()
+            && !explicit_auto_compact_window
             && let Some(settings) = rpc.ctx.get::<crate::settings::SettingsService>()
         {
             let efficiency =

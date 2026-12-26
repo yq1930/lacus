@@ -217,7 +217,9 @@ impl SessionStore {
         self.timeline
             .db
             .run(move |connection| {
-                let tx = connection.transaction().map_err(error)?;
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(error)?;
                 let exists: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1)",

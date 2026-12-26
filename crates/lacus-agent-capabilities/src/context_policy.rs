@@ -752,31 +752,10 @@ impl ContextPolicy {
         let cut_position = reply.positions.first().cloned();
         let mut events: Vec<(TimelinePosition, Arc<AgentEvent>)> =
             reply.positions.into_iter().zip(reply.events).collect();
-        let previous = self
-            .timeline
-            .query(newest_chain(
-                Some("context/compaction"),
-                Some(view.through),
-                Some(TimelineQueryPredicate {
-                    path: "status".into(),
-                    value: json!("completed"),
-                }),
-                1,
-            ))
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?
-            .events
-            .into_iter()
-            .next()
-            .and_then(|event| match &event.kind {
-                EventKind::ContextCompaction(data) => match &data.outcome {
-                    ContextCompactionResult::Completed { retain_from, .. } => {
-                        Some(retain_from.clone())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            });
+        let previous = view
+            .checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.retain_from.clone());
         let previous = match &previous {
             Some(previous) => self
                 .cut_position(previous)
@@ -1205,8 +1184,13 @@ impl ContextPolicy {
                     // (>=32K tokens) to prevent long-context attention rot.
                     let breaks_high_rot = estimate.input >= SOFT_PRUNE_HIGH_ROT_INPUT
                         && saved_tokens >= HOT_ROT_MIN_SAVED_TOKENS;
-                    if cache_cold || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW || breaks_high_rot {
+                    if pruned_estimate.input < threshold
+                        && (cache_cold
+                            || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW
+                            || breaks_high_rot)
+                    {
                         self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
+                        view.prepared = pruned.clone();
                         ready = pruned;
                         estimate = pruned_estimate;
                     }
@@ -4691,23 +4675,4 @@ pub(crate) async fn estimate_events(
         (rank, position.sequence)
     });
     Ok(facts)
-}
-
-/// The same facts a decoded context already holds, oldest first.
-pub(crate) fn estimate_events_in(context: &ContextHistory) -> Vec<EstimateEvent> {
-    context
-        .events
-        .iter()
-        .zip(context.positions.iter())
-        .filter(|(event, _)| {
-            matches!(
-                &event.kind,
-                EventKind::ContextConfigured(_)
-                    | EventKind::ContextCompaction(_)
-                    | EventKind::ModelUsage(_)
-                    | EventKind::ModelCall(_)
-            )
-        })
-        .map(|(event, position)| (position.clone(), event.clone()))
-        .collect()
 }

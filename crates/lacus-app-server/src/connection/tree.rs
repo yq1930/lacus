@@ -565,6 +565,7 @@ async fn state_history(
         let mut last = after;
         for event in facts.events {
             if event.sequence >= before {
+                next_after = before - 1;
                 break;
             }
             let sequence = event.sequence;

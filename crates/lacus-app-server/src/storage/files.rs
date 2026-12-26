@@ -25,7 +25,6 @@ use std::{
     ffi::OsString,
     fs::Permissions,
     future::Future,
-    ops::ControlFlow,
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
@@ -814,13 +813,15 @@ impl Files {
                 return false;
             }
         };
+        let mut all_removed = true;
         for file_id in unowned {
-            if self
-                .remove(&storage, Path::new(&file_id), cancel)
-                .await
-                .is_break()
-            {
-                return false;
+            match self.remove(&storage, Path::new(&file_id), cancel).await {
+                RemoveOutcome::Stop => return false,
+                RemoveOutcome::KeepForRetry => {
+                    all_removed = false;
+                    continue;
+                }
+                RemoveOutcome::Removed => {}
             }
             let id = file_id.clone();
             let deleted = self
@@ -835,6 +836,7 @@ impl Files {
                 })
                 .await;
             if let Err(failure) = deleted {
+                all_removed = false;
                 tracing::warn!(file_id, error = %failure, "Session file row kept for the next sweep");
             }
         }
@@ -848,7 +850,7 @@ impl Files {
             Err(FileStorageError::Io(failure))
                 if failure.kind() == std::io::ErrorKind::NotFound =>
             {
-                return true;
+                return all_removed;
             }
             Err(failure) => {
                 tracing::warn!(error = %failure, "Session file sweep could not list its directory");
@@ -880,41 +882,45 @@ impl Files {
             }
         };
         for (name, recorded) in names.into_iter().zip(recorded) {
-            if !recorded
-                && self
-                    .remove(&storage, Path::new(&name), cancel)
-                    .await
-                    .is_break()
-            {
-                return false;
+            if !recorded {
+                match self.remove(&storage, Path::new(&name), cancel).await {
+                    RemoveOutcome::Stop => return false,
+                    RemoveOutcome::KeepForRetry => all_removed = false,
+                    RemoveOutcome::Removed => {}
+                }
             }
         }
-        true
+        all_removed
     }
 
     /// Removes `<db>.session-files/<name>`; an absent entry counts as
-    /// removed. Breaks when the sweep must stop: the node's storage closed or
-    /// the generation is unloading. Other failures, such as `Locked`, keep the
-    /// entry for the next sweep.
+    /// removed. Returns `Stop` when the sweep must abort (storage closed or
+    /// unloading) and `KeepForRetry` on transient errors such as `Locked`.
     async fn remove(
         &self,
         storage: &Arc<FileStorage>,
         name: &Path,
         cancel: &CancellationToken,
-    ) -> ControlFlow<()> {
+    ) -> RemoveOutcome {
         let removed = match storage.path(self.root, Path::new(&self.directory).join(name)) {
             Ok(path) => storage.remove(&path, cancel).await,
             Err(failure) => Err(failure),
         };
         match removed {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(FileStorageError::Closed | FileStorageError::Cancelled) => ControlFlow::Break(()),
+            Ok(()) => RemoveOutcome::Removed,
+            Err(FileStorageError::Closed | FileStorageError::Cancelled) => RemoveOutcome::Stop,
             Err(failure) => {
                 tracing::warn!(entry = %name.display(), error = %failure, "Session file kept for the next sweep");
-                ControlFlow::Continue(())
+                RemoveOutcome::KeepForRetry
             }
         }
     }
+}
+
+enum RemoveOutcome {
+    Removed,
+    KeepForRetry,
+    Stop,
 }
 
 #[cfg(test)]

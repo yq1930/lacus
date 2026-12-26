@@ -377,14 +377,20 @@ async fn worktree_facts(
     }
     let found = git_workspace::place_with_cancel(&text(path), Some(cancel)).await;
     match (found.root, found.main) {
-        (Some(root), Some(main)) if Path::new(&root) == path && root != main => {
-            let mut command = git_workspace::git(path);
-            command.args(["status", "--porcelain"]);
-            let changed = git_workspace::run_cancelled(command, GIT_TIMEOUT, cancel)
-                .await
-                .ok()
-                .map(|status| status.lines().filter(|line| !line.is_empty()).count() as u64);
-            (Some(main), found.branch, changed)
+        (Some(root), Some(main)) => {
+            let root_canon = canonical(Path::new(&root));
+            let main_canon = canonical(Path::new(&main));
+            if root_canon == path && root_canon != main_canon {
+                let mut command = git_workspace::git(Path::new(&root));
+                command.args(["status", "--porcelain"]);
+                let changed = git_workspace::run_cancelled(command, GIT_TIMEOUT, cancel)
+                    .await
+                    .ok()
+                    .map(|status| status.lines().filter(|line| !line.is_empty()).count() as u64);
+                (Some(main), found.branch, changed)
+            } else {
+                (None, None, None)
+            }
         }
         _ => (None, None, None),
     }
@@ -536,14 +542,22 @@ async fn remove_worktree(layout: Arc<Layout>, request: RemoveWorktree) -> Result
         ));
     }
     let found = git_workspace::place(&text(&path)).await;
+    let is_linked_worktree = match (&found.root, &found.main) {
+        (Some(root), Some(main)) => {
+            let root_canon = canonical(Path::new(root));
+            let main_canon = canonical(Path::new(main));
+            root_canon == path && root_canon != main_canon
+        }
+        _ => false,
+    };
     match (found.root, found.main) {
-        (Some(root), Some(main)) if Path::new(&root) == path && root != main => {
+        (Some(root), Some(main)) if is_linked_worktree => {
             let mut command = git_workspace::git(Path::new(&main));
             command.args(["worktree", "remove"]);
             if request.discard_changes {
                 command.arg("--force");
             }
-            command.arg("--").arg(&path);
+            command.arg("--").arg(&root);
             git_workspace::run(command, REMOVE_LIMIT)
                 .await
                 .map_err(|failure| RpcError::app(-32000, "git_failed", failure.to_string()))?;

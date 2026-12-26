@@ -486,8 +486,10 @@ impl Composer {
                 }
                 let candidate =
                     candidates.swap_remove(self.picker.selected.min(candidates.len() - 1));
-                self.accept_mention(&trigger, candidate);
-                Some(Outcome::Handled)
+                Some(match self.accept_mention(&trigger, candidate) {
+                    Ok(()) => Outcome::Handled,
+                    Err(reason) => Outcome::Rejected(reason),
+                })
             }
             _ => None,
         }
@@ -495,15 +497,23 @@ impl Composer {
 
     /// A directory is typed in to look inside it; a file becomes an atomic
     /// `@path` token followed by a space.
-    fn accept_mention(&mut self, trigger: &mentions::Trigger, candidate: mentions::Candidate) {
+    fn accept_mention(
+        &mut self,
+        trigger: &mentions::Trigger,
+        candidate: mentions::Candidate,
+    ) -> Result<(), String> {
         let range = trigger.start..self.area.cursor();
         let label = format!("@{}", candidate.text);
         if candidate.dir {
             self.area.replace_range(range.clone(), &label);
             self.area.set_cursor(range.start + label.len());
-            return;
+            return Ok(());
         }
         let path = std::path::absolute(&candidate.path).unwrap_or(candidate.path);
+        if self.accepts_images && crate::images::is_image(&path) && self.image_count() >= MAX_IMAGES
+        {
+            return Err(t("A submission accepts at most 20 images").to_owned());
+        }
         let display = Line::from(Span::styled(
             label.clone(),
             Style::default().add_modifier(Modifier::BOLD),
@@ -512,10 +522,14 @@ impl Composer {
             .area
             .replace_range_with_element(range, &label, TOKEN_KIND, Some(display));
         let cursor = self.area.cursor();
-        if !self.area.text()[cursor..].starts_with(char::is_whitespace) {
-            self.area.insert_str(" ");
+        if let Some(ch) = self.area.text()[cursor..]
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+        {
+            self.area.set_cursor(cursor + ch.len_utf8());
         } else {
-            self.area.set_cursor(cursor + 1);
+            self.area.insert_str(" ");
         }
         self.tokens.push(Token {
             id,
@@ -527,6 +541,7 @@ impl Composer {
             details: String::new(),
         });
         self.renumber();
+        Ok(())
     }
 
     /// The file picker panel while an `@` mention is typed.
@@ -619,6 +634,7 @@ impl Composer {
         let mut parts = Vec::new();
         let mut typed = String::new();
         let mut at = 0;
+        let mut images = 0usize;
         for element in elements {
             if element.range.start < at || element.range.end > text.len() {
                 continue;
@@ -662,6 +678,15 @@ impl Composer {
                         }
                         (None, None) => DraftPart::Paste(token.content.clone()),
                     };
+                    if matches!(
+                        part,
+                        DraftPart::Block(lacus_agent_types::ContentBlock::Image { .. })
+                    ) {
+                        images += 1;
+                        if images > MAX_IMAGES {
+                            return Err(t("A submission accepts at most 20 images").to_owned());
+                        }
+                    }
                     if !typed.is_empty() {
                         parts.push(DraftPart::Text(std::mem::take(&mut typed)));
                     }

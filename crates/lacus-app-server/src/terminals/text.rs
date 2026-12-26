@@ -441,7 +441,9 @@ impl Screen {
                 if col < cells.len() {
                     unpair(cells, col);
                     let end = (col + n).min(cells.len());
-                    unpair(cells, end);
+                    if end > col {
+                        unpair(cells, end - 1);
+                    }
                     cells.drain(col..end);
                 }
             }
@@ -450,7 +452,12 @@ impl Screen {
                 let (col, n, cols) = (self.col, count(0), self.cols);
                 let cells = &mut self.line().cells;
                 if col < cells.len() {
-                    unpair(cells, col);
+                    if matches!(cells[col], Cell::Tail) {
+                        if col > 0 {
+                            cells[col - 1] = Cell::blank();
+                        }
+                        cells[col] = Cell::blank();
+                    }
                     cells.splice(col..col, std::iter::repeat_n(Cell::blank(), n));
                     if cells.len() > cols {
                         unpair(cells, cols);

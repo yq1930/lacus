@@ -70,7 +70,9 @@ impl SettingsService {
                         if cancel.is_cancelled() {
                             return Err(SettingsError::Cancelled);
                         }
-                        let tx = connection.transaction().map_err(|_| SettingsError::Persistence)?;
+                        let tx = connection
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                            .map_err(|_| SettingsError::Persistence)?;
                         tx.execute(
                             "INSERT INTO settings_documents(source, version, document, imported_revision) VALUES (?1, 1, ?2, ?3) ON CONFLICT(source) DO NOTHING",
                             params![key(format.source()), body, imported.revision],
@@ -105,7 +107,7 @@ impl SettingsService {
                 let result = (|| {
                     owner.check_open(&cancel)?;
                     let tx = connection
-                        .transaction()
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                         .map_err(|_| SettingsError::Persistence)?;
                     let (version, current) = read(&tx, &*format)?.ok_or(
                         SettingsError::Invalid("persisted settings source is missing"),

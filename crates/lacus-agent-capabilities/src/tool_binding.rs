@@ -293,11 +293,12 @@ impl ToolBinding {
         let (adoption, sets) = current(&self.registry);
         {
             let mut state = self.state.lock().unwrap();
-            let deferred = std::mem::replace(&mut state.deferred_reconcile, false);
+            let deferred = state.deferred_reconcile;
             if !deferred && state.adopted.as_ref() == Some(&adoption) {
                 return Ok(state.adopted_sequence);
             }
             if !state.declares_tools && only_contributed(&adoption) {
+                state.deferred_reconcile = false;
                 state.adopted = Some(adoption);
                 return Ok(state.adopted_sequence);
             }
@@ -305,6 +306,7 @@ impl ToolBinding {
         match prompt.adopt_tools(adoption.clone(), cancel.clone()).await? {
             ToolAdoptOutcome::Adopted { sequence } => {
                 let mut state = self.state.lock().unwrap();
+                state.deferred_reconcile = false;
                 state.pins.push((sequence, sets));
                 state.adopted = Some(adoption);
                 state.declares_tools = true;
@@ -313,6 +315,7 @@ impl ToolBinding {
             }
             ToolAdoptOutcome::Unchanged => {
                 let mut state = self.state.lock().unwrap();
+                state.deferred_reconcile = false;
                 state.pins.push((0, sets));
                 state.adopted = Some(adoption);
                 Ok(state.adopted_sequence)

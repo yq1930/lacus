@@ -277,16 +277,29 @@ struct ParsedTag<'a> {
     attrs: &'a str,
 }
 
-fn find_tag_end(html: &str, start: usize) -> Option<usize> {
-    if start >= html.len() || html.as_bytes()[start] != b'<' {
-        return None;
+enum TagEnd {
+    Found(usize),
+    NotATag,
+    Eof,
+}
+
+fn find_tag_end(html: &str, start: usize) -> TagEnd {
+    let bytes = html.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'<' {
+        return TagEnd::NotATag;
+    }
+    let Some(&next) = bytes.get(start + 1) else {
+        return TagEnd::Eof;
+    };
+    if !matches!(next, b'!' | b'?' | b'/' | b'A'..=b'Z' | b'a'..=b'z') {
+        return TagEnd::NotATag;
     }
     if html[start..].starts_with("<!--") {
-        return html[start + 4..]
-            .find("-->")
-            .map(|offset| start + 4 + offset + 3);
+        return match html[start + 4..].find("-->") {
+            Some(offset) => TagEnd::Found(start + 4 + offset + 3),
+            None => TagEnd::Eof,
+        };
     }
-    let bytes = html.as_bytes();
     let mut index = start + 1;
     let mut quote = None;
     while index < bytes.len() {
@@ -299,13 +312,18 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
             }
             None => match byte {
                 b'"' | b'\'' => quote = Some(byte),
-                b'>' => return Some(index + 1),
+                b'>' => return TagEnd::Found(index + 1),
+                b'<' => return TagEnd::NotATag,
                 _ => {}
             },
         }
         index += 1;
     }
-    None
+    if quote.is_some() {
+        TagEnd::NotATag
+    } else {
+        TagEnd::Eof
+    }
 }
 
 fn parse_tag_content(raw: &str) -> Option<ParsedTag<'_>> {
@@ -381,8 +399,13 @@ fn extract_tag_inners(html: &str, tag: &str) -> Vec<String> {
             break;
         };
         let start = index + relative;
-        let Some(end) = find_tag_end(html, start) else {
-            break;
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => break,
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -447,8 +470,13 @@ fn has_tag(html: &str, wanted: &str) -> bool {
             return false;
         };
         let start = index + relative;
-        let Some(end) = find_tag_end(html, start) else {
-            return false;
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => return false,
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -481,10 +509,17 @@ fn strip_noise_pass(html: &str, skip_optional: bool) -> String {
         if start > index {
             out.push_str(&html[index..start]);
         }
-        let Some(end) = find_tag_end(html, start) else {
-            out.push('<');
-            index = start + 1;
-            continue;
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                out.push('<');
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => {
+                out.push_str(&html[start..]);
+                break;
+            }
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -595,8 +630,13 @@ fn skip_noise_element(html: &str, index: usize, name: &str) -> usize {
             return html.len();
         };
         let start = position + relative;
-        let Some(end) = find_tag_end(html, start) else {
-            return html.len();
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                position = start + 1;
+                continue;
+            }
+            TagEnd::Eof => return html.len(),
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -637,7 +677,11 @@ fn find_raw_text_close(html: &str, from: usize, name: &str) -> Option<usize> {
                     .get(name.len())
                     .is_none_or(|byte| *byte == b'>' || byte.is_ascii_whitespace() || *byte == b'/')
             {
-                return find_tag_end(html, start);
+                match find_tag_end(html, start) {
+                    TagEnd::Found(end) => return Some(end),
+                    TagEnd::NotATag => {}
+                    TagEnd::Eof => return None,
+                }
             }
         }
         index = start + 1;
@@ -711,9 +755,24 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
     let mut list_stack: Vec<Option<usize>> = Vec::new();
 
     while i < len {
-        if bytes[i] == b'<'
-            && let Some(tag_end) = find_tag_end(html, i)
-        {
+        let tag_end = if bytes[i] == b'<' {
+            match find_tag_end(html, i) {
+                TagEnd::Found(end) => Some(end),
+                TagEnd::NotATag => None,
+                TagEnd::Eof => {
+                    let decoded = html_escape::decode_html_entities(&html[i..]);
+                    if pre_depth > 0 {
+                        pre_buf.push_str(&decoded);
+                    } else {
+                        append_collapsed_whitespace(&mut out, &decoded);
+                    }
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(tag_end) = tag_end {
             let raw_tag = &html[i + 1..tag_end - 1];
             let trimmed = raw_tag.trim();
             if trimmed.starts_with('!') || trimmed.starts_with('?') {
@@ -993,7 +1052,14 @@ fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, u
     while index < html.len() {
         let relative = html[index..].find('<')?;
         let start = index + relative;
-        let end = find_tag_end(html, start)?;
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => return None,
+        };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
         if trimmed.starts_with('!') || trimmed.starts_with('?') {
@@ -1027,8 +1093,13 @@ fn cell_range(html: &str, from: usize) -> (usize, usize, usize) {
             return (from, html.len(), html.len());
         };
         let start = index + relative;
-        let Some(end) = find_tag_end(html, start) else {
-            return (from, html.len(), html.len());
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => return (from, html.len(), html.len()),
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -1069,8 +1140,13 @@ fn table_to_markdown(html: &str, base: &Url) -> String {
             break;
         };
         let start = index + relative;
-        let Some(end) = find_tag_end(html, start) else {
-            break;
+        let end = match find_tag_end(html, start) {
+            TagEnd::Found(end) => end,
+            TagEnd::NotATag => {
+                index = start + 1;
+                continue;
+            }
+            TagEnd::Eof => break,
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -1142,10 +1218,17 @@ fn table_cell_text(html: &str, base: &Url) -> String {
     let mut link_stack: Vec<(Option<String>, usize)> = Vec::new();
     while index < html.len() {
         if html.as_bytes()[index] == b'<' {
-            let Some(end) = find_tag_end(html, index) else {
-                text.push('<');
-                index += 1;
-                continue;
+            let end = match find_tag_end(html, index) {
+                TagEnd::Found(end) => end,
+                TagEnd::NotATag => {
+                    text.push('<');
+                    index += 1;
+                    continue;
+                }
+                TagEnd::Eof => {
+                    text.push_str(&html_escape::decode_html_entities(&html[index..]));
+                    break;
+                }
             };
             let raw = &html[index + 1..end - 1];
             if let Some(tag) = parse_tag_content(raw) {

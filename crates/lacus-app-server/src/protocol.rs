@@ -46,16 +46,22 @@ impl<'de> Deserialize<'de> for RequestId {
         match Value::deserialize(deserializer)? {
             Value::String(value) => Ok(Self::String(value)),
             Value::Number(number) => {
-                let value = number.as_f64().expect("finite JSON number");
-                Ok(Self::Number(
-                    if value.fract() == 0.0 && value >= 0.0 && value < u64::MAX as f64 {
-                        serde_json::Number::from(value as u64)
-                    } else if value.fract() == 0.0 && value < 0.0 && value >= i64::MIN as f64 {
-                        serde_json::Number::from(value as i64)
-                    } else {
-                        serde_json::Number::from_f64(value).expect("finite JSON number")
-                    },
-                ))
+                if let Some(value) = number.as_u64() {
+                    Ok(Self::Number(serde_json::Number::from(value)))
+                } else if let Some(value) = number.as_i64() {
+                    Ok(Self::Number(serde_json::Number::from(value)))
+                } else {
+                    let value = number.as_f64().expect("finite JSON number");
+                    Ok(Self::Number(
+                        if value.fract() == 0.0 && value >= 0.0 && value < u64::MAX as f64 {
+                            serde_json::Number::from(value as u64)
+                        } else if value.fract() == 0.0 && value < 0.0 && value >= i64::MIN as f64 {
+                            serde_json::Number::from(value as i64)
+                        } else {
+                            serde_json::Number::from_f64(value).expect("finite JSON number")
+                        },
+                    ))
+                }
             }
             _ => Err(serde::de::Error::custom(
                 "Expected a numeric or string request identity",

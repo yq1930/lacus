@@ -995,6 +995,7 @@ impl SqliteTimelineStore {
     #[cfg(test)]
     fn rollback_creation(&self, session_id: &str, fault: Option<fn()>) -> Result<()> {
         self.forget(session_id);
+        self.forget_validated(session_id);
         let mut guard = self
             .db
             .connection
@@ -2108,11 +2109,13 @@ fn query_rows(
         sql.push_str(
             " AND (event_id=? OR EXISTS (SELECT 1 FROM json_each(json_extract(body, '$.records')) AS r \
                WHERE json_extract(r.value, '$.event.id')=? \
+               AND json_extract(r.value, '$.event.sequence') >= ? \
                AND json_extract(r.value, '$.event.sequence') <= ?))",
         );
         parameters.extend([
             text(event_id),
             text(event_id),
+            rusqlite::types::Value::Integer(sql_sequence(*range.start())?),
             rusqlite::types::Value::Integer(sql_sequence(*range.end())?),
         ]);
     }
@@ -2120,6 +2123,7 @@ fn query_rows(
         if predicate.json_path().is_none() {
             return Err(error("query path is not field names joined by dots"));
         }
+        let lower = rusqlite::types::Value::Integer(sql_sequence(*range.start())?);
         let bound = rusqlite::types::Value::Integer(sql_sequence(*range.end())?);
         let mut paths = vec![format!("$.record.event.data.{}", predicate.path)];
         if let Some(header) = output_header_path(&predicate.path) {
@@ -2150,14 +2154,16 @@ fn query_rows(
                 clauses.push(
                     "(EXISTS (SELECT 1 FROM json_each(json_extract(body, '$.records')) AS r \
                        WHERE (r.value -> ?) = ? \
+                       AND json_extract(r.value, '$.event.sequence') >= ? \
                        AND json_extract(r.value, '$.event.sequence') <= ?))",
                 );
-                parameters.extend([record_path, literal, bound]);
+                parameters.extend([record_path, literal, lower, bound]);
             }
             None => {
                 clauses.push(
                     "(EXISTS (SELECT 1 FROM json_each(json_extract(body, '$.records')) AS r \
                        WHERE json_type(r.value, ?) = ? AND json_extract(r.value, ?) IS ? \
+                       AND json_extract(r.value, '$.event.sequence') >= ? \
                        AND json_extract(r.value, '$.event.sequence') <= ?))",
                 );
                 parameters.extend([
@@ -2165,6 +2171,7 @@ fn query_rows(
                     text(json_type_name(&predicate.value)),
                     record_path,
                     json_value(&predicate.value)?,
+                    lower,
                     bound,
                 ]);
             }
@@ -2178,7 +2185,9 @@ fn query_rows(
     });
     if let Some(rows) = rows {
         sql.push_str(" LIMIT ?");
-        parameters.push(rusqlite::types::Value::Integer(rows as i64));
+        parameters.push(rusqlite::types::Value::Integer(
+            i64::try_from(rows).unwrap_or(i64::MAX),
+        ));
     }
     let mut statement = connection.prepare_cached(&sql).map_err(error)?;
     let raw = statement
@@ -2472,6 +2481,7 @@ impl SqliteTimelineStore {
             .run_copy(move |connection| drop_session(connection, &session))
             .await?;
         self.forget(session_id);
+        self.forget_validated(session_id);
         self.admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

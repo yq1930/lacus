@@ -135,6 +135,13 @@ impl TreeCommands {
             .unwrap_or_default()
     }
     #[service(skip)]
+    pub fn list_all(&self) -> Vec<TimelineInfo> {
+        self.tree
+            .upgrade()
+            .map(|tree| tree.list_all())
+            .unwrap_or_default()
+    }
+    #[service(skip)]
     pub async fn branch(
         &self,
         parent: String,
@@ -1189,6 +1196,17 @@ impl TimelineTree {
             .ended
             .get(id)
             .map(|ended| ended.head)
+    }
+    /// All ready open branches plus ended branches, for read-only reporting such as `session.usage`.
+    pub(crate) fn list_all(&self) -> Vec<TimelineInfo> {
+        let state = self.state.lock().unwrap();
+        state
+            .nodes
+            .values()
+            .filter(|node| matches!(&*node.ready.borrow(), Some(Ok(_))))
+            .map(|node| node.info.clone())
+            .chain(state.ended.values().map(|ended| ended.info.clone()))
+            .collect()
     }
     /// A line's directory record, published or still opening; absent once a
     /// failed creation removed it.

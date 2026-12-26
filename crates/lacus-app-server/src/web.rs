@@ -2501,7 +2501,7 @@ fn parse_results(
         }
         let published_at = Some(plain_text(text(date)?))
             .filter(|published| !published.is_empty())
-            .map(|published| truncate_chars(&published, 500));
+            .map(|published| truncate_chars(&redact(&published, Some(key)), 500));
         hits.push(Hit {
             title: truncate_chars(&redact(&plain_text(text("title")?), Some(key)), 500),
             url: url.to_string(),
