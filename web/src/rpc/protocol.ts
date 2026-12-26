@@ -193,7 +193,7 @@ export type QueuedInput = { id: string; text: string; skills?: string[]; user: U
 
 /** `session.input.withdraw`: the queued input was removed, or the server had already adopted it. */
 export type WithdrawResult = { status: "deleted" } | { status: "notHeld" }
-export type QueueEditResult = { status: "edited" | "notHeld" }
+export type QueueEditResult = { status: "edited"; inputId?: string } | { status: "notHeld" }
 
 export type MemberOutcome = "completed" | "failed" | "cancelled"
 

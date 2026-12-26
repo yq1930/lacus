@@ -49,10 +49,20 @@ function clearTest(): void {
 }
 
 const editable = computed(() => connection.supports("settings.edit"))
+function fieldsVisible(id: NotificationChannel): boolean {
+  return form[id].enabled || form[id].forget
+}
 const dirty = computed(() => {
   const current = snapshot.value
   return current !== undefined && (
-    NOTIFICATION_CHANNELS.some((id) => form[id].enabled !== current.channels[id].enabled || form[id].webhook.trim() !== "" || form[id].secret.trim() !== "" || form[id].forget || form[id].clearSecret)
+    NOTIFICATION_CHANNELS.some((id) => {
+      const visible = fieldsVisible(id)
+      return form[id].enabled !== current.channels[id].enabled
+        || (visible && form[id].webhook.trim() !== "")
+        || (visible && form[id].secret.trim() !== "")
+        || form[id].forget
+        || (visible && form[id].clearSecret)
+    })
     || NOTIFICATION_EVENTS.some((id) => events[id] !== current.events[id])
   )
 })
@@ -69,6 +79,7 @@ function channelStatus(id: NotificationChannel): { tone?: "success" | "primary";
 }
 const problem = computed(() => {
   for (const { id, name } of CHANNELS) {
+    if (!fieldsVisible(id)) continue
     const webhook = form[id].webhook.trim()
     if (webhook !== "" && !(URL.canParse(webhook) && /^https?:\/\//i.test(webhook))) return s(`Enter the ${name[0]} webhook as a complete URL starting with http:// or https://.`, `请填写完整的${name[1]} Webhook 地址，以 http:// 或 https:// 开头。`)
     if (form[id].enabled && webhook === "" && !keepsWebhook(id)) return s(`Enter the ${name[0]} webhook.`, `请填写${name[1]}的 Webhook 地址。`)
@@ -108,15 +119,16 @@ async function save(): Promise<void> {
   saved.value = false
   try {
     const channels = Object.fromEntries(CHANNELS.map(({ id, secret }) => {
-      const webhook = form[id].webhook.trim()
-      // Removing a channel hides its secret field, so a secret typed before is not kept.
-      const typed = secret === undefined || form[id].forget || form[id].clearSecret ? "" : form[id].secret.trim()
+      const visible = fieldsVisible(id)
+      const webhook = visible ? form[id].webhook.trim() : ""
+      // Hiding or removing a channel discards any unsaved draft credentials.
+      const typed = !visible || secret === undefined || form[id].forget || form[id].clearSecret ? "" : form[id].secret.trim()
       return [id, { enabled: form[id].enabled, ...(webhook === "" ? {} : { webhook }), ...(typed === "" ? {} : { secret: typed }) }]
     }))
     const clear = CHANNELS.flatMap(({ id, secret }) => {
       const paths: string[] = []
       if (form[id].forget && form[id].webhook.trim() === "") paths.push(`/channels/${id}/webhook`)
-      if (secret !== undefined && (form[id].forget || form[id].clearSecret)) paths.push(`/channels/${id}/secret`)
+      if (secret !== undefined && (form[id].forget || (fieldsVisible(id) && form[id].clearSecret))) paths.push(`/channels/${id}/secret`)
       return paths
     })
     const document = { ...current.document, channels, events: { ...events }, language: locale.value.startsWith("zh") ? "zh" : "en" }
@@ -127,10 +139,26 @@ async function save(): Promise<void> {
   } catch (cause) { if (mounted) error.value = messageFrom(cause) }
   finally { if (mounted) busy.value = false }
 }
+function toggleEnabled(id: NotificationChannel): void {
+  form[id].enabled = !form[id].enabled
+  if (form[id].enabled) {
+    form[id].forget = false
+  } else if (!form[id].forget) {
+    form[id].webhook = ""
+    form[id].secret = ""
+    form[id].clearSecret = false
+  }
+  clearTest()
+}
 function forget(id: NotificationChannel): void {
   form[id].forget = !form[id].forget
   if (form[id].forget) {
     form[id].enabled = false
+    form[id].webhook = ""
+    form[id].secret = ""
+    form[id].clearSecret = false
+  } else if (!form[id].enabled) {
+    form[id].webhook = ""
     form[id].secret = ""
     form[id].clearSecret = false
   }
@@ -219,7 +247,7 @@ onBeforeUnmount(() => {
                 v-tooltip="dirty ? s('Save first', '请先保存') : undefined"
                 @click="test(channel.id)"
               >{{ testing === channel.id ? s('Sending…', '发送中…') : s('Send test message', '发送测试消息') }}</button>
-              <button type="button" role="switch" class="ui-switch" :aria-checked="form[channel.id].enabled" :aria-labelledby="`notify-${channel.id}`" @click="form[channel.id].enabled = !form[channel.id].enabled" />
+              <button type="button" role="switch" class="ui-switch" :aria-checked="form[channel.id].enabled" :aria-labelledby="`notify-${channel.id}`" @click="toggleEnabled(channel.id)" />
             </div>
           </section>
           <template v-if="form[channel.id].enabled || form[channel.id].forget">

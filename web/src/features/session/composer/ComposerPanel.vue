@@ -1596,7 +1596,8 @@ async function runCommand(name: string, palette = false): Promise<void> {
   else if (name === "lines") props.openLines?.()
   else if (name === "new" || name === "clear") {
     try {
-      const cwd = typeof route.params.sessionId === "string" ? sessions.byId.get(route.params.sessionId)?.cwd : undefined
+      const activeId = props.sessionId ?? (typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+      const cwd = activeId === undefined ? undefined : sessions.byId.get(activeId)?.cwd
       await router.push({ name: "chat-new", ...(cwd === undefined ? {} : { query: { cwd } }) })
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause)

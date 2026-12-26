@@ -375,13 +375,17 @@ export const useChatStore = defineStore("chat", () => {
         view.permission = permission
         view.status = "ready"
         view.error = ""
+        // Flush historical questions/reviews while `channel.live` is still false so
+        // they seed `channel.asked` without firing desktop notifications or badges.
+        flush(channel)
         channel.live = true
         void autoReviews(view.sessionId, MAIN_BRANCH).then((reviews) => {
           if (!current() || view.status === "closed" || reviews.length === 0) return
           applyReviews(channel, MAIN_BRANCH, reviews)
         }).catch(() => {})
+      } else {
+        flush(channel)
       }
-      flush(channel)
     } catch (error) {
       if (!current()) return
       if (error instanceof RpcError && error.appError === "session_closed") closeChannel(channel)

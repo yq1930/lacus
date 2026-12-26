@@ -18,8 +18,13 @@ export function readWithdrawResult(value: unknown): WithdrawResult {
 
 export function readQueueEditResult(value: unknown): QueueEditResult {
   const at = "session.input.edit"
-  const status = str(obj(value, at), "status", at)
-  if (status === "edited" || status === "notHeld") return { status }
+  const raw = obj(value, at)
+  const status = str(raw, "status", at)
+  if (status === "edited") {
+    const inputId = optStr(raw, "inputId", at)
+    return inputId === undefined ? { status } : { status, inputId }
+  }
+  if (status === "notHeld") return { status }
   fail(`${at}.status`, "edited or notHeld")
 }
 
@@ -36,6 +41,11 @@ function loadedSkill(text: string): string | undefined {
     .replaceAll("&gt;", ">")
     .replaceAll("&quot;", '"')
     .replaceAll("&amp;", "&")
+}
+
+/** Whether a user content block at `index` is a hidden loaded Skill instruction block (Skills §9). */
+export function isLoadedSkillBlock(block: Record<string, unknown>, index: number): boolean {
+  return index > 0 && block.type === "text" && typeof block.text === "string" && loadedSkill(block.text) !== undefined
 }
 
 /**

@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ArrowDown, ArrowUp, Paperclip } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
 import type { QueuedInput } from "../../../rpc/protocol"
+import { isLoadedSkillBlock } from "../../../rpc/read-events"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
 import { useComposerDrafts } from "./composer-drafts"
@@ -26,10 +27,12 @@ let unmounted = false
 const hasAttachments = computed(() => draft.value?.item.user.content.some((block) => block.type !== "text") === true)
 const unavailable = computed(() => notHeld.value || (draft.value !== undefined && !props.items.some((item) => item.id === draft.value?.item.id)))
 function textOf(item: QueuedInput): string {
+  return item.text
+}
+function skillBlocksOf(item: QueuedInput): Array<Record<string, unknown>> {
   return item.user.content
-    .filter((block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string")
-    .map((block) => block.text)
-    .join("\n")
+    .filter((block, index) => isLoadedSkillBlock(block, index))
+    .map((block) => ({ ...block }))
 }
 function attachmentCount(item: QueuedInput): number {
   return item.user.content.filter((block) => block.type !== "text").length
@@ -81,9 +84,16 @@ async function save(): Promise<void> {
 }
 
 function contentOf(editing: { item: QueuedInput; text: string }): Array<Record<string, unknown>> {
-  const content = editing.item.user.content.filter((block) => block.type !== "text")
-  if (editing.text.trim() !== "") content.unshift({ type: "text", text: editing.text })
-  return content
+  const attachments = editing.item.user.content
+    .filter((block) => block.type !== "text")
+    .map((block) => ({ ...block }))
+  const hasText = editing.text.trim() !== ""
+  if (!hasText && attachments.length === 0) return []
+  // Loaded Skill blocks stay out so `$skill:` edits/removals are re-evaluated by SkillSubmitCheck.
+  return [
+    ...(hasText ? [{ type: "text", text: editing.text }] : []),
+    ...attachments,
+  ]
 }
 
 async function saveAndSteer(): Promise<void> {
@@ -152,21 +162,25 @@ async function moveItem(index: number, delta: -1 | 1): Promise<void> {
   const secondPayload = { content: second.user.content.map((block) => ({ ...block })) }
   const sessionId = props.sessionId
   busy.value = true
+  let rollbackId: string | undefined
   try {
     const res1 = await chat.editQueuedInput(sessionId, first.id, secondPayload)
-    if (unmounted) return
     if (res1.status !== "edited") {
-      toast.push({ tone: "info", title: t("queue.notHeld") })
+      if (!unmounted) toast.push({ tone: "info", title: t("queue.notHeld") })
       return
     }
+    rollbackId = res1.inputId
     const res2 = await chat.editQueuedInput(sessionId, second.id, firstPayload)
-    if (unmounted) return
     if (res2.status !== "edited") {
-      await chat.editQueuedInput(sessionId, first.id, firstPayload).catch(() => undefined)
+      if (rollbackId !== undefined) {
+        await chat.editQueuedInput(sessionId, rollbackId, firstPayload).catch(() => undefined)
+      }
       if (!unmounted) toast.push({ tone: "info", title: t("queue.notHeld") })
     }
   } catch (cause) {
-    await chat.editQueuedInput(sessionId, first.id, firstPayload).catch(() => undefined)
+    if (rollbackId !== undefined) {
+      await chat.editQueuedInput(sessionId, rollbackId, firstPayload).catch(() => undefined)
+    }
     if (!unmounted) toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
     if (!unmounted) busy.value = false
@@ -179,19 +193,32 @@ async function mergeAll(): Promise<void> {
   const first = snapshot[0]!
   const rest = snapshot.slice(1)
   const texts = snapshot.map((item) => textOf(item).trim()).filter((value) => value !== "")
-  const attachments = snapshot.flatMap((item) => item.user.content.filter((block) => block.type !== "text"))
+  const attachments = snapshot.flatMap((item) =>
+    item.user.content.filter((block) => block.type !== "text").map((block) => ({ ...block })),
+  )
+  const seenSkills = new Set<string>()
+  const skills: Array<Record<string, unknown>> = []
+  for (const item of snapshot) {
+    for (const block of skillBlocksOf(item)) {
+      const key = typeof block.text === "string" ? block.text : ""
+      if (key !== "" && !seenSkills.has(key)) {
+        seenSkills.add(key)
+        skills.push(block)
+      }
+    }
+  }
+  if (texts.length === 0 && attachments.length === 0) return
   const content: Array<Record<string, unknown>> = [
     ...(texts.length > 0 ? [{ type: "text", text: texts.join("\n\n") }] : []),
     ...attachments,
+    ...skills,
   ]
-  if (content.length === 0) return
   busy.value = true
   const sessionId = props.sessionId
   try {
     const edited = await chat.editQueuedInput(sessionId, first.id, { content })
-    if (unmounted) return
     if (edited.status !== "edited") {
-      toast.push({ tone: "info", title: t("queue.notHeld") })
+      if (!unmounted) toast.push({ tone: "info", title: t("queue.notHeld") })
       return
     }
     const outcomes = await Promise.allSettled(rest.map((item) => chat.withdrawInput(sessionId, item.id, undefined)))

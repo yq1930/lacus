@@ -6,6 +6,7 @@ import { copyText } from "../../../clipboard"
 import DiffLines from "../../../components/DiffLines.vue"
 import type { TranslationKey } from "../../../i18n"
 import { RpcError } from "../../../rpc/client"
+import { MAIN_BRANCH } from "../../../rpc/protocol"
 import type { FileChange, RewindResult, TurnChanges } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
@@ -21,6 +22,7 @@ import type { DiffLine } from "./tool-display"
  */
 const props = defineProps<{
   sessionId: string
+  branchId?: string
   load: (turnId: string) => Promise<TurnChanges>
   rewind: (turnId: string, paths: string[]) => Promise<RewindResult>
   /** The Session's workspace, so paths under it show relative. */
@@ -52,23 +54,21 @@ function normalizePath(path: string): string {
 /** Extracts line-level diffs from the turn's recorded edit/write tool rows so operators can review before undoing. */
 const previewDiffs = computed<Map<string, PreviewDiff>>(() => {
   const result = new Map<string, PreviewDiff>()
-  const rows = chat.views[props.sessionId]?.rows
-  if (rows === undefined || rows.length === 0) return result
+  const view = chat.views[props.sessionId]
+  const branchId = props.branchId ?? MAIN_BRANCH
+  const rows = branchId === MAIN_BRANCH ? view?.rows : view?.branches[branchId]?.rows
   const targetTurn = turnId.value
-  let slice = rows
-  if (targetTurn !== undefined) {
-    const endIndex = rows.findIndex((row) => row.kind === "turn-summary" && row.turnId === targetTurn)
-    if (endIndex >= 0) {
-      let startIndex = 0
-      for (let index = endIndex - 1; index >= 0; index--) {
-        if (rows[index]!.kind === "turn-summary") {
-          startIndex = index + 1
-          break
-        }
-      }
-      slice = rows.slice(startIndex, endIndex)
+  if (rows === undefined || rows.length === 0 || targetTurn === undefined) return result
+  const endIndex = rows.findIndex((row) => row.kind === "turn-summary" && row.turnId === targetTurn)
+  if (endIndex < 0) return result
+  let startIndex = 0
+  for (let index = endIndex - 1; index >= 0; index--) {
+    if (rows[index]!.kind === "turn-summary") {
+      startIndex = index + 1
+      break
     }
   }
+  const slice = rows.slice(startIndex, endIndex)
   const list = sessionChanges(slice, props.cwd)
   for (const item of list) {
     const lines = item.edits.flatMap((edit) => edit.lines)
