@@ -8,15 +8,15 @@
 //! Session parts ([AuxiliaryModel §4.3](../../../docs/design/appserver/auxiliary-model.md#43-named-binding)).
 use crate::host::{
     AuxiliaryError, AuxiliaryErrorCode, AuxiliaryModelHost, AuxiliaryReply, AuxiliaryRequest,
-    CompleteAuxiliary, HostError, HostErrorKind, ModelChunk, ModelConnection, ModelFailureFacts,
-    ModelFailureOrigin, ModelHost, ModelStopReason, ModelStream, ResolveModelConnection,
-    reasoning_config,
+    AuxiliaryToolReply, CompleteAuxiliary, HostError, HostErrorKind, ModelChunk, ModelConnection,
+    ModelFailureFacts, ModelFailureOrigin, ModelHost, ModelStopReason, ModelStream,
+    ResolveModelConnection, reasoning_config,
 };
 use crate::model_provider::{invoke_with_recovery, session_request};
 use futures_util::StreamExt;
 use lacus_agent_types::{
-    AnthropicThinkingType, ModelCapabilitySnapshot, ModelConfig, ModelId, ModelRequest,
-    SystemPrompt,
+    AnthropicThinkingType, MessagePart, ModelCapabilitySnapshot, ModelConfig, ModelId,
+    ModelRequest, SystemPrompt, ToolCall, ToolDefinition,
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
@@ -87,8 +87,29 @@ pub async fn complete(
     request: AuxiliaryRequest,
     cancel: &CancellationToken,
 ) -> Result<AuxiliaryReply, AuxiliaryError> {
+    let reply = complete_with_tools(host, connection, target, request, Vec::new(), cancel).await?;
+    Ok(AuxiliaryReply {
+        text: reply.text,
+        stop_reason: reply.stop_reason,
+        usage: reply.usage,
+    })
+}
+
+/// Runs one auxiliary call that may offer a bounded set of read-only tools.
+/// When `tools` is empty, behaves identically to [`complete`] (and refuses any
+/// unoffered tool stop).
+pub async fn complete_with_tools(
+    host: &ModelHost,
+    connection: &dyn ResolveModelConnection,
+    target: AuxiliaryTarget,
+    request: AuxiliaryRequest,
+    tools: Vec<ToolDefinition>,
+    cancel: &CancellationToken,
+) -> Result<AuxiliaryToolReply, AuxiliaryError> {
     let limit = target.max_output_tokens;
-    let prompt_cache_key = auxiliary_prompt_cache_key(request.system.as_deref().unwrap_or(""));
+    let mut tools_offered = !tools.is_empty();
+    let prompt_cache_key =
+        auxiliary_prompt_cache_key(request.system.as_deref().unwrap_or(""), &tools);
     let mut model_request = ModelRequest::new(
         target.model.provider_id,
         target.model.model_id,
@@ -97,6 +118,7 @@ pub async fn complete(
     model_request.system = request
         .system
         .map(|text| Arc::new(SystemPrompt::Text(text)));
+    model_request.tools = tools_offered.then(|| Arc::new(tools));
     let mut metadata = model_request.metadata.take().unwrap_or_default();
     metadata
         .extensions
@@ -124,17 +146,26 @@ pub async fn complete(
         &model_request,
         resolved,
         cancel,
-        &mut (),
-        |stream, _, attempt, _| Box::pin(collect(stream, attempt)),
+        &mut tools_offered,
+        |stream, _, attempt, tools_offered| Box::pin(collect(stream, attempt, *tools_offered)),
         crate::model_provider::RetryScope::Side,
     )
     .await
     .map_err(AuxiliaryError::from)
 }
 
-fn auxiliary_prompt_cache_key(system: &str) -> String {
+fn auxiliary_prompt_cache_key(system: &str, tools: &[ToolDefinition]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(system.as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(system.as_bytes());
+    if !tools.is_empty() {
+        hasher.update(b"\0tools:");
+        for tool in tools {
+            hasher.update(tool.name.as_bytes());
+            hasher.update(b",");
+        }
+    }
+    let digest = hasher.finalize();
     let mut key = String::with_capacity("lacus:aux:".len() + 16);
     key.push_str("lacus:aux:");
     for byte in &digest[..8] {
@@ -523,8 +554,12 @@ fn invalid(message: &str) -> AuxiliaryError {
 async fn collect(
     stream: ModelStream,
     attempt: CancellationToken,
-) -> Result<AuxiliaryReply, HostError> {
-    let (mut text, mut usage, mut stop_reason) = (String::new(), None, None);
+    tools_offered: bool,
+) -> Result<AuxiliaryToolReply, HostError> {
+    let (mut text, mut thinking, mut usage, mut stop_reason) =
+        (String::new(), String::new(), None, None);
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut content_parts: Vec<MessagePart> = Vec::new();
     let mut stream = stream;
     loop {
         let chunk = tokio::select! {
@@ -536,20 +571,72 @@ async fn collect(
         };
         let Some(chunk) = chunk else { break };
         match chunk? {
+            ModelChunk::Thinking(delta) => thinking.push_str(&delta),
+            ModelChunk::ThinkingEnd { thinking: full } => {
+                if !full.is_empty() {
+                    thinking = full;
+                }
+            }
             ModelChunk::Text(delta) => text.push_str(&delta),
+            ModelChunk::ToolUse(call) => tool_calls.push(call),
+            ModelChunk::Content(parts) => content_parts = parts,
             ModelChunk::Usage(value) => usage = Some(value),
             ModelChunk::MessageStop { reason, .. } => stop_reason = Some(reason),
             _ => {}
         }
     }
     let stop_reason = stop_reason.ok_or_else(truncated_stream)?;
-    if stop_reason == ModelStopReason::ToolUse {
+    if stop_reason == ModelStopReason::ToolUse && !tools_offered {
         return Err(HostError::failed(
             "Model stopped for a tool it was not offered",
         ));
     }
-    Ok(AuxiliaryReply {
+    if content_parts.is_empty() && (!thinking.is_empty() || !text.is_empty() || !tool_calls.is_empty()) {
+        if !thinking.is_empty() {
+            content_parts.push(MessagePart::Thinking {
+                provider_metadata: None,
+                thinking,
+                start_time: None,
+                end_time: None,
+            });
+        }
+        if !text.is_empty() {
+            content_parts.push(MessagePart::Text {
+                provider_metadata: None,
+                text: text.clone(),
+                start_time: None,
+                end_time: None,
+            });
+        }
+        for call in &tool_calls {
+            content_parts.push(MessagePart::ToolUse {
+                provider_metadata: None,
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.input.clone(),
+                start_time: None,
+            });
+        }
+    } else if !tool_calls.is_empty() {
+        for call in &tool_calls {
+            let exists = content_parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::ToolUse { id, .. } if id == &call.id));
+            if !exists {
+                content_parts.push(MessagePart::ToolUse {
+                    provider_metadata: None,
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                    start_time: None,
+                });
+            }
+        }
+    }
+    Ok(AuxiliaryToolReply {
         text,
+        tool_calls,
+        parts: content_parts,
         stop_reason,
         usage,
     })

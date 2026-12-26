@@ -547,7 +547,7 @@ impl ProviderCatalog {
         }
     }
 
-    fn selectable(&self, id: &str) -> Option<&ProviderModel> {
+    pub(crate) fn selectable(&self, id: &str) -> Option<&ProviderModel> {
         self.models.iter().find(|model| {
             model.id == id
                 && model.unavailable_reason.is_none()

@@ -3,7 +3,7 @@
 use super::{ModelPreferences, ProductResolver, ProviderService};
 use lacus_agent_capabilities::auxiliary_model::{self, AuxiliaryTarget};
 use lacus_agent_capabilities::host::*;
-use lacus_agent_types::ModelId;
+use lacus_agent_types::{ModelId, ToolDefinition};
 use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -30,10 +30,51 @@ impl CompleteAuxiliary for AuxiliaryModel {
             let result = self
                 .owner
                 .owned(&call, move |cancel| {
-                    Box::pin(async move { run(owner, host, target, request, cancel).await })
+                    Box::pin(async move {
+                        let reply =
+                            run_with_tools(owner, host, target, request, Vec::new(), cancel)
+                                .await?;
+                        Ok(AuxiliaryReply {
+                            text: reply.text,
+                            stop_reason: reply.stop_reason,
+                            usage: reply.usage,
+                        })
+                    })
                 })
                 .await;
             auxiliary_model::record(&model, started, result.as_ref());
+            result
+        })
+    }
+
+    fn complete_with_tools(
+        &self,
+        model: ModelId,
+        request: AuxiliaryRequest,
+        tools: Vec<ToolDefinition>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AuxiliaryToolReply, AuxiliaryError>> + Send + '_>> {
+        Box::pin(async move {
+            auxiliary_model::check(&request)?;
+            let call = cancel.child_token();
+            let _dropped = call.clone().drop_guard();
+            let (owner, host) = (self.owner.clone(), self.host.clone());
+            let target = model.clone();
+            let started = Instant::now();
+            let result = self
+                .owner
+                .owned(&call, move |cancel| {
+                    Box::pin(async move {
+                        run_with_tools(owner, host, target, request, tools, cancel).await
+                    })
+                })
+                .await;
+            let summary = result.as_ref().map(|reply| AuxiliaryReply {
+                text: String::new(),
+                stop_reason: reply.stop_reason,
+                usage: reply.usage.clone(),
+            });
+            auxiliary_model::record(&model, started, summary.as_ref().map_err(|e| *e));
             result
         })
     }
@@ -47,13 +88,14 @@ fn unavailable() -> AuxiliaryError {
     }
 }
 
-async fn run(
+async fn run_with_tools(
     owner: Arc<ProviderService>,
     host: Arc<ModelHost>,
     model: ModelId,
     request: AuxiliaryRequest,
+    tools: Vec<ToolDefinition>,
     cancel: CancellationToken,
-) -> Result<AuxiliaryReply, AuxiliaryError> {
+) -> Result<AuxiliaryToolReply, AuxiliaryError> {
     let selectable = owner
         .catalog_for(model.provider_id.clone(), &cancel)
         .await?
@@ -72,6 +114,12 @@ async fn run(
     let snapshot = selection
         .capability_snapshot
         .ok_or_else(|| HostError::failed("Model capabilities are missing"))?;
+    if !tools.is_empty() && !snapshot.capabilities.tool_calling {
+        return Err(AuxiliaryError {
+            code: AuxiliaryErrorCode::InvalidRequest,
+            message: "Model does not support tool calling".into(),
+        });
+    }
     let limit = snapshot.capabilities.max_output_tokens;
     let target = AuxiliaryTarget {
         model,
@@ -79,5 +127,5 @@ async fn run(
         capability_snapshot: Some(snapshot),
         max_output_tokens: limit,
     };
-    auxiliary_model::complete(&host, &ProductResolver(owner), target, request, &cancel).await
+    auxiliary_model::complete_with_tools(&host, &ProductResolver(owner), target, request, tools, &cancel).await
 }

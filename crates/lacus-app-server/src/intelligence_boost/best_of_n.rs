@@ -1,0 +1,1002 @@
+//! Best-of-N Multi-Worktree Candidate Evaluator & Selector (`evaluate_candidates`):
+//! Enables parallel isolated worktree problem-solving (via `agent` with
+//! `isolation: "worktree"`) followed by objective parallel verification,
+//! diff comparison, optional heterogeneous Critic judging, and safe winner
+//! merge + loser cleanup.
+use super::{
+    ActiveBoostModel, clip_chars, configured, critic_tools::filter_sensitive_diff_hunks,
+    is_zero_test_false_pass, resolve_critic_model, shell_hides_failure,
+};
+use crate::{git_workspace, provider::ProviderService, settings::SettingsService};
+use futures_util::future::join_all;
+use lacus_agent_capabilities::{
+    host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, ToolExecutionContext},
+    tool_registry::{ToolContribution, ToolHandler},
+};
+use lacus_agent_types::{
+    ContentBlock, Message, MessageContent, MessagePart, ModelId, Role, ToolCall, ToolContent,
+    ToolDefinition, ToolResult, ToolSource,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+pub(super) const TOOL_NAME: &str = "evaluate_candidates";
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
+const MAX_VERIFY_TIMEOUT_SECS: u64 = 300;
+const MAX_CANDIDATE_DIFF_CHARS: usize = 6_000;
+const MAX_VERIFY_OUTPUT_CHARS: usize = 4_000;
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(90);
+
+const DESCRIPTION: &str = "Compare, objectively verify in parallel, and apply the winning solution from 2–4 isolated Git worktree candidates created via `agent` with `isolation: \"worktree\"`. Actions: `compare` (read-only diff + stats + independent comparative judge), `verify` (runs the exact same verification command in parallel across candidate worktrees, checks exit code & false-pass traps, then ranks passing candidates), and `apply` (cleanly merges the winning branch into the current workspace and optionally cleans up losing `lacus/*` worktrees/branches).";
+
+const JUDGE_SYSTEM_PROMPT: &str = "You are an objective, senior staff engineer judging multiple independent candidate solutions to the same task.
+Compare ONLY concrete evidence: verification pass/fail outcomes, completeness against the goal, correctness on edge cases, absence of regressions, and cleanliness/minimality of the diff.
+Rules:
+- A candidate that passed real verification ALWAYS beats a candidate that failed verification.
+- Among passing candidates, pick the one with highest correctness, best edge-case safety, and cleanest minimal scope.
+Output format:
+WINNER: <exact candidate label>
+RANKING: <label1> > <label2> [> <label3> ...]
+RATIONALE:
+- Concise bullet points explaining concrete technical differences (at most 5 bullets).";
+
+pub(super) fn tool_contribution(
+    cwd: PathBuf,
+    session_id: String,
+    settings: Arc<SettingsService>,
+    provider: Option<Arc<ProviderService>>,
+    auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    active_model: Arc<ActiveBoostModel>,
+) -> ToolContribution {
+    ToolContribution {
+        definition: ToolDefinition {
+            name: TOOL_NAME.to_owned(),
+            description: DESCRIPTION.to_owned(),
+            input_schema: serde_json::from_value(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["compare", "verify", "apply"],
+                        "description": "`compare`: read-only diff & judge ranking; `verify`: run the same command in parallel across candidate worktrees and rank; `apply`: merge winning branch into current workspace and optionally remove losing lacus/* branches/worktrees."
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Concise task specification and acceptance criteria for comparative judging."
+                    },
+                    "candidates": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 4,
+                        "description": "Candidate solutions (for `compare` and `verify`).",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["label", "branch"],
+                            "properties": {
+                                "label": { "type": "string", "description": "Short label such as `minimal` or `refactor`." },
+                                "branch": { "type": "string", "description": "Local Git branch name produced by the worktree member (e.g. `lacus/...`)." },
+                                "path": { "type": "string", "description": "Registered worktree path (required for `verify`, optional for `compare`)." }
+                            }
+                        }
+                    },
+                    "verifyCommand": {
+                        "type": "string",
+                        "description": "Shell verification command run identically in every candidate worktree (required for `verify`)."
+                    },
+                    "timeoutSecs": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 300,
+                        "description": "Per-candidate timeout in seconds for `verify` (default 120)."
+                    },
+                    "useJudge": {
+                        "type": "boolean",
+                        "description": "Whether to invoke the configured Critic model as comparative tie-breaker/judge (default true)."
+                    },
+                    "winnerBranch": {
+                        "type": "string",
+                        "description": "Winning local branch to merge into the current workspace (required for `apply`)."
+                    },
+                    "loserBranches": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Losing `lacus/*` branches to clean up after a successful merge (for `apply`)."
+                    },
+                    "cleanupLosers": {
+                        "type": "boolean",
+                        "description": "Remove losing `lacus/*` worktrees and branches after merge (default true)."
+                    }
+                }
+            }))
+            .expect("valid evaluate_candidates tool schema"),
+            source: ToolSource::Extension,
+            risk: Some("execute_process".to_owned()),
+            metadata: None,
+            file_changes: None,
+        },
+        handler: Arc::new(EvaluateCandidatesHandler {
+            cwd,
+            session_id,
+            settings,
+            provider,
+            auxiliary,
+            active_model,
+        }),
+    }
+}
+
+struct EvaluateCandidatesHandler {
+    cwd: PathBuf,
+    session_id: String,
+    settings: Arc<SettingsService>,
+    provider: Option<Arc<ProviderService>>,
+    auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    active_model: Arc<ActiveBoostModel>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateSpec {
+    label: String,
+    branch: String,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EvaluateInput {
+    action: String,
+    goal: Option<String>,
+    #[serde(default)]
+    candidates: Vec<CandidateSpec>,
+    verify_command: Option<String>,
+    timeout_secs: Option<u64>,
+    use_judge: Option<bool>,
+    winner_branch: Option<String>,
+    #[serde(default)]
+    loser_branches: Vec<String>,
+    cleanup_losers: Option<bool>,
+}
+
+struct CandidateReport {
+    label: String,
+    branch: String,
+    commits: u64,
+    files_changed: Vec<String>,
+    shortstat: String,
+    diff_excerpt: String,
+    uncommitted: bool,
+    verify: Option<VerifyOutcome>,
+}
+
+struct VerifyOutcome {
+    passed: bool,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    zero_test_false_pass: bool,
+    hides_failure: bool,
+    timed_out: bool,
+    output_excerpt: String,
+}
+
+impl ToolHandler for EvaluateCandidatesHandler {
+    fn risk(&self, call: &ToolCall) -> Option<&'static str> {
+        match call.input.get("action").and_then(Value::as_str) {
+            Some("compare") => Some("read_workspace"),
+            Some("apply") => Some("write_filesystem"),
+            _ => Some("execute_process"),
+        }
+    }
+
+    fn is_read_only_call(&self, call: &ToolCall) -> bool {
+        call.input.get("action").and_then(Value::as_str) == Some("compare")
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            let input: EvaluateInput = match serde_json::from_value(Value::Object(call.input)) {
+                Ok(parsed) => parsed,
+                Err(error) => return Ok(err_result(format!("Invalid input: {error}"))),
+            };
+            match input.action.as_str() {
+                "compare" => Ok(self.run_compare_or_verify(input, false, &context, &cancel).await),
+                "verify" => Ok(self.run_compare_or_verify(input, true, &context, &cancel).await),
+                "apply" => Ok(self.run_apply(input, &cancel).await),
+                other => Ok(err_result(format!(
+                    "Unknown action `{other}`; expected `compare`, `verify`, or `apply`."
+                ))),
+            }
+        })
+    }
+}
+
+impl EvaluateCandidatesHandler {
+    async fn run_compare_or_verify(
+        &self,
+        input: EvaluateInput,
+        run_verify: bool,
+        context: &ToolExecutionContext,
+        cancel: &CancellationToken,
+    ) -> ToolResult {
+        if input.candidates.len() < 2 || input.candidates.len() > 4 {
+            return err_result("`candidates` must include between 2 and 4 entries.");
+        }
+        let verify_cmd = if run_verify {
+            let Some(cmd) = input
+                .verify_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            else {
+                return err_result("`verifyCommand` is required when `action` is `verify`.");
+            };
+            Some(cmd.to_owned())
+        } else {
+            None
+        };
+        let (repo_root, worktrees_by_branch, worktrees_by_path) =
+            match inspect_repo_worktrees(&self.cwd).await {
+                Ok(info) => info,
+                Err(error) => return err_result(error),
+            };
+        let base_head = match git_rev_parse(&repo_root, "HEAD").await {
+            Ok(commit) => commit,
+            Err(error) => return err_result(format!("Cannot resolve HEAD: {error}")),
+        };
+        let timeout = Duration::from_secs(
+            input
+                .timeout_secs
+                .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS)
+                .clamp(10, MAX_VERIFY_TIMEOUT_SECS),
+        );
+
+        let mut validated = Vec::with_capacity(input.candidates.len());
+        for spec in input.candidates {
+            let label = spec.label.trim().to_owned();
+            let branch = spec.branch.trim().to_owned();
+            if label.is_empty() || !valid_branch_name(&branch) {
+                return err_result(format!(
+                    "Invalid candidate label `{label}` or branch `{branch}`."
+                ));
+            }
+            if git_rev_parse(&repo_root, &format!("refs/heads/{branch}"))
+                .await
+                .is_err()
+            {
+                return err_result(format!("Local branch `{branch}` does not exist."));
+            }
+            let worktree_path = match spec.path.as_deref().map(str::trim).filter(|p| !p.is_empty())
+            {
+                Some(raw) => {
+                    let Ok(canon) = tokio::fs::canonicalize(raw).await else {
+                        return err_result(format!(
+                            "Candidate `{label}` path `{raw}` does not exist."
+                        ));
+                    };
+                    match worktrees_by_path.get(&canon) {
+                        Some(Some(wt_branch)) if wt_branch == &branch => Some(canon),
+                        Some(Some(other)) => {
+                            return err_result(format!(
+                                "Candidate `{label}` path `{raw}` is checked out on branch `{other}`, not `{branch}`."
+                            ));
+                        }
+                        Some(None) => {
+                            return err_result(format!(
+                                "Candidate `{label}` path `{raw}` is on a detached HEAD, not branch `{branch}`."
+                            ));
+                        }
+                        None => {
+                            return err_result(format!(
+                                "Candidate `{label}` path `{raw}` is not a registered worktree of this repository."
+                            ));
+                        }
+                    }
+                }
+                None => worktrees_by_branch.get(&branch).cloned(),
+            };
+            if run_verify {
+                let Some(path) = worktree_path.as_ref() else {
+                    return err_result(format!(
+                        "Candidate `{label}` (`{branch}`) has no registered worktree path; pass `path` or keep the worktree open for `verify`."
+                    ));
+                };
+                if path == &repo_root {
+                    return err_result(format!(
+                        "Candidate `{label}` (`{branch}`) points to the leader's main workspace; run verification only in isolated candidate worktrees."
+                    ));
+                }
+            }
+            validated.push((label, branch, worktree_path));
+        }
+
+        // Gather diffs & run verification commands across all candidates in parallel.
+        let futures = validated.into_iter().map(|(label, branch, wt_path)| {
+            let repo_root = repo_root.clone();
+            let base_head = base_head.clone();
+            let verify_cmd = verify_cmd.clone();
+            let cancel = cancel.clone();
+            async move {
+                let commits = git_commit_count(&repo_root, &base_head, &branch).await;
+                let files_changed = git_changed_files(&repo_root, &base_head, &branch).await;
+                let shortstat = git_shortstat(&repo_root, &base_head, &branch).await;
+                let diff_excerpt = git_branch_diff(&repo_root, &base_head, &branch).await;
+                let uncommitted = match &wt_path {
+                    Some(path) => git_has_uncommitted(path).await,
+                    None => false,
+                };
+                let verify = match (&verify_cmd, &wt_path) {
+                    (Some(cmd), Some(path)) => {
+                        Some(run_verify_command(path, cmd, timeout, &cancel).await)
+                    }
+                    _ => None,
+                };
+                CandidateReport {
+                    label,
+                    branch,
+                    commits,
+                    files_changed,
+                    shortstat,
+                    diff_excerpt,
+                    uncommitted,
+                    verify,
+                }
+            }
+        });
+        let reports = join_all(futures).await;
+        if cancel.is_cancelled() {
+            return err_result("Candidate evaluation cancelled.");
+        }
+
+        let mut ranked_indices: Vec<usize> = (0..reports.len()).collect();
+        ranked_indices.sort_by(|&a, &b| {
+            let ra = &reports[a];
+            let rb = &reports[b];
+            let pa = ra.verify.as_ref().is_some_and(|v| v.passed);
+            let pb = rb.verify.as_ref().is_some_and(|v| v.passed);
+            pb.cmp(&pa)
+                .then_with(|| ra.uncommitted.cmp(&rb.uncommitted))
+                .then_with(|| (rb.commits > 0).cmp(&(ra.commits > 0)))
+                .then_with(|| ra.files_changed.len().cmp(&rb.files_changed.len()))
+        });
+
+        let passing_count = reports
+            .iter()
+            .filter(|r| r.verify.as_ref().is_some_and(|v| v.passed))
+            .count();
+        let should_judge = input.use_judge.unwrap_or(true)
+            && self.auxiliary.is_some()
+            && (!run_verify || passing_count >= 2 || passing_count == 0);
+
+        let judge_summary = if should_judge {
+            self.run_comparative_judge(
+                input.goal.as_deref().unwrap_or(""),
+                &reports,
+                &context.branch_id,
+                cancel,
+            )
+            .await
+        } else {
+            None
+        };
+        if cancel.is_cancelled() {
+            return err_result("Candidate evaluation cancelled.");
+        }
+        // Promote the Comparative Judge's chosen WINNER to rank #1 when allowed
+        // (never overriding an objectively verified passing candidate with a failed one).
+        if let Some((_, verdict)) = &judge_summary
+            && let Some(winner_label) = parse_judge_winner(verdict)
+            && let Some(pos) = ranked_indices
+                .iter()
+                .position(|&idx| reports[idx].label.eq_ignore_ascii_case(winner_label))
+        {
+            let chosen_idx = ranked_indices[pos];
+            let eligible = !run_verify
+                || passing_count == 0
+                || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed);
+            if eligible {
+                ranked_indices.remove(pos);
+                ranked_indices.insert(0, chosen_idx);
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Best-of-{} candidate evaluation ({}, base {}):",
+            reports.len(),
+            if run_verify { "verify" } else { "compare" },
+            &base_head[..base_head.len().min(8)]
+        ));
+        for (rank, &idx) in ranked_indices.iter().enumerate() {
+            let report = &reports[idx];
+            let status = match &report.verify {
+                Some(v) if v.passed => format!("PASS ({} ms)", v.duration_ms),
+                Some(v) if v.timed_out => format!("TIMEOUT ({} ms)", v.duration_ms),
+                Some(v) if v.zero_test_false_pass => {
+                    format!("FALSE-PASS (0 tests, {} ms)", v.duration_ms)
+                }
+                Some(v) if v.hides_failure => {
+                    format!("UNVERIFIED WRAPPER ({} ms)", v.duration_ms)
+                }
+                Some(v) => format!(
+                    "FAIL (exit {}, {} ms)",
+                    v.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into()),
+                    v.duration_ms
+                ),
+                None => "not verified".into(),
+            };
+            lines.push(format!(
+                "{}. [{}] branch `{}` | verify: {} | commits: {} | files: {} | {}{}",
+                rank + 1,
+                report.label,
+                report.branch,
+                status,
+                report.commits,
+                report.files_changed.len(),
+                if report.shortstat.is_empty() {
+                    "no committed diff"
+                } else {
+                    report.shortstat.as_str()
+                },
+                if report.uncommitted {
+                    " [WARNING: has uncommitted files]"
+                } else {
+                    ""
+                }
+            ));
+            if let Some(verify) = &report.verify
+                && !verify.passed
+                && !verify.output_excerpt.is_empty()
+            {
+                lines.push(format!(
+                    "   failure excerpt: {}",
+                    clip_chars(&verify.output_excerpt, 400).replace('\n', " | ")
+                ));
+            }
+        }
+        if let Some((judge_model, verdict)) = &judge_summary {
+            lines.push(String::new());
+            lines.push(format!("Comparative Judge ({judge_model}):"));
+            lines.push(verdict.clone());
+        }
+
+        let structured_candidates: Vec<Value> = ranked_indices
+            .iter()
+            .map(|&idx| {
+                let r = &reports[idx];
+                json!({
+                    "label": r.label,
+                    "branch": r.branch,
+                    "commits": r.commits,
+                    "filesChanged": r.files_changed,
+                    "shortstat": r.shortstat,
+                    "uncommitted": r.uncommitted,
+                    "verify": r.verify.as_ref().map(|v| json!({
+                        "passed": v.passed,
+                        "exitCode": v.exit_code,
+                        "durationMs": v.duration_ms,
+                        "zeroTestFalsePass": v.zero_test_false_pass,
+                        "hidesFailure": v.hides_failure,
+                        "timedOut": v.timed_out,
+                    })),
+                })
+            })
+            .collect();
+        let top_branch = ranked_indices
+            .first()
+            .map(|&i| reports[i].branch.as_str())
+            .unwrap_or("");
+        let mut structured = serde_json::Map::new();
+        structured.insert("recommendedBranch".into(), json!(top_branch));
+        structured.insert("candidates".into(), json!(structured_candidates));
+        if let Some((judge_model, verdict)) = judge_summary {
+            structured.insert("judgeModel".into(), json!(judge_model));
+            structured.insert("judgeVerdict".into(), json!(verdict));
+        }
+
+        ToolResult {
+            content: ToolContent::Blocks(vec![ContentBlock::Text {
+                text: lines.join("\n"),
+            }]),
+            structured_content: Some(structured),
+            is_error: None,
+            blob_refs: None,
+            background_task: None,
+            context_messages: None,
+            effects: None,
+        }
+    }
+
+    async fn run_comparative_judge(
+        &self,
+        goal: &str,
+        reports: &[CandidateReport],
+        branch_id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<(String, String)> {
+        let auxiliary = self.auxiliary.as_ref()?;
+        let config = configured(&self.settings, cancel).await;
+        let session_model = self.active_model.for_branch(branch_id);
+        let judge_model: ModelId =
+            resolve_critic_model(self.provider.as_ref(), &config, &session_model, cancel).await;
+        if super::is_test_or_local_model(&judge_model) {
+            return None;
+        }
+        let mut sections = Vec::new();
+        if !goal.trim().is_empty() {
+            sections.push(format!("## Task Goal & Acceptance Criteria\n{}", clip_chars(goal.trim(), 2_000)));
+        }
+        for report in reports {
+            let verify_line = match &report.verify {
+                Some(v) => format!(
+                    "passed={}, exit={:?}, duration_ms={}, zero_test={}, hides_failure={}, timed_out={}\nOutput excerpt:\n{}",
+                    v.passed,
+                    v.exit_code,
+                    v.duration_ms,
+                    v.zero_test_false_pass,
+                    v.hides_failure,
+                    v.timed_out,
+                    clip_chars(&v.output_excerpt, 1_000)
+                ),
+                None => "not run".into(),
+            };
+            sections.push(format!(
+                "## Candidate `{}` (branch `{}`)\nCommits: {} | Uncommitted: {} | Stat: {}\nFiles: {}\nVerification:\n{}\n\nDiff:\n{}",
+                report.label,
+                report.branch,
+                report.commits,
+                report.uncommitted,
+                report.shortstat,
+                report.files_changed.join(", "),
+                verify_line,
+                report.diff_excerpt
+            ));
+        }
+        let request = AuxiliaryRequest {
+            system: Some(JUDGE_SYSTEM_PROMPT.to_owned()),
+            messages: vec![Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: clip_chars(&sections.join("\n\n"), 24_000),
+                    start_time: None,
+                    end_time: None,
+                }]),
+            }],
+            max_output_tokens: Some(2_048),
+            session_id: Some(self.session_id.clone()),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let step_cancel = cancel.child_token();
+        let reply = match tokio::time::timeout(
+            JUDGE_TIMEOUT,
+            auxiliary
+                .0
+                .complete(judge_model.clone(), request, step_cancel.clone()),
+        )
+        .await
+        {
+            Ok(Ok(reply)) if !reply.text.trim().is_empty() => reply.text.trim().to_owned(),
+            _ => {
+                step_cancel.cancel();
+                return None;
+            }
+        };
+        Some((
+            format!("{}/{}", judge_model.provider_id, judge_model.model_id),
+            clip_chars(&reply, 2_000),
+        ))
+    }
+
+    async fn run_apply(&self, input: EvaluateInput, cancel: &CancellationToken) -> ToolResult {
+        let Some(winner) = input
+            .winner_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| valid_branch_name(b))
+            .map(str::to_owned)
+        else {
+            return err_result("`winnerBranch` must be a valid local Git branch name.");
+        };
+        let (repo_root, worktrees_by_branch, _) = match inspect_repo_worktrees(&self.cwd).await {
+            Ok(info) => info,
+            Err(error) => return err_result(error),
+        };
+        if git_rev_parse(&repo_root, &format!("refs/heads/{winner}"))
+            .await
+            .is_err()
+        {
+            return err_result(format!("Winner branch `{winner}` does not exist."));
+        }
+        // Refuse if leader working tree has uncommitted tracked edits so user work is safe.
+        let mut status_cmd = git_workspace::git(&repo_root);
+        status_cmd.args(["status", "--porcelain", "--untracked-files=no"]);
+        match git_workspace::run(status_cmd, GIT_TIMEOUT).await {
+            Ok(status) if !status.trim().is_empty() => {
+                return err_result(
+                    "Refused to merge winner branch: current workspace has uncommitted tracked changes. Commit or stash them first.",
+                );
+            }
+            Err(error) => return err_result(format!("git status failed: {error}")),
+            _ => {}
+        }
+        let current_branch = {
+            let mut cmd = git_workspace::git(&repo_root);
+            cmd.args(["rev-parse", "--abbrev-ref", "HEAD"]);
+            git_workspace::run(cmd, GIT_TIMEOUT)
+                .await
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let mut merge_cmd = git_workspace::git(&repo_root);
+        merge_cmd.args(["merge", "--no-edit", "--", &winner]);
+        let merge_output = git_workspace::run_cancelled(merge_cmd, GIT_TIMEOUT, cancel).await;
+        if cancel.is_cancelled() {
+            let mut abort = git_workspace::git(&repo_root);
+            abort.args(["merge", "--abort"]);
+            let _ = git_workspace::run(abort, GIT_TIMEOUT).await;
+            return err_result("Cancelled (merge cleanly aborted).");
+        }
+        if let Err(error) = merge_output {
+            let mut abort = git_workspace::git(&repo_root);
+            abort.args(["merge", "--abort"]);
+            let _ = git_workspace::run(abort, GIT_TIMEOUT).await;
+            return err_result(format!(
+                "Merging `{winner}` failed and was cleanly aborted: {error}"
+            ));
+        }
+
+        let mut cleaned = Vec::new();
+        if input.cleanup_losers.unwrap_or(true) {
+            for loser in input.loser_branches {
+                let loser = loser.trim();
+                // Safety invariant: only ever delete Lacus-created `lacus/*` branches.
+                if !loser.starts_with("lacus/")
+                    || !valid_branch_name(loser)
+                    || loser == winner
+                    || loser == current_branch
+                {
+                    continue;
+                }
+                if let Some(wt_path) = worktrees_by_branch.get(loser) {
+                    let mut rm = git_workspace::git(&repo_root);
+                    rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
+                    let _ = git_workspace::run(rm, GIT_TIMEOUT).await;
+                }
+                let mut del = git_workspace::git(&repo_root);
+                del.args(["branch", "-D", "--", loser]);
+                if git_workspace::run(del, GIT_TIMEOUT).await.is_ok() {
+                    cleaned.push(loser.to_owned());
+                }
+            }
+        }
+
+        let summary = if cleaned.is_empty() {
+            format!("Merged winning candidate branch `{winner}` into `{current_branch}`.")
+        } else {
+            format!(
+                "Merged winning candidate branch `{winner}` into `{current_branch}` and cleaned up losing candidate(s): {}.",
+                cleaned.join(", ")
+            )
+        };
+        let mut structured = serde_json::Map::new();
+        structured.insert("mergedBranch".into(), json!(winner));
+        structured.insert("cleanedBranches".into(), json!(cleaned));
+        ToolResult {
+            content: ToolContent::Blocks(vec![ContentBlock::Text { text: summary }]),
+            structured_content: Some(structured),
+            is_error: None,
+            blob_refs: None,
+            background_task: None,
+            context_messages: None,
+            effects: None,
+        }
+    }
+}
+
+fn err_result(message: impl Into<String>) -> ToolResult {
+    ToolResult {
+        content: ToolContent::Blocks(vec![ContentBlock::Text {
+            text: message.into(),
+        }]),
+        structured_content: None,
+        is_error: Some(true),
+        blob_refs: None,
+        background_task: None,
+        context_messages: None,
+        effects: None,
+    }
+}
+
+fn valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+async fn inspect_repo_worktrees(
+    cwd: &Path,
+) -> Result<(PathBuf, HashMap<String, PathBuf>, HashMap<PathBuf, Option<String>>), String> {
+    let mut top = git_workspace::git(cwd);
+    top.args(["rev-parse", "--show-toplevel"]);
+    let root_str = git_workspace::run(top, GIT_TIMEOUT)
+        .await
+        .map_err(|err| format!("Not inside a Git repository: {err}"))?;
+    let root = tokio::fs::canonicalize(root_str.trim())
+        .await
+        .unwrap_or_else(|_| PathBuf::from(root_str.trim()));
+
+    let mut list = git_workspace::git(&root);
+    list.args(["worktree", "list", "--porcelain"]);
+    let raw = git_workspace::run(list, GIT_TIMEOUT)
+        .await
+        .map_err(|err| format!("git worktree list failed: {err}"))?;
+    let mut by_branch = HashMap::new();
+    let mut by_path = HashMap::new();
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+    for line in raw.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(path) = current_path.take() {
+                let canon = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+                let branch = current_branch.take();
+                if let Some(b) = &branch {
+                    by_branch.insert(b.clone(), canon.clone());
+                }
+                by_path.insert(canon, branch);
+            }
+            current_branch = None;
+        } else if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(path.trim()));
+        } else if let Some(branch_ref) = line.strip_prefix("branch refs/heads/") {
+            current_branch = Some(branch_ref.trim().to_owned());
+        }
+    }
+    Ok((root, by_branch, by_path))
+}
+
+async fn git_rev_parse(root: &Path, rev: &str) -> Result<String, String> {
+    let mut cmd = git_workspace::git(root);
+    cmd.args(["rev-parse", "--verify", rev]);
+    git_workspace::run(cmd, GIT_TIMEOUT)
+        .await
+        .map(|s| s.trim().to_owned())
+        .map_err(|e| e.to_string())
+}
+
+async fn git_commit_count(root: &Path, base: &str, branch: &str) -> u64 {
+    let mut cmd = git_workspace::git(root);
+    cmd.args(["rev-list", "--count", &format!("{base}..{branch}")]);
+    git_workspace::run(cmd, GIT_TIMEOUT)
+        .await
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+async fn git_changed_files(root: &Path, base: &str, branch: &str) -> Vec<String> {
+    let mut cmd = git_workspace::git(root);
+    cmd.args(["diff", "--name-only", &format!("{base}...{branch}")]);
+    git_workspace::run(cmd, GIT_TIMEOUT)
+        .await
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn git_shortstat(root: &Path, base: &str, branch: &str) -> String {
+    let mut cmd = git_workspace::git(root);
+    cmd.args(["diff", "--shortstat", &format!("{base}...{branch}")]);
+    git_workspace::run(cmd, GIT_TIMEOUT)
+        .await
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
+}
+
+async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
+    let mut cmd = git_workspace::git(root);
+    cmd.args([
+        "diff",
+        "--no-color",
+        &format!("{base}...{branch}"),
+        "--",
+        ".",
+    ]);
+    match git_workspace::run(cmd, GIT_TIMEOUT).await {
+        Ok(diff) => {
+            let safe = filter_sensitive_diff_hunks(&diff);
+            if !safe.trim().is_empty() {
+                clip_chars(safe.trim(), MAX_CANDIDATE_DIFF_CHARS)
+            } else {
+                "(no committed diff)".into()
+            }
+        }
+        _ => "(no committed diff)".into(),
+    }
+}
+
+async fn git_has_uncommitted(path: &Path) -> bool {
+    let mut cmd = git_workspace::git(path);
+    cmd.args(["status", "--porcelain"]);
+    git_workspace::run(cmd, GIT_TIMEOUT)
+        .await
+        .is_ok_and(|s| !s.trim().is_empty())
+}
+
+async fn run_verify_command(
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> VerifyOutcome {
+    let started = Instant::now();
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.args(["-c", command]);
+        c.process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                zero_test_false_pass: false,
+                hides_failure: false,
+                timed_out: false,
+                output_excerpt: format!("Failed to spawn command: {error}"),
+            };
+        }
+    };
+    let pid = child.id();
+
+    let output = tokio::select! {
+        _ = cancel.cancelled() => {
+            kill_process_group(pid);
+            return VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                zero_test_false_pass: false,
+                hides_failure: false,
+                timed_out: false,
+                output_excerpt: "Verification cancelled.".into(),
+            };
+        }
+        res = tokio::time::timeout(timeout, child.wait_with_output()) => res,
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match output {
+        Ok(Ok(out)) => {
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            if !out.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            }
+            let exit_code = out.status.code();
+            let zero_test = out.status.success() && is_zero_test_false_pass(command, &combined);
+            let hides_failure = out.status.success() && shell_hides_failure(command, &combined);
+            let passed = out.status.success() && !zero_test && !hides_failure;
+            // Keep the tail of output (where test summaries & errors live).
+            let excerpt = tail_chars(combined.trim(), MAX_VERIFY_OUTPUT_CHARS);
+            VerifyOutcome {
+                passed,
+                exit_code,
+                duration_ms,
+                zero_test_false_pass: zero_test,
+                hides_failure,
+                timed_out: false,
+                output_excerpt: excerpt,
+            }
+        }
+        Ok(Err(error)) => {
+            kill_process_group(pid);
+            VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                duration_ms,
+                zero_test_false_pass: false,
+                hides_failure: false,
+                timed_out: false,
+                output_excerpt: format!("Verification I/O error: {error}"),
+            }
+        }
+        Err(_) => {
+            kill_process_group(pid);
+            VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                duration_ms,
+                zero_test_false_pass: false,
+                hides_failure: false,
+                timed_out: true,
+                output_excerpt: format!("Verification command timed out after {}s.", timeout.as_secs()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: negative pid targets the isolated process group led by our child.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: Option<u32>) {}
+
+fn parse_judge_winner(verdict: &str) -> Option<&str> {
+    for line in verdict.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("WINNER:")
+            .or_else(|| trimmed.strip_prefix("winner:"))?;
+        let candidate = rest
+            .trim()
+            .trim_matches('`')
+            .trim_matches('*')
+            .trim_matches('"')
+            .trim();
+        if !candidate.is_empty() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn tail_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        text.to_owned()
+    } else {
+        let skipped = count - max;
+        format!("...(truncated)\n{}", text.chars().skip(skipped).collect::<String>())
+    }
+}

@@ -377,7 +377,14 @@ impl Permission {
         let target = self
             .resolve_target(category, path, home.clone(), read_facts.is_some(), cancel)
             .await?;
-        let command = match (category, call.input.get("command")) {
+        let command = match (
+            category,
+            call.input.get("command").or_else(|| {
+                (call.name == "evaluate_candidates")
+                    .then(|| call.input.get("verifyCommand"))
+                    .flatten()
+            }),
+        ) {
             (Risk::Execute, Some(serde_json::Value::String(command))) => Some(command.as_str()),
             _ => None,
         };

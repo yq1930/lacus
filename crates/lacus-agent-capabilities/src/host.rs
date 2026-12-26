@@ -664,6 +664,17 @@ pub struct AuxiliaryReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
+/// Reply of a tool-enabled auxiliary turn (used by trusted server-side
+/// read-only Critic / Escalation verifiers), preserving native assistant parts
+/// so multi-turn tool continuation works across reasoning protocols.
+#[derive(Debug, Clone)]
+pub struct AuxiliaryToolReply {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub parts: Vec<MessagePart>,
+    pub stop_reason: ModelStopReason,
+    pub usage: Option<Usage>,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuxiliaryErrorCode {
     InvalidRequest,
@@ -710,6 +721,43 @@ pub trait CompleteAuxiliary: Send + Sync + 'static {
         request: AuxiliaryRequest,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<AuxiliaryReply, AuxiliaryError>> + Send + '_>>;
+
+    fn complete_with_tools(
+        &self,
+        model: ModelId,
+        request: AuxiliaryRequest,
+        tools: Vec<ToolDefinition>,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AuxiliaryToolReply, AuxiliaryError>> + Send + '_>> {
+        if !tools.is_empty() {
+            return Box::pin(async {
+                Err(AuxiliaryError {
+                    code: AuxiliaryErrorCode::InvalidRequest,
+                    message: "Tool-enabled auxiliary calls are not supported by this host".into(),
+                })
+            });
+        }
+        Box::pin(async move {
+            let reply = self.complete(model, request, cancel).await?;
+            let parts = if reply.text.is_empty() {
+                Vec::new()
+            } else {
+                vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: reply.text.clone(),
+                    start_time: None,
+                    end_time: None,
+                }]
+            };
+            Ok(AuxiliaryToolReply {
+                text: reply.text,
+                tool_calls: Vec::new(),
+                parts,
+                stop_reason: reply.stop_reason,
+                usage: reply.usage,
+            })
+        })
+    }
 }
 pub struct AuxiliaryModelHost(pub Arc<dyn CompleteAuxiliary>);
 
