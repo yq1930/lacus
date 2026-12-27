@@ -989,7 +989,7 @@ fn parse_judge_winner(verdict: &str) -> Option<&str> {
         };
         let candidate = rest
             .trim()
-            .trim_matches(|character: char| character.is_whitespace() || matches!(character, '`' | '*' | '"' | '\''))
+            .trim_matches(|character: char| character.is_whitespace() || matches!(character, '`' | '*' | '_' | '"' | '\''))
             .trim();
         if !candidate.is_empty() {
             return Some(candidate);
