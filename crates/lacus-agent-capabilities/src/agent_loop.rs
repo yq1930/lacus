@@ -23,6 +23,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(PartialEq)]
@@ -51,7 +52,8 @@ struct Request {
 const MAX_TOKENS_ESCALATION_RETRIES: u8 = 2;
 const MAX_MALFORMED_TOOL_RETRIES: u8 = 2;
 const MAX_EMPTY_REPLY_RETRIES: u8 = 2;
-const MAX_STREAM_INTERRUPTED_RETRIES: u8 = 2;
+const MAX_CONSECUTIVE_TRANSIENT_RETRIES: u8 = 4;
+const MAX_TURN_TRANSIENT_RETRIES: u8 = 12;
 
 struct Turn {
     id: String,
@@ -72,9 +74,11 @@ struct Turn {
     /// Number of automatic retries when a thinking model ends with thinking
     /// only (zero visible text and zero tool calls).
     empty_reply_retries: u8,
-    /// Number of automatic continuations when a streaming response breaks
-    /// mid-output due to a transient transport/body decode failure.
-    stream_interrupted_retries: u8,
+    /// Consecutive automatic recoveries on transient stream/transport/provider
+    /// errors; resets to 0 whenever a model call completes cleanly.
+    consecutive_transient_retries: u8,
+    /// Hard safety cap on total transient recoveries within a single turn.
+    total_transient_retries: u8,
     /// One-shot `max_tokens` override applied on the next fresh preparation
     /// after a partial-output `max_tokens` truncation.
     max_tokens_override: Option<f64>,
@@ -83,6 +87,8 @@ struct Turn {
     /// One-shot cache-safe trailing user nudge appended after `prefix_len`
     /// (not persisted to timeline) to guide recovery from empty/malformed output.
     retry_nudge: Option<String>,
+    /// One-shot cancellable backoff delay before preparing the next retry.
+    retry_delay: Option<Duration>,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -256,10 +262,12 @@ impl AgentLoop {
             max_tokens_retries: 0,
             malformed_tool_retries: 0,
             empty_reply_retries: 0,
-            stream_interrupted_retries: 0,
+            consecutive_transient_retries: 0,
+            total_transient_retries: 0,
             max_tokens_override: None,
             step_down_reasoning: false,
             retry_nudge: None,
+            retry_delay: None,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -618,10 +626,12 @@ impl AgentLoop {
                         max_tokens_retries: 0,
                         malformed_tool_retries: 0,
                         empty_reply_retries: 0,
-                        stream_interrupted_retries: 0,
+                        consecutive_transient_retries: 0,
+                        total_transient_retries: 0,
                         max_tokens_override: None,
                         step_down_reasoning: false,
                         retry_nudge: None,
+                        retry_delay: None,
                     });
                 }
                 EventKind::TurnEnd(_) => *slot = None,
@@ -769,12 +779,22 @@ impl AgentLoop {
         max_tokens_override: Option<f64>,
         step_down_reasoning: bool,
         retry_nudge: Option<String>,
+        retry_delay: Option<Duration>,
     ) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
             let work = AssertUnwindSafe(async {
+                if let Some(delay) = retry_delay {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Err(AgentError::Cancelled("Operation cancelled".into()));
+                        }
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
                 if let Some(mut source) = recovery {
                     owner
                         .binding
@@ -1269,6 +1289,7 @@ impl AgentLoop {
                     turn.max_tokens_override.take(),
                     std::mem::take(&mut turn.step_down_reasoning),
                     turn.retry_nudge.take(),
+                    turn.retry_delay.take(),
                 ));
             }
             EventKind::Thinking(_) if request.stage == Stage::Model => {
@@ -1300,6 +1321,42 @@ impl AgentLoop {
                         {
                             let mut source = request.source.clone().expect("checked source");
                             source.recovery = budget.clone();
+                            self.next_model(turn, Some(source), event.sequence)?;
+                            recovered = true;
+                        } else if self.policy.is_some()
+                            && turn.interrupted.is_none()
+                            && self.driven()
+                            && request
+                                .source
+                                .as_ref()
+                                .is_some_and(|s| s.recovery.is_none())
+                            && is_context_limit_error(error)
+                        {
+                            // Automatically compact and retry when an upstream router reports
+                            // context-length overflow without structured budget facts.
+                            let mut source = request.source.clone().expect("checked source");
+                            let snapshot = source.request.capability_snapshot.as_ref();
+                            let context_window = snapshot
+                                .map(|s| s.capabilities.context_window as f64)
+                                .filter(|v| *v > 0.0)
+                                .unwrap_or(200_000.0);
+                            let requested_max = source
+                                .request
+                                .config
+                                .as_ref()
+                                .and_then(|c| c.max_tokens)
+                                .filter(|v| *v > 0.0)
+                                .or_else(|| {
+                                    snapshot.map(|s| s.capabilities.max_output_tokens as f64)
+                                })
+                                .unwrap_or(8_192.0);
+                            source.recovery = Some(ProviderOutputBudgetFacts {
+                                input_tokens: context_window,
+                                context_window,
+                                requested_max_tokens: requested_max,
+                                allowed_max_tokens: 0.0,
+                                ratio: 1.0,
+                            });
                             self.next_model(turn, Some(source), event.sequence)?;
                             recovered = true;
                         } else if self.policy.is_some()
@@ -1394,23 +1451,29 @@ impl AgentLoop {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
-                        } else if (!request.started.is_empty()
-                            || request.has_text
-                            || request.has_thinking)
-                            && turn.interrupted.is_none()
+                        } else if turn.interrupted.is_none()
                             && self.driven()
-                            && turn.stream_interrupted_retries < MAX_STREAM_INTERRUPTED_RETRIES
-                            && is_recoverable_stream_interruption(error)
+                            && turn.consecutive_transient_retries
+                                < MAX_CONSECUTIVE_TRANSIENT_RETRIES
+                            && turn.total_transient_retries < MAX_TURN_TRANSIENT_RETRIES
+                            && is_recoverable_transient_error(error)
                         {
-                            // When a streaming response drops mid-output (e.g. upstream body
-                            // decode/EOF disconnect after thinking or tool_use_start), the
-                            // transport layer could not replay the request, and any partial
-                            // tool calls were already cleanly closed on the timeline. Continue
-                            // from the updated history instead of aborting the whole turn.
-                            turn.stream_interrupted_retries += 1;
-                            turn.retry_nudge = Some(
-                                "Your previous response stream was interrupted mid-output by a transient network/transport error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
-                            );
+                            // Self-heal transient stream drops, body decode failures, network
+                            // resets, overload (5xx), and rate-limit (429) errors with bounded
+                            // cancellable backoff so long turns recover automatically without
+                            // requiring the user to manually click Retry.
+                            let attempt = turn.consecutive_transient_retries;
+                            turn.consecutive_transient_retries += 1;
+                            turn.total_transient_retries += 1;
+                            turn.retry_delay = Some(transient_retry_delay(error, attempt));
+                            let had_partial_output = !request.started.is_empty()
+                                || request.has_text
+                                || request.has_thinking;
+                            if had_partial_output {
+                                turn.retry_nudge = Some(
+                                    "Your previous response stream was interrupted mid-output by a transient network/provider error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
+                                );
+                            }
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
@@ -1440,6 +1503,7 @@ impl AgentLoop {
                         }
                     }
                     ModelOutputOutcome::Completed { finish_reason } => {
+                        turn.consecutive_transient_retries = 0;
                         request.stage = Stage::Tools;
                         if let Some(error) = turn.failed.clone() {
                             self.end(turn, TurnOutcome::Failed { error })?;
@@ -1485,6 +1549,7 @@ impl AgentLoop {
                     && data.call_event_id.is_some()
                     && request.call_event_id == data.call_event_id =>
             {
+                turn.consecutive_transient_retries = 0;
                 if data
                     .results
                     .iter()
@@ -1865,24 +1930,121 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error.starts_with("json_parse:")
 }
 
-fn is_recoverable_stream_interruption(error: &str) -> bool {
+fn is_context_limit_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    if lower.starts_with("apicall: http 4")
-        && !lower.starts_with("apicall: http 408")
-        && !lower.starts_with("apicall: http 429")
-    {
+    lower.contains("context_length_exceeded")
+        || lower.contains("context_too_long")
+        || lower.contains("context length")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("http 413")
+        || lower.contains("request too large")
+}
+
+fn is_recoverable_transient_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    const PERMANENT: &[&str] = &[
+        "http 400",
+        "http 401",
+        "http 402",
+        "http 403",
+        "http 404",
+        "http 409",
+        "http 413",
+        "http 422",
+        "http 501",
+        "http 505",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication_error",
+        "authentication failed",
+        "unauthorized",
+        "insufficient_quota",
+        "quota_exceeded",
+        "quota exceeded",
+        "credit_exhausted",
+        "billing_error",
+        "invalid_request_error",
+        "content_policy_violation",
+        "safety_block",
+        "moderation_block",
+    ];
+    if PERMANENT.iter().any(|needle| lower.contains(needle)) {
         return false;
     }
-    lower.contains("error decoding response body")
-        || lower.contains("failed to read response body")
-        || lower.contains("strict stream: the stream ended without")
-        || lower.contains("the stream delivered nothing for")
-        || lower.contains("unexpected eof")
-        || lower.contains("incomplete message")
-        || lower.contains("connection reset")
-        || lower.contains("broken pipe")
-        || lower.contains("premature end")
-        || lower.contains("body error")
+    const TRANSIENT: &[&str] = &[
+        "error decoding response body",
+        "failed to read response body",
+        "strict stream: the stream ended without",
+        "the stream delivered nothing for",
+        "unexpected eof",
+        "incomplete message",
+        "connection reset",
+        "broken pipe",
+        "socket hang up",
+        "premature end",
+        "body error",
+        "fetch failed",
+        "network error",
+        "econnreset",
+        "etimedout",
+        "econnrefused",
+        "timed out",
+        "timeout",
+        "http 408",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 520",
+        "http 521",
+        "http 522",
+        "http 523",
+        "http 524",
+        "http 525",
+        "http 526",
+        "http 527",
+        "http 529",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "overloaded",
+        "service unavailable",
+        "temporarily unavailable",
+        "server busy",
+        "server_error",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+    ];
+    TRANSIENT.iter().any(|needle| lower.contains(needle))
+}
+
+fn transient_retry_delay(error: &str, attempt: u8) -> Duration {
+    let lower = error.to_ascii_lowercase();
+    let rate_limited = lower.contains("429")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests");
+    let secs = if rate_limited {
+        match attempt {
+            0 => 8,
+            1 => 16,
+            2 => 30,
+            _ => 45,
+        }
+    } else {
+        match attempt {
+            0 => 2,
+            1 => 5,
+            2 => 10,
+            _ => 20,
+        }
+    };
+    Duration::from_secs(secs)
 }
 
 fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<String> {

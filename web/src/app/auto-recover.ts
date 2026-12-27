@@ -1,0 +1,367 @@
+import { onBeforeUnmount, reactive, watch } from "vue"
+import type { TimelineRow } from "../projection"
+import { MAIN_BRANCH } from "../rpc/protocol"
+import { useChatStore, type SessionView } from "../stores/chat"
+import { useConnectionStore } from "../stores/connection"
+import { classifyError, isAutoRecoverableError, type ErrorKind } from "../features/session/transcript/error-classify"
+
+export type AutoRecoveryState = {
+  sessionId: string
+  branchId: string
+  turnEnd: number
+  kind: "retry" | "compact-and-retry"
+  attempt: number
+  maxAttempts: number
+  remainingSec: number
+  running: boolean
+  reason: ErrorKind | "interrupted"
+}
+
+const CLAIM_PREFIX = "lacus.autoRecover.claim:"
+const CLAIM_TTL_MS = 30_000
+const MAX_TRACKED_KEYS = 400
+
+const DELAYS_BY_REASON: Record<ErrorKind | "interrupted", readonly number[]> = {
+  "stream-interrupted": [3, 10, 25],
+  network: [3, 10, 25],
+  overloaded: [5, 15, 35],
+  "rate-limit": [15, 35, 60],
+  "empty-reply": [2, 6],
+  "context-limit": [2],
+  interrupted: [2],
+  auth: [],
+  generic: [],
+}
+
+type PendingJob = {
+  state: AutoRecoveryState
+  timer?: ReturnType<typeof setInterval>
+  fireAt: number
+}
+
+/** Reactive map of active auto-recovery countdowns keyed by `${sessionId}:${branchId}`. */
+const pending = reactive<Record<string, AutoRecoveryState | undefined>>({})
+const jobs = new Map<string, PendingJob>()
+const attemptsByBranch = new Map<string, number>()
+const baselineTurnEnd = new Map<string, number>()
+const lastCompletedTurn = new Map<string, string>()
+const wasRunningByBranch = new Set<string>()
+const selfTriggeredBranches = new Set<string>()
+const cancelledTurnEnds = new Set<string>()
+const handledTurnEnds = new Set<string>()
+
+function branchKey(sessionId: string, branchId: string): string {
+  return `${sessionId}:${branchId}`
+}
+
+function turnKey(sessionId: string, branchId: string, turnEnd: number): string {
+  return `${sessionId}:${branchId}:${turnEnd}`
+}
+
+function rememberBounded(set: Set<string>, value: string): void {
+  set.add(value)
+  if (set.size > MAX_TRACKED_KEYS) {
+    const first = set.values().next().value
+    if (first !== undefined) set.delete(first)
+  }
+}
+
+/** Prevents two open Lacus windows from firing duplicate retries for the same turn end. */
+function claimCrossWindow(key: string): boolean {
+  try {
+    const storageKey = `${CLAIM_PREFIX}${key}`
+    const now = Date.now()
+    const existing = Number(localStorage.getItem(storageKey) ?? 0)
+    if (existing > 0 && now - existing < CLAIM_TTL_MS) return false
+    localStorage.setItem(storageKey, String(now))
+    return true
+  } catch {
+    return true
+  }
+}
+
+function stopJob(key: string): void {
+  const job = jobs.get(key)
+  if (job?.timer !== undefined) clearInterval(job.timer)
+  jobs.delete(key)
+  delete pending[key]
+}
+
+/** Live auto-recovery countdown state for a specific session branch, if scheduled. */
+export function autoRecoveryFor(sessionId: string, branchId: string = MAIN_BRANCH): AutoRecoveryState | undefined {
+  return pending[branchKey(sessionId, branchId)]
+}
+
+/** Cancels a pending auto-recovery countdown and prevents re-arming for the same failed turn. */
+export function cancelAutoRecovery(sessionId: string, branchId: string = MAIN_BRANCH): void {
+  const key = branchKey(sessionId, branchId)
+  const current = pending[key]
+  if (current !== undefined) {
+    rememberBounded(cancelledTurnEnds, turnKey(sessionId, branchId, current.turnEnd))
+  }
+  stopJob(key)
+}
+
+/** Clears a pending countdown when the user manually clicks Retry or submits a new message. */
+export function clearAutoRecovery(sessionId: string, branchId: string = MAIN_BRANCH): void {
+  const key = branchKey(sessionId, branchId)
+  stopJob(key)
+  attemptsByBranch.delete(key)
+}
+
+function latestRecoverableRow(
+  rows: readonly TimelineRow[],
+  turnEnd: number,
+): Extract<TimelineRow, { kind: "error" | "interrupted" }> | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!
+    if (row.kind === "error" && row.turnEnd === turnEnd) return row
+    if (row.kind === "interrupted" && row.turnEnd === turnEnd) return row
+  }
+  return undefined
+}
+
+function hasPendingPrompts(view: SessionView, branchId: string): boolean {
+  return view.approvals.some((a) => a.branchId === branchId)
+    || view.questions.some((q) => q.branchId === branchId)
+    || view.reviews.some((r) => r.branchId === branchId)
+}
+
+/**
+ * Watches open sessions for live recoverable failures (stream/body decoding
+ * drops, network/timeout resets, 5xx overload, 429 rate-limit, empty reply,
+ * context-limit overflow, or daemon restart interruptions) and automatically
+ * runs bounded backoff retry (or compact + retry for context limits) so the
+ * user does not need to manually click the Retry button.
+ */
+export function useAutoRecoverErrors(): void {
+  const chat = useChatStore()
+  const connection = useConnectionStore()
+  let unmounted = false
+
+  function evaluateBranch(
+    view: SessionView,
+    branchId: string,
+    rows: readonly TimelineRow[],
+    running: boolean,
+    stopping: boolean,
+    lastTurnEnd: number | undefined,
+    isLiveFailureSignal: boolean,
+  ): void {
+    const key = branchKey(view.sessionId, branchId)
+    const wasRunning = wasRunningByBranch.has(key)
+    if (running) wasRunningByBranch.add(key)
+    else wasRunningByBranch.delete(key)
+    if (running || stopping) {
+      stopJob(key)
+      // A fresh run started by the user (not our own auto-recovery) gets a clean
+      // retry budget if it later hits a transient error.
+      if (running && !wasRunning && !selfTriggeredBranches.delete(key)) {
+        attemptsByBranch.delete(key)
+      }
+      return
+    }
+    if (connection.phase !== "connected" || view.status !== "ready" || lastTurnEnd === undefined) {
+      stopJob(key)
+      return
+    }
+    if (!baselineTurnEnd.has(key)) {
+      // First time observing this ready branch: record its existing turnEnd as
+      // baseline so stale historical errors from past days are never auto-re-run,
+      // unless `chat.ts` already marked a live failure on this attached tab.
+      baselineTurnEnd.set(key, isLiveFailureSignal ? Math.max(0, lastTurnEnd - 1) : lastTurnEnd)
+    }
+    if (hasPendingPrompts(view, branchId)) {
+      stopJob(key)
+      return
+    }
+    const baseline = baselineTurnEnd.get(key) ?? lastTurnEnd
+    if (lastTurnEnd <= baseline) return
+
+    const tKey = turnKey(view.sessionId, branchId, lastTurnEnd)
+    if (cancelledTurnEnds.has(tKey) || handledTurnEnds.has(tKey)) return
+
+    const existing = jobs.get(key)
+    if (existing !== undefined && existing.state.turnEnd === lastTurnEnd) return
+    if (existing !== undefined) stopJob(key)
+
+    const row = latestRecoverableRow(rows, lastTurnEnd)
+    if (row === undefined) {
+      // Turn ended without a recoverable error row (e.g. normal completion or user stop):
+      // advance baseline and reset consecutive auto-recovery attempts.
+      baselineTurnEnd.set(key, lastTurnEnd)
+      attemptsByBranch.delete(key)
+      return
+    }
+
+    let reason: ErrorKind | "interrupted"
+    let kind: "retry" | "compact-and-retry" = "retry"
+    if (row.kind === "interrupted") {
+      if (row.cause !== "restart") return
+      reason = "interrupted"
+    } else {
+      const classified = classifyError(row.text)
+      if (!isAutoRecoverableError(classified)) {
+        baselineTurnEnd.set(key, lastTurnEnd)
+        return
+      }
+      if (classified.kind === "context-limit") {
+        const canCompact = branchId === MAIN_BRANCH && view.methods.includes("session.context.compact")
+        if (!canCompact) return
+        kind = "compact-and-retry"
+      }
+      reason = classified.kind
+    }
+
+    const schedule = DELAYS_BY_REASON[reason]
+    const prevAttempts = attemptsByBranch.get(key) ?? 0
+    if (schedule.length === 0 || prevAttempts >= schedule.length) return
+
+    const delaySec = schedule[prevAttempts]!
+    const state: AutoRecoveryState = reactive({
+      sessionId: view.sessionId,
+      branchId,
+      turnEnd: lastTurnEnd,
+      kind,
+      attempt: prevAttempts + 1,
+      maxAttempts: schedule.length,
+      remainingSec: delaySec,
+      running: false,
+      reason,
+    })
+    const job: PendingJob = {
+      state,
+      fireAt: Date.now() + delaySec * 1000,
+    }
+    pending[key] = state
+    jobs.set(key, job)
+
+    const execute = async (): Promise<void> => {
+      if (unmounted || jobs.get(key) !== job) return
+      if (job.timer !== undefined) {
+        clearInterval(job.timer)
+        job.timer = undefined
+      }
+      const liveView = chat.views[view.sessionId]
+      const liveBranch = branchId === MAIN_BRANCH ? undefined : liveView?.branches[branchId]
+      const liveRunning = branchId === MAIN_BRANCH ? (liveView?.running ?? true) : (liveBranch?.running ?? true)
+      const liveStopping = branchId === MAIN_BRANCH ? (liveView?.stopping ?? false) : (liveBranch?.stopping ?? false)
+      const liveLastEnd = branchId === MAIN_BRANCH ? liveView?.lastTurnEnd : liveBranch?.lastTurnEnd
+      if (
+        connection.phase !== "connected"
+        || liveView === undefined
+        || liveView.status !== "ready"
+        || liveRunning
+        || liveStopping
+        || liveLastEnd !== lastTurnEnd
+        || hasPendingPrompts(liveView, branchId)
+        || cancelledTurnEnds.has(tKey)
+      ) {
+        stopJob(key)
+        return
+      }
+      rememberBounded(handledTurnEnds, tKey)
+      baselineTurnEnd.set(key, lastTurnEnd)
+      if (!claimCrossWindow(tKey)) {
+        stopJob(key)
+        return
+      }
+      state.running = true
+      state.remainingSec = 0
+      attemptsByBranch.set(key, prevAttempts + 1)
+      selfTriggeredBranches.add(key)
+      try {
+        if (kind === "compact-and-retry") {
+          await chat.compact(view.sessionId)
+          if (unmounted || jobs.get(key) !== job || cancelledTurnEnds.has(tKey)) {
+            selfTriggeredBranches.delete(key)
+            return
+          }
+        }
+        await chat.retry(view.sessionId, branchId)
+      } catch {
+        selfTriggeredBranches.delete(key)
+        // If retry itself fails (e.g. transient RPC blip), leave manual Retry available.
+      } finally {
+        if (jobs.get(key) === job) stopJob(key)
+      }
+    }
+
+    job.timer = setInterval(() => {
+      if (unmounted || jobs.get(key) !== job) {
+        if (job.timer !== undefined) clearInterval(job.timer)
+        return
+      }
+      const left = Math.ceil((job.fireAt - Date.now()) / 1000)
+      if (left <= 0) {
+        void execute()
+      } else {
+        state.remainingSec = left
+      }
+    }, 500)
+  }
+
+  function scanAll(): void {
+    if (unmounted) return
+    const openSessions = new Set(Object.keys(chat.views))
+    for (const key of [...jobs.keys()]) {
+      const sessionId = key.slice(0, key.indexOf(":"))
+      if (!openSessions.has(sessionId)) stopJob(key)
+    }
+    for (const view of Object.values(chat.views)) {
+      if (view === undefined || view.status !== "ready") continue
+      const completed = view.completedTurn
+      if (completed !== undefined && lastCompletedTurn.get(view.sessionId) !== completed) {
+        lastCompletedTurn.set(view.sessionId, completed)
+        attemptsByBranch.delete(branchKey(view.sessionId, MAIN_BRANCH))
+      }
+      evaluateBranch(
+        view,
+        MAIN_BRANCH,
+        view.structuralRows,
+        view.running,
+        view.stopping,
+        view.lastTurnEnd,
+        view.failedTurn !== undefined,
+      )
+      for (const [branchId, branch] of Object.entries(view.branches)) {
+        if (branch.status !== "ready") continue
+        evaluateBranch(
+          view,
+          branchId,
+          branch.rows,
+          branch.running,
+          branch.stopping,
+          branch.lastTurnEnd,
+          false,
+        )
+      }
+    }
+  }
+
+  watch(
+    () => [
+      connection.phase,
+      Object.values(chat.views).map((v) => v === undefined ? "" : [
+        v.sessionId,
+        v.status,
+        v.running,
+        v.stopping,
+        v.lastTurnEnd,
+        v.completedTurn,
+        v.failedTurn?.turnId,
+        v.approvals.length,
+        v.questions.length,
+        v.reviews.length,
+        Object.entries(v.branches).map(([id, b]) => `${id}:${b.status}:${b.running}:${b.lastTurnEnd}`).join(","),
+      ].join("|")),
+    ],
+    () => { scanAll() },
+    { immediate: true },
+  )
+
+  onBeforeUnmount(() => {
+    unmounted = true
+    for (const key of [...jobs.keys()]) stopJob(key)
+  })
+}

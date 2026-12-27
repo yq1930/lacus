@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, RotateCcw } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH, type DraftAttachments } from "../../../rpc/protocol"
+import { autoRecoveryFor, cancelAutoRecovery, clearAutoRecovery } from "../../../app/auto-recover"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useSessionsStore } from "../../../stores/sessions"
@@ -74,6 +75,7 @@ const retrying = ref(false)
 async function retryTurn(): Promise<void> {
   if (retrying.value) return
   retrying.value = true
+  clearAutoRecovery(props.sessionId, props.branchId)
   transcript.value?.jumpToLatest()
   try {
     await chat.retry(props.sessionId, props.branchId)
@@ -228,6 +230,7 @@ onBeforeUnmount(detachKeys)
         :running="running"
         :run-started-at="branch?.turnStartedAt"
         :retry="branch?.retry"
+        :auto-recovery="autoRecoveryFor(sessionId, branchId)"
         :quotable="open && !approval && questions.length === 0"
         :continuable-turn="connection.phase === 'connected' ? branch.lastTurnEnd : undefined"
         :branchable="open && !approval && questions.length === 0"
@@ -243,6 +246,7 @@ onBeforeUnmount(detachKeys)
         @open-member="(requestId) => panes.openMember(sessionId, requestId)"
         @quote="quote"
         @retry="retryTurn"
+        @cancel-auto-recovery="cancelAutoRecovery(sessionId, branchId)"
       />
       <div v-if="approval" class="line-approval">
         <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />

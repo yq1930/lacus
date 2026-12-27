@@ -42,6 +42,7 @@ import { cacheSavings, costOf } from "../../stats/stats"
 import { purposeText } from "../../panes/lines/line-state"
 import { loopEndedWords } from "../loop-words"
 import { budgetNoticeWords } from "../budget-words"
+import type { AutoRecoveryState } from "../../../app/auto-recover"
 import { classifyError } from "./error-classify"
 import type { MessageEditing, TurnRetry } from "../rewind"
 
@@ -81,6 +82,8 @@ const props = defineProps<{
   interruptible?: boolean
   /** The pause before the model request under way tries again, which the processing row shows instead. */
   retry?: ModelRetry
+  /** Pending desktop auto-recovery countdown for the latest failed/interrupted turn. */
+  autoRecovery?: AutoRecoveryState
   /** Live token usage reported so far by completed model requests in the active turn. */
   activeTurnUsage?: UsageTotals
   /** Number of tool calls initiated so far in the active turn. */
@@ -111,7 +114,7 @@ const props = defineProps<{
   shellRuns?: readonly ShellRun[]
   reply?: (text: string) => Promise<void>
 }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; openProviders: [] }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; cancelAutoRecovery: []; openProviders: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shell = ref<HTMLElement>()
@@ -1804,6 +1807,17 @@ onBeforeUnmount(() => {
                       <SlidersHorizontal aria-hidden="true" />{{ t("timeline.openProviders") }}
                     </button>
                     <template v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn">
+                      <span v-if="autoRecovery !== undefined && autoRecovery.turnEnd === entry.row.turnEnd" class="error-auto-recovery" role="status">
+                        <LoaderCircle :size="13" class="is-spinning" aria-hidden="true" />
+                        <span>{{ autoRecovery.running
+                          ? t(autoRecovery.kind === "compact-and-retry" ? "timeline.autoCompactingNow" : "timeline.autoRetryingNow")
+                          : t(autoRecovery.kind === "compact-and-retry" ? "timeline.autoCompactCountdown" : "timeline.autoRetryCountdown", {
+                              seconds: autoRecovery.remainingSec,
+                              attempt: autoRecovery.attempt,
+                              max: autoRecovery.maxAttempts,
+                            }) }}</span>
+                        <button v-if="!autoRecovery.running" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="emit('cancelAutoRecovery')">{{ t("timeline.cancelAutoRetry") }}</button>
+                      </span>
                       <button v-if="classified.kind === 'context-limit' && canCompact" type="button" class="ui-button" data-variant="primary" data-size="sm" @click="emit('compactAndRetry')">
                         <Minimize2 aria-hidden="true" />{{ t("timeline.compactAndRetry") }}
                       </button>
@@ -1820,6 +1834,13 @@ onBeforeUnmount(() => {
             </div>
             <div v-else-if="entry.row.kind === 'interrupted'" class="notice-row interrupted-row">
               <span data-find>{{ t(entry.row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart") }}</span>
+              <span v-if="!running && quotable && autoRecovery !== undefined && autoRecovery.turnEnd === entry.row.turnEnd" class="error-auto-recovery" role="status">
+                <LoaderCircle :size="13" class="is-spinning" aria-hidden="true" />
+                <span>{{ autoRecovery.running
+                  ? t("timeline.autoRetryingNow")
+                  : t("timeline.autoRetryCountdown", { seconds: autoRecovery.remainingSec, attempt: autoRecovery.attempt, max: autoRecovery.maxAttempts }) }}</span>
+                <button v-if="!autoRecovery.running" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="emit('cancelAutoRecovery')">{{ t("timeline.cancelAutoRetry") }}</button>
+              </span>
               <button v-if="!running && quotable && entry.row.turnEnd === continuableTurn" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('retry')"><Play aria-hidden="true" />{{ t("timeline.continue") }}</button>
             </div>
             <div v-else-if="entry.row.kind === 'compaction'" class="timeline-compaction" :data-state="entry.row.state">
@@ -2074,6 +2095,8 @@ onBeforeUnmount(() => {
 .error-hint { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
 .error-actions { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-inline-start: auto; }
 .error-actions > .error-copy { flex: none; color: var(--muted-foreground); }
+.error-auto-recovery { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2); border-radius: var(--radius-pill); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.error-auto-recovery .is-spinning { color: var(--accent); animation: spin 1s linear infinite; }
 .processing-telemetry { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 /* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */
 .interrupted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); text-align: start; }

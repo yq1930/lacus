@@ -9,6 +9,7 @@ import ToastRegion from "../components/ToastRegion.vue"
 import ChatPage from "../features/session/ChatPage.vue"
 import { useAutoArchive } from "./auto-archive"
 import { useAutoFix } from "./auto-fix"
+import { useAutoRecoverErrors } from "./auto-recover"
 import EndLineDialog from "../features/panes/lines/EndLineDialog.vue"
 import NewLineDialog from "../features/panes/lines/NewLineDialog.vue"
 import { DETAIL_COVER_WIDTH } from "../features/panes/lines/line-state"
@@ -85,6 +86,7 @@ watch(splitId, (id) => {
 watch(sessionId, (id) => { if (id) clearSessionNotifications(id) }, { immediate: true })
 // Every window opens the panes the model shows in the Sessions it has open.
 useToolPanes()
+useAutoRecoverErrors()
 // Background work runs once, in the main window.
 if (!soloWindow) {
   useKeepAwake()

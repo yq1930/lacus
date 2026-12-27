@@ -44,6 +44,7 @@ import { useShellRuns } from "./shell-runs"
 import { MAIN_BRANCH, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type SessionChapter, type SessionPrompt, type UsageReport } from "../../rpc/protocol"
 import { readSkills } from "../../rpc/general-settings"
 import type { ShellMode } from "../../rpc/shell"
+import { autoRecoveryFor, cancelAutoRecovery, clearAutoRecovery } from "../../app/auto-recover"
 import { useChatStore } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
@@ -689,6 +690,7 @@ const retrying = ref(false)
 async function retryTurn(): Promise<void> {
   if (retrying.value) return
   retrying.value = true
+  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
   transcript.value?.jumpToLatest()
   try {
     await chat.retry(props.sessionId, MAIN_BRANCH)
@@ -704,6 +706,7 @@ async function compactAndRetry(): Promise<void> {
   if (retrying.value) return
   retrying.value = true
   const sessionId = props.sessionId
+  clearAutoRecovery(sessionId, MAIN_BRANCH)
   try {
     await chat.compact(sessionId)
     if (unmounted || props.sessionId !== sessionId) return
@@ -1005,6 +1008,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :can-compact="view.methods.includes('session.context.compact')"
       :interruptible="approval === undefined"
       :retry="view.retry"
+      :auto-recovery="autoRecoveryFor(sessionId, MAIN_BRANCH)"
       :session-id="sessionId"
       :model="view.model"
       :quotable="!approval && questions.length === 0 && reviews.length === 0"
@@ -1032,6 +1036,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @open-member="(requestId) => panes.openMember(sessionId, requestId)"
       @quote="composer?.quote($event)"
       @retry="retryTurn"
+      @cancel-auto-recovery="cancelAutoRecovery(sessionId, MAIN_BRANCH)"
       @compact-and-retry="compactAndRetry"
       @open-providers="router.push({ name: 'settings-providers' })"
       @stop-shell="stopShell"
