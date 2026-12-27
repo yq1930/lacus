@@ -86,6 +86,28 @@ struct Link {
     origin: String,
 }
 
+type HostAddressKey = (String, Option<u16>, Option<String>);
+
+fn address_key(host: &Host) -> HostAddressKey {
+    (
+        host.destination.clone(),
+        host.port,
+        host.identity_file.clone(),
+    )
+}
+
+struct PendingStop {
+    host: Host,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct StopRegistry {
+    generations: HashMap<HostAddressKey, u64>,
+    entries: Vec<PendingStop>,
+}
+
 #[derive(Default)]
 pub struct Ssh {
     hosts: Mutex<Option<Vec<Host>>>,
@@ -93,6 +115,8 @@ pub struct Ssh {
     connecting: Mutex<HashSet<String>>,
     /// Origins the window permissions are already granted to.
     granted: Mutex<HashSet<String>>,
+    /// Active background `daemon stop` threads tracked by target address, cancelled before reconnecting.
+    pending_stops: Mutex<StopRegistry>,
     runs: AtomicU64,
     quitting: std::sync::atomic::AtomicBool,
 }
@@ -179,9 +203,97 @@ impl Ssh {
     /// Ends a host's link: the forward and the holder stop, then the remote
     /// service is asked to stop in the background.
     fn disconnect(&self, host: &Host) {
-        let link = self.links.lock().unwrap().remove(&host.id);
-        if let Some(link) = link {
-            stop_link(host, link);
+        let (link, stop_gen) = {
+            let link = self.links.lock().unwrap().remove(&host.id);
+            let stop_gen = link.as_ref().map(|_| self.address_generation(host));
+            (link, stop_gen)
+        };
+        if let (Some(link), Some(stop_gen)) = (link, stop_gen) {
+            self.stop_link_at(host, link, stop_gen);
+        }
+    }
+
+    fn address_generation(&self, host: &Host) -> u64 {
+        *self
+            .pending_stops
+            .lock()
+            .unwrap()
+            .generations
+            .get(&address_key(host))
+            .unwrap_or(&0)
+    }
+
+    fn stop_link(&self, host: &Host, link: Link) {
+        let stop_gen = self.address_generation(host);
+        self.stop_link_at(host, link, stop_gen);
+    }
+
+    fn stop_link_at(&self, host: &Host, link: Link, expected_gen: u64) {
+        let Link {
+            mut holder,
+            mut forward,
+            build,
+            ..
+        } = link;
+        stop_children([&mut forward, &mut holder]);
+        self.end_remote_at(host, build, expected_gen);
+    }
+
+    /// Asks the host's service to stop in the background, tracked so a quick
+    /// reconnect to the same address cancels and drains it before starting a
+    /// new remote daemon.
+    fn end_remote(&self, host: &Host, build: String) {
+        let expected_gen = self.address_generation(host);
+        self.end_remote_at(host, build, expected_gen);
+    }
+
+    fn end_remote_at(&self, host: &Host, build: String, expected_gen: u64) {
+        let key = address_key(host);
+        let mut registry = self.pending_stops.lock().unwrap();
+        let current_gen = *registry.generations.get(&key).unwrap_or(&0);
+        if current_gen != expected_gen {
+            return;
+        }
+        let host_clone = host.clone();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_cancel = cancel.clone();
+        let handle = std::thread::spawn(move || {
+            stop_remote_with_cancel(&host_clone, &build, STOP_TIMEOUT, Some(&thread_cancel));
+        });
+        registry.entries.retain(|entry| !entry.handle.is_finished());
+        registry.entries.push(PendingStop {
+            host: host.clone(),
+            cancel,
+            handle,
+        });
+    }
+
+    /// Advances the target address's generation and cancels/waits any prior
+    /// `end_remote` targeting the same address so it cannot kill a freshly
+    /// reconnected remote daemon (while leaving stops for other addresses intact).
+    fn cancel_pending_stops(&self, host: &Host) {
+        let key = address_key(host);
+        let pending: Vec<PendingStop> = {
+            let mut registry = self.pending_stops.lock().unwrap();
+            let generation = registry.generations.entry(key).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            let mut matched = Vec::new();
+            let mut kept = Vec::new();
+            for entry in registry.entries.drain(..) {
+                if same_address(&entry.host, host) {
+                    matched.push(entry);
+                } else if !entry.handle.is_finished() {
+                    kept.push(entry);
+                }
+            }
+            registry.entries = kept;
+            matched
+        };
+        for entry in &pending {
+            entry.cancel.store(true, Ordering::Release);
+        }
+        for entry in pending {
+            let _ = entry.handle.join();
         }
     }
 
@@ -394,19 +506,22 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
     let (connected, url) = {
         let host = host.clone();
         let ssh_ref = ssh.clone();
-        tauri::async_runtime::spawn_blocking(move || connect(&host, &payload, run, &ssh_ref.quitting))
-            .await
-            .map_err(|error| error.to_string())??
+        tauri::async_runtime::spawn_blocking(move || {
+            ssh_ref.cancel_pending_stops(&host);
+            connect(&ssh_ref, &host, &payload, run)
+        })
+        .await
+        .map_err(|error| error.to_string())??
     };
     let changed = || format!("{} 在连接时被删除或修改了，请重新连接。", host.name);
     let origin = connected.origin.clone();
     let label = format!("{PREFIX}{}", host.id);
     if ssh.quitting.load(Ordering::Acquire) {
-        stop_link(host, connected);
+        ssh.stop_link(host, connected);
         return Err("应用正在退出。".into());
     }
     if let Err(error) = grant(app, ssh, &label, &origin) {
-        stop_link(host, connected);
+        ssh.stop_link(host, connected);
         return Err(error);
     }
     // Removed or changed while connecting: what answered is not the host
@@ -417,7 +532,7 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
         let mut links = ssh.links.lock().unwrap();
         if ssh.quitting.load(Ordering::Acquire) {
             drop(links);
-            stop_link(host, connected);
+            ssh.stop_link(host, connected);
             return Err("应用正在退出。".into());
         }
         if listed
@@ -425,7 +540,7 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
             .is_none_or(|listed| !same_address(listed, host))
         {
             drop(links);
-            stop_link(host, connected);
+            ssh.stop_link(host, connected);
             return Err(changed());
         }
         links.insert(host.id.clone(), connected)
@@ -449,7 +564,7 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
             }
         };
         if let Some(link) = removed {
-            stop_link(host, link);
+            ssh.stop_link(host, link);
         }
         return Err(changed());
     }
@@ -575,7 +690,7 @@ fn watch(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host, run: u64) {
             }
             let link = links.remove(&host.id).expect("the link is listed");
             drop(links);
-            stop_link(&host, link);
+            ssh.stop_link(&host, link);
             lost(&app, &host);
             return;
         }
@@ -631,28 +746,11 @@ fn lost(app: &AppHandle, host: &Host) {
         });
 }
 
-fn stop_link(host: &Host, link: Link) {
-    let Link {
-        mut holder,
-        mut forward,
-        build,
-        ..
-    } = link;
-    stop_children([&mut forward, &mut holder]);
-    end_remote(host, build);
-}
-
 fn stop_children<const N: usize>(children: [&mut Child; N]) {
     for child in children {
         let _ = child.kill();
         let _ = child.wait();
     }
-}
-
-/// Asks the host's service to stop, in the background.
-fn end_remote(host: &Host, build: String) {
-    let host = host.clone();
-    std::thread::spawn(move || stop_remote(&host, &build));
 }
 
 fn validate(input: HostInput) -> Result<Host, Failure> {
@@ -1090,11 +1188,19 @@ fn forward(host: &Host, port: u16) -> Result<Child, Failure> {
         .map_err(|error| format!("无法运行 ssh：{error}"))
 }
 
-fn stop_remote(host: &Host, build: &str) {
-    stop_remote_with_timeout(host, build, STOP_TIMEOUT);
+fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
+    stop_remote_with_cancel(host, build, timeout, None);
 }
 
-fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
+fn stop_remote_with_cancel(
+    host: &Host,
+    build: &str,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return;
+    }
     let script = format!(
         "{}; if test -x \"$d/lacus-cli\"; then exec \"$d/lacus-cli\" --home \"$h\" daemon stop; fi",
         remote_paths(build)
@@ -1108,10 +1214,13 @@ fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
     };
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            break;
+        }
         if !matches!(child.try_wait(), Ok(None)) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -1119,12 +1228,8 @@ fn stop_remote_with_timeout(host: &Host, build: &str, timeout: Duration) {
 
 /// Probes the host, copies the backend when this build is not there yet,
 /// holds the remote workspace and forwards its port to the same number here.
-fn connect(
-    host: &Host,
-    payload: &Payload,
-    run: u64,
-    quitting: &std::sync::atomic::AtomicBool,
-) -> Result<(Link, Url), Failure> {
+fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Failure> {
+    let quitting = &ssh.quitting;
     if quitting.load(Ordering::Acquire) {
         return Err("应用正在退出。".into());
     }
@@ -1144,13 +1249,13 @@ fn connect(
         Ok(url) => url,
         Err(error) => {
             stop_children([&mut holder]);
-            end_remote(host, payload.build.clone());
+            ssh.end_remote(host, payload.build.clone());
             return Err(format!("{} 上的服务没有启动：{error}", host.name));
         }
     };
     if quitting.load(Ordering::Acquire) {
         stop_children([&mut holder]);
-        end_remote(host, payload.build.clone());
+        ssh.end_remote(host, payload.build.clone());
         return Err("应用正在退出。".into());
     }
     let port = url.port().expect("a workspace URL has a port");
@@ -1181,7 +1286,7 @@ fn connect(
         )),
         Err(error) => {
             stop_children([&mut holder]);
-            end_remote(host, payload.build.clone());
+            ssh.end_remote(host, payload.build.clone());
             Err(error)
         }
     }

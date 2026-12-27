@@ -76,7 +76,7 @@ const activeBoostFlags = computed(() => {
   return flags
 })
 async function setBoostLevel(level: BoostLevelSetting): Promise<void> {
-  if (savingBoost.value || level === boostLevel.value || !boostAvailable.value) return
+  if (savingBoost.value || (currentIntelligenceBoost.value !== undefined && level === boostLevel.value) || !boostAvailable.value) return
   savingBoost.value = true
   try {
     await editIntelligenceBoost({ level })

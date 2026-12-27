@@ -314,14 +314,16 @@ function ensureTurnHistoryLoaded(): void {
     void chat.loadOlder(props.sessionId, 1)
   }
 }
-watch(() => [props.sessionId, view.value?.status, mode.value] as const, () => {
+watch(() => [props.sessionId, view.value?.status, view.value?.hasOlder, view.value?.loadingOlder, mode.value] as const, () => {
   ensureTurnHistoryLoaded()
 }, { immediate: true })
 // The file asked for is taken once its changes have loaded: unfolded and scrolled to.
 watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder, view.value?.hasOlder] as const, ([target]) => {
-  if (target?.sessionId !== props.sessionId || view.value?.status !== "ready" || view.value.loadingOlder || (view.value.hasOlder && !view.value.olderError)) return
+  if (target?.sessionId !== props.sessionId || view.value?.status !== "ready") return
+  if (mode.value !== "turn") mode.value = "turn"
+  ensureTurnHistoryLoaded()
+  if (view.value.loadingOlder || (view.value.hasOlder && !view.value.olderError)) return
   panes.changesTarget = undefined
-  mode.value = "turn"
   fileFilter.value = ""
   const wanted = workspacePath(target.path, cwd.value).replace(/^(\.\/)+/, "")
   // A path written another way, such as through a linked folder, still finds the one changed file of its name.

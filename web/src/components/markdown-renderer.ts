@@ -27,6 +27,9 @@ export function loadMarkdownRenderer(): Promise<Component> {
     setMermaidWorker(inlineMermaidParser())
     setCustomComponents(MARKDOWN_COMPONENTS, { code_block: createMarkdownCodeBlock(CodeBlockNode), table: createMarkdownTable(TableNode), mermaid: createMarkdownMermaid(MermaidBlockNode), [WIDGET_LANGUAGE]: WidgetBlock, [TASK_LANGUAGE]: TaskBlock, [CHOICES_LANGUAGE]: ChoicesBlock, [FINDINGS_LANGUAGE]: FindingsBlock, image: imageNode(CodeBlockNode) })
     return renderer
+  }).catch((error) => {
+    loading = undefined
+    throw error
   })
 }
 

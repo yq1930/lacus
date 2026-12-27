@@ -119,6 +119,12 @@ function secretActionOptions(secret: Draft["secrets"][number]): UiSelectOption[]
   return options
 }
 bindSettingsDirty(computed(() => dirty.value || !!clientSecret.value || !!callback.value))
+watch(oauthEnabled, (enabled) => {
+  if (enabled && draft.value !== undefined && draft.value.bearerAction === "set") {
+    draft.value.bearerAction = draft.value.authConfigured ? "remove" : "keep"
+    draft.value.token = ""
+  }
+})
 watch(draft, () => { testResult.value = undefined }, { deep: true })
 watch(() => detail.value === undefined ? "" : `${detail.value.server.source}:${detail.value.server.id}`, () => { toolFilter.value = "" })
 

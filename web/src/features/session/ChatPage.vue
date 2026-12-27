@@ -192,7 +192,7 @@ const rewindUnavailable = computed(() => {
   return undefined
 })
 const runningTasks = computed(() => (view.value?.backgroundTasks ?? []).filter((task) => task.finish === undefined).length)
-const rewinding = useRewind()
+const rewinding = useRewind({ pane: () => props.pane })
 /** A user message's edit, sent in its place where the Session forks (file-rewind.md §11), with the files since restored when asked. */
 const messageEditing: MessageEditing = {
   restorable: async (key) => {
@@ -407,6 +407,7 @@ watch(() => view.value?.status, (status) => { if (status === "ready") void model
 useModelFallback({ view: () => view.value, cwd: () => summary.value?.cwd })
 const { commands, failure, forkAt, aside, asideHistory, askAside } = useSessionCommands({
   sessionId: () => props.sessionId,
+  pane: () => props.pane,
   view,
   summary,
   contextUsage,
@@ -778,7 +779,7 @@ watch(() => ui.errorNavRequest, (request) => {
 
 // A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.
 async function applyTranscriptJump(request: typeof ui.transcriptJumpRequest): Promise<void> {
-  if (!active.value || request === undefined || request.sessionId !== props.sessionId) return
+  if (!active.value || request === undefined || request.sessionId !== props.sessionId || view.value?.status !== "ready" || transcript.value === undefined) return
   ui.transcriptJumpRequest = undefined
   const sessionId = props.sessionId
   await nextTick()
@@ -793,7 +794,7 @@ async function applyTranscriptJump(request: typeof ui.transcriptJumpRequest): Pr
   if (loaded && timeline.jumpToMessage(request.sequence)) return
   toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
 }
-watch(() => ui.transcriptJumpRequest, (request) => { void applyTranscriptJump(request) }, { flush: "post" })
+watch(() => [ui.transcriptJumpRequest, view.value?.status, transcript.value, active.value] as const, ([request]) => { void applyTranscriptJump(request) }, { flush: "post", immediate: true })
 
 watch(() => props.sessionId, () => { stoppingLocal.value = false })
 
@@ -961,6 +962,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       v-if="rewindable"
       ref="rewindDialog"
       :session-id="sessionId"
+      :pane="pane"
       :messages="rewindMessages"
       :turns="rewindTurns"
       :cwd="summary?.cwd"

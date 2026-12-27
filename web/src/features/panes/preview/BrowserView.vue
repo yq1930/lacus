@@ -231,8 +231,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="browser-view">
-    <div v-if="src" class="browser-stage" :data-scale="scale" @mousedown.prevent="focusKeys">
-      <img ref="screen" class="browser-screen" :src="src" :alt="t('preview.browserScreen')" draggable="false" @click="click" @wheel.prevent="scroll">
+    <div v-if="src" class="browser-stage" :data-scale="scale">
+      <img ref="screen" class="browser-screen" :src="src" :alt="t('preview.browserScreen')" draggable="false" @mousedown.prevent="focusKeys" @click="click" @wheel.prevent="scroll">
       <textarea ref="keys" class="browser-keys" :aria-label="t('preview.browserKeys')" autocomplete="off" autocapitalize="off" spellcheck="false" @focus="keyboardFocused = true" @blur="keyboardFocused = false" @keydown="keydown" @input="typed" @compositionend="flush" />
     </div>
     <div v-else-if="view?.open" class="browser-cover" role="status"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("preview.browserLoading") }}</div>

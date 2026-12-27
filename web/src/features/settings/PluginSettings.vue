@@ -156,7 +156,9 @@ async function refreshMarkets(): Promise<void> {
 }
 /** Keeps the marketplace entries' installed state current after plugin changes, once the user has opened Discover or Marketplaces. */
 async function refreshMarketsIfLoaded(): Promise<void> {
-  if (!unmounted && markets.value !== undefined) await refreshMarkets()
+  if (unmounted) return
+  if (markets.value !== undefined) await refreshMarkets()
+  else if (tab.value !== "installed") await loadMarkets()
 }
 async function loadMarkets(): Promise<void> {
   if (unmounted || loadingMarkets.value) return
@@ -297,7 +299,7 @@ onBeforeUnmount(() => {
       <button v-for="option in tabs" :id="tabId(option)" :key="option" type="button" role="tab" :aria-controls="`${id}-panel`" :aria-selected="tab === option" :tabindex="tab === option ? 0 : -1" @click="select(option)">{{ tabLabel(option) }}<span v-if="tabCount(option) !== undefined" class="ui-badge" data-size="sm">{{ tabCount(option) }}</span></button>
     </div>
     <div :id="`${id}-panel`" role="tabpanel" :aria-labelledby="tabId(tab)">
-      <p v-if="marketsError && tab !== 'installed'" class="ui-banner settings-banner" data-tone="danger" role="alert">{{ marketsError }}</p>
+      <p v-if="marketsError && tab !== 'installed'" class="ui-banner settings-banner" data-tone="danger" role="alert">{{ marketsError }} <button class="ui-button" type="button" data-size="xs" data-variant="secondary" :disabled="loadingMarkets || connection.phase !== 'connected'" @click="loadMarkets">{{ s('Retry', '重试') }}</button></p>
       <div v-show="tab === 'installed'">
         <div class="settings-list-toolbar">
           <label class="ui-field-wrap">

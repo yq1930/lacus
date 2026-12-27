@@ -1242,6 +1242,7 @@ impl AgentLoop {
             .ok_or_else(|| AgentError::fault("Loop", "step outside a request"))?;
         let (turn_id, request_id) = match &event.kind {
             EventKind::ModelStart(d) => (&d.turn_id, &d.request_id),
+            EventKind::Thinking(d) => (&d.turn_id, &d.request_id),
             EventKind::Text(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUseStart(d) => (&d.turn_id, &d.request_id),
             EventKind::ToolUse(d) => (&d.turn_id, &d.request_id),
@@ -1271,6 +1272,7 @@ impl AgentLoop {
                     turn.max_tokens_override = None;
                     turn.step_down_reasoning = false;
                     turn.retry_nudge = None;
+                    turn.retry_delay = None;
                     self.timeline.append(
                         EventKind::ModelOutputEnd(ModelOutputEndData {
                             turn_id: turn.id.clone(),
@@ -1325,7 +1327,7 @@ impl AgentLoop {
                             recovered = true;
                         } else if self.policy.is_some()
                             && turn.interrupted.is_none()
-                            && self.driven()
+                            && turn.failed.is_none()
                             && request
                                 .source
                                 .as_ref()
@@ -1452,28 +1454,25 @@ impl AgentLoop {
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
                         } else if turn.interrupted.is_none()
-                            && self.driven()
+                            && turn.failed.is_none()
+                            && (!request.started.is_empty()
+                                || request.has_text
+                                || request.has_thinking)
                             && turn.consecutive_transient_retries
                                 < MAX_CONSECUTIVE_TRANSIENT_RETRIES
                             && turn.total_transient_retries < MAX_TURN_TRANSIENT_RETRIES
                             && is_recoverable_transient_error(error)
                         {
-                            // Self-heal transient stream drops, body decode failures, network
-                            // resets, overload (5xx), and rate-limit (429) errors with bounded
-                            // cancellable backoff so long turns recover automatically without
-                            // requiring the user to manually click Retry.
+                            // Mid-stream continuation for transient stream/provider errors after
+                            // output or thinking has already been committed (where `recovery::invoke`
+                            // cannot transparently replay because `replay_safe` is false).
                             let attempt = turn.consecutive_transient_retries;
                             turn.consecutive_transient_retries += 1;
                             turn.total_transient_retries += 1;
                             turn.retry_delay = Some(transient_retry_delay(error, attempt));
-                            let had_partial_output = !request.started.is_empty()
-                                || request.has_text
-                                || request.has_thinking;
-                            if had_partial_output {
-                                turn.retry_nudge = Some(
-                                    "Your previous response stream was interrupted mid-output by a transient network/provider error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
-                                );
-                            }
+                            turn.retry_nudge = Some(
+                                "Your previous response stream was interrupted mid-output by a transient network/provider error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
+                            );
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
@@ -1925,7 +1924,7 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error == "Tool arguments must be a JSON object"
         || error.starts_with("ToolCallRepair:")
         || error == "Provider left incomplete tool arguments"
-        || error == "Model finished with incomplete blocks or tool calls"
+        || error.contains("Model finished with incomplete blocks or tool calls")
         || error.starts_with("no_such_tool:")
         || error.starts_with("json_parse:")
 }
@@ -1977,7 +1976,6 @@ fn is_recoverable_transient_error(error: &str) -> bool {
     const TRANSIENT: &[&str] = &[
         "error decoding response body",
         "failed to read response body",
-        "strict stream: the stream ended without",
         "the stream delivered nothing for",
         "unexpected eof",
         "incomplete message",
@@ -2480,6 +2478,7 @@ impl DynPlugin for LoopPlugin {
                         "turn/start",
                         "turn/end",
                         "step/model-start",
+                        "step/thinking",
                         "step/text",
                         "step/tool-use-start",
                         "step/tool-use",
@@ -2509,6 +2508,7 @@ impl DynPlugin for LoopPlugin {
                                     "turn/end",
                                     "step/model-start",
                                     "context/prepare",
+                                    "step/thinking",
                                     "step/text",
                                     "step/tool-use-start",
                                     "step/tool-use",

@@ -1160,6 +1160,13 @@ struct BranchFold {
     /// Set when a new queued operator prompt is applied so the next `turn/start`
     /// starts a fresh task audit scope without wiping an in-flight turn.
     reset_task_on_next_turn: bool,
+    /// Monotonic generation of post-turn audit evaluations (escalation / critic).
+    audit_gen: u64,
+    /// Latest audit generation that has actually emitted `*_started` to clients.
+    announced_audit_gen: u64,
+    /// Currently running audit task `(audit_gen, cancel_token)` so `StopInterrupt`,
+    /// new user inputs, or a new turn immediately cancels stale in-flight audits.
+    active_audit: Option<(u64, CancellationToken)>,
     /// Turn-scoped telemetry reset at each `turn/start`.
     turn: TurnTelemetry,
 }
@@ -1186,7 +1193,23 @@ impl BranchFold {
             ended_bg_execs: HashSet::new(),
             pending_queued_operator_inputs: HashMap::new(),
             reset_task_on_next_turn: false,
+            audit_gen: 0,
+            announced_audit_gen: 0,
+            active_audit: None,
             turn: TurnTelemetry::default(),
+        }
+    }
+
+    fn moved_on(&self, turn_start_seq: u64, trigger_seq: u64) -> bool {
+        self.turn_start_seq > turn_start_seq
+            || self.interrupted_seq > trigger_seq
+            || self.operator_input_seq > trigger_seq
+            || !self.pending_queued_operator_inputs.is_empty()
+    }
+
+    fn cancel_active_audit(&mut self) {
+        if let Some((_, token)) = self.active_audit.take() {
+            token.cancel();
         }
     }
 
@@ -1201,6 +1224,7 @@ impl BranchFold {
         is_error: bool,
         exit_code: Option<i64>,
         seq: u64,
+        verify_seq: u64,
         background_tag: &str,
     ) {
         let compact_cmd: String = command.trim().chars().take(160).collect();
@@ -1269,9 +1293,10 @@ impl BranchFold {
                 Some(VerifyTier::BuildOrLint) => !requires_test_run,
                 None => false,
             };
-        if satisfies_gate {
+        let after_last_edit = verify_seq > 0 && verify_seq >= self.turn.task_last_edit_seq;
+        if satisfies_gate && after_last_edit {
             self.turn.task_last_passing_verify_exec_seq =
-                self.turn.task_last_passing_verify_exec_seq.max(seq);
+                self.turn.task_last_passing_verify_exec_seq.max(verify_seq);
             self.turn.task_last_exec_failed = None;
             self.turn.consecutive_exec_failures = 0;
             if matches!(tier, Some(VerifyTier::TestRun)) {
@@ -1282,6 +1307,7 @@ impl BranchFold {
             self.turn.task_unresolved_diagnostics.clear();
         } else if !zero_test
             && !hides_failure
+            && after_last_edit
             && matches!(tier, Some(VerifyTier::BuildOrLint))
         {
             self.turn.consecutive_exec_failures = 0;
@@ -1415,6 +1441,7 @@ impl BranchFold {
             }
             EventKind::StopInterrupt(_) => {
                 self.interrupted_seq = event.sequence;
+                self.cancel_active_audit();
             }
             EventKind::InputMessage(data) => {
                 for block in &data.blocks {
@@ -1434,6 +1461,7 @@ impl BranchFold {
                 if let Some(user) = &data.user {
                     let text = extract_user_input_text(user);
                     if !text.is_empty() {
+                        self.cancel_active_audit();
                         match data.effective_mode() {
                             InputMode::Queue => {
                                 self.pending_queued_operator_inputs
@@ -1478,6 +1506,7 @@ impl BranchFold {
             }
             EventKind::InputApplied(data) => {
                 if let Some(text) = self.pending_queued_operator_inputs.remove(&data.input_id) {
+                    self.cancel_active_audit();
                     if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
                         self.recent_operator_prompts.pop_front();
                     }
@@ -1490,6 +1519,7 @@ impl BranchFold {
                 }
             }
             EventKind::TurnStart(_) => {
+                self.cancel_active_audit();
                 self.turn_start_seq = event.sequence;
                 self.pending_calls.clear();
                 if std::mem::take(&mut self.reset_task_on_next_turn) {
@@ -1676,10 +1706,15 @@ impl BranchFold {
                                     .and_then(serde_json::Value::as_str)
                                     && !self.ended_bg_execs.contains(task_id)
                                 {
-                                    self.pending_bg_execs.insert(
-                                        task_id.to_owned(),
-                                        (command.to_owned(), event.sequence),
-                                    );
+                                    self.pending_bg_execs
+                                        .entry(task_id.to_owned())
+                                        .and_modify(|entry| {
+                                            if !command.is_empty() {
+                                                entry.0 = command.to_owned();
+                                            }
+                                            entry.1 = entry.1.min(event.sequence);
+                                        })
+                                        .or_insert_with(|| (command.to_owned(), event.sequence));
                                 }
                                 let compact_cmd: String = command.chars().take(160).collect();
                                 push_rolling_exec(
@@ -1695,6 +1730,7 @@ impl BranchFold {
                                     &text,
                                     is_error,
                                     exit_code,
+                                    event.sequence,
                                     event.sequence,
                                     "",
                                 );
@@ -1721,10 +1757,10 @@ impl BranchFold {
             }
             EventKind::ExecEnded(data) => {
                 self.ended_bg_execs.insert(data.task_id.clone());
-                let (command, _) = self
+                let (command, started_seq) = self
                     .pending_bg_execs
                     .remove(&data.task_id)
-                    .unwrap_or_else(|| (format!("bg-task:{}", data.task_id), event.sequence));
+                    .unwrap_or_else(|| (format!("bg-task:{}", data.task_id), 0));
                 let text = tool_content_text(&data.result.content);
                 let exit_code = data
                     .result
@@ -1741,6 +1777,7 @@ impl BranchFold {
                         is_error,
                         exit_code,
                         event.sequence,
+                        started_seq,
                         " bg",
                     );
                 }
@@ -1854,11 +1891,10 @@ impl BranchFold {
 
 impl BranchOwner {
     fn branch_moved_on(&self, turn_start_seq: u64, trigger_seq: u64) -> bool {
-        let state = self.state.lock().unwrap();
-        state.turn_start_seq > turn_start_seq
-            || state.interrupted_seq > trigger_seq
-            || state.operator_input_seq > trigger_seq
-            || !state.pending_queued_operator_inputs.is_empty()
+        self.state
+            .lock()
+            .unwrap()
+            .moved_on(turn_start_seq, trigger_seq)
     }
 
     async fn evaluate_turn(self: Arc<Self>, snapshot: TurnAuditSnapshot) {
@@ -1884,11 +1920,16 @@ impl BranchOwner {
             && snapshot.escalation_follow_ups == 0
             && let Some(auxiliary) = &self.auxiliary
         {
+            let Some((audit_id, audit_cancel)) =
+                self.try_begin_audit(snapshot.turn_start_seq, snapshot.trigger_seq)
+            else {
+                return;
+            };
             let escalation_model = resolve_escalation_model(
                 self.provider.as_ref(),
                 &config,
                 &snapshot.model,
-                &self.stop,
+                &audit_cancel,
             )
             .await;
             let model_label = format!(
@@ -1896,6 +1937,10 @@ impl BranchOwner {
                 escalation_model.provider_id, escalation_model.model_id
             );
             let started = Instant::now();
+            if !self.announce_audit(audit_id, snapshot.turn_start_seq, snapshot.trigger_seq, &audit_cancel) {
+                self.finish_audit(audit_id);
+                return;
+            }
             self.emit_notice(
                 "escalation_started",
                 json!({
@@ -1924,13 +1969,16 @@ impl BranchOwner {
                     total_timeout: ESCALATION_TIMEOUT,
                     enable_tools: config.tool_enabled_critic,
                 },
-                self.stop.child_token(),
+                audit_cancel.child_token(),
             )
             .await;
+            let superseded = self.is_audit_superseded(audit_id);
+            self.finish_audit(audit_id);
             match rescue {
                 Ok(outcome)
                     if !outcome.text.trim().is_empty()
-                        && !self.stop.is_cancelled()
+                        && !audit_cancel.is_cancelled()
+                        && !superseded
                         && !self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq) =>
                 {
                     self.emit_notice(
@@ -1954,33 +2002,38 @@ impl BranchOwner {
                     return;
                 }
                 Ok(outcome) => {
-                    self.emit_notice(
-                        "escalation_finished",
-                        json!({
-                            "branchId": self.branch_id,
-                            "turnStartSeq": snapshot.turn_start_seq,
-                            "verdict": "skipped",
-                            "model": model_label,
-                            "toolSteps": outcome.tool_steps,
-                            "durationMs": started.elapsed().as_millis() as u64,
-                        }),
-                    );
+                    if !superseded {
+                        self.emit_notice(
+                            "escalation_finished",
+                            json!({
+                                "branchId": self.branch_id,
+                                "turnStartSeq": snapshot.turn_start_seq,
+                                "verdict": "skipped",
+                                "model": model_label,
+                                "toolSteps": outcome.tool_steps,
+                                "durationMs": started.elapsed().as_millis() as u64,
+                            }),
+                        );
+                    }
                 }
                 Err(_) => {
-                    self.emit_notice(
-                        "escalation_finished",
-                        json!({
-                            "branchId": self.branch_id,
-                            "turnStartSeq": snapshot.turn_start_seq,
-                            "verdict": "skipped",
-                            "model": model_label,
-                            "toolSteps": 0,
-                            "durationMs": started.elapsed().as_millis() as u64,
-                        }),
-                    );
+                    if !superseded {
+                        self.emit_notice(
+                            "escalation_finished",
+                            json!({
+                                "branchId": self.branch_id,
+                                "turnStartSeq": snapshot.turn_start_seq,
+                                "verdict": "skipped",
+                                "model": model_label,
+                                "toolSteps": 0,
+                                "durationMs": started.elapsed().as_millis() as u64,
+                            }),
+                        );
+                    }
                 }
             }
-            if self.stop.is_cancelled()
+            if audit_cancel.is_cancelled()
+                || superseded
                 || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
             {
                 return;
@@ -2130,9 +2183,22 @@ impl BranchOwner {
         let Some(auxiliary) = &self.auxiliary else {
             return;
         };
-        let critic_model =
-            resolve_critic_model(self.provider.as_ref(), &config, &snapshot.model, &self.stop)
-                .await;
+        let Some((audit_id, audit_cancel)) =
+            self.try_begin_audit(snapshot.turn_start_seq, snapshot.trigger_seq)
+        else {
+            return;
+        };
+        let critic_model = resolve_critic_model(
+            self.provider.as_ref(),
+            &config,
+            &snapshot.model,
+            &audit_cancel,
+        )
+        .await;
+        if !self.announce_audit(audit_id, snapshot.turn_start_seq, snapshot.trigger_seq, &audit_cancel) {
+            self.finish_audit(audit_id);
+            return;
+        }
         let model_label = format!("{}/{}", critic_model.provider_id, critic_model.model_id);
         let enable_tools = config.effective_tool_enabled_critic();
         let audit_prompt =
@@ -2186,32 +2252,43 @@ impl BranchOwner {
                 total_timeout: critic_timeout,
                 enable_tools,
             },
-            self.stop.child_token(),
+            audit_cancel.child_token(),
         )
         .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                let superseded = self.is_audit_superseded(audit_id);
+                self.finish_audit(audit_id);
+                if superseded {
+                    return;
+                }
+                outcome
+            }
             Err(error) => {
-                let verdict = if error.message.contains("timed out")
-                    || error.message.contains("deadline")
-                {
-                    "timeout"
-                } else {
-                    "skipped"
-                };
-                self.emit_critic_finished(
-                    snapshot.turn_start_seq,
-                    verdict,
-                    &model_label,
-                    0,
-                    critic_started,
-                );
+                let superseded = self.is_audit_superseded(audit_id);
+                self.finish_audit(audit_id);
+                if !superseded {
+                    let verdict = if error.message.contains("timed out")
+                        || error.message.contains("deadline")
+                    {
+                        "timeout"
+                    } else {
+                        "skipped"
+                    };
+                    self.emit_critic_finished(
+                        snapshot.turn_start_seq,
+                        verdict,
+                        &model_label,
+                        0,
+                        critic_started,
+                    );
+                }
                 tracing::debug!(error = %error, "IntelligenceBoost critic pass ended early");
                 return;
             }
         };
 
-        if self.stop.is_cancelled()
+        if audit_cancel.is_cancelled()
             || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
         {
             self.emit_critic_finished(
@@ -2264,6 +2341,59 @@ impl BranchOwner {
         );
         self.submit_followup(snapshot.turn_start_seq, snapshot.trigger_seq, body)
             .await;
+    }
+
+    fn try_begin_audit(
+        &self,
+        turn_start_seq: u64,
+        trigger_seq: u64,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut state = self.state.lock().unwrap();
+        if self.stop.is_cancelled() || state.moved_on(turn_start_seq, trigger_seq) {
+            return None;
+        }
+        state.cancel_active_audit();
+        state.audit_gen = state.audit_gen.wrapping_add(1).max(1);
+        let id = state.audit_gen;
+        let token = self.stop.child_token();
+        state.active_audit = Some((id, token.clone()));
+        Some((id, token))
+    }
+
+    /// Marks `id` as announced right before emitting `*_started`, returning
+    /// `false` if the audit was already cancelled or superseded.
+    fn announce_audit(
+        &self,
+        id: u64,
+        turn_start_seq: u64,
+        trigger_seq: u64,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if cancel.is_cancelled()
+            || state.moved_on(turn_start_seq, trigger_seq)
+            || state.audit_gen != id
+        {
+            return false;
+        }
+        state.announced_audit_gen = id;
+        true
+    }
+
+    fn finish_audit(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .active_audit
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == id)
+        {
+            state.active_audit = None;
+        }
+    }
+
+    /// True only when a newer audit has already emitted `*_started` to clients.
+    fn is_audit_superseded(&self, id: u64) -> bool {
+        self.state.lock().unwrap().announced_audit_gen > id
     }
 
     fn emit_notice(&self, kind: &str, data: serde_json::Value) {

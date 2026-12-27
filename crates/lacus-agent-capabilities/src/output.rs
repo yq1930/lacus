@@ -601,7 +601,10 @@ pub(crate) async fn consume_output(
                 output.reset_uncommitted_progress();
             }
         } else if uncommitted_only
-            && facts.origin == ModelFailureOrigin::Transport
+            && matches!(
+                facts.origin,
+                ModelFailureOrigin::Transport | ModelFailureOrigin::StreamEvent
+            )
             && facts.transient
         {
             *replay_safe = true;
@@ -609,6 +612,7 @@ pub(crate) async fn consume_output(
         } else if facts.empty_reply() && output.committed_nothing() {
             facts.transient = true;
             *replay_safe = true;
+            output.reset_uncommitted_progress();
         }
     }
     result

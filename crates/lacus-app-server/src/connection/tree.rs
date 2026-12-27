@@ -498,7 +498,13 @@ impl Connection {
             .branches()
             .into_iter()
             .find(|branch| branch.id == id)
-            .expect("successful creation is published");
+            .or_else(|| {
+                session
+                    .session_service::<TreeCommands>()
+                    .ok()
+                    .and_then(|tree| tree.info(id.clone()).ok())
+            })
+            .ok_or_else(|| RpcError::from(lacus_agent_runtime::AgentError::BranchEnded(id)))?;
         Ok(Reply::BranchCreate(wire::CreateResult {
             branch: branch.into(),
         }))

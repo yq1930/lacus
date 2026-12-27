@@ -1000,7 +1000,7 @@ watch(treeMode, (available) => {
     diffs.value = {}
     resetHistory()
     ++diffGeneration
-  } else if (connection.phase === "connected" && status.value !== undefined) void refresh()
+  } else if (connection.phase === "connected") void refresh()
 })
 watch(() => git.logAvailable, (available) => {
   if (!available) resetHistory()

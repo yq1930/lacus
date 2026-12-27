@@ -131,7 +131,7 @@ pub enum AgentOpError {
 /// `retain_versions` drop slots as Sessions end.
 #[derive(Default)]
 struct SessionSlot {
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
     /// Incremented by every `acquire`: while it stays unchanged and `uses`
     /// stays 0, no lease has held the Session (idle unload §6.1).
@@ -1516,14 +1516,52 @@ impl AgentIndex {
         id: &str,
     ) -> lacus_agent_runtime::Result<DeleteOutcome> {
         Self::check_session_id(id)?;
-        let slot = self.slot(id);
-        let gate = slot.gate.lock().await;
-        let outcome = match self.in_use_reason(id).await? {
-            Some(reason) => DeleteOutcome::InUse(reason),
-            None => DeleteOutcome::Removed(self.remove_locked(id, &slot).await?),
+        // Hold the root session's gate first, then acquire every recursive led
+        // member's gate top-down (sorted among siblings) so concurrent `acquire`
+        // or `delete` calls cannot race with the inactivity check or deadlock.
+        let root_slot = self.slot(id);
+        let root_gate = root_slot.gate.lock().await;
+        let mut locked_members: Vec<(String, Arc<SessionSlot>, tokio::sync::OwnedMutexGuard<()>)> =
+            Vec::new();
+        let mut seen = HashSet::from([id.to_owned()]);
+        let mut frontier = vec![id.to_owned()];
+        while let Some(current) = frontier.pop() {
+            if let Some(records) = &self.records {
+                let mut children = records.led_members(&current).await?;
+                children.sort();
+                for member in children {
+                    if seen.insert(member.clone()) {
+                        Self::check_session_id(&member)?;
+                        let member_slot = self.slot(&member);
+                        let member_gate = Arc::clone(&member_slot.gate).lock_owned().await;
+                        locked_members.push((member.clone(), member_slot, member_gate));
+                        frontier.push(member);
+                    }
+                }
+            }
+        }
+        let reason = if let Some(reason) = self.in_use_reason_self(id) {
+            Some(reason)
+        } else {
+            locked_members.iter().find_map(|(member, _, _)| {
+                self.in_use_reason_self(member)
+                    .map(|reason| format!("its member {member} is in use: {reason}"))
+            })
         };
-        drop(gate);
-        drop(slot);
+        let outcome = match reason {
+            Some(reason) => DeleteOutcome::InUse(reason),
+            None => {
+                // Remove deepest members first while every gate is held.
+                for (member, member_slot, _) in locked_members.iter().rev() {
+                    self.remove_self_locked(member, member_slot).await?;
+                }
+                let deleted = self.remove_self_locked(id, &root_slot).await?;
+                DeleteOutcome::Removed(deleted)
+            }
+        };
+        drop(locked_members);
+        drop(root_gate);
+        drop(root_slot);
         self.directory.inner.lock().expect("agent index").sweep();
         Ok(outcome)
     }
@@ -1551,6 +1589,19 @@ impl AgentIndex {
             for member in records.led_members(id).await? {
                 Box::pin(self.delete(&member)).await?;
             }
+        }
+        self.remove_self_locked(id, slot).await
+    }
+
+    /// Removes `id` itself (its owned Agents, loaded Session, stored rows, and
+    /// slot flags) assuming `id`'s gate is held and any led members were
+    /// already removed.
+    async fn remove_self_locked(
+        &self,
+        id: &str,
+        slot: &Arc<SessionSlot>,
+    ) -> lacus_agent_runtime::Result<bool> {
+        if let Some(records) = &self.records {
             for agent_id in records.owned_agents(id).await? {
                 let _ = self.close(&agent_id).await;
                 records.delete(&agent_id).await?;
@@ -1600,12 +1651,8 @@ impl AgentIndex {
         }
         Ok(deleted)
     }
-    /// Why `id` is in use, for a delete that requires an inactive Session:
-    /// its uses, its hold or a line of it, or a Session it leads, recursively.
-    /// `None` when nothing uses it. A Session that is not loaded has no line
-    /// and no hold to read; its uses alone answer. Reading them creates no
-    /// slot: a Session with no slot has no uses.
-    async fn in_use_reason(&self, id: &str) -> lacus_agent_runtime::Result<Option<String>> {
+    /// Why `id` itself (excluding led members) is in use.
+    fn in_use_reason_self(&self, id: &str) -> Option<String> {
         let mut reasons = Vec::new();
         let uses = self.directory.inner.lock().expect("agent index").uses(id);
         if uses > 0 {
@@ -1621,17 +1668,11 @@ impl AgentIndex {
                 None => {}
             }
         }
-        if !reasons.is_empty() {
-            return Ok(Some(reasons.join(", ")));
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(", "))
         }
-        if let Some(records) = &self.records {
-            for member in records.led_members(id).await? {
-                if let Some(reason) = Box::pin(self.in_use_reason(&member)).await? {
-                    return Ok(Some(format!("its member {member} is in use: {reason}")));
-                }
-            }
-        }
-        Ok(None)
     }
     /// Whether an Agent has any member Session, loaded or stored. An owned
     /// Agent with none is an incomplete delegation, which no request may

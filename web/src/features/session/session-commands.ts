@@ -12,6 +12,7 @@ import { useModelsStore } from "../../stores/models"
 import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
+import { useUiStore, type Pane } from "../../stores/ui"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { formatTokens } from "./composer/usage-format"
 import { goalStatusWords } from "./goal-words"
@@ -33,6 +34,7 @@ let asked = 0
  */
 export function useSessionCommands(options: {
   sessionId: () => string
+  pane?: () => Pane | undefined
   view: ComputedRef<SessionView | undefined>
   summary: ComputedRef<SessionSummary | undefined>
   contextUsage: Ref<ContextUsage | undefined>
@@ -40,7 +42,7 @@ export function useSessionCommands(options: {
   askTitle: () => void
   askExport: (fileName: string) => void
 }) {
-  const { sessionId, view, summary, contextUsage, confirm, askTitle, askExport } = options
+  const { sessionId, pane, view, summary, contextUsage, confirm, askTitle, askExport } = options
   const { t, locale } = useI18n()
   const chat = useChatStore()
   const connection = useConnectionStore()
@@ -48,6 +50,7 @@ export function useSessionCommands(options: {
   const sessions = useSessionsStore()
   const toast = useToastStore()
   const panes = usePanesStore()
+  const ui = useUiStore()
   const router = useRouter()
   const drafts = useComposerDrafts()
 
@@ -432,8 +435,13 @@ export function useSessionCommands(options: {
     try {
       const forked = await chat.fork(sessionId(), at)
       sessions.announce()
-      void sessions.refresh()
-      await router.push({ name: "chat-session", params: { sessionId: forked } })
+      if (pane?.() === "split") {
+        await sessions.refresh(true)
+        ui.openSplit(forked)
+      } else {
+        void sessions.refresh()
+        await router.push({ name: "chat-session", params: { sessionId: forked } })
+      }
       return true
     } catch (cause) {
       failure(cause)

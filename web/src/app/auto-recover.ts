@@ -106,6 +106,19 @@ export function cancelAutoRecovery(sessionId: string, branchId: string = MAIN_BR
 /** Clears a pending countdown when the user manually clicks Retry or submits a new message. */
 export function clearAutoRecovery(sessionId: string, branchId: string = MAIN_BRANCH): void {
   const key = branchKey(sessionId, branchId)
+  let turnEnd = pending[key]?.turnEnd
+  if (turnEnd === undefined) {
+    try {
+      const view = useChatStore().views[sessionId]
+      turnEnd = branchId === MAIN_BRANCH ? view?.lastTurnEnd : view?.branches[branchId]?.lastTurnEnd
+    } catch {
+      // Pinia may not be active in isolated unit tests.
+    }
+  }
+  if (turnEnd !== undefined) {
+    rememberBounded(cancelledTurnEnds, turnKey(sessionId, branchId, turnEnd))
+    baselineTurnEnd.set(key, Math.max(baselineTurnEnd.get(key) ?? 0, turnEnd))
+  }
   selfTriggeredBranches.delete(key)
   stopJob(key)
   attemptsByBranch.delete(key)
@@ -151,6 +164,11 @@ export function useAutoRecoverErrors(): void {
     isLiveFailureSignal: boolean,
   ): void {
     const key = branchKey(view.sessionId, branchId)
+    if (view.status === "ready" && !baselineTurnEnd.has(key) && lastTurnEnd === undefined) {
+      // Brand-new session or freshly created branch observed before its first turn
+      // completes: anchor baseline at 0 so a live first-turn failure auto-recovers.
+      baselineTurnEnd.set(key, 0)
+    }
     const wasRunning = wasRunningByBranch.has(key)
     if (running) wasRunningByBranch.add(key)
     else wasRunningByBranch.delete(key)
@@ -314,7 +332,14 @@ export function useAutoRecoverErrors(): void {
       if (!openSessions.has(sessionId)) stopJob(key)
     }
     for (const view of Object.values(chat.views)) {
-      if (view === undefined || view.status !== "ready") continue
+      if (view === undefined) continue
+      if (view.status !== "ready") {
+        const prefix = `${view.sessionId}:`
+        for (const key of [...jobs.keys()]) {
+          if (key.startsWith(prefix)) stopJob(key)
+        }
+        continue
+      }
       const completed = view.completedTurn
       if (completed !== undefined && lastCompletedTurn.get(view.sessionId) !== completed) {
         lastCompletedTurn.set(view.sessionId, completed)
@@ -330,7 +355,10 @@ export function useAutoRecoverErrors(): void {
         view.failedTurn !== undefined,
       )
       for (const [branchId, branch] of Object.entries(view.branches)) {
-        if (branch.status !== "ready") continue
+        if (branch.status !== "ready") {
+          stopJob(branchKey(view.sessionId, branchId))
+          continue
+        }
         evaluateBranch(
           view,
           branchId,
@@ -358,7 +386,7 @@ export function useAutoRecoverErrors(): void {
         v.approvals.length,
         v.questions.length,
         v.reviews.length,
-        Object.entries(v.branches).map(([id, b]) => `${id}:${b.status}:${b.running}:${b.lastTurnEnd}`).join(","),
+        Object.entries(v.branches).map(([id, b]) => `${id}:${b.status}:${b.running}:${b.stopping}:${b.lastTurnEnd}`).join(","),
       ].join("|")),
     ],
     () => { scanAll() },

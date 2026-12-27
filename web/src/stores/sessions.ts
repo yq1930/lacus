@@ -118,17 +118,23 @@ export const useSessionsStore = defineStore("sessions", () => {
       if (force) refreshDirty = true
       return refreshing
     }
+    const runningOverrides = new Map<string, boolean>()
     // The scratch root comes with the first directory, so no scratch Session is listed as a workspace.
     const load = async (): Promise<void> => {
       try {
         do {
           refreshDirty = false
+          runningOverrides.clear()
+          activeRunningOverrides = runningOverrides
           await Promise.all([connection.client.call("session.summaries", connection.supports("session.archive") ? { archived: false } : {}, readSummaries), findScratchRoot()])
             .then(([list]) => {
               const kept = list.map((session) => {
                 const current = byId.value.get(session.sessionId)
-                return current && (current.titleRevision ?? -1) > (session.titleRevision ?? -1)
+                const withTitle = current && (current.titleRevision ?? -1) > (session.titleRevision ?? -1)
                   ? { ...session, title: current.title, titleRevision: current.titleRevision } : session
+                const override = runningOverrides.get(session.sessionId)
+                return override !== undefined && override !== withTitle.running
+                  ? { ...withTitle, running: override } : withTitle
               })
               // A team member is listed under its leader's Members view, and among the Sessions only where the operator asks.
               summaries.value = kept.filter((session) => session.parentSessionId === undefined)
@@ -142,6 +148,7 @@ export const useSessionsStore = defineStore("sessions", () => {
             })
         } while (refreshDirty)
       } finally {
+        activeRunningOverrides = undefined
         refreshing = undefined
       }
     }
@@ -171,8 +178,11 @@ export const useSessionsStore = defineStore("sessions", () => {
     return created.sessionId
   }
 
+  let activeRunningOverrides: Map<string, boolean> | undefined
+
   /** Mirrors a live session's running state between directory refreshes. */
   function setRunning(sessionId: string, running: boolean): void {
+    activeRunningOverrides?.set(sessionId, running)
     const session = byId.value.get(sessionId)
     if (session !== undefined && session.running !== running) session.running = running
   }

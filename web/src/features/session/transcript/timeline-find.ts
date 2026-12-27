@@ -46,6 +46,8 @@ export function useTimelineFind(options: Options) {
   const index = ref(0)
   /** The user message the current match falls in, which opens past its clipped height. */
   const revealedUser = ref<string>()
+  /** The work item the current match falls in, which opens past progressive batching/filters. */
+  const revealedWorkItem = ref<string>()
   const opened = { groups: new Set<string>(), items: new Set<string>(), audits: new Set<string>() }
   /** The current match by where it falls, so new output does not move it. */
   let current: { key: string; scope: string; ordinal: number } | undefined
@@ -224,6 +226,7 @@ export function useTimelineFind(options: Options) {
       opened.audits.add(audit)
     }
     revealedUser.value = entry?.kind === "row" && entry.row.kind === "user" ? entry.row.key : undefined
+    revealedWorkItem.value = entry?.kind === "work" ? item?.id : undefined
   }
 
   /** Makes match `position` current: opens what hides it, brings it into view and paints it apart. */
@@ -298,6 +301,7 @@ export function useTimelineFind(options: Options) {
     opened.groups.clear()
     opened.items.clear()
     opened.audits.clear()
+    revealedWorkItem.value = undefined
     current = undefined
     searched = undefined
     clearMatches(owner)
@@ -318,7 +322,7 @@ export function useTimelineFind(options: Options) {
   })
 
   return {
-    open, query, matchCase, useRegex, scope, index, total, revealedUser,
+    open, query, matchCase, useRegex, scope, index, total, revealedUser, revealedWorkItem,
     capped: computed(() => result.value.capped),
     invalidRegex: computed(() => result.value.invalid),
     /** Whether the search has caught up with what was typed. */

@@ -5,6 +5,7 @@ import { MAIN_BRANCH, type ModelId } from "../../rpc/protocol"
 import { useChatStore } from "../../stores/chat"
 import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
+import { useUiStore, type Pane } from "../../stores/ui"
 import { useComposerDrafts } from "./composer/composer-drafts"
 import { restoreMessages, type SentMessage } from "./composer/queued-draft"
 import { forkRefusal, rewindFiles, type RewindTurn } from "./rewind"
@@ -26,13 +27,23 @@ function messageOf(cause: unknown): string {
  * fork before a message, the undoing of the turns' file changes since, and the move to the fork, whose
  * original is archived.
  */
-export function useRewind() {
+export function useRewind(options?: { pane?: () => Pane | undefined }) {
   const { t, locale } = useI18n()
   const router = useRouter()
   const chat = useChatStore()
   const sessions = useSessionsStore()
   const toast = useToastStore()
+  const ui = useUiStore()
   const drafts = useComposerDrafts()
+
+  async function openSession(targetId: string): Promise<void> {
+    if (options?.pane?.() === "split") {
+      await sessions.refresh(true)
+      ui.openSplit(targetId)
+      return
+    }
+    await router.push({ name: "chat-session", params: { sessionId: targetId } })
+  }
 
   /** Sentences one after another, each ending in a full stop, as the locale writes them. */
   function sentences(parts: readonly string[]): string {
@@ -93,7 +104,7 @@ export function useRewind() {
   async function moveTo(original: string, forked: string): Promise<boolean> {
     sessions.announce()
     void sessions.refresh()
-    await router.push({ name: "chat-session", params: { sessionId: forked } })
+    await openSession(forked)
     try {
       await sessions.setArchived(original, true)
       return true
@@ -106,7 +117,7 @@ export function useRewind() {
   async function undo(original: string, forked: string): Promise<void> {
     try {
       await sessions.setArchived(original, false)
-      await router.push({ name: "chat-session", params: { sessionId: original } })
+      await openSession(original)
       await sessions.setArchived(forked, true)
       drafts.discardSession(forked)
     } catch (cause) {

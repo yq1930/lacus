@@ -143,6 +143,21 @@ impl KeepAwake {
         }
     }
 
+    /// Releases every local window's assertion synchronously (spawning the
+    /// blocking `caffeinate` cleanup) when the local service stops or restarts.
+    pub fn clear_all(&self) {
+        let child = {
+            let mut state = self.0.lock().unwrap();
+            state.active_windows.clear();
+            state.child.take()
+        };
+        if let Some(child) = child {
+            std::mem::drop(tauri::async_runtime::spawn_blocking(move || {
+                stop_caffeinate(child)
+            }));
+        }
+    }
+
     /// Releases every window's assertion and terminates `caffeinate`.
     pub async fn shutdown(&self) {
         let child = {

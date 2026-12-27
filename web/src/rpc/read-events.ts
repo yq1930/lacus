@@ -589,6 +589,7 @@ export function readNotification(method: string, value: unknown): Notification |
         const data = obj(params.data, method)
         const sessionId = str(params, "sessionId", method)
         const branchId = str(data, "branchId", method)
+        const turnStartSeq = data.turnStartSeq === undefined ? undefined : num(data, "turnStartSeq", method)
         const filesCount = data.filesCount === undefined ? undefined : num(data, "filesCount", method)
         const level = optStr(data, "level", method)
         const verdict = optStr(data, "verdict", method)
@@ -602,6 +603,7 @@ export function readNotification(method: string, value: unknown): Notification |
           branchId,
           active: params.kind === "critic_started" || params.kind === "escalation_started",
           phase,
+          ...(turnStartSeq === undefined ? {} : { turnStartSeq }),
           ...(filesCount === undefined ? {} : { filesCount }),
           ...(level === undefined ? {} : { level }),
           ...(verdict === undefined ? {} : { verdict }),

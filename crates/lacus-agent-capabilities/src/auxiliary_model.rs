@@ -147,7 +147,7 @@ pub async fn complete_with_tools(
         resolved,
         cancel,
         &mut tools_offered,
-        |stream, _, attempt, tools_offered| Box::pin(collect(stream, attempt, *tools_offered)),
+        |stream, tools_offered, attempt, _replay_safe| Box::pin(collect(stream, attempt, *tools_offered)),
         crate::model_provider::RetryScope::Side,
     )
     .await

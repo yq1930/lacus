@@ -11,6 +11,7 @@ import { useChatStore } from "../../stores/chat"
 import { useFilesStore } from "../../stores/files"
 import { usePanesStore } from "../../stores/panes"
 import { useToastStore } from "../../stores/toast"
+import type { Pane } from "../../stores/ui"
 import { sessionChanges } from "../panes/changes/session-changes"
 import { fileLanguage } from "../panes/files/file-language"
 import { rewindCommands, rewindFiles, turnsSince, type RewindMessage, type RewindScope, type RewindTurn } from "./rewind"
@@ -28,6 +29,7 @@ const DiffLines = defineAsyncComponent(() => import("../../components/DiffLines.
  */
 const props = defineProps<{
   sessionId: string
+  pane?: Pane
   messages: readonly RewindMessage[]
   turns: readonly RewindTurn[]
   cwd?: string
@@ -42,7 +44,7 @@ const chat = useChatStore()
 const fileStore = useFilesStore()
 const panes = usePanesStore()
 const toast = useToastStore()
-const rewinding = useRewind()
+const rewinding = useRewind({ pane: () => props.pane })
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const list = ref<HTMLElement>()

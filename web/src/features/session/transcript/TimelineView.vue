@@ -486,6 +486,8 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   unseenCount.value = 0
   contentFilter.value = "all"
   lastAdjacentJump = undefined
+  lastErrorJump = undefined
+  revealedWorkItem.value = undefined
   expandedGroups.value = {}
   expandedItems.value = {}
   expandedSections.value = {}
@@ -882,6 +884,11 @@ let endFrame: number | undefined
 let autoScrollingUntil = 0
 /** Last turn row index jumped to by `jumpAdjacentTurn` and scroll position at that moment. */
 let lastAdjacentJump: { index: number; scrollTop: number } | undefined
+let lastErrorJump: { index: number; scrollTop: number } | undefined
+const revealedWorkItem = ref<string>()
+const revealWorkNonce = ref(0)
+const activeRevealWorkItem = computed(() => find.open.value ? find.revealedWorkItem.value : revealedWorkItem.value)
+const activeRevealWorkNonce = computed(() => find.open.value ? find.index.value : revealWorkNonce.value)
 
 function cancelEndFrame(): void {
   if (endFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(endFrame)
@@ -908,6 +915,7 @@ function scheduleToEnd(): void {
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
   lastAdjacentJump = undefined
+  lastErrorJump = undefined
   settle()
   following.value = false
   autoScrollingUntil = 0
@@ -979,7 +987,11 @@ function jumpToRowKey(key: string): boolean {
   const { index, entry, workItemId } = target
   if (entry.kind === "work") {
     if (expandedGroups.value[entry.key] !== true) expandedGroups.value = { ...expandedGroups.value, [entry.key]: true }
-    if (workItemId !== undefined) expandedItems.value = { ...expandedItems.value, [workItemId]: true }
+    if (workItemId !== undefined) {
+      revealedWorkItem.value = workItemId
+      revealWorkNonce.value += 1
+      expandedItems.value = { ...expandedItems.value, [workItemId]: true }
+    }
   } else if (entry.kind === "row" && entry.row.kind === "intelligence-audit") {
     expandedAudits.value = { ...expandedAudits.value, [entry.row.key]: true }
   }
@@ -1078,15 +1090,33 @@ function jumpToNextError(): boolean {
     }
     return false
   }
-  const current = virtualRows.value.find((item) => item.end > readingOffset.value)?.index ?? -1
+  const element = viewport.value
+  const offset = element === undefined
+    ? readingOffset.value
+    : element.scrollTop - (list.value?.offsetTop ?? 0) + element.clientHeight / 2
+  const currentScrollTop = element?.scrollTop ?? 0
+  let current = virtualRows.value.find((item) => item.end > offset)?.index ?? -1
+  if (lastErrorJump !== undefined && Math.abs(currentScrollTop - lastErrorJump.scrollTop) < 8) {
+    current = lastErrorJump.index
+  }
   const next = targets.find((target) => target.index > current) ?? targets[0]!
   if (next.groupKey !== undefined && expandedGroups.value[next.groupKey] !== true) {
     expandedGroups.value = { ...expandedGroups.value, [next.groupKey]: true }
   }
   if (next.itemId !== undefined) {
+    revealedWorkItem.value = next.itemId
+    revealWorkNonce.value += 1
     expandedItems.value = { ...expandedItems.value, [next.itemId]: true }
   }
   jumpTo(next.index)
+  lastErrorJump = { index: next.index, scrollTop: element?.scrollTop ?? 0 }
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (lastErrorJump !== undefined && viewport.value !== undefined) {
+        lastErrorJump = { index: lastErrorJump.index, scrollTop: viewport.value.scrollTop }
+      }
+    })
+  }
   return true
 }
 
@@ -1365,7 +1395,13 @@ watch(() => props.loadingOlder === true, (loading) => {
 watch(() => props.loadOlder, () => { if (attached) void nextTick(loadOlderNearTop) })
 
 function measure(element: Element | ComponentPublicInstance | null): void {
-  if (element instanceof Element) virtualizer.value.measureElement(element)
+  if (element === null) {
+    virtualizer.value.measureElement(null)
+    return
+  }
+  if (attached && element instanceof Element && element.isConnected) {
+    virtualizer.value.measureElement(element)
+  }
 }
 
 /**
@@ -1403,6 +1439,7 @@ function onScroll(): void {
   }
   else if (up === false && distance <= FOLLOW_THRESHOLD_PX) following.value = true
   if (up !== undefined && lastAdjacentJump !== undefined && Math.abs(top - lastAdjacentJump.scrollTop) >= 8) lastAdjacentJump = undefined
+  if (up !== undefined && lastErrorJump !== undefined && Math.abs(top - lastErrorJump.scrollTop) >= 8) lastErrorJump = undefined
   lastTop = top
   const listOffset = top - (list.value?.offsetTop ?? 0)
   if (element.isConnected) lastScrollOffset = listOffset
@@ -1621,6 +1658,13 @@ onActivated(() => {
   if (props.running || props.criticActive !== undefined) startTicker()
   attachResize()
   void nextTick(() => {
+    if (!attached) return
+    const container = list.value
+    if (container !== undefined) {
+      for (const el of container.querySelectorAll(".virtual-timeline-row")) {
+        if (el.isConnected) virtualizer.value.measureElement(el)
+      }
+    }
     if (jumpTarget.value !== undefined) return
     if (following.value) {
       void toEnd()
@@ -1735,6 +1779,8 @@ onBeforeUnmount(() => {
               :expanded="expandedGroups[entry.key]"
               :active-turn="running && item.index === count - 1"
               :item-expanded="itemExpanded"
+              :reveal-item-id="activeRevealWorkItem"
+              :reveal-nonce="activeRevealWorkNonce"
               :session-id="sessionId"
               :cwd="shellCwd"
               :file-pane="detailAvailable"

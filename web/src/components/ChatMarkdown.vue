@@ -156,13 +156,22 @@ const parseOptions = computed<ParseOptions>(() => {
   }
 })
 
+let unmounted = false
+
 onMounted(async () => {
   watchTheme()
-  renderer ??= await loadMarkdownRenderer()
-  MarkdownRender.value = renderer
+  try {
+    renderer ??= await loadMarkdownRenderer()
+    if (!unmounted) MarkdownRender.value = renderer
+  } catch {
+    // Keep the plain-text fallback when the async chunk transiently fails to load.
+  }
 })
 
-onBeforeUnmount(unwatchTheme)
+onBeforeUnmount(() => {
+  unmounted = true
+  unwatchTheme()
+})
 
 /** An HTML or SVG code block previews in the detail panel, where the Session has one. */
 const codeBlockProps = computed(() => link?.value?.filePane === true

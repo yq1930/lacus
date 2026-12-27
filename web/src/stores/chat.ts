@@ -500,22 +500,11 @@ export const useChatStore = defineStore("chat", () => {
         const stream = ensureBranch(channel, branchId)
         if (stream.syncing) {
           channel.lines.apply(branchId, notification.event)
-          stream.queued.push(notification.event)
+          if (stream.error === "") stream.queued.push(notification.event)
         } else {
           const panes = channel.live ? shownPanes(stream, notification.event) : []
           applyEvent(channel, branchId, notification.event)
           for (const input of panes) paneOpener?.(view.sessionId, input)
-          const content = notification.event.content
-          if (branchId === MAIN_BRANCH && content.kind === "turn-start") {
-            view.criticActive = undefined
-            if (channel.live) channel.failedTurn = undefined
-          }
-          if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end") {
-            if (content.outcome === "completed") channel.completedTurn = content.turnId
-            channel.failedTurn = content.outcome === "failed"
-              ? { turnId: content.turnId, error: content.error ?? "", model: channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model }
-              : undefined
-          }
         }
         break
       }
@@ -572,15 +561,23 @@ export const useChatStore = defineStore("chat", () => {
         break
       case "intelligenceBoostCritic":
         if (notification.branchId === MAIN_BRANCH) {
-          view.criticActive = notification.active
-            ? {
-                startedAt: Date.now(),
-                ...(notification.filesCount === undefined ? {} : { filesCount: notification.filesCount }),
-                ...(notification.level === undefined ? {} : { level: notification.level }),
-                ...(notification.model === undefined ? {} : { model: notification.model }),
-                ...(notification.phase === undefined ? {} : { phase: notification.phase }),
-              }
-            : undefined
+          if (notification.active) {
+            view.criticActive = {
+              startedAt: Date.now(),
+              ...(notification.turnStartSeq === undefined ? {} : { turnStartSeq: notification.turnStartSeq }),
+              ...(notification.filesCount === undefined ? {} : { filesCount: notification.filesCount }),
+              ...(notification.level === undefined ? {} : { level: notification.level }),
+              ...(notification.model === undefined ? {} : { model: notification.model }),
+              ...(notification.phase === undefined ? {} : { phase: notification.phase }),
+            }
+          } else if (
+            view.criticActive === undefined
+            || view.criticActive.turnStartSeq === undefined
+            || notification.turnStartSeq === undefined
+            || notification.turnStartSeq >= view.criticActive.turnStartSeq
+          ) {
+            view.criticActive = undefined
+          }
         }
         break
       case "memberApprovalEnded": {
@@ -639,7 +636,18 @@ export const useChatStore = defineStore("chat", () => {
     if (event.content.kind === "turn-end" || (event.content.kind === "model-end" && branch.progress?.requestId === event.content.requestId)) {
       branch.progress = undefined
     }
-    if (visible && branchId === MAIN_BRANCH) channel.history?.events.push(event)
+    if (visible && branchId === MAIN_BRANCH) {
+      channel.history?.events.push(event)
+      if (event.content.kind === "turn-start") {
+        channel.view.criticActive = undefined
+        if (channel.live) channel.failedTurn = undefined
+      } else if (event.content.kind === "turn-end" && channel.live) {
+        if (event.content.outcome === "completed") channel.completedTurn = event.content.turnId
+        channel.failedTurn = event.content.outcome === "failed"
+          ? { turnId: event.content.turnId, error: event.content.error ?? "", model: channel.main.projection.model ?? useSessionsStore().byId.get(channel.view.sessionId)?.model }
+          : undefined
+      }
+    }
     if (event.content.kind === "branch-create") ensureBranch(channel, event.content.branchId)
     return true
   }
@@ -841,7 +849,6 @@ export const useChatStore = defineStore("chat", () => {
           if (stale()) return "lost"
           continue
         }
-        if (branchId !== MAIN_BRANCH) branch.syncing = false
         if (error instanceof ConnectionLost) {
           branch.done = false
           branch.error = ""
@@ -908,6 +915,7 @@ export const useChatStore = defineStore("chat", () => {
     branch.error = ""
     branch.done = false
     branch.syncing = true
+    branch.queued = []
     if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
     flush(channel)
     void pumpHistory(channel)

@@ -24,6 +24,10 @@ const props = defineProps<{
   /** True when this group sits at the active frontier of an in-progress turn. */
   activeTurn?: boolean
   itemExpanded: (item: WorkItem) => boolean
+  /** Work item ID that must remain visible even when beyond the progressive render window or filtered out. */
+  revealItemId?: string
+  /** Monotonic trigger incremented on each new reveal so repeated jumps to the same item can clear a manual filter. */
+  revealNonce?: number
   sessionId?: string
   cwd?: string
   filePane?: boolean
@@ -175,7 +179,33 @@ const visibleItems = computed(() => props.items.filter(matchesFilter))
 const INITIAL_WORK_ITEMS = 60
 const WORK_ITEMS_STEP = 80
 const workLimit = ref(INITIAL_WORK_ITEMS)
-watch([isExpandedAll, filter], () => { workLimit.value = INITIAL_WORK_ITEMS })
+function ensureRevealedItemVisible(resetFilter: boolean): void {
+  const targetId = props.revealItemId
+  if (targetId === undefined || !isExpandedAll.value) return
+  const rawIdx = props.items.findIndex((item) => item.id === targetId)
+  if (rawIdx === -1) return
+  if (resetFilter && filter.value !== "all" && !matchesFilter(props.items[rawIdx]!)) {
+    filter.value = "all"
+  }
+  const visibleIdx = visibleItems.value.findIndex((item) => item.id === targetId)
+  if (visibleIdx >= workLimit.value) {
+    workLimit.value = visibleIdx + 1
+  }
+}
+watch(isExpandedAll, (open, before) => {
+  workLimit.value = INITIAL_WORK_ITEMS
+  if (open && before !== true) ensureRevealedItemVisible(true)
+})
+watch(filter, () => {
+  workLimit.value = INITIAL_WORK_ITEMS
+  ensureRevealedItemVisible(false)
+})
+watch([() => props.revealItemId, () => props.revealNonce], () => {
+  ensureRevealedItemVisible(true)
+}, { immediate: true })
+watch(() => props.items, () => {
+  ensureRevealedItemVisible(false)
+})
 const renderedItems = computed(() => visibleItems.value.length <= workLimit.value ? visibleItems.value : visibleItems.value.slice(0, workLimit.value))
 const hiddenWorkItems = computed(() => Math.max(0, visibleItems.value.length - renderedItems.value.length))
 function showMoreWorkItems(): void {

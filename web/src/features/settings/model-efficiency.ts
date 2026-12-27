@@ -161,7 +161,15 @@ export async function applyEfficiencyPreset(
 ): Promise<ModelEfficiencySettings> {
   const target = EFFICIENCY_PRESETS[preset]
   const updated = await editModelEfficiency(target, options?.current)
-  const controller = options?.promptSuggestion
+  let controller = options?.promptSuggestion
+  if (controller === undefined) {
+    try {
+      const { usePromptSuggestionStore } = await import("../../stores/prompt-suggestion")
+      controller = usePromptSuggestionStore()
+    } catch {
+      controller = undefined
+    }
+  }
   if (controller !== undefined) {
     if (controller.setting === undefined) await controller.load()
     if (controller.setting !== undefined && controller.setting.enabled !== target.suggestion) {

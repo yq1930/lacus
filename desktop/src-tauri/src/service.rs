@@ -299,6 +299,8 @@ impl Service {
                     if self.current.load(Ordering::Acquire) == run {
                         *self.workspace.lock().unwrap() = None;
                         reset_local_runtime(app);
+                        window::close_sessions(app);
+                        crate::quick::discard(app);
                         if let Some(child) = self.holder.lock().unwrap().take() {
                             let _ = child.kill();
                         }
@@ -318,6 +320,8 @@ impl Service {
                     }
                     *self.workspace.lock().unwrap() = None;
                     reset_local_runtime(app);
+                    window::close_sessions(app);
+                    crate::quick::discard(app);
                     let message = format!(
                         "{}\n日志：{}",
                         String::from_utf8_lossy(&stderr).trim(),
@@ -579,10 +583,11 @@ impl Service {
     }
 }
 
-/// Clears local-only tray and quit-guard state when the bundled service stops or restarts.
+/// Clears local-only tray, quit-guard, and keep-awake state when the bundled service stops or restarts.
 fn reset_local_runtime(app: &AppHandle) {
     crate::quit::clear_local(app);
     crate::menu_bar::clear_local(app);
+    app.state::<Arc<crate::Desktop>>().awake.clear_all();
 }
 
 /// The workspace URL `web --no-open` prints: the service's loopback root
