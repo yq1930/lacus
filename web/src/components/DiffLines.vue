@@ -25,7 +25,7 @@ if (typeof window !== "undefined") {
 </script>
 
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowDown, ArrowUp, Check, Copy, Minus, Plus, Sparkles, Trash2 } from "lucide-vue-next"
 import { copyText } from "../clipboard"
@@ -534,6 +534,11 @@ function buildModel(source: readonly DiffLine[]): { inlines: Map<number, InlineS
 
 const model = computed(() => buildModel(props.lines))
 const splitRows = computed(() => model.value.splitRows)
+const INITIAL_RENDER_LINES = 300
+const RENDER_LINE_STEP = 400
+const renderLimit = ref(INITIAL_RENDER_LINES)
+const visibleLines = computed(() => props.lines.length <= renderLimit.value ? props.lines : props.lines.slice(0, renderLimit.value))
+const visibleSplitRows = computed(() => splitRows.value.length <= renderLimit.value ? splitRows.value : splitRows.value.slice(0, renderLimit.value))
 
 type HighlightRun = { text: string; style?: Record<string, string> }
 type RenderPart = { text: string; changed: boolean; style?: Record<string, string> }
@@ -811,9 +816,26 @@ function goToHunk(step: 1 | -1, options?: { wrap?: boolean }): boolean {
   }
   hunkPosition.value = next
   hunkScrollLockUntil = performance.now() + 450
-  const element = root.value?.querySelector?.<HTMLElement>(`[data-hunk-index="${next}"]`)
-  const reduce = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  element?.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" })
+  let expandedRender = false
+  const targetHunk = hunks.value[next]
+  if (targetHunk !== undefined) {
+    let needed = targetHunk.lineIndex + 1
+    if (layout.value === "split") {
+      const rowAt = splitRows.value.findIndex((row) => row.kind === "hunk" && row.index === targetHunk.lineIndex)
+      if (rowAt !== -1) needed = rowAt + 1
+    }
+    if (needed > renderLimit.value) {
+      renderLimit.value = Math.max(needed + 60, renderLimit.value + RENDER_LINE_STEP)
+      expandedRender = true
+    }
+  }
+  const scrollToTarget = (): void => {
+    const element = root.value?.querySelector?.<HTMLElement>(`[data-hunk-index="${next}"]`)
+    const reduce = typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    element?.scrollIntoView?.({ behavior: reduce ? "auto" : "smooth", block: "start" })
+  }
+  if (expandedRender) void nextTick(scrollToTarget)
+  else scrollToTarget()
   activeHunk.value = next
   clearTimeout(hunkFlashTimer)
   hunkFlashTimer = setTimeout(() => { activeHunk.value = undefined }, 1200)
@@ -871,6 +893,7 @@ function copyLineHunk(index: number): void {
 }
 
 watch(() => props.lines, () => {
+  renderLimit.value = INITIAL_RENDER_LINES
   hunkPosition.value = -1
   activeHunk.value = undefined
   copiedHunk.value = undefined
@@ -979,7 +1002,15 @@ const hasChanges = computed(() => props.lines.some((line) => line.omitted === un
 const layout = computed<DiffMode>(() => (
   selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
 ))
-watch([() => props.lines, layout], observeHunks, { flush: "post" })
+const totalVisibleUnits = computed(() => layout.value === "split" ? splitRows.value.length : props.lines.length)
+const hiddenLinesCount = computed(() => Math.max(0, totalVisibleUnits.value - renderLimit.value))
+function showMoreLines(): void {
+  renderLimit.value += RENDER_LINE_STEP
+}
+function showAllLines(): void {
+  renderLimit.value = totalVisibleUnits.value
+}
+watch([() => props.lines, layout, renderLimit], observeHunks, { flush: "post" })
 defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload })
 </script>
 
@@ -996,8 +1027,8 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
         <button type="button" :aria-pressed="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
       </div>
     </div>
-    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined" :data-long="lines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
-      <template v-for="(line, index) in lines" :key="index">
+    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined" :data-long="visibleLines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
+      <template v-for="(line, index) in visibleLines" :key="index">
         <div
           v-if="line.header !== undefined"
           class="diff-hunk"
@@ -1076,8 +1107,8 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
         </template>
       </template>
     </div>
-    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined" :data-long="lines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
-      <template v-for="row in splitRows" :key="row.key">
+    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined" :data-long="visibleSplitRows.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
+      <template v-for="row in visibleSplitRows" :key="row.key">
         <div
           v-if="row.kind === 'hunk'"
           class="diff-hunk"
@@ -1170,6 +1201,15 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
         </div>
       </template>
     </div>
+    <div v-if="hiddenLinesCount > 0" class="diff-more-bar">
+      <span class="diff-more-hint">{{ t("diff.hiddenRenderLines", { count: hiddenLinesCount }, hiddenLinesCount) }}</span>
+      <button v-if="hiddenLinesCount > RENDER_LINE_STEP" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="showMoreLines">
+        {{ t("diff.showMoreLines", { count: RENDER_LINE_STEP }) }}
+      </button>
+      <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="showAllLines">
+        {{ t("diff.showAllLines", { count: hiddenLinesCount }) }}
+      </button>
+    </div>
   </div>
 </template>
 
@@ -1231,6 +1271,8 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
 .diff-placeholder { background: color-mix(in oklab, var(--muted) 42%, transparent); }
 .diff-split-after { min-width: 0; }
 .diff-split-omitted { display: grid; }
+.diff-more-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px dashed var(--border); background: color-mix(in oklab, var(--muted) 45%, transparent); font-size: var(--text-xs); }
+.diff-more-hint { margin-right: auto; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 @container (max-width: 559px) {
   .diff-split-grid { grid-template-columns: minmax(0, 1fr); }
   .diff-split-cell[data-side="old"] { border-right: 0; }

@@ -172,9 +172,21 @@ function matchesFilter(item: WorkItem): boolean {
   }
 }
 const visibleItems = computed(() => props.items.filter(matchesFilter))
-const allItemsExpanded = computed(() => visibleItems.value.length > 0 && visibleItems.value.every((item) => props.itemExpanded(item)))
+const INITIAL_WORK_ITEMS = 60
+const WORK_ITEMS_STEP = 80
+const workLimit = ref(INITIAL_WORK_ITEMS)
+watch([isExpandedAll, filter], () => { workLimit.value = INITIAL_WORK_ITEMS })
+const renderedItems = computed(() => visibleItems.value.length <= workLimit.value ? visibleItems.value : visibleItems.value.slice(0, workLimit.value))
+const hiddenWorkItems = computed(() => Math.max(0, visibleItems.value.length - renderedItems.value.length))
+function showMoreWorkItems(): void {
+  workLimit.value += WORK_ITEMS_STEP
+}
+function showAllWorkItems(): void {
+  workLimit.value = visibleItems.value.length
+}
+const allItemsExpanded = computed(() => renderedItems.value.length > 0 && renderedItems.value.every((item) => props.itemExpanded(item)))
 function toggleAllItems(): void {
-  emit("setItemsExpanded", visibleItems.value, !allItemsExpanded.value)
+  emit("setItemsExpanded", renderedItems.value, !allItemsExpanded.value)
 }
 function jumpToFailed(): void {
   if (failed.value <= 0) return
@@ -364,7 +376,7 @@ function toggleLive(item: WorkItem): void {
       </template>
       <div v-if="isExpandedAll" class="timeline-work-group-content">
         <TimelineWorkItemView
-          v-for="item in visibleItems"
+          v-for="item in renderedItems"
           :key="item.id"
           :item="item"
           :expanded="itemExpanded(item)"
@@ -372,6 +384,15 @@ function toggleLive(item: WorkItem): void {
           @toggle="emit('toggleItem', item)"
           @open-image="emit('openImage', $event)"
         />
+        <div v-if="hiddenWorkItems > 0" class="timeline-work-more-bar">
+          <span class="timeline-work-more-hint">{{ t("work.hiddenSteps", { count: hiddenWorkItems }, hiddenWorkItems) }}</span>
+          <button v-if="hiddenWorkItems > WORK_ITEMS_STEP" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="showMoreWorkItems">
+            {{ t("work.showMoreSteps", { count: WORK_ITEMS_STEP }) }}
+          </button>
+          <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="showAllWorkItems">
+            {{ t("work.showAllSteps") }}
+          </button>
+        </div>
       </div>
     </template>
     <TimelineWorkItemView
@@ -395,6 +416,8 @@ function toggleLive(item: WorkItem): void {
 .timeline-work-failed-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .timeline-work-group-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); padding: 0 var(--space-1); animation: ui-reveal-in var(--duration-fast) var(--ease-out) both; }
 .timeline-work-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-right: auto; }
+.timeline-work-more-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); margin-top: var(--space-1); padding: var(--space-1) var(--space-2); border-top: 1px dashed var(--border); font-size: var(--text-xs); }
+.timeline-work-more-hint { margin-right: auto; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) {
   .timeline-work-failed-btn { transition: none; }
   .timeline-work-failed-btn:active { transform: none; }

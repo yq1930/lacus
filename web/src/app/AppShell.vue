@@ -15,6 +15,7 @@ import NewLineDialog from "../features/panes/lines/NewLineDialog.vue"
 import { DETAIL_COVER_WIDTH } from "../features/panes/lines/line-state"
 import { clearSessionNotifications, closeDesktopWindow, overlayTitleBar, soloWindow } from "../desktop"
 import { settingsMessages } from "../i18n/settings"
+import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useEnvironmentsStore } from "../stores/environments"
 import { useFilesStore } from "../stores/files"
@@ -43,6 +44,7 @@ const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
 const { t: settingsText } = useI18n({ messages: settingsMessages })
+const chat = useChatStore()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const ui = useUiStore()
@@ -66,6 +68,15 @@ const chatRoute = computed(() => route.name === "chat-new" || route.name === "ch
 /** Pages without a top bar of their own get an empty one to drag the window by. */
 const titleBarStrip = computed(() => overlayTitleBar && settingsRoute.value)
 const sessionId = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
+/** True when the routed page renders its own `.session-header`, replacing the shell's compact header. */
+const pageHasOwnHeader = computed(() => {
+  if (route.name === "schedules" || route.name === "stats" || route.name === "workflows" || route.name === "sessions") return true
+  if (route.name === "chat-session" && sessionId.value !== undefined) {
+    const status = chat.views[sessionId.value]?.status
+    return status !== undefined && status !== "loading" && status !== "closed" && status !== "failed"
+  }
+  return false
+})
 /** The routed Session's panes; the right panel shows only them. */
 const layout = computed(() => route.name === "chat-session" && sessionId.value !== undefined ? panes.of(sessionId.value) : undefined)
 const detailOpen = computed(() => layout.value?.open === true)
@@ -628,6 +639,9 @@ function pressMain(event: PointerEvent): void {
     :data-solo="soloWindow || undefined"
     :data-chat-route="chatRoute"
     :data-settings-route="settingsRoute"
+    :data-page-header="pageHasOwnHeader ? 'true' : undefined"
+    :data-detail-resizing="resizing ? 'true' : undefined"
+    :data-split-resizing="splitResizing ? 'true' : undefined"
   >
     <ToastRegion />
 

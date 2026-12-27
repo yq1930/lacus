@@ -16,8 +16,8 @@
    The box grows with the text size (min-height, never height).
    Columns: nav | title | running badge | tools. No gap at all: an empty auto track must take no width,
    so spacing is margins on the items that exist. */
-.app-shell[data-mode="compact"]:has(:is(.chat-page, .schedules-page, .stats-page, .workflows-page, .sessions-page) .session-header) { grid-template-rows: 0 minmax(0, 1fr); } /* the 52px row was the shell header's */
-.app-shell[data-mode="compact"]:has(:is(.chat-page, .schedules-page, .stats-page, .workflows-page, .sessions-page) .session-header) .compact-header { display: none; }
+.app-shell[data-mode="compact"][data-page-header="true"] { grid-template-rows: 0 minmax(0, 1fr); } /* the 52px row was the shell header's */
+.app-shell[data-mode="compact"][data-page-header="true"] .compact-header { display: none; }
 .app-shell[data-mode="compact"] .session-header {
   position: relative; display: grid; min-height: 52px; align-items: center; gap: 0; padding: var(--space-2) var(--space-3) var(--space-2) var(--space-2);
   grid-template-columns: auto minmax(0, 1fr) auto auto;
@@ -132,8 +132,9 @@
    a slot of its own, so those two are the first slot's and the last slot's. */
 .chat-markdown > :first-child > .node-content > :first-child { margin-top: 0; }
 .chat-markdown > :last-child > .node-content > :last-child { margin-bottom: 0; }
-/* A block that draws nothing here, such as the quick replies of an earlier reply, leaves an empty last slot: the one before it ends the reply. */
-.chat-markdown > :has(+ :last-child > .node-content:empty) > .node-content > :last-child { margin-bottom: 0; }
+/* A block that draws nothing here, such as the quick replies of an earlier reply, leaves an empty last slot.
+   Avoid sibling :has() here — in WKWebView it marks every top-level block for :has() invalidation on DOM mutation. */
+.chat-markdown > :last-child > .node-content:empty { display: none; }
 .chat-markdown :where(pre, table) { max-width: 100%; overflow: auto; }
 /* markstream's own rules: bold at 700 (a true bold on the variable face) and inline code at .8125em of the parent. */
 .chat-markdown .strong-node { font-weight: var(--weight-semibold); }

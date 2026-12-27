@@ -66,7 +66,7 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload))
         </section>
       </nav>
     </aside>
-    <div v-if="!compact || !index" class="settings-body app-scroll-viewport">
+    <div v-if="!compact || !index" class="settings-body app-scroll-viewport" :data-compact-bar="compact ? 'true' : undefined">
       <div v-if="compact" class="settings-compact-bar">
         <RouterLink class="ui-icon-button" data-variant="ghost" :to="parent" :aria-label="t('back')"><ArrowLeft aria-hidden="true" /></RouterLink>
         <span>{{ t(category ?? 'settings') }}</span>

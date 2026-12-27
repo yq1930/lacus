@@ -136,8 +136,8 @@
 .detail-resizer:hover::after, .detail-resizer:focus-visible::after, .detail-resizer[data-resizing="true"]::after { height: 56px; background: var(--primary); }
 .detail-resizer:focus-visible { outline: none; }
 .content-region[data-detail-expanded="true"] > .detail-resizer { display: none; }
-.app-shell:has(.detail-resizer[data-resizing="true"]) { cursor: col-resize; user-select: none; }
-.app-shell:has(.detail-resizer[data-resizing="true"]) iframe { pointer-events: none; }
+.app-shell[data-detail-resizing="true"] { cursor: col-resize; user-select: none; }
+.app-shell[data-detail-resizing="true"] iframe { pointer-events: none; }
 .detail-region { display: none; min-width: 0; min-height: 0; grid-column: 3; grid-row: 1; overflow: hidden; border-left: 1px solid var(--border); background: var(--background); }
 .detail-region[data-active="true"] { display: block; animation: ui-pane-in var(--duration-popover) var(--ease-spring) both; }
 .base-placeholder { overflow: hidden; }

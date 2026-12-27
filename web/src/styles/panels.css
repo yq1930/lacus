@@ -63,9 +63,9 @@
 .split-resizer::after { position: absolute; top: 50%; left: 50%; width: 2px; height: 36px; border-radius: var(--radius-pill); background: transparent; content: ""; transform: translate(-50%, -50%); transition: background-color var(--duration-hover) ease, height var(--duration-hover) ease; pointer-events: none; }
 .split-resizer:hover::after, .split-resizer:focus-visible::after, .split-resizer[data-resizing="true"]::after { height: 56px; background: var(--primary); }
 .split-resizer:focus-visible { outline: none; }
-.app-shell:has(.split-resizer[data-resizing="true"]) { cursor: col-resize; user-select: none; }
-.app-shell:has(.split-resizer[data-resizing="true"]) iframe { pointer-events: none; }
-.app-shell:has(.split-resizer[data-resizing="true"]) .split-region { border-left-color: transparent; }
+.app-shell[data-split-resizing="true"] { cursor: col-resize; user-select: none; }
+.app-shell[data-split-resizing="true"] iframe { pointer-events: none; }
+.app-shell[data-split-resizing="true"] .split-region { border-left-color: transparent; }
 @media (max-width: 1099.98px) { .split-resizer { display: none; } }
 .content-region[data-split="true"] > :is(.main-region, .split-region) { transition: box-shadow var(--duration-hover) ease; }
 .content-region[data-split="true"] > :is(.main-region, .split-region)[data-active="true"] { box-shadow: inset 0 2px 0 color-mix(in oklab, var(--primary) 55%, transparent); }

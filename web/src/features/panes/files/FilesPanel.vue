@@ -378,7 +378,7 @@ onBeforeUnmount(() => {
         <FolderSearch aria-hidden="true" />
       </button>
     </header>
-    <div class="files-body" :data-tree="showTree" :data-layout="wide || !current ? 'side' : 'over'">
+    <div class="files-body" :data-tree="showTree" :data-layout="wide || !current ? 'side' : 'over'" :data-has-viewer="current !== undefined">
       <FileTree v-if="showTree" ref="tree" class="files-tree" :session-id="sessionId" :root="root" :active-path="current?.view?.relativePath" @opened="drawer = false" />
       <FileViewer v-if="current" ref="viewer" :key="current.path" :session-id="sessionId" :file="current" @reveal-folder="revealFolder" />
       <p v-else-if="!listable" class="panel-empty">{{ t("files.empty") }}</p>
@@ -393,7 +393,7 @@ onBeforeUnmount(() => {
 .files-body > .file-viewer { min-width: 0; flex: 1; }
 .files-body > .panel-empty { align-self: center; }
 .files-tree { width: 100%; flex: 1; }
-.files-body[data-tree="true"][data-layout="side"]:has(.file-viewer) > .files-tree { width: clamp(180px, 30%, 280px); flex: none; border-right: 1px solid var(--border); }
+.files-body[data-tree="true"][data-layout="side"][data-has-viewer="true"] > .files-tree { width: clamp(180px, 30%, 280px); flex: none; border-right: 1px solid var(--border); }
 .files-body[data-layout="over"] > .files-tree { position: absolute; z-index: 3; inset: 0 auto 0 0; width: min(300px, 85%); border-right: 1px solid var(--border); box-shadow: var(--shadow-pop); }
 .panel-tab-dirty { width: 7px; height: 7px; flex: none; margin-left: 2px; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 18%, transparent); }
 .files-tab-switcher { flex: none; gap: 3px; padding: 0 6px; }

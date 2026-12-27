@@ -66,9 +66,38 @@ const visibleFiles = computed(() => {
 })
 const running = computed(() => view.value?.sessionRunning === true || view.value?.running === true)
 const totals = computed(() => files.value.reduce((sum, file) => ({ added: sum.added + file.added, removed: sum.removed + file.removed }), { added: 0, removed: 0 }))
-/** Files the reader folded; every file starts open. */
+/** Files the reader explicitly folded or unfolded; unset entries fall back to `defaultFoldedPaths`. */
 const folded = ref<Record<string, boolean>>({})
-const allFolded = computed(() => visibleFiles.value.length > 0 && visibleFiles.value.every((file) => folded.value[file.path] === true))
+const DEFAULT_EXPANDED_FILES = 3
+const DEFAULT_EXPANDED_LINES = 250
+const DEFAULT_SINGLE_FILE_MAX_LINES = 200
+function fileLineCount(file: { edits: readonly FileEdit[] }): number {
+  let total = 0
+  for (const edit of file.edits) total += edit.lines.length
+  return total
+}
+const defaultFoldedPaths = computed(() => {
+  const set = new Set<string>()
+  const list = files.value
+  let openFiles = 0
+  let openLines = 0
+  for (const file of list) {
+    const count = fileLineCount(file)
+    const tooBigAlone = list.length > 1 && count > DEFAULT_SINGLE_FILE_MAX_LINES
+    if (tooBigAlone || openFiles >= DEFAULT_EXPANDED_FILES || (openFiles > 0 && openLines + count > DEFAULT_EXPANDED_LINES)) {
+      set.add(file.path)
+    } else {
+      openFiles++
+      openLines += count
+    }
+  }
+  return set
+})
+function isTurnFolded(path: string): boolean {
+  const explicit = folded.value[path]
+  return explicit !== undefined ? explicit : defaultFoldedPaths.value.has(path)
+}
+const allFolded = computed(() => visibleFiles.value.length > 0 && visibleFiles.value.every((file) => isTurnFolded(file.path)))
 const notes = computed(() => ui.reviewNotes[props.sessionId] ?? [])
 const mode = ref<"turn" | "tree">("turn")
 const treeModeAvailable = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
@@ -279,8 +308,14 @@ watch(mode, () => {
 watch(visibleChangeSelections, (list) => {
   if (activeChangeKey.value !== undefined && !list.some((item) => item.key === activeChangeKey.value)) activeChangeKey.value = undefined
 })
-watch(() => [props.sessionId, view.value?.status] as const, ([sessionId, status]) => {
-  if (status === "ready" && view.value?.hasOlder) void chat.loadOlder(sessionId, 1)
+function ensureTurnHistoryLoaded(): void {
+  if (!panelActive || mode.value !== "turn") return
+  if (view.value?.status === "ready" && view.value.hasOlder && !view.value.loadingOlder && !view.value.olderError) {
+    void chat.loadOlder(props.sessionId, 1)
+  }
+}
+watch(() => [props.sessionId, view.value?.status, mode.value] as const, () => {
+  ensureTurnHistoryLoaded()
 }, { immediate: true })
 // The file asked for is taken once its changes have loaded: unfolded and scrolled to.
 watch(() => [panes.changesTarget, files.value, view.value?.status, view.value?.loadingOlder, view.value?.hasOlder] as const, ([target]) => {
@@ -580,7 +615,7 @@ function toggleDiff(staged: boolean, file: GitChangedFile): void {
 
 function toggleTurnFold(file: { path: string }): void {
   activeChangeKey.value = turnKey(file.path)
-  folded.value = { ...folded.value, [file.path]: !folded.value[file.path] }
+  folded.value = { ...folded.value, [file.path]: !isTurnFolded(file.path) }
 }
 
 function toggleTreeRow(staged: boolean, row: TreeRow): void {
@@ -746,7 +781,7 @@ function toggleSelectedChangeFold(): void {
   const item = selectedChange()
   if (item === undefined) return
   if (item.kind === "turn") {
-    folded.value = { ...folded.value, [item.file.path]: !folded.value[item.file.path] }
+    folded.value = { ...folded.value, [item.file.path]: !isTurnFolded(item.file.path) }
     return
   }
   toggleDiff(item.staged, item.row.file)
@@ -985,6 +1020,7 @@ onDeactivated(() => {
 })
 onActivated(() => {
   panelActive = true
+  ensureTurnHistoryLoaded()
   const directory = cwd.value
   if (directory === undefined || !git.changesAvailable || connection.phase !== "connected") return
   const currentRevision = git.changesRevision[normalizeDirectory(directory)] ?? 0
@@ -1282,8 +1318,8 @@ function toggleShortcutLegend(): void {
         <p v-else-if="visibleFiles.length === 0" class="changes-empty">{{ t("sessionChanges.noMatches") }}</p>
         <section v-for="file in visibleFiles" :key="file.path" class="changes-file" :data-path="file.path" :data-active="activeChangeKey === turnKey(file.path) ? '' : undefined">
           <div class="changes-file-head">
-            <button type="button" class="changes-file-toggle" :aria-expanded="!folded[file.path]" :title="file.path" @click="toggleTurnFold(file)" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
-              <ChevronRight :size="14" :class="{ 'is-expanded': !folded[file.path] }" aria-hidden="true" />
+            <button type="button" class="changes-file-toggle" :aria-expanded="!isTurnFolded(file.path)" :title="file.path" @click="toggleTurnFold(file)" @contextmenu.prevent="fileMenu?.open($event, { path: file.path, label: workspacePath(file.path, cwd), dir: false })">
+              <ChevronRight :size="14" :class="{ 'is-expanded': !isTurnFolded(file.path) }" aria-hidden="true" />
               <span class="changes-file-path">{{ workspacePath(file.path, cwd) }}</span>
               <span class="changes-stat" data-tone="success">+{{ file.added }}</span>
               <span v-if="file.removed" class="changes-stat" data-tone="danger">−{{ file.removed }}</span>
@@ -1302,7 +1338,7 @@ function toggleShortcutLegend(): void {
               <FileCode aria-hidden="true" />
             </button>
           </div>
-          <div v-if="!folded[file.path]" class="changes-file-body">
+          <div v-if="!isTurnFolded(file.path)" class="changes-file-body">
             <template v-for="(edit, index) in file.edits" :key="edit.key">
               <hr v-if="index > 0" class="changes-separator">
               <DiffLines :ref="(el) => trackDiffRef(`${turnKey(file.path)}:${edit.key}`, el)" :lines="edit.lines" :lang="fileLanguage(file.path)" numbered pickable jumpable view-switch :marked="marked(edit)" @pick="pickEdit(file.path, edit, $event)" @jump="openInFiles(file.path, undefined, $event)">
