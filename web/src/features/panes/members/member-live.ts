@@ -45,11 +45,16 @@ export function memberStepCountOf(memberView: SessionView | undefined): number {
   return count
 }
 
+/** Retry delays for descriptor reads that failed on a transient RPC error. */
+const APPROVAL_RETRY_MS = [1_500, 4_000] as const
+
 /** Lazily resolves forwarded `member_approval_allow` requests on `sessionId` to their target member descriptors. */
 export function useMemberApprovalDescriptors(sessionId: () => string): Map<string, MemberApprovalDescriptor> {
   const chat = useChatStore()
   const descriptors = reactive(new Map<string, MemberApprovalDescriptor>())
   const fetching = new Set<string>()
+  const retries = new Map<string, number>()
+  const timers = new Set<ReturnType<typeof setTimeout>>()
   let seq = 0
   let unmounted = false
 
@@ -57,18 +62,36 @@ export function useMemberApprovalDescriptors(sessionId: () => string): Map<strin
     (chat.views[sessionId()]?.approvals ?? []).filter((approval) => approval.call.name === "member_approval_allow"),
   )
 
-  watch([sessionId, forwarded], ([currentSession, list], [prevSession]) => {
-    if (currentSession !== prevSession) {
-      ++seq
-      descriptors.clear()
-      fetching.clear()
-    }
+  function clearTimers(): void {
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
+  }
+
+  function scheduleRetry(key: string, currentSeq: number): void {
+    const attempt = retries.get(key) ?? 0
+    const delay = APPROVAL_RETRY_MS[attempt]
+    if (delay === undefined) return
+    retries.set(key, attempt + 1)
+    const timer = setTimeout(() => {
+      timers.delete(timer)
+      if (unmounted || currentSeq !== seq) return
+      sync()
+    }, delay)
+    timers.add(timer)
+  }
+
+  function sync(): void {
+    const currentSession = sessionId()
+    const list = forwarded.value
+    const currentSeq = seq
     const activeKeys = new Set(list.map((approval) => `${approval.branchId}:${approval.requestId}`))
     for (const key of [...descriptors.keys()]) {
       if (!activeKeys.has(key)) descriptors.delete(key)
     }
+    for (const key of [...retries.keys()]) {
+      if (!activeKeys.has(key)) retries.delete(key)
+    }
     if (typeof chat.memberApproval !== "function") return
-    const currentSeq = seq
     for (const approval of list) {
       const key = `${approval.branchId}:${approval.requestId}`
       if (descriptors.has(key) || fetching.has(key)) continue
@@ -78,16 +101,34 @@ export function useMemberApprovalDescriptors(sessionId: () => string): Map<strin
         const stillActive = (chat.views[currentSession]?.approvals ?? []).some(
           (item) => item.call.name === "member_approval_allow" && `${item.branchId}:${item.requestId}` === key,
         )
-        if (stillActive) descriptors.set(key, detail.descriptor)
-      }).catch(() => undefined).finally(() => {
+        if (stillActive) {
+          retries.delete(key)
+          descriptors.set(key, detail.descriptor)
+        }
+      }).catch(() => {
+        if (unmounted || currentSeq !== seq) return
+        scheduleRetry(key, currentSeq)
+      }).finally(() => {
         if (currentSeq === seq) fetching.delete(key)
       })
     }
+  }
+
+  watch([sessionId, forwarded], ([currentSession], [prevSession]) => {
+    if (currentSession !== prevSession) {
+      ++seq
+      descriptors.clear()
+      fetching.clear()
+      retries.clear()
+      clearTimers()
+    }
+    sync()
   }, { immediate: true })
 
   onBeforeUnmount(() => {
     unmounted = true
     ++seq
+    clearTimers()
   })
 
   return descriptors

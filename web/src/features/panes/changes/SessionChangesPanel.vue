@@ -923,6 +923,7 @@ async function copyTreeDiff(row: TreeRow, staged: boolean): Promise<void> {
 }
 
 async function runAction(action: "stage" | "unstage", options: { paths?: string[]; all?: boolean }, key: string): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
   if (unmounted || directory === undefined || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = key
@@ -930,18 +931,18 @@ async function runAction(action: "stage" | "unstage", options: { paths?: string[
     const apply = (opts: { paths?: string[]; all?: boolean }) => action === "stage" ? git.stage(directory, opts) : git.unstage(directory, opts)
     if (options.paths !== undefined && options.paths.length > 0) {
       await runStageBatched(options.paths, async (batch) => {
-        if (unmounted || cwd.value !== directory) return
+        if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
         await apply({ paths: batch })
       })
     } else {
       await apply(options)
     }
-    if (unmounted) return
+    if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
     await loadTree()
   } catch (cause) {
-    if (!unmounted) toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
+    if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: errorMessage(cause) })
   } finally {
-    if (!unmounted) pending.value = undefined
+    if (!unmounted && props.sessionId === sessionId) pending.value = undefined
   }
 }
 
@@ -1139,22 +1140,23 @@ const visiblePatch = computed(() => {
 })
 
 async function stageReviewed(): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
   const paths = reviewedUnstagedPaths.value
   if (unmounted || directory === undefined || paths.length === 0 || pending.value !== undefined || connection.phase !== "connected") return
   pending.value = "stage-reviewed"
   try {
     await runStageBatched(paths, async (batch) => {
-      if (unmounted || cwd.value !== directory) return
+      if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
       await git.stage(directory, { paths: batch })
     })
-    if (unmounted) return
+    if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: "success", title: t("sessionChanges.stageReviewedDone", { count: paths.length }, paths.length) })
     if (panelActive && cwd.value === directory) await loadTree()
   } catch (cause) {
-    if (!unmounted) toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
+    if (!unmounted && props.sessionId === sessionId) toast.push({ tone: "danger", title: t("git.stageFailed"), description: errorMessage(cause) })
   } finally {
-    if (!unmounted) pending.value = undefined
+    if (!unmounted && props.sessionId === sessionId) pending.value = undefined
   }
 }
 

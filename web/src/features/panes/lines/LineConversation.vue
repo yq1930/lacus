@@ -66,6 +66,7 @@ const latestReply = computed(() => latestAssistantReply(rows.value))
 watch(() => [props.sessionId, props.branchId], () => chat.ensureLine(props.sessionId, props.branchId), { immediate: true })
 
 function send(text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(props.sessionId, props.branchId)
   transcript.value?.jumpToLatest()
   return chat.submit(props.sessionId, props.branchId, text, attachments)
 }

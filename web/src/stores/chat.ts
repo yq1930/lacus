@@ -506,10 +506,15 @@ export const useChatStore = defineStore("chat", () => {
           applyEvent(channel, branchId, notification.event)
           for (const input of panes) paneOpener?.(view.sessionId, input)
           const content = notification.event.content
-          if (branchId === MAIN_BRANCH && content.kind === "turn-start") view.criticActive = undefined
-          if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "completed") channel.completedTurn = content.turnId
-          if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end" && content.outcome === "failed") {
-            channel.failedTurn = { turnId: content.turnId, error: content.error ?? "", model: channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model }
+          if (branchId === MAIN_BRANCH && content.kind === "turn-start") {
+            view.criticActive = undefined
+            if (channel.live) channel.failedTurn = undefined
+          }
+          if (branchId === MAIN_BRANCH && channel.live && content.kind === "turn-end") {
+            if (content.outcome === "completed") channel.completedTurn = content.turnId
+            channel.failedTurn = content.outcome === "failed"
+              ? { turnId: content.turnId, error: content.error ?? "", model: channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model }
+              : undefined
           }
         }
         break

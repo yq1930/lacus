@@ -1206,7 +1206,7 @@ watch([fileMode, diffStaged, changesRevision, relativePath, cwd, gitChanges, edi
   }
   if (fileMode.value === "diff" && diffAvailable.value) void loadGitDiff()
 })
-watch([cwd, () => git.changesAvailable], ([root, available]) => {
+watch([cwd, () => git.changesAvailable, changesRevision], ([root, available]) => {
   if (!available || root === undefined || git.changesFor(root) !== undefined) return
   void git.changes(root).catch(() => undefined)
 }, { immediate: true })

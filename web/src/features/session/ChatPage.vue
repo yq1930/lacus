@@ -673,11 +673,13 @@ watch(expandedStillActive, (available) => { if (!available) expandedDock.value =
 
 /** Sends from the composer; the transcript goes to its end, as a sent message is read from there. */
 function send(text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
   transcript.value?.jumpToLatest()
   return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments)
 }
 /** Sends the draft into the running turn at its next boundary instead of queueing it. */
 function steer(text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
   transcript.value?.jumpToLatest()
   return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments, "steer")
 }

@@ -25,7 +25,15 @@ const EVENTS: { id: NotificationEvent; label: Bilingual }[] = [
   { id: "scheduleEnded", label: ["Scheduled task results", "定时任务结果"] },
 ]
 
-type ChannelForm = { enabled: boolean; webhook: string; secret: string; forget: boolean; clearSecret: boolean }
+type ChannelForm = {
+  enabled: boolean
+  webhook: string
+  secret: string
+  forget: boolean
+  clearSecret: boolean
+  /** Values before Remove, restored when the user clicks Undo. */
+  beforeForget?: { enabled: boolean; webhook: string; secret: string; clearSecret: boolean }
+}
 const s = useSettingsText()
 const { locale } = useI18n()
 const connection = useConnectionStore()
@@ -91,7 +99,7 @@ watch(() => NOTIFICATION_CHANNELS.map((id) => [form[id].enabled, form[id].webhoo
 
 function apply(next: NotificationSettings): void {
   snapshot.value = next
-  for (const id of NOTIFICATION_CHANNELS) Object.assign(form[id], { enabled: next.channels[id].enabled, webhook: "", secret: "", forget: false, clearSecret: false })
+  for (const id of NOTIFICATION_CHANNELS) Object.assign(form[id], { enabled: next.channels[id].enabled, webhook: "", secret: "", forget: false, clearSecret: false, beforeForget: undefined })
   Object.assign(events, next.events)
   clearTest()
 }
@@ -143,6 +151,7 @@ function toggleEnabled(id: NotificationChannel): void {
   form[id].enabled = !form[id].enabled
   if (form[id].enabled) {
     form[id].forget = false
+    form[id].beforeForget = undefined
   } else if (!form[id].forget) {
     form[id].webhook = ""
     form[id].secret = ""
@@ -151,16 +160,28 @@ function toggleEnabled(id: NotificationChannel): void {
   clearTest()
 }
 function forget(id: NotificationChannel): void {
-  form[id].forget = !form[id].forget
-  if (form[id].forget) {
-    form[id].enabled = false
-    form[id].webhook = ""
-    form[id].secret = ""
-    form[id].clearSecret = false
-  } else if (!form[id].enabled) {
-    form[id].webhook = ""
-    form[id].secret = ""
-    form[id].clearSecret = false
+  const field = form[id]
+  if (!field.forget) {
+    field.beforeForget = { enabled: field.enabled, webhook: field.webhook, secret: field.secret, clearSecret: field.clearSecret }
+    field.forget = true
+    field.enabled = false
+    field.webhook = ""
+    field.secret = ""
+    field.clearSecret = false
+  } else {
+    const before = field.beforeForget
+    field.forget = false
+    field.beforeForget = undefined
+    if (before !== undefined) {
+      field.enabled = before.enabled
+      field.webhook = before.webhook
+      field.secret = before.secret
+      field.clearSecret = before.clearSecret
+    } else if (!field.enabled) {
+      field.webhook = ""
+      field.secret = ""
+      field.clearSecret = false
+    }
   }
   clearTest()
 }

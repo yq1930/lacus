@@ -974,15 +974,22 @@ fn kill_process_group(_pid: Option<u32>) {}
 
 fn parse_judge_winner(verdict: &str) -> Option<&str> {
     for line in verdict.lines() {
-        let trimmed = line.trim();
-        let rest = trimmed
+        // Judge replies often wrap the verdict in Markdown (headings, bullets, bold,
+        // code fences), so strip leading decoration before looking for the label.
+        let trimmed = line
+            .trim()
+            .trim_start_matches(['-', '*', '>', '#', '_', ' '])
+            .trim();
+        let Some(rest) = trimmed
             .strip_prefix("WINNER:")
-            .or_else(|| trimmed.strip_prefix("winner:"))?;
+            .or_else(|| trimmed.strip_prefix("winner:"))
+            .or_else(|| trimmed.strip_prefix("Winner:"))
+        else {
+            continue;
+        };
         let candidate = rest
             .trim()
-            .trim_matches('`')
-            .trim_matches('*')
-            .trim_matches('"')
+            .trim_matches(|character: char| character.is_whitespace() || matches!(character, '`' | '*' | '"' | '\''))
             .trim();
         if !candidate.is_empty() {
             return Some(candidate);

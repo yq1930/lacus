@@ -354,10 +354,25 @@ function requestArtifactHandshake(): void {
   frame.postMessage({ lacusArtifact: "ping" }, "*")
 }
 
-onMounted(attachFrameListener)
+let active = true
+let restoreReady = false
+let restoreSeq = 0
+
+function requestRestore(): void {
+  const sessionId = props.sessionId
+  if (!active || !restoreReady) return
+  void previews.restore(sessionId, () => active && props.sessionId === sessionId).catch(() => undefined)
+}
+
+onMounted(() => {
+  active = true
+  attachFrameListener()
+})
 onActivated(() => {
+  active = true
   attachFrameListener()
   attachSurfaceObserver()
+  requestRestore()
   void nextTick(() => {
     attachSurfaceObserver()
     syncStageSize()
@@ -365,6 +380,7 @@ onActivated(() => {
   })
 })
 onDeactivated(() => {
+  active = false
   detachFrameListener()
   detachSurfaceObserver()
   clearTimeout(logsCopiedTimer)
@@ -373,6 +389,8 @@ onDeactivated(() => {
   delivered = undefined
 })
 onBeforeUnmount(() => {
+  active = false
+  ++restoreSeq
   detachFrameListener()
   detachSurfaceObserver()
   clearTimeout(logsCopiedTimer)
@@ -381,6 +399,8 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.sessionId, (sessionId) => {
+  const seq = ++restoreSeq
+  restoreReady = false
   delivered = undefined
   browserUrl.value = undefined
   browserHud.value = { width: 1280, height: 800, live: false }
@@ -389,7 +409,11 @@ watch(() => props.sessionId, (sessionId) => {
   logsCopied.value = false
   clearTimeout(logsCopiedTimer)
   if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
-  void previews.discover(sessionId).then(() => previews.restore(sessionId)).catch(() => undefined)
+  void previews.discover(sessionId).then(() => {
+    if (seq !== restoreSeq || props.sessionId !== sessionId) return
+    restoreReady = true
+    requestRestore()
+  }).catch(() => undefined)
 }, { immediate: true })
 watch(() => preview.value.url, (url) => { address.value = url ?? "" }, { immediate: true })
 watch(() => connection.phase, (phase, before) => {
