@@ -42,6 +42,8 @@ struct Request {
     started: Vec<String>,
     /// Whether this request committed visible text (`step/text`).
     has_text: bool,
+    /// Whether this request committed a thinking block (`step/thinking`).
+    has_thinking: bool,
     /// A steer was consumed while this Loop still owned the request, before
     /// its `context/prepare`: it ends Cancelled instead of being handed over.
     replaced: bool,
@@ -49,6 +51,7 @@ struct Request {
 const MAX_TOKENS_ESCALATION_RETRIES: u8 = 2;
 const MAX_MALFORMED_TOOL_RETRIES: u8 = 2;
 const MAX_EMPTY_REPLY_RETRIES: u8 = 2;
+const MAX_STREAM_INTERRUPTED_RETRIES: u8 = 2;
 
 struct Turn {
     id: String,
@@ -69,6 +72,9 @@ struct Turn {
     /// Number of automatic retries when a thinking model ends with thinking
     /// only (zero visible text and zero tool calls).
     empty_reply_retries: u8,
+    /// Number of automatic continuations when a streaming response breaks
+    /// mid-output due to a transient transport/body decode failure.
+    stream_interrupted_retries: u8,
     /// One-shot `max_tokens` override applied on the next fresh preparation
     /// after a partial-output `max_tokens` truncation.
     max_tokens_override: Option<f64>,
@@ -250,6 +256,7 @@ impl AgentLoop {
             max_tokens_retries: 0,
             malformed_tool_retries: 0,
             empty_reply_retries: 0,
+            stream_interrupted_retries: 0,
             max_tokens_override: None,
             step_down_reasoning: false,
             retry_nudge: None,
@@ -537,6 +544,7 @@ impl AgentLoop {
             preparation: None,
             started: Vec::new(),
             has_text: false,
+            has_thinking: false,
             replaced: false,
         });
         Ok(())
@@ -610,6 +618,7 @@ impl AgentLoop {
                         max_tokens_retries: 0,
                         malformed_tool_retries: 0,
                         empty_reply_retries: 0,
+                        stream_interrupted_retries: 0,
                         max_tokens_override: None,
                         step_down_reasoning: false,
                         retry_nudge: None,
@@ -629,12 +638,18 @@ impl AgentLoop {
                                 preparation: None,
                                 started: Vec::new(),
                                 has_text: false,
+                                has_thinking: false,
                                 replaced: false,
                             });
                         }
                         EventKind::ContextPrepare(data) => {
                             if let Some(request) = turn.request.as_mut() {
                                 request.source = Some(data.clone());
+                            }
+                        }
+                        EventKind::Thinking(_) => {
+                            if let Some(request) = turn.request.as_mut() {
+                                request.has_thinking = true;
                             }
                         }
                         EventKind::Text(_) => {
@@ -1256,6 +1271,9 @@ impl AgentLoop {
                     turn.retry_nudge.take(),
                 ));
             }
+            EventKind::Thinking(_) if request.stage == Stage::Model => {
+                request.has_thinking = true;
+            }
             EventKind::Text(_) if request.stage == Stage::Model => {
                 request.has_text = true;
             }
@@ -1373,6 +1391,26 @@ impl AgentLoop {
                             turn.retry_nudge = Some(format!(
                                 "Your previous tool call could not be executed ({brief_err}). Retry using ONLY a declared tool name with valid JSON object arguments matching its schema."
                             ));
+                            self.binding.release(&request.id);
+                            self.next_model(turn, None, event.sequence)?;
+                            recovered = true;
+                        } else if (!request.started.is_empty()
+                            || request.has_text
+                            || request.has_thinking)
+                            && turn.interrupted.is_none()
+                            && self.driven()
+                            && turn.stream_interrupted_retries < MAX_STREAM_INTERRUPTED_RETRIES
+                            && is_recoverable_stream_interruption(error)
+                        {
+                            // When a streaming response drops mid-output (e.g. upstream body
+                            // decode/EOF disconnect after thinking or tool_use_start), the
+                            // transport layer could not replay the request, and any partial
+                            // tool calls were already cleanly closed on the timeline. Continue
+                            // from the updated history instead of aborting the whole turn.
+                            turn.stream_interrupted_retries += 1;
+                            turn.retry_nudge = Some(
+                                "Your previous response stream was interrupted mid-output by a transient network/transport error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
+                            );
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
@@ -1825,6 +1863,26 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error == "Model finished with incomplete blocks or tool calls"
         || error.starts_with("no_such_tool:")
         || error.starts_with("json_parse:")
+}
+
+fn is_recoverable_stream_interruption(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.starts_with("apicall: http 4")
+        && !lower.starts_with("apicall: http 408")
+        && !lower.starts_with("apicall: http 429")
+    {
+        return false;
+    }
+    lower.contains("error decoding response body")
+        || lower.contains("failed to read response body")
+        || lower.contains("strict stream: the stream ended without")
+        || lower.contains("the stream delivered nothing for")
+        || lower.contains("unexpected eof")
+        || lower.contains("incomplete message")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("premature end")
+        || lower.contains("body error")
 }
 
 fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<String> {

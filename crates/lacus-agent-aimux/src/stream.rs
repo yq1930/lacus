@@ -563,6 +563,57 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
     }
 }
 
+fn transport_cause_detail(detail: &aimux_core::ApiCallError) -> Option<String> {
+    if detail.status_code.is_some()
+        || detail.origin != aimux_core::ApiCallErrorOrigin::Transport
+    {
+        return None;
+    }
+    fn walk_source<'a>(
+        source: &'a aimux_core::SourceError,
+        base: &str,
+        best: &mut Option<&'a str>,
+    ) {
+        let msg = source.message.trim();
+        if !msg.is_empty()
+            && msg != base
+            && !base.contains(msg)
+            && !msg.contains("http://")
+            && !msg.contains("https://")
+        {
+            *best = Some(msg);
+        }
+        if let Some(next) = source.cause.as_deref() {
+            walk_source(next, base, best);
+        }
+    }
+    fn walk_cause<'a>(cause: &'a ErrorCause, base: &str, best: &mut Option<&'a str>) {
+        match cause {
+            ErrorCause::Source(source) => walk_source(source, base, best),
+            ErrorCause::AiMux(inner) => {
+                if let AiMuxError::ApiCall(inner_detail) = inner.as_ref() {
+                    let msg = inner_detail.message.trim();
+                    if !msg.is_empty()
+                        && msg != base
+                        && !base.contains(msg)
+                        && !msg.contains("http://")
+                        && !msg.contains("https://")
+                    {
+                        *best = Some(msg);
+                    }
+                    if let Some(next) = inner_detail.cause.as_ref() {
+                        walk_cause(next, base, best);
+                    }
+                }
+            }
+        }
+    }
+    let cause = detail.cause.as_ref()?;
+    let mut best = None;
+    walk_cause(cause, detail.message.trim(), &mut best);
+    best.map(|text| text.chars().take(160).collect())
+}
+
 fn error_message(failure: AiMuxError) -> (&'static str, String) {
     match failure {
         AiMuxError::ApiCall(detail) => {
@@ -571,7 +622,11 @@ fn error_message(failure: AiMuxError) -> (&'static str, String) {
                 provider_code = detail.provider_code.as_deref(),
                 "aimux API call failed"
             );
+            let root_cause = transport_cause_detail(&detail);
             let mut message = format!("ApiCall: {detail}");
+            if let Some(root) = root_cause {
+                message.push_str(&format!(": {root}"));
+            }
             if let Some(code) = detail.provider_code {
                 message.push_str(&format!(" (provider code: {code})"));
             }

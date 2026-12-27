@@ -380,19 +380,25 @@ where
                     Ok(event) if event.data == "[DONE]" => break,
                     Ok(event) => yield parse_event::<T>(&event.data),
                     Err(aimux_stream::SseError::Stream(error)) => {
-                        // Preserve response transport failures as ApiCallError
-                        // items, eligible for retry before output is emitted.
-                        yield Err(AiMuxError::ApiCall(Box::new(ApiCallError {
-                            response_headers: Some(stream_headers.clone()),
-                            is_retryable: true,
-                            cause: Some(ErrorCause::source(error.as_ref())),
-                            origin: aimux_core::ApiCallErrorOrigin::Transport,
-                            ..ApiCallError::new(
-                                error.to_string(),
-                                stream_url.clone(),
-                                stream_request_body_values.clone(),
-                            )
-                        })));
+                        // Preserve response transport failures as a single
+                        // ApiCallError without double-wrapping when `body`
+                        // already produced an `AiMuxError::ApiCall`.
+                        match error.downcast::<AiMuxError>() {
+                            Ok(existing) => yield Err(*existing),
+                            Err(error) => {
+                                yield Err(AiMuxError::ApiCall(Box::new(ApiCallError {
+                                    response_headers: Some(stream_headers.clone()),
+                                    is_retryable: true,
+                                    cause: Some(ErrorCause::source(error.as_ref())),
+                                    origin: aimux_core::ApiCallErrorOrigin::Transport,
+                                    ..ApiCallError::new(
+                                        error.to_string(),
+                                        stream_url.clone(),
+                                        stream_request_body_values.clone(),
+                                    )
+                                })));
+                            }
+                        }
                         break;
                     }
                     Err(error) => {

@@ -20,12 +20,17 @@ const CONTEXT_LIMIT_RE = /context[_ -]?(?:length|window)|maximum context|too man
 const RATE_LIMIT_RE = /rate[_ -]?limit|too many requests|\b429\b|tokens per minute|requests per minute|quota exceeded/i
 const OVERLOADED_RE = /overloaded|\b529\b|\b503\b|service unavailable|temporarily unavailable|server(?: is)? busy|high demand|capacity/i
 const AUTH_RE = /\b401\b|\b403\b|unauthorized|invalid[_ -]?api[_ -]?key|authentication failed|incorrect api key|invalid[_ -]?token|permission[_ -]?denied|insufficient[_ -]?(?:quota|balance|credit)|billing/i
-const NETWORK_RE = /\b(?:econnrefused|econnreset|etimedout|enotfound|fetch failed|network error|connection reset|socket hang up|timed out|timeout|tls|ssl|dns)\b/i
+const STREAM_INTERRUPTED_RE = /strict stream: the stream ended without|error decoding response body|failed to read response body|the stream delivered nothing for|unexpected eof|incomplete message|premature end/i
+const NETWORK_RE = /\b(?:econnrefused|econnreset|etimedout|enotfound|fetch failed|network error|connection reset|socket hang up|broken pipe|timed out|timeout|tls|ssl|dns)\b/i
 
 /** Classifies a turn failure message into an actionable category with localized heading and recovery hint. */
 export function classifyError(text: string): ClassifiedError {
-  if (text.startsWith("invalid_response_data:") && text.includes("Strict stream: the stream ended without ")) {
-    return { kind: "stream-interrupted", headingKey: "timeline.streamInterrupted" }
+  if (STREAM_INTERRUPTED_RE.test(text) && !/\bhttp\s+4(?:0[0134]|13|22)\b/i.test(text)) {
+    return {
+      kind: "stream-interrupted",
+      headingKey: "timeline.streamInterrupted",
+      hintKey: "timeline.error.networkHint",
+    }
   }
   if (text.includes("Model reply had no text and no tool call")) {
     return { kind: "empty-reply", headingKey: "timeline.emptyReply" }

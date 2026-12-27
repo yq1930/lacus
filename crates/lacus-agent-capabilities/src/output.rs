@@ -56,6 +56,16 @@ impl OutputGate {
     pub fn replaced(&self) -> bool {
         self.0.load(Ordering::Acquire) == REPLACED
     }
+    /// Resets `RECEIVED` back to `WAITING` when an attempt failed before
+    /// committing any timeline event and will be transparently retried.
+    pub fn reset_received(&self) {
+        let _ = self.0.compare_exchange(
+            RECEIVED,
+            WAITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// A call of this request whose `step/tool-use-start` is committed.
@@ -146,6 +156,7 @@ pub(crate) struct Output {
     committed_text: String,
     committed_thinking: String,
     committed_calls: HashMap<String, ToolCall>,
+    committed_usage: bool,
     /// Committed output still shown as progress, by event sequence.
     handoffs: VecDeque<(u64, Handoff)>,
 }
@@ -176,6 +187,7 @@ impl Output {
             committed_text: String::new(),
             committed_thinking: String::new(),
             committed_calls: HashMap::new(),
+            committed_usage: false,
             handoffs: VecDeque::new(),
         }
     }
@@ -279,6 +291,20 @@ impl Output {
         self.committed_text.is_empty()
             && self.committed_thinking.is_empty()
             && self.started.is_empty()
+    }
+    /// Clears ephemeral uncommitted thinking progress so a clean transport
+    /// retry begins without stale partial thinking fragments.
+    fn reset_uncommitted_progress(&mut self) {
+        self.thinking_part_id = None;
+        self.thinking_part_committed = false;
+        self.gate.reset_received();
+        self.progress.update(|progress| {
+            if progress.request_id.as_deref() == Some(self.scope.request_id.as_str()) {
+                progress.thinking.clear();
+                progress.thinking_part_id = None;
+                progress.thinking_offset = 0;
+            }
+        });
     }
     /// Visible output arrived; a request replaced by a steer stops here.
     fn receive(&self) -> Result<(), HostError> {
@@ -558,16 +584,28 @@ pub(crate) async fn consume_output(
         let _ = output.flush_text();
         while stream.next().await.is_some() {}
     }
-    // A reply cut off before any output is retried like a lost connection;
-    // one that streamed output keeps its failure (the turn's Retry covers it).
-    // So is an empty reply that committed nothing: all it handed on is its
-    // usage, which another attempt records again as the request it is.
+    // A reply cut off before any committed timeline event (including during
+    // uncommitted thinking deltas) is safe to retry like a lost connection;
+    // one that committed output keeps its failure so the loop can continue.
+    // An empty reply that committed nothing is also retried transparently.
     if let Err(HostError::Failed {
         model: Some(facts), ..
     }) = &mut result
     {
-        if *replay_safe && facts.truncated() {
+        let uncommitted_only =
+            output.committed_nothing() && !output.committed_usage && output.text.is_empty();
+        if (*replay_safe || uncommitted_only) && facts.truncated() {
             facts.transient = true;
+            *replay_safe = true;
+            if uncommitted_only {
+                output.reset_uncommitted_progress();
+            }
+        } else if uncommitted_only
+            && facts.origin == ModelFailureOrigin::Transport
+            && facts.transient
+        {
+            *replay_safe = true;
+            output.reset_uncommitted_progress();
         } else if facts.empty_reply() && output.committed_nothing() {
             facts.transient = true;
             *replay_safe = true;
@@ -623,6 +661,7 @@ async fn parse_output(
             *replay_safe = false;
         }
         if let ModelChunk::Usage(usage) = chunk {
+            output.committed_usage = true;
             output
                 .timeline
                 .append(
