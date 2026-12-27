@@ -16,7 +16,7 @@ use crate::model_provider::{invoke_with_recovery, session_request};
 use futures_util::StreamExt;
 use lacus_agent_types::{
     AnthropicThinkingType, MessagePart, ModelCapabilitySnapshot, ModelConfig, ModelId,
-    ModelRequest, SystemPrompt, ToolCall, ToolDefinition,
+    ModelRequest, SystemPrompt, ThinkingType, ToolCall, ToolDefinition,
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
@@ -285,6 +285,41 @@ fn active_effort(config: &ModelConfig) -> Option<&str> {
                 .as_ref()
                 .and_then(|o| o.openai_compatible.as_ref())
                 .and_then(|o| o.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.xai.as_ref())
+                .and_then(|x| x.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.deepseek.as_ref())
+                .and_then(|d| d.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.moonshotai.as_ref())
+                .and_then(|m| m.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.zenmux.as_ref())
+                .and_then(|z| z.reasoning_effort.as_deref())
+        })
+        .or_else(|| {
+            config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.aihubmix.as_ref())
+                .and_then(|a| a.reasoning_effort.as_deref())
         });
     effort.filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("none"))
 }
@@ -317,9 +352,29 @@ fn reasoning_explicitly_disabled(config: &ModelConfig) -> bool {
         }
         if options.openai_compatible.as_ref().is_some_and(|o| {
             o.enable_thinking == Some(false)
+                || o.thinking
+                    .as_ref()
+                    .and_then(|t| t.thinking_type)
+                    == Some(ThinkingType::Disabled)
                 || o.reasoning_effort
                     .as_deref()
                     .is_some_and(|e| e.eq_ignore_ascii_case("none"))
+        }) {
+            return true;
+        }
+        if [
+            options.xai.as_ref(),
+            options.deepseek.as_ref(),
+            options.moonshotai.as_ref(),
+            options.zenmux.as_ref(),
+            options.aihubmix.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|o| {
+            o.reasoning_effort
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("none"))
         }) {
             return true;
         }

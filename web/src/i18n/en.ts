@@ -512,6 +512,7 @@ const en = {
   "schedules.timeZone": "Runs in the {tz} time zone.",
   "schedules.permission": "Permission",
   "schedules.approvalHint": "A run that needs your approval waits for you: the sidebar marks it, and a group bot tells you when its approval notice is on. It stops at the time limit.",
+  "schedules.policyCapHint": "Saving from this editor is capped at Edit the workspace. Choose Read-only or Edit the workspace before saving.",
   "schedules.policies.readOnly": "Read-only",
   "schedules.policies.workspaceWrite": "Edit the workspace",
   "schedules.policies.fullAccess": "Full access",

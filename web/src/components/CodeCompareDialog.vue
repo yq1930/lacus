@@ -83,35 +83,45 @@ function alignedSection(localLines: readonly string[], snippetLines: readonly st
     Math.abs(left.end - left.start - snippetLines.length) - Math.abs(right.end - right.start - snippetLines.length))[0]
 }
 
-const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: string[]; offset: number; identical: boolean; added: number; removed: number }>(() => {
+const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: string[]; offset: number; identical: boolean; added: number; removed: number; largeFallback: boolean }>(() => {
   const localLines = splitLines(props.localText)
   const snippetLines = splitLines(props.snippet)
   if (equalLines(localLines, snippetLines)) {
-    return { diff: [], oldLines: localLines, newLines: snippetLines, offset: 1, identical: true, added: 0, removed: 0 }
+    return { diff: [], oldLines: localLines, newLines: snippetLines, offset: 1, identical: true, added: 0, removed: 0, largeFallback: false }
   }
   const section = alignedSection(localLines, snippetLines)
   const oldLines = section === undefined ? localLines : localLines.slice(section.start, section.end)
   const offset = section === undefined ? 1 : section.start + 1
   if (equalLines(oldLines, snippetLines)) {
-    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0 }
+    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0, largeFallback: false }
   }
   let diff: DiffLine[]
-  if (oldLines.length * snippetLines.length > MAX_LCS_CELLS || oldLines.length > 4000 || snippetLines.length > 4000) {
-    const oldShown = oldLines.slice(0, MAX_PATCH_LINES)
-    const newShown = snippetLines.slice(0, MAX_PATCH_LINES)
+  const largeFallback = oldLines.length * snippetLines.length > MAX_LCS_CELLS || oldLines.length > 4000 || snippetLines.length > 4000
+  if (largeFallback) {
+    const halfLimit = Math.floor(MAX_PATCH_LINES / 2)
+    const oldShown = oldLines.slice(0, halfLimit)
+    const newShown = snippetLines.slice(0, halfLimit)
     diff = [
       ...oldShown.map((text, index) => ({ sign: "-" as const, text, line: offset + index })),
       ...(oldLines.length > oldShown.length ? [{ sign: " " as const, text: "", omitted: oldLines.length - oldShown.length }] : []),
-      ...newShown.map((text, index) => ({ sign: "+" as const, text, line: index + 1 })),
+      ...newShown.map((text, index) => ({ sign: "+" as const, text, line: offset + index })),
       ...(snippetLines.length > newShown.length ? [{ sign: " " as const, text: "", omitted: snippetLines.length - newShown.length }] : []),
     ]
   } else {
-    diff = lcsDiff(oldLines, snippetLines)
+    const delta = offset - 1
+    const rawDiff = lcsDiff(oldLines, snippetLines)
+    diff = delta === 0 ? rawDiff : rawDiff.map((item) => (
+      item.omitted !== undefined ? item : {
+        ...item,
+        ...(item.line === undefined ? {} : { line: item.line + delta }),
+        ...(item.oldLine === undefined ? {} : { oldLine: item.oldLine + delta }),
+      }
+    ))
   }
   const added = diff.filter((line) => line.sign === "+").length
   const removed = diff.filter((line) => line.sign === "-").length
   if (added === 0 && removed === 0) {
-    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0 }
+    return { diff: [], oldLines, newLines: snippetLines, offset, identical: true, added: 0, removed: 0, largeFallback: false }
   }
   return {
     diff,
@@ -121,12 +131,20 @@ const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: stri
     identical: false,
     added,
     removed,
+    largeFallback,
   }
 })
 
 const patch = computed(() => {
-  const { diff, offset, identical } = analysis.value
+  const { diff, offset, identical, largeFallback } = analysis.value
   if (identical) return ""
+  if (largeFallback) {
+    const removedLines = diff.filter((item) => item.omitted === undefined && item.sign === "-").map((item) => `-${item.text}`)
+    const addedLines = diff.filter((item) => item.omitted === undefined && item.sign === "+").map((item) => `+${item.text}`)
+    const os = removedLines.length === 0 ? Math.max(0, offset - 1) : offset
+    const ns = addedLines.length === 0 ? Math.max(0, offset - 1) : offset
+    return `--- a/${props.path}\n+++ b/${props.path}\n@@ -${os},${removedLines.length} +${ns},${addedLines.length} @@\n${[...removedLines, ...addedLines].join("\n")}\n`
+  }
   const hunks: string[] = []
   let oldLine = offset
   let newLine = offset
@@ -268,7 +286,7 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <div class="compare-body">
-      <DiffLines v-if="analysis.diff.length > 0" :lines="analysis.diff" :lang="language" view-switch />
+      <DiffLines v-if="analysis.diff.length > 0" :lines="analysis.diff" :lang="language" numbered view-switch />
       <p v-else class="compare-empty">{{ t("compare.identical") }}</p>
     </div>
     <footer class="ui-dialog-footer">

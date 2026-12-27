@@ -329,7 +329,7 @@ impl FileReads {
             return Ok(());
         }
         if state.bindings.is_empty() && state.superseded_calls.is_empty() {
-            apply_hydrated_records(&mut state, records, &resolved);
+            apply_hydrated_records(&mut state, records, &resolved, latest_compaction);
             if checked > state.compaction_checked_seq {
                 state.compaction_checked_seq = checked;
             }
@@ -373,40 +373,18 @@ impl FileReads {
                 HostError::failed(format!("Failed to read the branch timeline: {error}"))
             })?;
         let mut latest_compaction = None;
-        let mut cutoff = None;
         if let Some(event) = compaction.events.first()
             && let EventKind::ContextCompaction(data) = &event.kind
             && let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome
         {
-            let cut = self
-                .timeline
-                .query(TimelineQuery {
-                    omit_request_bodies: true,
-                    scope: TimelineQueryScope::Branch,
-                    include_publishing: false,
-                    from_event: None,
-                    from_sequence: None,
-                    order_by: TimelineQueryOrderBy::Sequence,
-                    direction: TimelineQueryDirection::Ascending,
-                    kinds: Vec::new(),
-                    flags: Vec::new(),
-                    event_id: Some(retain_from.clone()),
-                    predicate: None,
-                    limit: NonZeroU64::MIN,
-                    offset: 0,
-                })
-                .await
-                .map_err(|error| {
-                    HostError::failed(format!("Failed to read the branch timeline: {error}"))
-                })?
-                .positions
-                .first()
-                .map(|position| position.sequence);
+            let cut = self.compaction_cut(retain_from).await?;
             latest_compaction = Some((event.sequence, cut));
-            cutoff = cut.or(Some(event.sequence));
         }
+        // Scan the full branch so pre-compaction edit bindings (#524),
+        // WriteBinding::Compacted state, and cross-branch compactions whose
+        // retain_from lives on an ancestor branch all hydrate faithfully.
         let mut records = Vec::new();
-        let mut from_sequence = cutoff;
+        let mut from_sequence: Option<u64> = None;
         loop {
             let page = self
                 .timeline
@@ -1025,6 +1003,13 @@ struct HydratedWrite {
     bytes_written: Option<u64>,
 }
 
+fn unescape_context_text(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 fn collect_hydrated_rewinds(
     sequence: u64,
     data: &lacus_agent_types::InputMessageData,
@@ -1050,7 +1035,7 @@ fn collect_hydrated_rewinds(
                 records.push(HydratedRecord {
                     sequence,
                     call_id: String::new(),
-                    path: path.to_owned(),
+                    path: unescape_context_text(path),
                     op: HydratedOp::Rewind,
                 });
             }
@@ -1257,17 +1242,30 @@ fn parse_revision(value: &str) -> Option<[u8; 32]> {
     Some(revision)
 }
 
+fn window_in_context(established: u64, latest_compaction: Option<(u64, Option<u64>)>) -> bool {
+    match latest_compaction {
+        None => true,
+        Some((compaction, cut)) => {
+            compaction <= established || cut.is_none_or(|cut| cut <= established)
+        }
+    }
+}
+
 fn covered_sources_in_binding(
     binding: &Binding,
     encoding: &TextEncoding,
     offset: u64,
     limit: u64,
     total_lines: u64,
-) -> Option<Vec<String>> {
+    latest_compaction: Option<(u64, Option<u64>)>,
+) -> Option<(Vec<String>, u64)> {
     let windows: Vec<&ReadWindow> = binding
         .windows
         .iter()
-        .filter(|window| same_encoding(&window.encoding, encoding))
+        .filter(|window| {
+            same_encoding(&window.encoding, encoding)
+                && window_in_context(window.established, latest_compaction)
+        })
         .collect();
     if windows.is_empty() {
         return None;
@@ -1277,8 +1275,10 @@ fn covered_sources_in_binding(
             return None;
         }
         let mut calls = Vec::new();
+        let mut min_established = u64::MAX;
         for window in windows {
             if window.offset == 1 && window.limit == 0 {
+                min_established = min_established.min(window.established);
                 calls.extend(window.source_calls.iter().cloned());
             }
         }
@@ -1287,7 +1287,7 @@ fn covered_sources_in_binding(
         }
         calls.sort();
         calls.dedup();
-        return Some(calls);
+        return Some((calls, min_established));
     }
     let mut intervals: Vec<(u64, u64, &ReadWindow)> = windows
         .into_iter()
@@ -1303,6 +1303,7 @@ fn covered_sources_in_binding(
     let end = offset.saturating_add(limit);
     let mut cursor = offset;
     let mut calls = Vec::new();
+    let mut min_established = u64::MAX;
     for (start, stop, window) in intervals {
         if stop <= cursor {
             continue;
@@ -1311,11 +1312,12 @@ fn covered_sources_in_binding(
             return None;
         }
         cursor = cursor.max(stop);
+        min_established = min_established.min(window.established);
         calls.extend(window.source_calls.iter().cloned());
         if cursor >= end {
             calls.sort();
             calls.dedup();
-            return Some(calls);
+            return Some((calls, min_established));
         }
     }
     None
@@ -1325,6 +1327,7 @@ fn apply_hydrated_records(
     state: &mut State,
     records: Vec<HydratedRecord>,
     resolved: &HashMap<String, PathBuf>,
+    latest_compaction: Option<(u64, Option<u64>)>,
 ) {
     for record in records {
         let Some(path) = resolved.get(&record.path).cloned() else {
@@ -1396,17 +1399,18 @@ fn apply_hydrated_records(
                     && !matches!(encoding, TextEncoding::Legacy { .. })
                     && let Some(previous) = &previous
                     && let Some(old_lines) = previous.total_lines
-                    && let Some(mut sources) = covered_sources_in_binding(
+                    && let Some((mut sources, min_established)) = covered_sources_in_binding(
                         previous,
                         &previous.text.encoding,
                         1,
                         old_lines,
                         old_lines,
+                        latest_compaction,
                     ) {
                     sources.push(record.call_id.clone());
                     sources.sort();
                     sources.dedup();
-                    Some((old_lines, sources))
+                    Some((old_lines, sources, min_established))
                 } else {
                     None
                 };
@@ -1424,7 +1428,7 @@ fn apply_hydrated_records(
                     binding.total_lines = Some(lines);
                 }
                 if !state.pruned_calls.contains(&record.call_id)
-                    && let Some((old_lines, sources)) = record_sources
+                    && let Some((old_lines, sources, min_established)) = record_sources
                     && !sources
                         .iter()
                         .any(|source| state.pruned_calls.contains(source))
@@ -1436,7 +1440,7 @@ fn apply_hydrated_records(
                             offset: 1,
                             limit: edit.lines.unwrap_or(old_lines),
                             encoding,
-                            established: record.sequence,
+                            established: min_established,
                             source_calls: sources,
                         },
                     );

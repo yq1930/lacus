@@ -585,7 +585,8 @@ impl McpAuth {
                     }
                 }
                 if let (Ok(tokens), Some(endpoint)) = (&response, &binding.revocation_endpoint) {
-                    self.revoke(endpoint, &client, tokens).await;
+                    self.revoke(endpoint, &binding.resource, &client, tokens)
+                        .await;
                 }
                 return Err(closed(error));
             }
@@ -595,7 +596,8 @@ impl McpAuth {
             drop(attempts);
             drop(locked);
             if let (Ok(tokens), Some(endpoint)) = (&response, &binding.revocation_endpoint) {
-                self.revoke(endpoint, &client, tokens).await;
+                self.revoke(endpoint, &binding.resource, &client, tokens)
+                    .await;
             }
             return Err(McpAuthError::AttemptClosed);
         };
@@ -607,7 +609,8 @@ impl McpAuth {
                     drop(attempts);
                     drop(locked);
                     if let Some(endpoint) = &binding.revocation_endpoint {
-                        self.revoke(endpoint, &client, &tokens).await;
+                        self.revoke(endpoint, &binding.resource, &client, &tokens)
+                            .await;
                     }
                     return Err(McpAuthError::AttemptClosed);
                 }
@@ -655,20 +658,28 @@ impl McpAuth {
         drop(attempts);
         drop(locked);
         if let (Some(tokens), Some(endpoint)) = (&unwritten, &binding.revocation_endpoint) {
-            self.revoke(endpoint, &client, tokens).await;
+            self.revoke(endpoint, &binding.resource, &client, tokens)
+                .await;
         }
         result
     }
 
     /// Revokes the refresh token, then the access token (RFC 7009), best
     /// effort. Returns whether the authorization server confirmed both.
-    async fn revoke(&self, endpoint: &str, client: &store::Client, tokens: &store::Tokens) -> bool {
+    async fn revoke(
+        &self,
+        endpoint: &str,
+        resource: &str,
+        client: &store::Client,
+        tokens: &store::Tokens,
+    ) -> bool {
+        let local = oauth::is_loopback_resource(resource);
         let mut revoked = true;
         if let Some(refresh) = &tokens.refresh_token {
             let call = tokio::select! {
                 biased;
                 _ = self.stopping.cancelled() => return false,
-                result = oauth::revoke(&self.http, endpoint, client, refresh, "refresh_token") => result,
+                result = oauth::revoke(&self.http, endpoint, local, client, refresh, "refresh_token") => result,
             };
             revoked &= call;
         }
@@ -678,6 +689,7 @@ impl McpAuth {
             result = oauth::revoke(
                 &self.http,
                 endpoint,
+                local,
                 client,
                 &tokens.access_token,
                 "access_token",
@@ -716,11 +728,12 @@ impl McpAuth {
                 };
                 let revoked = match &record {
                     Some(Record {
+                        resource,
                         revocation_endpoint: Some(endpoint),
                         client: Some(client),
                         tokens: Some(tokens),
                         ..
-                    }) => auth.revoke(endpoint, client, tokens).await,
+                    }) => auth.revoke(endpoint, resource, client, tokens).await,
                     _ => false,
                 };
                 {

@@ -117,8 +117,8 @@ export function useTimelineFind(options: Options) {
     const element = rowElement(match.row)
     const scope = match.scope === ROW_SCOPE ? element : element?.querySelector(`[data-find-item="${CSS.escape(match.scope)}"]`)
     if (scope === null || scope === undefined) return undefined
-    const ranges = findTextRanges(findRoots(scope), term.value, matchCase.value, useRegex.value)
-    return ranges[Math.min(match.ordinal, ranges.length - 1)]
+    const ranges = findTextRanges(findRoots(scope), term.value, matchCase.value, useRegex.value, match.ordinal + 1)
+    return ranges.length === 0 ? undefined : ranges[Math.min(match.ordinal, ranges.length - 1)]
   }
 
   function currentRange(): Range | undefined {
@@ -135,9 +135,29 @@ export function useTimelineFind(options: Options) {
     if (from === -1) return 0
     const viewport = options.viewport.value
     if (matches[from]!.row !== first || viewport === undefined) return from
+    const firstRowEl = rowElement(first)
+    if (firstRowEl === null) return from
     const top = viewport.getBoundingClientRect().top + options.topInset()
+    const maxOrdinalByScope = new Map<string, number>()
     for (let position = from; position < matches.length && matches[position]!.row === first; position++) {
-      const range = matchRange(matches[position])
+      const match = matches[position]!
+      const prev = maxOrdinalByScope.get(match.scope) ?? -1
+      if (match.ordinal > prev) maxOrdinalByScope.set(match.scope, match.ordinal)
+    }
+    const rangesByScope = new Map<string, Range[]>()
+    for (let position = from; position < matches.length && matches[position]!.row === first; position++) {
+      const match = matches[position]!
+      let ranges = rangesByScope.get(match.scope)
+      if (ranges === undefined) {
+        const scopeEl = match.scope === ROW_SCOPE
+          ? firstRowEl
+          : firstRowEl.querySelector(`[data-find-item="${CSS.escape(match.scope)}"]`)
+        ranges = scopeEl === null
+          ? []
+          : findTextRanges(findRoots(scopeEl), term.value, matchCase.value, useRegex.value, (maxOrdinalByScope.get(match.scope) ?? 0) + 1)
+        rangesByScope.set(match.scope, ranges)
+      }
+      const range = ranges.length === 0 ? undefined : ranges[Math.min(match.ordinal, ranges.length - 1)]
       if (range === undefined || range.getBoundingClientRect().bottom > top) return position
     }
     const after = matches.findIndex((match) => match.row > first)

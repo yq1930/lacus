@@ -29,6 +29,7 @@ const ready = computed(() => naming.value
   : choice.value !== "" && (targets.value.length > 1 || choice.value !== ui.sessionGroupOf(target.value)?.id))
 
 async function show(): Promise<void> {
+  ime.composing.value = false
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   if (naming.value) field.value?.select()
@@ -90,7 +91,7 @@ defineExpose({ openMove, openRename, openCreate })
 
 <template>
   <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form @submit.prevent="save">
+    <form @keydown="ime.onFormKeydown" @submit.prevent="save">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t({ move: "group.moveTitle", rename: "group.rename", create: "group.create" }[mode]) }}</h2></header>
       <div class="group-form">
         <template v-if="mode === 'move' && ui.sessionGroups.length">

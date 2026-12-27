@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref }
 import { useI18n } from "vue-i18n"
 import { CaseSensitive, ChevronDown, ChevronUp, LoaderCircle, Regex, Search, X } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import type { FindScope } from "./timeline-find"
 
 /**
@@ -27,6 +28,7 @@ const useRegex = defineModel<boolean>("useRegex", { default: false })
 const scope = defineModel<FindScope>("scope", { required: true })
 const emit = defineEmits<{ next: []; previous: []; close: []; loadOlder: [] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const root = ref<HTMLElement>()
 const input = ref<HTMLInputElement>()
 const mac = shortcutContext().mac
@@ -68,7 +70,10 @@ function move(back: boolean): void {
 }
 
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Enter") event.preventDefault()
+    return
+  }
   if (event.key === "Enter" || isStep(event)) {
     event.preventDefault()
     move(event.shiftKey)
@@ -77,7 +82,13 @@ function onKey(event: KeyboardEvent): void {
 
 /** Escape anywhere in the bar closes it here, so a focused button's key does not bubble to the shell and stop the run. */
 function onBarKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key !== "Escape") return
   event.preventDefault()
   event.stopPropagation()
@@ -90,7 +101,7 @@ function onBarKey(event: KeyboardEvent): void {
  */
 function onWindowKey(event: KeyboardEvent): void {
   if (root.value?.isConnected !== true) return
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) return
   if (event.defaultPrevented || !isStep(event)) return
   if (document.querySelector("dialog[open]") !== null) return
   const pane = root.value.closest(".main-region, .split-region") ?? root.value.closest(".timeline-shell")
@@ -137,6 +148,9 @@ onBeforeUnmount(detachWindowKey)
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
+        @compositionstart="ime.onCompositionStart"
+        @compositionend="ime.onCompositionEnd"
+        @blur="ime.composing.value = false"
         @keydown="onKey"
       >
       <button v-if="query !== ''" type="button" class="ui-icon-button timeline-find-clear" data-variant="ghost" data-size="xs" :aria-label="t('find.clear')" v-tooltip="t('find.clear')" @click="clearQuery">

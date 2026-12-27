@@ -117,6 +117,56 @@ struct BackgroundTask {
     description: String,
 }
 
+/// Output captured independently for the currently running foreground command
+/// so outputs larger than the 64 KiB `retained` ring buffer neither lose their
+/// stdout/stderr nor drop `start_marker` when promoted to `OccupyingTask`.
+struct ForegroundCapture {
+    start_marker: String,
+    started: bool,
+    output: String,
+    omitted_bytes: usize,
+}
+
+impl ForegroundCapture {
+    fn new(start_marker: String) -> Self {
+        Self {
+            start_marker,
+            started: false,
+            output: String::new(),
+            omitted_bytes: 0,
+        }
+    }
+
+    fn trim_to_limit(&mut self) {
+        if self.output.len() > RETAINED_BUFFER_LIMIT {
+            let tail = tail_bytes(&self.output, RETAINED_BUFFER_LIMIT).to_owned();
+            self.omitted_bytes = self
+                .omitted_bytes
+                .saturating_add(self.output.len().saturating_sub(tail.len()));
+            self.output = tail;
+        }
+    }
+}
+
+/// Bounds a foreground command's output to `OUTPUT_LIMIT`. When the capture
+/// never exceeded the ring buffer (`prior_omitted == 0`), preserves the head
+/// via `bound_output`; once the ring buffer has already dropped earlier bytes,
+/// keeps the latest tail so callers see the final error/summary rather than an
+/// arbitrary middle slice.
+fn bound_foreground_output(raw_output: &str, prior_omitted: usize) -> (String, Option<usize>) {
+    if prior_omitted == 0 {
+        return bound_output(raw_output, OUTPUT_LIMIT);
+    }
+    let tail = if raw_output.len() > OUTPUT_LIMIT {
+        tail_bytes(raw_output, OUTPUT_LIMIT)
+    } else {
+        raw_output
+    };
+    let local_omitted = raw_output.len().saturating_sub(tail.len());
+    let total_omitted = prior_omitted.saturating_add(local_omitted);
+    (tail.to_owned(), (total_omitted > 0).then_some(total_omitted))
+}
+
 struct Inner {
     pty: Option<PtyProcessTree>,
     /// Counts spawned shells; a consumer loop serves only its own shell.
@@ -127,6 +177,7 @@ struct Inner {
     queue_running: bool,
     /// Raw stream tail; the only place full markers exist.
     retained: String,
+    foreground: Option<ForegroundCapture>,
     occupying: Option<OccupyingTask>,
     background: HashMap<String, BackgroundTask>,
     /// Note for the call that was running when the shell exited.
@@ -190,6 +241,7 @@ impl ShellSession {
                 queue: VecDeque::new(),
                 queue_running: false,
                 retained: String::new(),
+                foreground: None,
                 occupying: None,
                 background: HashMap::new(),
                 shell_exit: None,
@@ -610,8 +662,17 @@ impl ShellSession {
     async fn handle_output(self: &Arc<Self>, text: &str) {
         let mut finished_background: Vec<(String, PathBuf, String, String)> = Vec::new();
         let (commit, finished_occ) = {
-            let mut inner = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
+            let inner = &mut *guard;
             inner.retained.push_str(text);
+            if let Some(fg) = inner.foreground.as_mut() {
+                if fg.started {
+                    fg.output.push_str(text);
+                } else if let Some(pos) = inner.retained.rfind(&fg.start_marker) {
+                    fg.started = true;
+                    fg.output = inner.retained[pos + fg.start_marker.len()..].to_owned();
+                }
+            }
             if let Some(occ) = inner.occupying.as_mut().filter(|occ| occ.started) {
                 occ.pending.push_str(text);
             }
@@ -629,6 +690,9 @@ impl ShellSession {
                     continue;
                 };
                 strip_marker(&mut inner.retained, &task.end_marker);
+                if let Some(fg) = inner.foreground.as_mut().filter(|fg| fg.started) {
+                    strip_marker(&mut fg.output, &task.end_marker);
+                }
                 if let Some(occ) = inner.occupying.as_mut() {
                     strip_marker(&mut occ.pending, &task.end_marker);
                 }
@@ -639,10 +703,13 @@ impl ShellSession {
                     code,
                 ));
             }
+            if let Some(fg) = inner.foreground.as_mut().filter(|fg| fg.started) {
+                fg.trim_to_limit();
+            }
             if inner.retained.len() > RETAINED_BUFFER_LIMIT {
                 inner.retained = tail_bytes(&inner.retained, RETAINED_BUFFER_LIMIT).to_owned();
             }
-            let advance = advance_occupying(&mut inner);
+            let advance = advance_occupying(inner);
             (advance.commit, advance.finished)
         };
         if let Some((path, text)) = commit {
@@ -819,28 +886,35 @@ impl ShellSession {
         let start_marker = start.full();
         let end_marker = end.full();
         let dialect = {
-            let inner = self.inner.lock().await;
+            let mut inner = self.inner.lock().await;
+            inner.foreground = Some(ForegroundCapture::new(start_marker.clone()));
             inner.dialect
         };
         let wrapped = match dialect {
             ShellDialect::Posix => posix_command(command, &start, &end),
             ShellDialect::Pwsh => pwsh_command(command, &start, &end),
         };
-        self.write_line(&wrapped).await.map_err(|e| e.to_string())?;
+        if let Err(error) = self.write_line(&wrapped).await {
+            self.inner.lock().await.foreground = None;
+            return Err(error.to_string());
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let notified = self.output_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let inner = self.inner.lock().await;
+                let mut inner = self.inner.lock().await;
                 if inner.pty.is_none() {
                     let note = inner
                         .shell_exit
                         .clone()
                         .unwrap_or_else(|| "[shell exited]".into());
-                    let output = capture_since(&inner.retained, &start_marker);
-                    let (output, omitted) = bound_output(&output, OUTPUT_LIMIT);
+                    let (raw_output, prior_omitted) = match inner.foreground.take() {
+                        Some(fg) if fg.started => (fg.output, fg.omitted_bytes),
+                        _ => (capture_since(&inner.retained, &start_marker), 0),
+                    };
+                    let (output, omitted) = bound_foreground_output(&raw_output, prior_omitted);
                     let mut text = String::new();
                     if !output.is_empty() {
                         text.push_str(&output);
@@ -857,14 +931,26 @@ impl ShellSession {
                     return Ok(ran(result, command, None));
                 }
                 if let Some(code) = marker_code(&inner.retained, &end_marker) {
-                    let pos = inner.retained.rfind(&end_marker).expect("marker present");
-                    let output = match inner.retained.rfind(&start_marker) {
-                        Some(start_pos) if start_pos + start_marker.len() <= pos => {
-                            inner.retained[start_pos + start_marker.len()..pos].to_owned()
+                    let (raw_output, prior_omitted) = match inner.foreground.take() {
+                        Some(fg) if fg.started => {
+                            let body = match fg.output.rfind(&end_marker) {
+                                Some(pos) => fg.output[..pos].to_owned(),
+                                None => fg.output,
+                            };
+                            (body, fg.omitted_bytes)
                         }
-                        _ => String::new(),
+                        _ => {
+                            let pos = inner.retained.rfind(&end_marker).expect("marker present");
+                            let body = match inner.retained.rfind(&start_marker) {
+                                Some(start_pos) if start_pos + start_marker.len() <= pos => {
+                                    inner.retained[start_pos + start_marker.len()..pos].to_owned()
+                                }
+                                _ => String::new(),
+                            };
+                            (body, 0)
+                        }
                     };
-                    let (output, omitted) = bound_output(&output, OUTPUT_LIMIT);
+                    let (output, omitted) = bound_foreground_output(&raw_output, prior_omitted);
                     let mut text = String::new();
                     if !output.is_empty() {
                         text.push_str(&output);
@@ -895,6 +981,7 @@ impl ShellSession {
             }
             tokio::select! {
                 _ = self.lifecycle.cancelled() => {
+                    self.inner.lock().await.foreground = None;
                     return Err("shell session closed".into());
                 }
                 _ = cancel.cancelled() => {
@@ -928,15 +1015,32 @@ impl ShellSession {
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let inner = self.inner.lock().await;
+                let mut inner = self.inner.lock().await;
                 if inner.pty.is_none() {
+                    inner.foreground = None;
                     return Ok(ToolResult::error(
                         "[Command interrupted; the shell exited and will be reset]",
                     ));
                 }
                 if inner.retained.contains(end_marker) {
-                    let output = capture_since(&inner.retained, start_marker);
-                    let (output, omitted) = bound_output(&output, OUTPUT_LIMIT);
+                    let (raw_output, prior_omitted) = match inner.foreground.take() {
+                        Some(fg) if fg.started => {
+                            let body = match fg.output.rfind(end_marker) {
+                                Some(pos) => fg.output[..pos].to_owned(),
+                                None => fg.output,
+                            };
+                            (body, fg.omitted_bytes)
+                        }
+                        _ => {
+                            let body = capture_since(&inner.retained, start_marker);
+                            let body = match body.rfind(end_marker) {
+                                Some(pos) => body[..pos].to_owned(),
+                                None => body,
+                            };
+                            (body, 0)
+                        }
+                    };
+                    let (output, omitted) = bound_foreground_output(&raw_output, prior_omitted);
                     let mut text = String::new();
                     if !output.is_empty() {
                         text.push_str(&output);
@@ -953,6 +1057,7 @@ impl ShellSession {
             }
             if tokio::time::Instant::now() >= deadline {
                 let mut inner = self.inner.lock().await;
+                inner.foreground = None;
                 if let Some(mut pty) = inner.pty.take() {
                     let _ = pty.terminate().await;
                 }
@@ -964,6 +1069,7 @@ impl ShellSession {
             }
             tokio::select! {
                 _ = self.lifecycle.cancelled() => {
+                    self.inner.lock().await.foreground = None;
                     return Err("shell session closed".into());
                 }
                 _ = &mut notified => {}
@@ -1002,25 +1108,33 @@ impl ShellSession {
     ) -> Result<ToolResult, String> {
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
         let output_path = self.config.output_dir.join(format!("{task_id}.log"));
-        self.register_output(&output_path).await?;
+        if let Err(error) = self.register_output(&output_path).await {
+            self.inner.lock().await.foreground = None;
+            return Err(error);
+        }
         let description = describe(command);
-        let task = OccupyingTask {
-            task_id: task_id.clone(),
-            output_path: output_path.clone(),
-            start_marker,
-            end_marker,
-            started: false,
-            pending: String::new(),
-            capture: String::new(),
-            delivered: 0,
-            description: description.clone(),
-            ended: Arc::new(Notify::new()),
-        };
         let settled = {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
+                inner.foreground = None;
                 return Err("shell session closed".into());
             }
+            let (started, pending) = match inner.foreground.take() {
+                Some(fg) if fg.started => (true, fg.output),
+                _ => (false, String::new()),
+            };
+            let task = OccupyingTask {
+                task_id: task_id.clone(),
+                output_path: output_path.clone(),
+                start_marker,
+                end_marker,
+                started,
+                pending,
+                capture: String::new(),
+                delivered: 0,
+                description: description.clone(),
+                ended: Arc::new(Notify::new()),
+            };
             self.timeline
                 .append(
                     EventKind::ExecStarted(ExecStartedData {

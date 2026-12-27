@@ -44,6 +44,8 @@ let generation = 0
  * offers the two presets at or below it and keeps a job's higher one, which the `schedule` tool may have saved, on show.
  */
 const OFFERED: readonly PermissionPreset[] = ["read-only", "workspace-write"]
+/** Presets above the host's workspace-write save cap (Scheduler §3.3); `ask` is below it. */
+const OVER_CAP: readonly PermissionPreset[] = ["auto", "full-access"]
 const POLICY_LABELS: Record<PermissionPreset, string> = {
   "read-only": "schedules.policies.readOnly",
   ask: "composer.mode.ask",
@@ -52,6 +54,7 @@ const POLICY_LABELS: Record<PermissionPreset, string> = {
   "full-access": "schedules.policies.fullAccess",
 }
 const policies = computed(() => OFFERED.includes(policy.value) ? OFFERED : [...OFFERED, policy.value])
+const policyOverCap = computed(() => OVER_CAP.includes(policy.value))
 const spec = computed(() => specFrom(form.value))
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
 const weekdays = computed(() => [1, 2, 3, 4, 5, 6, 0].map((day) => ({ day, label: weekdayName(day, locale.value) })))
@@ -181,7 +184,7 @@ const CRON_PRESETS = [
   { key: "every30m", cron: "*/30 * * * *" },
   { key: "mondays", cron: "0 9 * * 1" },
 ] as const
-const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1)
+const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1 && !policyOverCap.value)
 
 async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void> {
   ++generation
@@ -190,7 +193,8 @@ async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void
   prompt.value = job?.prompt ?? ""
   cwd.value = job?.cwd ?? folder
   form.value = formFrom(job?.schedule)
-  policy.value = job?.policy ?? "read-only"
+  const rawPolicy = job?.policy ?? "read-only"
+  policy.value = clone && OVER_CAP.includes(rawPolicy) ? "workspace-write" : rawPolicy
   model.value = job?.model === undefined ? "" : `${job.model.providerId}\n${job.model.modelId}`
   mode.value = job?.mode ?? "create"
   maxRunMinutes.value = job?.maxRunMinutes ?? 60
@@ -258,7 +262,7 @@ defineExpose({ open })
 
 <template>
   <dialog ref="dialog" class="ui-dialog schedule-editor" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form @submit.prevent="save">
+    <form @keydown="ime.onFormKeydown" @submit.prevent="save">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ editing ? t("schedules.editTitle") : t("schedules.new") }}</h2></header>
       <div class="schedule-fields">
         <label><span class="ui-label">{{ t("schedules.name") }}</span><input ref="nameField" v-model="name" class="ui-field" maxlength="256" required @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" /></label>
@@ -308,6 +312,7 @@ defineExpose({ open })
           </label>
         </div>
         <p :id="`${id}-policy`" class="ui-field-hint">{{ t("schedules.approvalHint") }}</p>
+        <p v-if="policyOverCap" class="ui-banner" data-tone="warning" role="status">{{ t("schedules.policyCapHint") }}</p>
         <p v-if="costTip" class="schedule-cost-tip" role="status">{{ costTip }}</p>
         <div>
           <label class="ui-choice schedule-check"><input v-model="catchUp" class="ui-check" type="checkbox" :aria-describedby="`${id}-catch-up`" />{{ t("schedules.catchUp") }}</label>

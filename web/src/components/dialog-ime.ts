@@ -31,14 +31,28 @@ export function useDialogImeGuard() {
     lastCompositionEnd = endedAt
   }
 
+  function active(event?: KeyboardEvent): boolean {
+    return composing.value
+      || (event !== undefined && (event.isComposing || event.keyCode === 229))
+      || (endedAt > 0 && Date.now() - endedAt < CANCEL_GRACE_MS)
+      || recentlyComposing()
+  }
+
   function cancel(event: Event, close: () => void): void {
     event.preventDefault()
-    if (composing.value || (endedAt > 0 && Date.now() - endedAt < CANCEL_GRACE_MS) || recentlyComposing()) {
+    if (active()) {
       event.stopPropagation()
       return
     }
     close()
   }
 
-  return { composing, onCompositionStart, onCompositionEnd, cancel, recentlyComposing }
+  function onFormKeydown(event: KeyboardEvent): void {
+    if (event.key !== "Enter" || !(event.target instanceof HTMLInputElement)) return
+    if (active(event)) {
+      event.preventDefault()
+    }
+  }
+
+  return { composing, onCompositionStart, onCompositionEnd, active, cancel, onFormKeydown, recentlyComposing }
 }

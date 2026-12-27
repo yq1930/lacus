@@ -248,10 +248,17 @@ impl Accept {
         match listener {
             #[cfg(unix)]
             Listener::Unix { listener, path } => {
+                struct SocketGuard(std::path::PathBuf);
+                impl Drop for SocketGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
+                let guard = SocketGuard(path);
                 listener.set_nonblocking(true)?;
                 let listener = tokio::net::UnixListener::from_std(listener)?;
                 let accepted = listener.accept().await;
-                let _ = std::fs::remove_file(&path);
+                drop(guard);
                 let stream = accepted?.0.into_std()?;
                 stream.set_nonblocking(false)?;
                 let reader = stream.try_clone()?;

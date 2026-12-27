@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n"
 import { Check, GitBranch, Laptop, Paperclip } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
 import ComposerPanel from "./composer/ComposerPanel.vue"
+import { carriesFiles } from "./composer/file-drop"
 import EnvironmentDialog from "./EnvironmentDialog.vue"
 import EnvironmentMenu from "./EnvironmentMenu.vue"
 import SshHostDialog from "./SshHostDialog.vue"
@@ -79,38 +80,28 @@ onBeforeUnmount(() => { mounted = false })
 /** Files dragged in from Finder or the browser over this page, while the composer can take them. */
 const pageEl = ref<HTMLElement>()
 const dropping = ref(false)
-let dragDepth = 0
 
-function hasDraggedFiles(event: DragEvent): boolean {
-  return Array.from(event.dataTransfer?.types ?? []).includes("Files")
+function clearDrop(): void {
+  dropping.value = false
 }
 
 function onDragEnter(event: DragEvent): void {
-  if (!hasDraggedFiles(event) || composer.value === undefined) return
+  if (!carriesFiles(event) || composer.value === undefined) return
   event.preventDefault()
-  dragDepth++
   dropping.value = true
 }
 
 function onDragOver(event: DragEvent): void {
-  if (!hasDraggedFiles(event) || composer.value === undefined) return
-  event.preventDefault()
+  if (!carriesFiles(event) || composer.value === undefined) {
+    dropping.value = false
+    return
+  }
   if (event.dataTransfer !== null) event.dataTransfer.dropEffect = "copy"
 }
 
-function onDragLeave(event: DragEvent): void {
-  if (!dropping.value) return
-  if (event.currentTarget === pageEl.value) {
-    dragDepth = Math.max(0, dragDepth - 1)
-    if (dragDepth === 0) dropping.value = false
-  }
-}
-
 function onDrop(event: DragEvent): void {
-  if (!hasDraggedFiles(event)) return
-  event.preventDefault()
-  dragDepth = 0
   dropping.value = false
+  if (!carriesFiles(event)) return
   const files = Array.from(event.dataTransfer?.files ?? [])
   if (files.length > 0 && composer.value !== undefined) {
     composer.value.attach(files)
@@ -158,8 +149,20 @@ function onNativeDragDrop(event: Event): void {
   composer.value.focus()
 }
 
-onMounted(() => { if (typeof window !== "undefined") window.addEventListener?.("lacus:drag-drop", onNativeDragDrop) })
-onBeforeUnmount(() => { if (typeof window !== "undefined") window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop) })
+onMounted(() => {
+  if (typeof window !== "undefined") {
+    window.addEventListener?.("lacus:drag-drop", onNativeDragDrop)
+    window.addEventListener?.("dragend", clearDrop)
+    window.addEventListener?.("blur", clearDrop)
+  }
+})
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop)
+    window.removeEventListener?.("dragend", clearDrop)
+    window.removeEventListener?.("blur", clearDrop)
+  }
+})
 
 /** The directory the session will run in, seeded from `?cwd=` or the latest workspace; empty for no folder. */
 const cwd = ref(typeof route.query.cwd === "string" ? route.query.cwd : "")
@@ -347,7 +350,7 @@ function modelFailure(cause: unknown): unknown {
 </script>
 
 <template>
-  <section ref="pageEl" class="new-session-page" @dragenter="onDragEnter" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+  <section ref="pageEl" class="new-session-page" @dragenter="onDragEnter">
     <div class="new-session-dragbar" data-tauri-drag-region="deep" aria-hidden="true" />
     <div class="new-session-body app-scroll-viewport">
       <div class="new-session-stage">
@@ -392,7 +395,7 @@ function modelFailure(cause: unknown): unknown {
     </div>
     <EnvironmentDialog ref="environmentDialog" @created="choose" />
     <SshHostDialog v-if="canChooseWorkspace" ref="sshDialog" />
-    <div v-if="dropping" class="chat-drop-zone">
+    <div v-if="dropping" class="chat-drop-zone" @dragenter.prevent @dragover.prevent="onDragOver" @dragleave.self="dropping = false" @drop.prevent="onDrop">
       <span class="chat-drop-label"><Paperclip aria-hidden="true" />{{ t("composer.dropFiles") }}</span>
     </div>
   </section>

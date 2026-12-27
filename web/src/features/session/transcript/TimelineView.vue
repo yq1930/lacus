@@ -916,8 +916,11 @@ function scheduleToEnd(): void {
   })
 }
 
+let markerJumpSeq = 0
+
 /** Scrolls the message at `index` into the middle of the view and marks it for a moment. */
 function jumpTo(index: number, behavior: "smooth" | "auto" = "auto"): void {
+  ++markerJumpSeq
   lastAdjacentJump = undefined
   lastErrorJump = undefined
   settle()
@@ -958,8 +961,16 @@ function jumpToMessage(sequence: number): boolean {
     filterReset = index !== -1
   }
   if (index === -1) return false
-  if (filterReset) void nextTick(() => jumpTo(index, "auto"))
-  else jumpTo(index, "auto")
+  if (filterReset) {
+    const seq = ++markerJumpSeq
+    void nextTick(() => {
+      if (unmounted || !attached || seq !== markerJumpSeq) return
+      const fresh = findMessageIndex(sequence)
+      if (fresh !== -1) jumpTo(fresh, "auto")
+    })
+  } else {
+    jumpTo(index, "auto")
+  }
   return true
 }
 
@@ -999,8 +1010,16 @@ function jumpToRowKey(key: string): boolean {
   } else if (entry.kind === "row" && entry.row.kind === "intelligence-audit") {
     expandedAudits.value = { ...expandedAudits.value, [entry.row.key]: true }
   }
-  if (filterReset) void nextTick(() => jumpTo(index, "auto"))
-  else jumpTo(index, "auto")
+  if (filterReset) {
+    const seq = ++markerJumpSeq
+    void nextTick(() => {
+      if (unmounted || !attached || seq !== markerJumpSeq) return
+      const fresh = findRowKeyTarget(key)
+      if (fresh !== undefined) jumpTo(fresh.index, "auto")
+    })
+  } else {
+    jumpTo(index, "auto")
+  }
   return true
 }
 
@@ -1065,9 +1084,12 @@ async function jumpToMarker(marker: RailMarker): Promise<void> {
     return
   }
   if (contentFilter.value !== "all" && jumpToMessage(marker.sequence)) return
+  const seq = ++markerJumpSeq
   following.value = false
   const loaded = await props.loadThrough?.(marker.sequence) ?? false
+  if (unmounted || !attached || seq !== markerJumpSeq) return
   await nextTick()
+  if (unmounted || !attached || seq !== markerJumpSeq) return
   if (!loaded || !jumpToMessage(marker.sequence)) toast.push({ tone: "danger", title: t("timeline.messageUnavailable") })
 }
 
@@ -1089,7 +1111,11 @@ function jumpToNextError(): boolean {
   if (targets.length === 0) {
     if (contentFilter.value !== "all" && filterStats.value.errors > 0) {
       contentFilter.value = "all"
-      void nextTick(() => { jumpToNextError() })
+      const seq = ++markerJumpSeq
+      void nextTick(() => {
+        if (unmounted || !attached || seq !== markerJumpSeq) return
+        jumpToNextError()
+      })
       return true
     }
     return false
@@ -1520,6 +1546,7 @@ async function toEnd(): Promise<void> {
 }
 
 function jumpToLatest(): void {
+  ++markerJumpSeq
   lastAdjacentJump = undefined
   following.value = true
   cancelEndFrame()
@@ -1689,6 +1716,7 @@ onActivated(() => {
   })
 })
 onDeactivated(() => {
+  ++markerJumpSeq
   saveReadingPlace()
   releaseTransient()
   attached = false
@@ -1703,6 +1731,7 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   unmounted = true
+  ++markerJumpSeq
   saveReadingPlace()
   releaseTransient()
   attached = false

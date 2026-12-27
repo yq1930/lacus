@@ -112,6 +112,7 @@ async function open(): Promise<void> {
   frame.value = { left: Math.max(MARGIN, Math.min(left, maxLeft)), top: anchor.top }
   mode.value = "turns"
   query.value = ""
+  ime.composing.value = false
   if (!element.open) element.showModal()
   expanded.value = true
   if (typeof window !== "undefined") window.addEventListener?.("resize", close)
@@ -131,6 +132,7 @@ function close(): void {
 
 function onClosed(): void {
   if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
+  ime.composing.value = false
   expanded.value = false
 }
 
@@ -157,13 +159,19 @@ function choose(marker: RailMarker): void {
 }
 
 function onKey(event: KeyboardEvent): void {
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.defaultPrevented || ime.active(event)) return
   if (event.target instanceof HTMLInputElement) return
   if (menu.value) moveInMenu(event, menu.value)
 }
 
 function onFilterKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "ArrowDown") {
     const first = menu.value?.querySelector<HTMLButtonElement>('[role="menuitem"]')
     if (first) {
@@ -229,7 +237,7 @@ onDeactivated(close)
       </div>
       <div v-if="showQuickFilter" class="ui-field-wrap timeline-contents-search">
         <Search aria-hidden="true" />
-        <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @keydown="onFilterKeydown">
+        <input v-model="query" class="ui-field" data-size="xs" type="search" :placeholder="t('timeline.outlineFilter')" :aria-label="t('timeline.outlineFilter')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @keydown="onFilterKeydown">
       </div>
     </div>
     <div v-if="latestError !== undefined" class="timeline-contents-error-bar">

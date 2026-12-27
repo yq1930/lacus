@@ -124,7 +124,7 @@ function place(): void {
 watch([restorable, () => models.providers, query], () => void nextTick(place))
 
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) return
   const element = menu.value
   const field = search.value
   if (!element) return
@@ -150,8 +150,12 @@ function onKey(event: KeyboardEvent): void {
 
 /** Enter in the search field retries with the first model it leaves, unless an input method is composing. */
 function pickFirst(event: KeyboardEvent): void {
+  if (ime.active(event)) {
+    event.preventDefault()
+    return
+  }
   const first = shown.value[0]
-  if (event.isComposing || event.keyCode === 229 || first === undefined) return
+  if (first === undefined) return
   event.preventDefault()
   void run(first)
 }
@@ -211,7 +215,7 @@ onDeactivated(close)
         <p class="ui-menu-label">{{ t("retry.withModel") }}</p>
         <label v-if="others.length > SEARCH_FROM" class="ui-menu-search">
           <Search aria-hidden="true" />
-          <input ref="search" v-model="query" type="text" :placeholder="t('retry.searchModels')" :aria-label="t('retry.searchModels')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @keydown.enter="pickFirst">
+          <input ref="search" v-model="query" type="text" :placeholder="t('retry.searchModels')" :aria-label="t('retry.searchModels')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @keydown.enter="pickFirst">
         </label>
         <div class="retry-models">
           <p v-if="models.providers === undefined && !models.error" class="menu-empty"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("composer.modelLoading") }}</p>

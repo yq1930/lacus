@@ -904,7 +904,9 @@ impl SessionImageTools {
         for raw in &raw_paths {
             let path = self.resolve_read_path(raw)?;
             let file = read_input_image(&path).await?;
-            let (media_type, base64_data) = scale_for_model(file.bytes, file.media_type).await;
+            let (media_type, base64_data) = scale_for_model(file.bytes)
+                .await
+                .map_err(|error| format!("Cannot prepare {} for vision model: {error}", path.display()))?;
             resolved_paths.push(path.to_string_lossy().into_owned());
             parts.push(MessagePart::Image {
                 source: ImageSource {
@@ -1015,7 +1017,7 @@ impl SessionImageTools {
                     .map_err(|error| format!("Cannot verify directory {}: {error}", parent.display()))?;
                 if !self.is_allowed_write_root(&canonical_parent) {
                     return Err(format!(
-                        "Refusing to write output image outside the workspace or temp directory: {}",
+                        "Refusing to write output image outside the workspace, authorized directories, or lacus-images temp directory: {}",
                         output_path.display()
                     ));
                 }
@@ -1053,16 +1055,23 @@ impl SessionImageTools {
                 "revisedPrompt": image.revised_prompt,
             }));
 
-            let (preview_media, preview_b64) =
-                scale_for_model(image.bytes, image.media_type).await;
-            blocks.push(ContentBlock::Image {
-                source: ImageSource {
-                    source_type: ImageSourceType::Base64,
-                    media_type: preview_media,
-                    data: Some(preview_b64),
-                    url: None,
-                },
-            });
+            match scale_for_model(image.bytes).await {
+                Ok((preview_media, preview_b64)) => {
+                    blocks.push(ContentBlock::Image {
+                        source: ImageSource {
+                            source_type: ImageSourceType::Base64,
+                            media_type: preview_media,
+                            data: Some(preview_b64),
+                            url: None,
+                        },
+                    });
+                }
+                Err(reason) => {
+                    lines.push(format!(
+                        "  (Inline preview omitted; open the saved file at {display_path}: {reason})"
+                    ));
+                }
+            }
         }
 
         if !outcome.warnings.is_empty() {
@@ -1193,14 +1202,14 @@ impl SessionImageTools {
         let resolved = canonicalize_with_tail(&normalized)?;
         if !self.is_allowed_write_root(&resolved) {
             return Err(format!(
-                "Refusing to write output image outside the workspace or temp directory: {}",
+                "Refusing to write output image outside the workspace, authorized directories, or lacus-images temp directory: {}",
                 resolved.display()
             ));
         }
         Ok(resolved)
     }
 
-    fn allowed_roots(&self, include_full_temp: bool) -> Vec<PathBuf> {
+    fn allowed_roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         if !self.cwd.as_os_str().is_empty() {
             if let Ok(canon) = self.cwd.canonicalize() {
@@ -1217,27 +1226,19 @@ impl SessionImageTools {
             }
         }
         let temp = std::env::temp_dir();
-        if include_full_temp {
-            if let Ok(canon) = temp.canonicalize() {
-                roots.push(canon);
-            } else {
-                roots.push(normalize_lexical(&temp));
-            }
+        let temp_images = temp.join("lacus-images");
+        if let Ok(canon) = temp_images.canonicalize() {
+            roots.push(canon);
+        } else if let Ok(temp_canon) = temp.canonicalize() {
+            roots.push(temp_canon.join("lacus-images"));
         } else {
-            let temp_images = temp.join("lacus-images");
-            if let Ok(canon) = temp_images.canonicalize() {
-                roots.push(canon);
-            } else if let Ok(temp_canon) = temp.canonicalize() {
-                roots.push(temp_canon.join("lacus-images"));
-            } else {
-                roots.push(normalize_lexical(&temp_images));
-            }
+            roots.push(normalize_lexical(&temp_images));
         }
         roots
     }
 
     fn is_allowed_read_root(&self, canonical_target: &Path) -> bool {
-        self.allowed_roots(false)
+        self.allowed_roots()
             .iter()
             .any(|root| canonical_target.starts_with(root))
     }
@@ -1246,7 +1247,7 @@ impl SessionImageTools {
         let Ok(resolved) = canonicalize_with_tail(target) else {
             return false;
         };
-        self.allowed_roots(true)
+        self.allowed_roots()
             .iter()
             .any(|root| resolved.starts_with(root))
     }
@@ -1313,22 +1314,6 @@ fn detect_supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         Some("image/gif")
-    } else if bytes.len() >= 26
-        && bytes.starts_with(b"BM")
-        && bytes[6..10] == [0, 0, 0, 0]
-        && matches!(
-            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
-            12 | 40 | 52 | 56 | 108 | 124
-        )
-    {
-        Some("image/bmp")
-    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        Some("image/tiff")
-    } else if bytes.len() >= 12
-        && &bytes[4..8] == b"ftyp"
-        && matches!(&bytes[8..12], b"avif" | b"avis")
-    {
-        Some("image/avif")
     } else {
         None
     }
@@ -1361,21 +1346,17 @@ fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-async fn scale_for_model(bytes: Vec<u8>, fallback_media: String) -> (String, String) {
+async fn scale_for_model(bytes: Vec<u8>) -> Result<(String, String), String> {
     tokio::task::spawn_blocking(move || {
-        match scale_image(Cursor::new(&bytes), TOOL_IMAGE_BASE64_BYTES) {
-            Ok(scaled) => (
-                scaled.media_type.to_owned(),
-                base64::engine::general_purpose::STANDARD.encode(&scaled.bytes),
-            ),
-            Err(_) => (
-                fallback_media,
-                base64::engine::general_purpose::STANDARD.encode(&bytes),
-            ),
-        }
+        let scaled = scale_image(Cursor::new(&bytes), TOOL_IMAGE_BASE64_BYTES)
+            .map_err(|error| format!("Image could not be prepared for model preview: {error:?}"))?;
+        Ok((
+            scaled.media_type.to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(&scaled.bytes),
+        ))
     })
     .await
-    .unwrap_or_else(|_| (String::from("image/png"), String::new()))
+    .map_err(|error| format!("Image scaling worker failed: {error}"))?
 }
 
 fn extension_for_media_type(media_type: &str) -> &'static str {

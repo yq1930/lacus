@@ -8,6 +8,7 @@ import { useSettingsText } from "../../i18n/settings-general"
 import { readMcp, readMcpAuthStart, readMcpEditableEntry, readMcpInspection, readMcpTest, type McpConfigurationPatch, type McpEntry, type McpInspection, type McpInvalidEntry, type McpProbe, type McpServerInput, type McpTool, type McpView } from "../../rpc/general-settings"
 import { configuration, patch, type Draft } from "./mcp-form"
 import { readAck } from "../../rpc/read"
+import { RpcError } from "../../rpc/client"
 import { useConnectionStore } from "../../stores/connection"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
 import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./context"
@@ -486,18 +487,37 @@ function moveToUser(id: string): void {
 async function finishAuth(cancel = false): Promise<void> {
   if (!mounted || !authorization.value || (!cancel && !callback.value) || busy.value) return
   const attemptId = authorization.value.attemptId
+  const submittedCallback = callback.value
   busy.value = true
   error.value = ""
+  if (cancel) {
+    callback.value = ""
+    authorization.value = undefined
+    authorizingId.value = ""
+  }
   try {
-    await connection.client.call(cancel ? "mcp.auth.cancel" : "mcp.auth.complete", { attemptId, ...(!cancel ? { callbackUrl: callback.value } : {}) }, readAck)
+    await connection.client.call(cancel ? "mcp.auth.cancel" : "mcp.auth.complete", { attemptId, ...(!cancel ? { callbackUrl: submittedCallback } : {}) }, readAck)
     if (!mounted) return
     callback.value = ""
     authorization.value = undefined
+    authorizingId.value = ""
     await read()
     if (!mounted) return
     await refreshDetail()
-  } catch (cause) { if (mounted) error.value = messageFrom(cause) }
-  finally { if (!mounted) return; busy.value = false }
+  } catch (cause) {
+    if (!mounted) return
+    const closed = cause instanceof RpcError && cause.appError === "mcp_auth_attempt_closed"
+    if (closed) {
+      callback.value = ""
+      authorization.value = undefined
+      authorizingId.value = ""
+    }
+    if (!(cancel && closed)) error.value = messageFrom(cause)
+    if (closed) {
+      await read().catch(() => undefined)
+      if (mounted) await refreshDetail().catch(() => undefined)
+    }
+  } finally { if (mounted) busy.value = false }
 }
 reloadSettingsOnReconnect(connection, load, computed(() => draft.value !== undefined || !!clientSecret.value || !!callback.value || !!authorization.value))
 onMounted(load)

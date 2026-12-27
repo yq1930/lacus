@@ -928,6 +928,7 @@ const root = ref<HTMLElement>()
 const width = ref<number>()
 let observer: ResizeObserver | undefined
 let measuringWindow = false
+let active = false
 
 function measureWidth(): void {
   const element = root.value
@@ -938,7 +939,7 @@ function measureWidth(): void {
 function observeHunks(): void {
   hunkObserver?.disconnect()
   hunkObserver = undefined
-  if (typeof IntersectionObserver === "undefined" || root.value === undefined || hunks.value.length < 2) return
+  if (!active || typeof IntersectionObserver === "undefined" || root.value === undefined || !root.value.isConnected || hunks.value.length < 2) return
   const headers = [...root.value.querySelectorAll<HTMLElement>("[data-hunk-index]")]
   if (headers.length < 2) return
   const visible = new Set<number>()
@@ -958,6 +959,7 @@ function observeHunks(): void {
 }
 
 function attachMeasure(): void {
+  active = true
   measureWidth()
   observeHunks()
   if (observer !== undefined || measuringWindow) return
@@ -970,6 +972,7 @@ function attachMeasure(): void {
   }
 }
 function detachMeasure(): void {
+  active = false
   observer?.disconnect()
   observer = undefined
   hunkObserver?.disconnect()

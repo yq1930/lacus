@@ -7,6 +7,7 @@ import { useSessionsStore, workspaceName, type Workspace } from "../../stores/se
 import { useSshHostsStore } from "../../stores/ssh-hosts"
 import { clampPopoverX } from "../../components/popover-clamp"
 import { moveInMenu } from "../../components/menu-keys"
+import { useDialogImeGuard } from "../../components/dialog-ime"
 
 /**
  * The environments a new Session can start in, opened from the composer as Claude Code lists
@@ -21,6 +22,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ select: [cwd: string]; create: []; edit: [cwd: string]; addHost: []; editHost: [host: SshHost] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const sessions = useSessionsStore()
 const ssh = useSshHostsStore()
 const id = useId()
@@ -108,6 +110,7 @@ onBeforeUnmount(() => {
 
 function close(): void {
   keepSubmenu()
+  ime.composing.value = false
   shiftX.value = 0
   moreOpen.value = false
   if (details.value) details.value.open = false
@@ -146,7 +149,10 @@ function openHost(host: SshHost): void {
 
 /** Enter in the search field takes the first folder that matches, else no folder, unless an input method is committing text. */
 function chooseFirst(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    event.preventDefault()
+    return
+  }
   event.preventDefault()
   const first = shown.value[0]?.cwd ?? (noneShown.value ? "" : undefined)
   if (first !== undefined) choose(first)
@@ -167,6 +173,7 @@ function placeUnderRow(): void {
 async function onToggle(): Promise<void> {
   moreOpen.value = false
   query.value = ""
+  ime.composing.value = false
   keepSubmenu()
   shiftX.value = 0
   if (details.value?.open !== true) return
@@ -179,8 +186,12 @@ async function onToggle(): Promise<void> {
 
 /** Escape closes the open menu; with it closed, the key goes on. */
 function dismiss(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
   if (details.value?.open !== true) return
+  if (ime.active(event)) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   close()
@@ -232,8 +243,14 @@ function closeMore(): void {
   if (typeof content.value?.querySelector === "function") content.value.querySelector<HTMLElement>(".environment-more-row")?.focus()
 }
 
+function onMoreKey(event: KeyboardEvent): void {
+  if (ime.active(event) || event.defaultPrevented) return
+  const panel = event.currentTarget
+  if (panel instanceof HTMLElement) moveInMenu(event, panel)
+}
+
 function onMenuKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
+  if (ime.active(event) || event.defaultPrevented) return
   const menu = content.value
   if (menu === undefined || typeof menu.querySelectorAll !== "function") return
   const field = search.value
@@ -274,7 +291,7 @@ function onMenuKey(event: KeyboardEvent): void {
     <div ref="content" class="composer-popover-content ui-popover environment-content" role="menu" :aria-label="t('newThread.selectEnvironment')" :data-side="variant === 'card' ? cardPlacement?.side : undefined" :style="variant === 'card' ? cardStyle : contentStyle" @keydown="onMenuKey">
       <label class="ui-menu-search">
         <Search aria-hidden="true" />
-        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @input="keepSubmenu(); moreOpen = false" @keydown.enter="chooseFirst">
+        <input ref="search" v-model="query" type="text" spellcheck="false" autocapitalize="off" :placeholder="t('environment.search')" :aria-label="t('environment.search')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @input="keepSubmenu(); moreOpen = false" @keydown.enter="chooseFirst">
       </label>
       <p class="ui-menu-label">{{ remoteHost ?? t("environment.local") }}</p>
       <div class="environment-list">
@@ -294,6 +311,7 @@ function onMenuKey(event: KeyboardEvent): void {
       <div v-if="more.length" class="environment-more">
         <button
           type="button"
+          role="menuitem"
           class="ui-menu-item environment-more-row"
           aria-haspopup="menu"
           :aria-expanded="moreOpen"
@@ -318,6 +336,7 @@ function onMenuKey(event: KeyboardEvent): void {
             :style="moreStyle"
             data-popover-part
             @mouseenter="keepSubmenu"
+            @keydown="onMoreKey"
             @keydown.esc.prevent.stop="closeMore"
             @keydown.left.prevent="closeMore"
           >
@@ -343,14 +362,14 @@ function onMenuKey(event: KeyboardEvent): void {
             </button>
             <button type="button" role="menuitem" class="ui-icon-button environment-edit" data-variant="ghost" data-size="xs" :aria-label="t('ssh.editNamed', { name: host.name })" @click="editHost(host)"><Settings2 aria-hidden="true" /></button>
           </div>
-          <button v-if="needle === ''" type="button" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="addHost">
+          <button v-if="needle === ''" type="button" role="menuitem" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="addHost">
             <Plus aria-hidden="true" />
             <span>{{ t("ssh.add") }}</span>
           </button>
         </div>
       </template>
       <hr class="ui-menu-separator">
-      <button type="button" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="create">
+      <button type="button" role="menuitem" class="ui-menu-item" @mouseenter="scheduleCloseMore" @click="create">
         <Plus aria-hidden="true" />
         <span>{{ t("environment.new") }}</span>
       </button>

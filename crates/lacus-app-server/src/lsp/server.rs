@@ -4,6 +4,8 @@
 use super::{LspError, Operation};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -184,6 +186,8 @@ pub(super) struct Server {
     folder: Value,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     child: tokio::sync::Mutex<Child>,
+    #[cfg(unix)]
+    pid: AtomicU32,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     state: watch::Sender<State>,
@@ -205,28 +209,32 @@ impl Server {
     /// Starts the process and its `initialize` handshake; queries wait for it.
     pub fn start(launch: Launch) -> Result<Arc<Self>, LspError> {
         let uri = Url::from_file_path(&launch.root).expect("a canonical workspace is absolute");
-        let mut child = Command::new(&launch.command)
+        let mut command = Command::new(&launch.command);
+        command
             .args(&launch.args)
             .envs(&launch.env)
             .current_dir(&launch.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| {
-                LspError::unavailable(if error.kind() == std::io::ErrorKind::NotFound {
-                    format!(
-                        "{} is not installed: `{}` was not found.",
-                        launch.id, launch.command
-                    )
-                } else {
-                    format!(
-                        "{} could not start `{}`: {error}.",
-                        launch.id, launch.command
-                    )
-                })
-            })?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command.spawn().map_err(|error| {
+            LspError::unavailable(if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "{} is not installed: `{}` was not found.",
+                    launch.id, launch.command
+                )
+            } else {
+                format!(
+                    "{} could not start `{}`: {error}.",
+                    launch.id, launch.command
+                )
+            })
+        })?;
+        #[cfg(unix)]
+        let pid = child.id().unwrap_or(0);
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -240,6 +248,8 @@ impl Server {
             launch,
             stdin: tokio::sync::Mutex::new(Some(stdin)),
             child: tokio::sync::Mutex::new(child),
+            #[cfg(unix)]
+            pid: AtomicU32::new(pid),
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             state: watch::Sender::new(State::default()),
@@ -721,7 +731,12 @@ impl Server {
         {
             let mut child = self.child.lock().await;
             if timeout(SHUTDOWN_GRACE, child.wait()).await.is_err() {
+                #[cfg(unix)]
+                kill_process_group(self.take_pid());
                 let _ = child.kill().await;
+            } else {
+                #[cfg(unix)]
+                let _ = self.take_pid();
             }
         }
         self.tasks.close();
@@ -1053,12 +1068,29 @@ impl Server {
         }
     }
 
+    #[cfg(unix)]
+    fn take_pid(&self) -> Option<u32> {
+        let pid = self.pid.swap(0, Ordering::AcqRel);
+        (pid > 0).then_some(pid)
+    }
+
     /// Marks the transport ended and stops the process; the pool replaces
     /// the server at the next call.
     fn stop(&self, reason: &str) {
         self.state.send_modify(|state| {
             state.ended.get_or_insert_with(|| reason.to_owned());
         });
+        let fault = self
+            .state
+            .borrow()
+            .ended
+            .clone()
+            .unwrap_or_else(|| reason.to_owned());
+        for (_, sender) in self.pending.lock().unwrap().drain() {
+            let _ = sender.send(Err(Fault::Ended(fault.clone())));
+        }
+        #[cfg(unix)]
+        kill_process_group(self.take_pid());
         if let Ok(mut child) = self.child.try_lock() {
             let _ = child.start_kill();
         }
@@ -1073,6 +1105,10 @@ impl Server {
                 .and_then(Result::ok),
             Err(_) => None,
         };
+        #[cfg(unix)]
+        if status.is_some() {
+            let _ = self.take_pid();
+        }
         let stderr_done = self.stderr_done.lock().unwrap().take();
         if let Some(done) = stderr_done {
             let _ = timeout(Duration::from_millis(500), done).await;
@@ -1110,6 +1146,24 @@ impl Server {
                 format!("{} answered with an error: {message}", self.launch.id)
             }
         })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        kill_process_group(self.take_pid());
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pgid) = pid.and_then(|pid| libc::pid_t::try_from(pid).ok()).filter(|&p| p > 0) {
+        // SAFETY: `Server::start` puts the child in its own process group
+        // (`process_group(0)`), and `pgid > 0` targets only that group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
 }
 

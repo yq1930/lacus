@@ -207,20 +207,21 @@ impl Job {
             }
             Schedule::Cron(cron) => {
                 let parsed = cron_for(cron)?;
-                let mut cursor = now + chrono::Duration::seconds(1);
-                for _ in 0..MAX_CRON_SKIPS {
+                let mut cursor = now;
+                for step in 0..MAX_CRON_SKIPS {
+                    let inclusive = step == 0;
                     let previous = match &cron.tz {
                         Some(_) => parsed
                             .cron
-                            .find_previous_occurrence(&cursor.with_timezone(&parsed.zone), false)
+                            .find_previous_occurrence(&cursor.with_timezone(&parsed.zone), inclusive)
                             .map(|previous| previous.with_timezone(&Utc)),
                         None => parsed
                             .cron
-                            .find_previous_occurrence(&cursor.with_timezone(&Local), false)
+                            .find_previous_occurrence(&cursor.with_timezone(&Local), inclusive)
                             .map(|previous| previous.with_timezone(&Utc)),
                     }
                     .map_err(|error| error.to_string())?;
-                    if parsed.fires_at(previous, cron.tz.is_some()) {
+                    if previous <= now && parsed.fires_at(previous, cron.tz.is_some()) {
                         return Ok(Some(previous));
                     }
                     cursor = previous;

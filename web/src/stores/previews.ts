@@ -398,7 +398,12 @@ export const usePreviewsStore = defineStore("previews", () => {
           const preview = previews.value[sessionId]
           if (preview?.serverId === terminalId) {
             try {
-              await show(sessionId, url, terminalId)
+              await showPreview(url)
+              const current = previews.value[sessionId]
+              if (current?.serverId === terminalId) {
+                previews.value = { ...previews.value, [sessionId]: { url, serverId: terminalId, reload: current.reload + 1 } }
+                panes.setPreview(sessionId, { url, serverId: terminalId })
+              }
             } catch {
               // Opening the preview frame failing does not mean the dev server exited.
             }

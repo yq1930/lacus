@@ -50,7 +50,12 @@ const accountOwned = computed(() => !!props.provider && props.provider.credentia
 const authTypes = computed(() => props.drivers.find((d) => d.driverKind === driver.value)?.authTypes ?? [])
 const driverOptions = computed<UiSelectOption[]>(() => props.drivers.map((d) => ({ value: d.driverKind, label: d.driverKind })))
 const authOptions = computed<UiSelectOption[]>(() => authTypes.value.map((kind) => ({ value: kind, label: kind })))
-function snapshot(): string { return JSON.stringify([id.value, name.value, driver.value, auth.value, authHeader.value, prefix.value, baseUrl.value, key.value, clearKey.value, accessKey.value, sessionToken.value, proxy.value, numericText(timeout.value), enabled.value, models.value, numericText(contextLimit.value), numericText(outputLimit.value), headers.value]) }
+function effectiveHeaders() {
+  return headers.value
+    .filter((h) => h.existing || h.name.trim() !== "" || h.value !== "")
+    .map((h) => ({ name: h.existing ? h.name : h.name.trim(), value: h.value, remove: h.remove, existing: h.existing }))
+}
+function snapshot(): string { return JSON.stringify([id.value, name.value, driver.value, auth.value, authHeader.value, prefix.value, baseUrl.value, key.value, clearKey.value, accessKey.value, sessionToken.value, proxy.value, numericText(timeout.value), enabled.value, models.value, numericText(contextLimit.value), numericText(outputLimit.value), effectiveHeaders()]) }
 function adopt(): void {
   const p = props.provider, c = p?.connection
   id.value = p?.providerId ?? crypto.randomUUID()
@@ -83,6 +88,10 @@ watch(driver, () => { if (!props.provider && !authTypes.value.includes(auth.valu
 function awsIncomplete(): boolean {
   return auth.value === "aws_bedrock" && !clearKey.value && (accessKey.value !== "" || key.value !== "" || sessionToken.value !== "") && (accessKey.value === "" || key.value === "")
 }
+function headersIncomplete(): boolean {
+  if (accountOwned.value) return false
+  return headers.value.some((h) => !h.existing && !h.remove && ((h.name.trim() === "") !== (h.value === "")))
+}
 function credential(): Record<string, unknown> | undefined {
   if (clearKey.value) return { action: "clear" }
   if (auth.value === "aws_bedrock" && (accessKey.value || key.value || sessionToken.value)) return { action: "set_aws", value: { accessKeyId: accessKey.value, secretAccessKey: key.value, ...(sessionToken.value ? { sessionToken: sessionToken.value } : {}) } }
@@ -96,7 +105,11 @@ function patch(): Record<string, unknown> {
     if (baseUrl.value !== c?.baseUrl) changes.baseUrl = baseUrl.value
     const secret = credential()
     if (secret) changes.credential = secret
-    const updates = headers.value.flatMap((h) => h.remove && h.existing ? [{ action: "remove", name: h.name }] : !h.remove && h.value ? [{ action: "set", name: h.name, value: h.value }] : [])
+    const updates = headers.value.flatMap((h) => {
+      if (h.remove && h.existing) return [{ action: "remove", name: h.name }]
+      const headerName = h.existing ? h.name : h.name.trim()
+      return !h.remove && headerName !== "" && h.value !== "" ? [{ action: "set", name: headerName, value: h.value }] : []
+    })
     if (updates.length) changes.headers = updates
   }
   if (enabled.value !== p.enabled) changes.enabled = enabled.value
@@ -113,7 +126,10 @@ function newConnection(): Record<string, unknown> {
     driverKind: driver.value, baseUrl: baseUrl.value,
     auth: { type: auth.value, ...(["api_key", "custom_header"].includes(auth.value) ? { headerName: authHeader.value } : {}), ...(auth.value === "api_key" ? { prefix: prefix.value } : {}) },
     ...(credential() ? { credential: credential() } : {}),
-    headers: Object.fromEntries(headers.value.filter((h) => !h.remove && h.name && h.value).map((h) => [h.name, h.value])),
+    headers: Object.fromEntries(headers.value.flatMap((h) => {
+      const headerName = h.name.trim()
+      return !h.remove && headerName !== "" && h.value !== "" ? [[headerName, h.value] as const] : []
+    })),
     ...(proxy.value || timeoutText ? { network: { ...(proxy.value ? { proxy: proxy.value } : {}), ...(timeoutText ? { timeoutMs: Number(timeoutText) } : {}) } } : {}),
   }
 }
@@ -123,20 +139,32 @@ async function save(): Promise<void> {
     error.value = t("awsPair")
     return
   }
+  if (headersIncomplete()) {
+    error.value = t("headerIncomplete")
+    return
+  }
   if (!validateTimeout()) return
+  const p = props.provider
+  const changes = p ? patch() : undefined
+  if (p && Object.keys(changes ?? {}).length === 0) {
+    dirty.value = false
+    baseline.value = snapshot()
+    return
+  }
   saving.value = true
   error.value = ""
   try {
-    const p = props.provider
     const requestedModels = [...new Set(models.value.split(/[\n,]/).map((v) => v.trim()).filter(Boolean))]
     const entries: ModelEntry[] = requestedModels.map((modelId) => probed.value?.find((m) => m.modelId === modelId) ?? { modelId, displayName: modelId, status: "active", capabilities: { modalities: ["text"], toolCalling: true, streaming: true, structuredOutput: true, vision: false, audio: false, reasoning: false } })
       .map(({ metadata: _metadata, ...entry }) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(numericText(contextLimit.value)), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(numericText(outputLimit.value)) } }))
-    const result = await connection.client.call(p ? "provider.update" : "provider.create", p ? { providerId: p.providerId, expectedVersion: version.value, patch: patch() } : { providerId: id.value, displayName: name.value, enabled: enabled.value, connection: newConnection(), models: entries }, readManagementProvider)
+    const result = await connection.client.call(p ? "provider.update" : "provider.create", p ? { providerId: p.providerId, expectedVersion: version.value, patch: changes } : { providerId: id.value, displayName: name.value, enabled: enabled.value, connection: newConnection(), models: entries }, readManagementProvider)
     if (!mounted) return
     key.value = ""
     accessKey.value = ""
     sessionToken.value = ""
-    headers.value.forEach((h) => { h.value = "" })
+    headers.value = headers.value
+      .filter((h) => !h.remove && (h.existing || (h.name.trim() !== "" && h.value !== "")))
+      .map((h) => ({ name: h.existing ? h.name : h.name.trim(), value: "", remove: false, existing: true }))
     dirty.value = false
     baseline.value = snapshot()
     emit("saved", result)
@@ -160,6 +188,10 @@ async function probe(): Promise<void> {
   if (saving.value || connection.phase !== "connected") return
   if (awsIncomplete()) {
     error.value = t("awsPair")
+    return
+  }
+  if (headersIncomplete()) {
+    error.value = t("headerIncomplete")
     return
   }
   if (!validateTimeout()) return

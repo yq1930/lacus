@@ -84,10 +84,17 @@ function tierBadge(entry: ManagementModel): string | undefined {
   const value = props.provider.preferences[entry.model.modelId]?.serviceTier
   return value === undefined || value === "" ? undefined : `${t("tier")}: ${value}`
 }
-const endpointOptions = computed<UiSelectOption[]>(() => [
-  { value: "", label: t("inherit") },
-  ...["openai", "openai-response", "openai-response-compact", "anthropic", "gemini"].map((kind) => ({ value: kind, label: kind })),
-])
+const EXECUTABLE_ENDPOINTS = ["openai", "openai-response", "anthropic", "gemini"] as const
+const endpointOptions = computed<UiSelectOption[]>(() => {
+  const options: UiSelectOption[] = [
+    { value: "", label: t("inherit") },
+    ...EXECUTABLE_ENDPOINTS.map((kind) => ({ value: kind, label: kind })),
+  ]
+  if (endpoint.value !== "" && !(EXECUTABLE_ENDPOINTS as readonly string[]).includes(endpoint.value)) {
+    options.push({ value: endpoint.value, label: `${endpoint.value} (${t("unavailable")})`, disabled: true })
+  }
+  return options
+})
 const effortOptions = computed<UiSelectOption[]>(() => [
   { value: "", label: t("inherit") },
   ...allowedEfforts.value.map((value) => ({ value, label: value })),

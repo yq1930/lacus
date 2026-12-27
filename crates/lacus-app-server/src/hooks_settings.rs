@@ -243,6 +243,7 @@ impl SettingsHookSources {
     fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         *self.settings_cache.lock().unwrap() = None;
+        self.project_files.lock().unwrap().clear();
     }
 
     async fn cached_settings(
@@ -323,35 +324,43 @@ impl SettingsHookSources {
         let (state, document) = match cached {
             Some(cached) => cached,
             None => {
-                let read = match self
+                let (read, cacheable) = match self
                     .files
                     .read_limited(&path, PROJECT_FILE_LIMIT, cancel)
                     .await
                 {
                     Ok(bytes) => match serde_json::from_slice::<HooksDocument>(&bytes) {
-                        Ok(document) => (HookSourceState::Ok, Some(document)),
+                        Ok(document) => ((HookSourceState::Ok, Some(document)), true),
                         Err(error) => (
-                            HookSourceState::Invalid(format!(
-                                "invalid hook document at line {}, column {}",
-                                error.line(),
-                                error.column()
-                            )),
-                            None,
+                            (
+                                HookSourceState::Invalid(format!(
+                                    "invalid hook document at line {}, column {}",
+                                    error.line(),
+                                    error.column()
+                                )),
+                                None,
+                            ),
+                            true,
                         ),
                     },
                     Err(FileStorageError::Io(error))
                         if error.kind() == std::io::ErrorKind::NotFound =>
                     {
-                        (HookSourceState::Missing, None)
+                        ((HookSourceState::Missing, None), true)
                     }
                     Err(FileStorageError::Cancelled) => {
                         return Err(lacus_agent_capabilities::host::HostError::Cancelled(
                             "hook sources read cancelled".into(),
                         ));
                     }
-                    Err(error) => (HookSourceState::Invalid(error.to_string()), None),
+                    Err(error @ FileStorageError::InvalidPath(_)) => {
+                        ((HookSourceState::Invalid(error.to_string()), None), true)
+                    }
+                    // Transient storage/lock/I/O errors must not be pinned to
+                    // the file's mtime stamp as a permanent Invalid cache entry.
+                    Err(error) => ((HookSourceState::Invalid(error.to_string()), None), false),
                 };
-                if let Some(stamp) = stamp {
+                if cacheable && let Some(stamp) = stamp {
                     let mut cache = self.project_files.lock().unwrap();
                     if cache.len() >= MAX_PROJECT_FILE_CACHE && !cache.contains_key(&file_path) {
                         cache.clear();

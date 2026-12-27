@@ -187,12 +187,6 @@ export function foldCase(text: string): string {
 }
 
 /** Where `needle` occurs in `haystack`, without overlaps. */
-function occurrences(haystack: string, needle: string): number[] {
-  const found: number[] = []
-  for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + needle.length)) found.push(at)
-  return found
-}
-
 function compileFindRegex(query: string, matchCase: boolean): RegExp | null {
   try {
     return new RegExp(query, matchCase ? "g" : "gi")
@@ -201,15 +195,24 @@ function compileFindRegex(query: string, matchCase: boolean): RegExp | null {
   }
 }
 
-function matchSpans(text: string, query: string, matchCase: boolean, useRegex: boolean): Array<{ start: number; end: number }> {
+function forEachMatchSpan(
+  text: string,
+  query: string,
+  matchCase: boolean,
+  useRegex: boolean,
+  visit: (span: { start: number; end: number }) => boolean,
+): void {
   if (!useRegex) {
     const needle = matchCase ? query : foldCase(query)
-    if (needle === "") return []
-    return occurrences(matchCase ? text : foldCase(text), needle).map((start) => ({ start, end: start + needle.length }))
+    if (needle === "") return
+    const haystack = matchCase ? text : foldCase(text)
+    for (let at = haystack.indexOf(needle); at !== -1; at = haystack.indexOf(needle, at + needle.length)) {
+      if (!visit({ start: at, end: at + needle.length })) return
+    }
+    return
   }
   const regex = compileFindRegex(query, matchCase)
-  if (regex === null) return []
-  const spans: Array<{ start: number; end: number }> = []
+  if (regex === null) return
   for (;;) {
     const match = regex.exec(text)
     if (match === null) break
@@ -218,9 +221,8 @@ function matchSpans(text: string, query: string, matchCase: boolean, useRegex: b
       if (regex.lastIndex > text.length) break
       continue
     }
-    spans.push({ start: match.index, end: match.index + match[0].length })
+    if (!visit({ start: match.index, end: match.index + match[0].length })) return
   }
-  return spans
 }
 
 /** The matches of `query` in the rows' parts, top to bottom; past `limit`, `capped`. */
@@ -235,19 +237,24 @@ export function findMatches(
   const matches: FindMatch[] = []
   if (query.trim() === "") return { matches, capped: false, invalid: false }
   if (useRegex && compileFindRegex(query, matchCase) === null) return { matches, capped: false, invalid: true }
-  for (let row = 0; row < rows.length; row++) {
+  let capped = false
+  for (let row = 0; row < rows.length && !capped; row++) {
     const ordinals = new Map<string, number>()
     for (const part of rows[row]!) {
-      const count = matchSpans(part.text, query, matchCase, useRegex).length
-      for (let index = 0; index < count; index++) {
+      forEachMatchSpan(part.text, query, matchCase, useRegex, () => {
         const ordinal = ordinals.get(part.scope) ?? 0
         ordinals.set(part.scope, ordinal + 1)
-        if (matches.length === limit) return { matches, capped: true, invalid: false }
+        if (matches.length === limit) {
+          capped = true
+          return false
+        }
         matches.push({ row, key: keys[row] ?? String(row), scope: part.scope, opens: part.opens, ordinal })
-      }
+        return true
+      })
+      if (capped) break
     }
   }
-  return { matches, capped: false, invalid: false }
+  return { matches, capped, invalid: false }
 }
 
 /** Elements whose text is not read as the row's words: icons' text, controls and screen-reader labels. */
@@ -295,21 +302,26 @@ function locate(nodes: readonly { node: Text; start: number }[], at: number, end
 }
 
 /** Ranges over each match of `query` in the text of `roots`, in page order. */
-export function findTextRanges(roots: Iterable<Element>, query: string, matchCase: boolean, useRegex = false): Range[] {
+export function findTextRanges(roots: Iterable<Element>, query: string, matchCase: boolean, useRegex = false, limit = FIND_LIMIT): Range[] {
   const ranges: Range[] = []
-  if (query.trim() === "") return ranges
+  if (limit <= 0 || query.trim() === "") return ranges
   if (useRegex && compileFindRegex(query, matchCase) === null) return ranges
+  const maxInspected = Number.isFinite(limit) ? Math.max(limit * 16, 100_000) : Number.POSITIVE_INFINITY
+  let inspected = 0
   for (const root of roots) {
+    if (ranges.length >= limit || inspected >= maxInspected) break
     const { text, nodes } = readText(root)
-    for (const span of matchSpans(text, query, matchCase, useRegex)) {
+    forEachMatchSpan(text, query, matchCase, useRegex, (span) => {
+      if (++inspected > maxInspected) return false
       const start = locate(nodes, span.start, false)
       const end = locate(nodes, span.end, true)
-      if (start === undefined || end === undefined) continue
+      if (start === undefined || end === undefined) return true
       const range = root.ownerDocument.createRange()
       range.setStart(start.node, start.offset)
       range.setEnd(end.node, end.offset)
       ranges.push(range)
-    }
+      return ranges.length < limit
+    })
   }
   return ranges
 }

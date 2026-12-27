@@ -34,7 +34,6 @@ const ime = useDialogImeGuard()
 const root = ref<HTMLElement>()
 const followUpField = ref<HTMLInputElement>()
 const followUpText = ref("")
-const followUpComposing = ref(false)
 const expanded = ref(false)
 const copied = ref(false)
 let copyTimer: ReturnType<typeof setTimeout> | undefined
@@ -50,7 +49,7 @@ function focusFollowUp(): void {
 }
 
 function submitFollowUp(): void {
-  if (followUpComposing.value) return
+  if (ime.composing.value) return
   const text = followUpText.value.trim()
   if (text === "" || props.answer === undefined) return
   followUpText.value = ""
@@ -58,7 +57,14 @@ function submitFollowUp(): void {
 }
 
 function onFollowUpKeydown(event: KeyboardEvent): void {
-  if (followUpComposing.value || event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -174,7 +180,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-else class="aside-pending"><LoaderCircle class="is-spinning" aria-hidden="true" />{{ t("aside.answering") }}</p>
     </div>
-    <form v-if="props.answer !== undefined" class="aside-followup" @submit.prevent="submitFollowUp">
+    <form v-if="props.answer !== undefined" class="aside-followup" @keydown="ime.onFormKeydown" @submit.prevent="submitFollowUp">
       <input
         ref="followUpField"
         v-model="followUpText"
@@ -183,8 +189,9 @@ onBeforeUnmount(() => {
         type="text"
         :placeholder="t('aside.followUpPlaceholder')"
         :aria-label="t('aside.followUpPlaceholder')"
-        @compositionstart="followUpComposing = true"
-        @compositionend="followUpComposing = false"
+        @compositionstart="ime.onCompositionStart"
+        @compositionend="ime.onCompositionEnd"
+        @blur="ime.composing.value = false"
         @keydown="onFollowUpKeydown"
       >
       <button type="submit" class="ui-icon-button" data-variant="primary" data-size="xs" :disabled="followUpText.trim() === ''" :aria-label="t('aside.followUpSend')" v-tooltip="t('aside.followUpSend')">

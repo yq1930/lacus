@@ -514,6 +514,7 @@ const zhCN: Messages = {
   "schedules.timeZone": "按 {tz} 时区运行。",
   "schedules.permission": "权限",
   "schedules.approvalHint": "运行中需要批准的操作会等你处理：侧栏标出“等你处理”，开了群通知的“等待审批”也会提醒你；超过最长运行时间就结束。",
+  "schedules.policyCapHint": "在此界面保存的最高权限为“可修改工作区”。保存前请改选“只读”或“可修改工作区”。",
   "schedules.policies.readOnly": "只读",
   "schedules.policies.workspaceWrite": "可修改工作区",
   "schedules.policies.fullAccess": "完全访问",

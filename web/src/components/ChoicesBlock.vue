@@ -9,6 +9,7 @@ import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
 import { useUiStore } from "../stores/ui"
 import { WIDGET_PROMPT } from "../widgets"
+import { useDialogImeGuard } from "./dialog-ime"
 
 /**
  * A reply's ```choices block, which markstream hands here in place of its code
@@ -47,7 +48,7 @@ const sending = ref<string>()
 /** Whether the trailing inline custom reply row is open for typing. */
 const otherOpen = ref(false)
 const otherText = ref("")
-const composing = ref(false)
+const ime = useDialogImeGuard()
 const canSendOther = computed(() => otherText.value.trim() !== "" && sending.value === undefined)
 
 let listening = false
@@ -204,6 +205,7 @@ async function openOther(): Promise<void> {
 }
 
 function closeOther(restoreFocus: boolean): void {
+  ime.composing.value = false
   otherOpen.value = false
   if (restoreFocus) {
     void nextTick(() => focusOption(otherIndex.value))
@@ -211,6 +213,7 @@ function closeOther(restoreFocus: boolean): void {
 }
 
 function onOtherBlur(event: FocusEvent): void {
+  ime.composing.value = false
   if (otherText.value.trim() !== "") return
   const next = event.relatedTarget
   if (next instanceof Node && root.value?.querySelector(".choice-other-form")?.contains(next)) return
@@ -218,7 +221,14 @@ function onOtherBlur(event: FocusEvent): void {
 }
 
 function onOtherKeydown(event: KeyboardEvent): void {
-  if (composing.value || event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -241,7 +251,7 @@ function onOtherKeydown(event: KeyboardEvent): void {
 }
 
 async function submitOther(): Promise<void> {
-  if (composing.value) return
+  if (ime.composing.value) return
   const text = otherText.value.trim()
   if (text === "" || sending.value !== undefined) return
   const ok = await choose(text)
@@ -322,7 +332,7 @@ async function choose(choice: string): Promise<boolean> {
         :data-editing="otherOpen || undefined"
         @pointerenter="activeIndex = otherIndex"
       >
-        <form v-if="otherOpen" class="choice-other-form" @submit.prevent="submitOther">
+        <form v-if="otherOpen" class="choice-other-form" @keydown="ime.onFormKeydown" @submit.prevent="submitOther">
           <span class="choice-cursor" aria-hidden="true"><ChevronRight :size="14" :stroke-width="2.25" /></span>
           <span v-if="otherIndex < 9" class="choice-num" aria-hidden="true">{{ otherIndex + 1 }}</span>
           <input
@@ -333,8 +343,8 @@ async function choose(choice: string): Promise<boolean> {
             :disabled="sending !== undefined"
             :placeholder="t('quickReply.otherPlaceholder')"
             :aria-label="t('quickReply.other')"
-            @compositionstart="composing = true"
-            @compositionend="composing = false"
+            @compositionstart="ime.onCompositionStart"
+            @compositionend="ime.onCompositionEnd"
             @keydown="onOtherKeydown"
             @blur="onOtherBlur"
           >

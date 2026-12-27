@@ -127,6 +127,7 @@ function parseVariables(text: string): { env: Record<string, string>; problem?: 
 async function open(folder?: string): Promise<void> {
   load(folder)
   confirmingDelete.value = false
+  ime.composing.value = false
   error.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
@@ -201,6 +202,7 @@ function openAdder(): void {
 
 async function onAdderToggle(): Promise<void> {
   typed.value = ""
+  ime.composing.value = false
   if (adder.value?.open !== true) {
     adderSide.value = undefined
     return
@@ -219,8 +221,12 @@ async function onAdderToggle(): Promise<void> {
 
 /** Escape closes the open folder menu; with it closed, the dialog. */
 function dismissAdder(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
   if (adder.value?.open !== true) return
+  if (ime.active(event)) {
+    event.preventDefault()
+    event.stopPropagation()
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   adder.value.open = false
@@ -229,7 +235,10 @@ function dismissAdder(event: KeyboardEvent): void {
 
 /** Enter in the search field takes the typed directory, else the first match, unless an input method is committing text. */
 function useTyped(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    event.preventDefault()
+    return
+  }
   event.preventDefault()
   const path = typedPath.value || offered.value[0]
   if (path !== undefined) addFolder(path)
@@ -327,7 +336,7 @@ defineExpose({ open })
 
 <template>
   <dialog ref="dialog" class="ui-dialog environment-dialog" data-size="md" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form @submit.prevent="submit">
+    <form @keydown="ime.onFormKeydown" @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "environment.edit" : "environment.new") }}</h2>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" :disabled="saving || deleting" @click="close"><X aria-hidden="true" /></button>
@@ -351,7 +360,7 @@ defineExpose({ open })
               <div class="composer-popover-content ui-popover environment-adder-content" :data-side="adderSide" role="menu" :aria-label="t('environment.addFolder')">
                 <label class="ui-menu-search">
                   <Search aria-hidden="true" />
-                  <input ref="search" v-model="typed" type="text" spellcheck="false" autocapitalize="off" :placeholder="searchLabel" :aria-label="searchLabel" @keydown.enter="useTyped">
+                  <input ref="search" v-model="typed" type="text" spellcheck="false" autocapitalize="off" :placeholder="searchLabel" :aria-label="searchLabel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @keydown.enter="useTyped">
                 </label>
                 <div v-if="typedPath || offered.length || needle" class="environment-adder-list">
                   <button v-if="typedPath" type="button" role="menuitem" class="ui-menu-item" @click="addFolder(typedPath)">

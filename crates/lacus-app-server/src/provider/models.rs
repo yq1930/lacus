@@ -47,6 +47,13 @@ impl PreferencesPatch {
     }
 }
 
+fn valid_reasoning_effort(option: &str) -> bool {
+    matches!(
+        option,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+    )
+}
+
 impl ProviderService {
     pub(super) async fn mutate_static(
         self: &Arc<Self>,
@@ -232,6 +239,19 @@ impl ProviderService {
                             "Account catalogs do not accept user models".into(),
                         ));
                     }
+                    if model
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.reasoning.as_ref())
+                        .and_then(|reasoning| reasoning.effort_options.as_ref())
+                        .is_some_and(|options| {
+                            options.iter().any(|option| !valid_reasoning_effort(option))
+                        })
+                    {
+                        return Err(ProviderError::InvalidConfig(
+                            "Invalid reasoning effort option".into(),
+                        ));
+                    }
                     // A user model states its own limits, so what it declares
                     // is what the bundle must not override.
                     if model.capabilities.context_window.is_some() {
@@ -355,14 +375,7 @@ impl ProviderService {
             .as_ref()
             .and_then(|edit| edit.reasoning.as_ref())
             .and_then(|reasoning| reasoning.effort_options.as_ref())
-            .is_some_and(|options| {
-                options.iter().any(|option| {
-                    !matches!(
-                        option.as_str(),
-                        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-                    )
-                })
-            })
+            .is_some_and(|options| options.iter().any(|option| !valid_reasoning_effort(option)))
         {
             return Err(ProviderError::InvalidConfig(
                 "Invalid reasoning effort option".into(),

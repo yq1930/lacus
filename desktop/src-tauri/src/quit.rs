@@ -215,13 +215,19 @@ pub fn request(app: &AppHandle, stop: Stop) {
             confirm.into(),
             "取消".into(),
         ));
-    // A sheet on the window in front, else on the main window brought forward:
-    // from the menu bar item, Lacus need not be the active app.
+    // A sheet on the window in front (excluding the auto-hiding Quick Entry
+    // popup, which hides on focus loss and would bury the modal sheet and
+    // deadlock `asking`), else on the main window brought forward.
     let parent = app
         .webview_windows()
         .into_values()
-        .find(|window| window.is_focused().unwrap_or(false))
+        .find(|window| {
+            window.label() != crate::quick::LABEL && window.is_focused().unwrap_or(false)
+        })
         .or_else(|| {
+            if let Some(quick) = app.get_webview_window(crate::quick::LABEL) {
+                let _ = quick.hide();
+            }
             window::show(app);
             app.get_webview_window(window::MAIN)
         });

@@ -1244,19 +1244,24 @@ mod unix {
     }
 
     pub fn signal(pid: u32, signal: libc::c_int) {
-        // SAFETY: plain syscall on the group this handle created.
-        unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+        if let Ok(pgid) = super::valid_unix_pid(pid) {
+            // SAFETY: plain syscall on the validated positive process group.
+            unsafe { libc::kill(-pgid, signal) };
+        }
     }
 
     /// True once the root is reaped and the group has no member left.
     async fn group_gone(tree: &mut ProcessTree, pid: u32, within: Duration) -> bool {
+        let Ok(pgid) = super::valid_unix_pid(pid) else {
+            return true;
+        };
         let deadline = tokio::time::Instant::now() + within;
         loop {
             if !tree.reaped && tree.child.try_wait().ok().flatten().is_some() {
                 tree.reaped = true;
             }
-            // SAFETY: signal 0 only probes the group.
-            let probe = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+            // SAFETY: signal 0 only probes the validated positive process group.
+            let probe = unsafe { libc::kill(-pgid, 0) };
             if tree.reaped
                 && probe == -1
                 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
@@ -1709,6 +1714,12 @@ mod windows {
 
     /// Terminates `pid` and its descendants, found through parent links.
     pub fn terminate_tree(pid: u32) -> io::Result<()> {
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid pid 0",
+            ));
+        }
         // SAFETY: snapshot handle is closed below; entries are sized.
         let parents = unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1739,17 +1750,34 @@ mod windows {
             );
             index += 1;
         }
+        let mut last_error: Option<io::Error> = None;
         for target in tree {
             // SAFETY: the process handle is closed right after use.
             unsafe {
                 let process = OpenProcess(PROCESS_TERMINATE, 0, target);
-                if !process.is_null() {
-                    TerminateProcess(process, 1);
-                    CloseHandle(process);
+                if process.is_null() {
+                    let error = io::Error::last_os_error();
+                    // ERROR_INVALID_PARAMETER (87) means the process already exited.
+                    if error.raw_os_error() != Some(87) {
+                        last_error = Some(error);
+                    }
+                    continue;
                 }
+                if TerminateProcess(process, 1) == 0 {
+                    let error = io::Error::last_os_error();
+                    // ERROR_ACCESS_DENIED (5) can occur if the process is already
+                    // tearing down; surface other termination errors.
+                    if error.raw_os_error() != Some(5) {
+                        last_error = Some(error);
+                    }
+                }
+                CloseHandle(process);
             }
         }
-        Ok(())
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     pub fn spawn(mut command: tokio::process::Command) -> io::Result<ProcessTree> {
@@ -1938,6 +1966,7 @@ impl PtyProcessTree {
                 return Ok(());
             }
             self.terminating = true;
+            let mut confirmed = false;
             #[cfg(unix)]
             {
                 let mut fg_groups: Vec<libc::pid_t> = Vec::new();
@@ -1953,8 +1982,11 @@ impl PtyProcessTree {
                     native::signal(pgid as u32, libc::SIGKILL);
                 }
                 let group_gone = |pid: u32| -> bool {
-                    // SAFETY: signal 0 only probes whether any member of the process group exists.
-                    let probe = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+                    let Ok(pgid) = valid_unix_pid(pid) else {
+                        return true;
+                    };
+                    // SAFETY: signal 0 only probes whether any member of the positive process group exists.
+                    let probe = unsafe { libc::kill(-pgid, 0) };
                     probe == -1
                         && matches!(
                             io::Error::last_os_error().raw_os_error(),
@@ -1979,6 +2011,7 @@ impl PtyProcessTree {
                     let shell_gone = self.reaped && group_gone(self.pid);
                     let fg_gone = fg_groups.iter().all(|&pgid| group_gone(pgid as u32));
                     if shell_gone && fg_gone {
+                        confirmed = true;
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1990,10 +2023,17 @@ impl PtyProcessTree {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 while tokio::time::Instant::now() < deadline {
                     if self.job.active_processes()? == 0 {
+                        confirmed = true;
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
+            }
+            if !confirmed {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pty processes are still alive",
+                ));
             }
             self.terminated = true;
         }
@@ -2029,13 +2069,22 @@ impl Drop for PtyProcessTree {
     }
 }
 
+#[cfg(unix)]
+fn valid_unix_pid(pid: u32) -> io::Result<libc::pid_t> {
+    libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid pid {pid}")))
+}
+
 /// Terminates a background job by its root pid: the process group it leads
 /// on POSIX, the process tree under it on Windows.
 pub fn terminate_job(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
-        // SAFETY: plain syscall on the addressed group.
-        if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGTERM) } != 0 {
+        let pgid = valid_unix_pid(pid)?;
+        // SAFETY: plain syscall on the validated positive process group.
+        if unsafe { libc::kill(-pgid, libc::SIGTERM) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -2063,8 +2112,9 @@ pub(crate) async fn stop_job(pid: u32) -> io::Result<()> {
 pub async fn kill_job(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
-        // SAFETY: plain syscall on the addressed group.
-        unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        let pgid = valid_unix_pid(pid)?;
+        // SAFETY: plain syscall on the validated positive process group.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         wait_job_exit(pid).await
     }
     #[cfg(windows)]
@@ -2073,7 +2123,7 @@ pub async fn kill_job(pid: u32) -> io::Result<()> {
 
 #[cfg(unix)]
 async fn wait_job_exit(pid: u32) -> io::Result<()> {
-    let group = -(pid as libc::pid_t);
+    let group = -valid_unix_pid(pid)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         // SAFETY: signal 0 only probes the addressed group.
@@ -2166,24 +2216,46 @@ impl HostPlatform {
         for (key, value) in &spec.env {
             cmd.env(key, value);
         }
-        let child = pty.slave.spawn_command(cmd).map_err(io::Error::other)?;
-        let reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
-        let writer = pty.master.take_writer().map_err(io::Error::other)?;
-        #[cfg(unix)]
-        let pid = child.process_id().unwrap_or(0);
-        #[cfg(windows)]
-        let job = native::Job::new()?;
-        #[cfg(windows)]
-        job.assign(child.process_id().unwrap_or(0))?;
+        let mut child = pty.slave.spawn_command(cmd).map_err(io::Error::other)?;
+        let setup = (|| -> io::Result<_> {
+            let pid = child
+                .process_id()
+                .filter(|&pid| pid > 0 && (!cfg!(unix) || i32::try_from(pid).is_ok()))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "spawned PTY process has no valid pid",
+                    )
+                })?;
+            let reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
+            let writer = pty.master.take_writer().map_err(io::Error::other)?;
+            #[cfg(unix)]
+            let platform = pid;
+            #[cfg(windows)]
+            let platform = {
+                let job = native::Job::new()?;
+                job.assign(pid)?;
+                job
+            };
+            Ok((reader, writer, platform))
+        })();
+        let (reader, writer, platform) = match setup {
+            Ok(parts) => parts,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(PtyProcessTree {
             child,
             master: pty.master,
             reader: Some(reader),
             writer,
             #[cfg(unix)]
-            pid,
+            pid: platform,
             #[cfg(windows)]
-            job,
+            job: platform,
             terminating: false,
             terminated: false,
             reaped: false,

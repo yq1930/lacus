@@ -146,8 +146,8 @@ export function readableDocument(document: Json): string {
  * can be stored. The service would refuse it without saying where.
  */
 export function shapeProblem(document: Json, s: (english: string, chinese: string) => string = (english) => english): string | undefined {
-  if (document.disableAllHooks !== undefined && document.disableAllHooks !== null && typeof document.disableAllHooks !== "boolean") return s("disableAllHooks must be true or false", "disableAllHooks 只能是 true 或 false")
-  if (document.hooks === undefined || document.hooks === null) return undefined
+  if (document.disableAllHooks !== undefined && typeof document.disableAllHooks !== "boolean") return s("disableAllHooks must be true or false", "disableAllHooks 只能是 true 或 false")
+  if (document.hooks === undefined) return undefined
   if (!isObject(document.hooks)) return s("hooks must be an object keyed by event", "hooks 必须是按事件分组的对象")
   for (const [event, groups] of Object.entries(document.hooks)) {
     if (!Array.isArray(groups)) return s(`hooks.${event} must be a list of matcher groups`, `hooks.${event} 必须是匹配组的列表`)
@@ -155,7 +155,7 @@ export function shapeProblem(document: Json, s: (english: string, chinese: strin
       const at = `hooks.${event}[${groupIndex}]`
       if (!isObject(group)) return s(`${at} must be an object`, `${at} 必须是对象`)
       if (group.matcher !== undefined && group.matcher !== null && typeof group.matcher !== "string") return s(`${at}.matcher must be text`, `${at}.matcher 必须是文本`)
-      if (group.hooks === undefined || group.hooks === null) continue
+      if (group.hooks === undefined) continue
       if (!Array.isArray(group.hooks)) return s(`${at}.hooks must be a list`, `${at}.hooks 必须是列表`)
       for (const [index, handler] of group.hooks.entries()) {
         const field = `${at}.hooks[${index}]`
@@ -167,7 +167,7 @@ export function shapeProblem(document: Json, s: (english: string, chinese: strin
         const timeout = handler.timeout
         if (timeout !== undefined && timeout !== null && !(typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout >= 0)) return s(`${field}.timeout must be a whole number of seconds`, `${field}.timeout 必须是整数秒`)
         if (handler.onFailure !== undefined && handler.onFailure !== null && handler.onFailure !== "continue" && handler.onFailure !== "block") return s(`${field}.onFailure must be "continue" or "block"`, `${field}.onFailure 只能是 "continue" 或 "block"`)
-        if (handler.async !== undefined && handler.async !== null && typeof handler.async !== "boolean") return s(`${field}.async must be true or false`, `${field}.async 只能是 true 或 false`)
+        if (handler.async !== undefined && typeof handler.async !== "boolean") return s(`${field}.async must be true or false`, `${field}.async 只能是 true 或 false`)
       }
     }
   }

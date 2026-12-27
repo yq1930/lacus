@@ -38,6 +38,7 @@ async function open(host?: SshHost): Promise<void> {
   port.value = host?.port === undefined ? "" : String(host.port)
   identityFile.value = host?.identityFile ?? ""
   confirmingDelete.value = false
+  ime.composing.value = false
   error.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
@@ -103,7 +104,7 @@ defineExpose({ open })
 
 <template>
   <dialog ref="dialog" class="ui-dialog" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form @submit.prevent="submit">
+    <form @keydown="ime.onFormKeydown" @submit.prevent="submit">
       <header class="ui-dialog-header">
         <h2 :id="id" class="ui-dialog-title">{{ t(editing ? "ssh.edit" : "ssh.add") }}</h2>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="t('common.close')" :disabled="saving || deleting" @click="close"><X aria-hidden="true" /></button>

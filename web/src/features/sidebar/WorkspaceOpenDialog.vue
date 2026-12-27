@@ -18,6 +18,7 @@ let unmounted = false
 async function open(current = ""): Promise<void> {
   if (choosing.value) return
   path.value = current
+  ime.composing.value = false
   error.value = ""
   if (canChooseWorkspace) {
     choosing.value = true
@@ -52,7 +53,7 @@ defineExpose({ open })
 
 <template>
   <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form @submit.prevent="select">
+    <form @keydown="ime.onFormKeydown" @submit.prevent="select">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("workspace.open") }}</h2></header>
       <div class="workspace-form"><label>{{ t("newThread.pathLabel") }}<input ref="field" v-model="path" class="ui-field" required placeholder="/path/to/project" spellcheck="false" /></label><p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p></div>
       <footer class="ui-dialog-footer"><button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button><button class="ui-button" data-variant="primary" :disabled="!path.trim()">{{ t("workspace.open") }}</button></footer>

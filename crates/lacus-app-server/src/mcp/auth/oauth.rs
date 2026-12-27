@@ -28,14 +28,16 @@ const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Every OAuth request: no redirects, no retries, the 30 s budget rmcp
 /// also uses.
-pub(super) fn http() -> Result<Http, McpAuthError> {
+fn http_builder() -> reqwest_mcp::ClientBuilder {
     Http::builder()
         .redirect(reqwest_mcp::redirect::Policy::none())
         .retry(reqwest_mcp::retry::never())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| McpAuthError::Unavailable)
+}
+
+pub(super) fn http() -> Result<Http, McpAuthError> {
+    http_builder().build().map_err(|_| McpAuthError::Unavailable)
 }
 
 pub(super) fn now() -> u64 {
@@ -73,24 +75,53 @@ fn restricted(url: &Url) -> bool {
             let host = host.trim_end_matches('.').to_ascii_lowercase();
             host == "localhost"
                 || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".home.arpa")
                 || matches!(
                     host.as_str(),
-                    "metadata" | "metadata.google.internal" | "metadata.azure.internal"
+                    "metadata"
+                        | "metadata.goog"
+                        | "metadata.google.internal"
+                        | "metadata.azure.internal"
+                        | "instance-data"
                 )
         }
-        Some(url::Host::Ipv4(ip)) => restricted_v4(ip),
-        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
-            Some(ip) => restricted_v4(ip),
-            None => {
-                let first = ip.segments()[0];
-                ip.is_loopback()
-                    || ip.is_unspecified()
-                    || ip.is_multicast()
-                    || first & 0xffc0 == 0xfe80
-                    || first & 0xfe00 == 0xfc00
-            }
-        },
+        Some(url::Host::Ipv4(ip)) => restricted_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => restricted_ip(std::net::IpAddr::V6(ip)),
         None => true,
+    }
+}
+
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => restricted_v4(ip),
+        std::net::IpAddr::V6(ip) => {
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+                return restricted_v4(v4);
+            }
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
+            if s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 {
+                // RFC 6052 Well-Known NAT64 prefix 64:ff9b::/96 embeds an IPv4 address.
+                let embedded = std::net::Ipv4Addr::new(
+                    (s6 >> 8) as u8,
+                    (s6 & 0xff) as u8,
+                    (s7 >> 8) as u8,
+                    (s7 & 0xff) as u8,
+                );
+                return restricted_v4(embedded);
+            }
+            (s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001)
+                || s0 & 0xffc0 == 0xfe80
+                || s0 & 0xffc0 == 0xfec0
+                || s0 & 0xfe00 == 0xfc00
+                || (s0 == 0x2001 && s1 == 0x0db8)
+        }
     }
 }
 
@@ -105,6 +136,144 @@ fn restricted_v4(ip: std::net::Ipv4Addr) -> bool {
         || a == 0
         || (a == 100 && (64..=127).contains(&b))
         || (a == 198 && matches!(b, 18 | 19))
+        || a >= 240
+}
+
+fn is_benchmark_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && matches!(b, 18 | 19)
+        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_benchmark_ip(std::net::IpAddr::V4(v4))),
+    }
+}
+
+fn strip_no_proxy_port(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    if let Some((host, port)) = raw.rsplit_once(':')
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return host;
+    }
+    raw
+}
+
+fn no_proxy_entry_matches(host: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    if raw == "*" {
+        return true;
+    }
+    let raw = raw.strip_prefix("*.").unwrap_or(raw);
+    let pattern = strip_no_proxy_port(raw)
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    host == pattern || host.ends_with(&format!(".{pattern}"))
+}
+
+fn no_proxy_matches(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    ["NO_PROXY", "no_proxy"].iter().any(|key| {
+        std::env::var(key).is_ok_and(|value| {
+            value
+                .split(',')
+                .any(|entry| no_proxy_entry_matches(&host, entry))
+        })
+    })
+}
+
+fn ambient_proxy_configured(url: &Url, host: &str) -> bool {
+    if no_proxy_matches(host) {
+        return false;
+    }
+    let vars: &[&str] = match url.scheme() {
+        "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
+        "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        _ => &[],
+    };
+    vars.iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+enum TargetError {
+    Untrusted,
+    Unavailable,
+}
+
+/// Validates an OAuth endpoint URL syntactically AND via DNS resolution,
+/// returning a client pinned to the validated public addresses (against DNS
+/// rebinding) when not routing through an ambient proxy or loopback dev target.
+async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, TargetError> {
+    if !trusted(url, local) {
+        return Err(TargetError::Untrusted);
+    }
+    if local && loopback(url) {
+        return Ok(base.clone());
+    }
+    let Some(url::Host::Domain(host)) = url.host() else {
+        return Ok(base.clone());
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let has_proxy = ambient_proxy_configured(url, host);
+    let lookup =
+        tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await;
+    match lookup {
+        Ok(Ok(iter)) => {
+            let addrs: Vec<std::net::SocketAddr> = iter.collect();
+            if addrs.is_empty() {
+                return if has_proxy {
+                    Ok(base.clone())
+                } else {
+                    Err(TargetError::Unavailable)
+                };
+            }
+            if addrs.iter().all(|addr| is_benchmark_ip(addr.ip())) {
+                // Fake-IP DNS proxies (e.g. Clash/Surge/Mihomo in TUN or system-proxy mode)
+                // synthesize 198.18.0.0/15 locally for public domains. When an env proxy is
+                // active let the proxy resolve the hostname; otherwise pin the Fake-IP addrs
+                // so a subsequent request still cannot rebind to loopback/LAN/metadata.
+                return if has_proxy {
+                    Ok(base.clone())
+                } else {
+                    http_builder()
+                        .resolve_to_addrs(host, &addrs)
+                        .build()
+                        .map_err(|_| TargetError::Unavailable)
+                };
+            }
+            if addrs.iter().any(|addr| restricted_ip(addr.ip())) {
+                return Err(TargetError::Untrusted);
+            }
+            if has_proxy {
+                return Ok(base.clone());
+            }
+            http_builder()
+                .resolve_to_addrs(host, &addrs)
+                .build()
+                .map_err(|_| TargetError::Unavailable)
+        }
+        Ok(Err(_)) | Err(_) if has_proxy => Ok(base.clone()),
+        Ok(Err(_)) | Err(_) => Err(TargetError::Unavailable),
+    }
+}
+
+pub(super) fn is_loopback_resource(resource: &str) -> bool {
+    Url::parse(resource).is_ok_and(|url| loopback(&url))
 }
 
 /// rmcp's HTTP port for one discovery, through Mcp's client and URL policy.
@@ -132,11 +301,15 @@ impl OAuthHttpClient for Port {
         Box::pin(async move {
             let request = request.request;
             let url = Url::parse(&request.uri().to_string())?;
-            if !trusted(&url, self.local) {
-                return Err("untrusted OAuth URL".into());
-            }
-            let response = match self
-                .http
+            let client = match pinned_http(&self.http, &url, self.local).await {
+                Ok(client) => client,
+                Err(TargetError::Untrusted) => return Err("untrusted OAuth URL".into()),
+                Err(TargetError::Unavailable) => {
+                    self.transient.store(true, Ordering::SeqCst);
+                    return Err("OAuth host resolution failed".into());
+                }
+            };
+            let response = match client
                 .execute(reqwest_mcp::Request::try_from(request)?)
                 .await
             {
@@ -440,11 +613,14 @@ async fn configured_metadata(
     url: &str,
     local: bool,
 ) -> Result<AuthorizationMetadata, McpAuthError> {
-    let url = Url::parse(url)
-        .ok()
-        .filter(|url| trusted(url, local))
-        .ok_or(McpAuthError::DiscoveryFailed)?;
-    let response = http
+    let url = Url::parse(url).map_err(|_| McpAuthError::DiscoveryFailed)?;
+    let client = pinned_http(http, &url, local)
+        .await
+        .map_err(|error| match error {
+            TargetError::Untrusted => McpAuthError::DiscoveryFailed,
+            TargetError::Unavailable => McpAuthError::Unavailable,
+        })?;
+    let response = client
         .get(url.clone())
         .header("Accept", "application/json")
         .send()
@@ -603,6 +779,14 @@ pub(super) async fn token(
     grant: Grant<'_>,
     requested: &[String],
 ) -> Result<Tokens, TokenError> {
+    let endpoint_url = Url::parse(endpoint).map_err(|_| TokenError::Failed("invalid_target"))?;
+    let local = is_loopback_resource(resource);
+    let pinned = pinned_http(http, &endpoint_url, local)
+        .await
+        .map_err(|error| match error {
+            TargetError::Untrusted => TokenError::Failed("invalid_target"),
+            TargetError::Unavailable => TokenError::Unavailable,
+        })?;
     let mut form: Vec<(&str, &str)> = match &grant {
         Grant::Code { code, verifier } => vec![
             ("grant_type", "authorization_code"),
@@ -615,7 +799,7 @@ pub(super) async fn token(
         }
     };
     form.push(("resource", resource));
-    let request = authenticate(http.post(endpoint), &mut form, client);
+    let request = authenticate(pinned.post(endpoint_url), &mut form, client);
     let response = form_body(request, &form)
         .header("Accept", "application/json")
         .send()
@@ -684,12 +868,19 @@ pub(super) async fn token(
 pub(super) async fn revoke(
     http: &Http,
     endpoint: &str,
+    local: bool,
     client: &Client,
     token: &str,
     hint: &str,
 ) -> bool {
+    let Ok(endpoint_url) = Url::parse(endpoint) else {
+        return false;
+    };
+    let Ok(pinned) = pinned_http(http, &endpoint_url, local).await else {
+        return false;
+    };
     let mut form = vec![("token", token), ("token_type_hint", hint)];
-    let request = authenticate(http.post(endpoint), &mut form, client);
+    let request = authenticate(pinned.post(endpoint_url), &mut form, client);
     form_body(request, &form)
         .timeout(REVOCATION_TIMEOUT)
         .send()
