@@ -1003,6 +1003,11 @@ impl McpServer {
                 Ok((peer, generation))
             }
             Err(error) => {
+                if matches!(error, McpServerError::InsufficientScope(_)) {
+                    self.state
+                        .set(McpServerState::AuthRequired { expired: false });
+                    return Err(error);
+                }
                 if let McpServerState::AuthRequired { expired } = self.state.get() {
                     return Err(McpServerError::AuthRequired { expired });
                 }
@@ -1099,11 +1104,12 @@ impl McpServer {
                     },
                     Err(error) => {
                         handshake_cancel.cancel();
+                        let init_error = self.initialize_failure(&error);
                         if self.failure() == previous {
                             self.set_failure(error.to_string());
                         }
                         closed.await.map_err(|_| McpServerError::Cleanup)??;
-                        return Err(McpServerError::RequestFailed);
+                        return Err(init_error);
                     }
                 }
             }
@@ -1219,6 +1225,43 @@ impl McpServer {
             };
             let _ = tokio::time::timeout(Duration::from_secs(5), handle.cancel(Some(notice))).await;
             return Err(ViewFailure::Unanswered(failure));
+        }
+    }
+
+    fn initialize_failure(&self, error: &rmcp::service::ClientInitializeError) -> McpServerError {
+        match error {
+            rmcp::service::ClientInitializeError::TransportError { error, .. } => {
+                if let Some(HttpError::InsufficientScope(err)) =
+                    error.error.downcast_ref::<HttpError>()
+                {
+                    let scopes = self
+                        .authorization
+                        .as_ref()
+                        .and_then(|auth| {
+                            auth.credential
+                                .insufficient_scope(&err.www_authenticate_header, &auth.server)
+                        })
+                        .map(|scopes| scopes.join(" "))
+                        .or_else(|| err.required_scope.clone())
+                        .unwrap_or_default();
+                    return McpServerError::InsufficientScope(scopes);
+                }
+                if let Some(McpServerError::InsufficientScope(scopes)) =
+                    error.error.downcast_ref::<McpServerError>()
+                {
+                    return McpServerError::InsufficientScope(scopes.clone());
+                }
+                McpServerError::RequestFailed
+            }
+            rmcp::service::ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+                let first = self.initialize_failure(discover);
+                if matches!(first, McpServerError::InsufficientScope(_)) {
+                    first
+                } else {
+                    self.initialize_failure(fallback)
+                }
+            }
+            _ => McpServerError::RequestFailed,
         }
     }
 

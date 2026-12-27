@@ -60,7 +60,7 @@ pub struct Service {
     home: PathBuf,
     resources: PathBuf,
     model_config: Option<PathBuf>,
-    holder: Mutex<Option<CommandChild>>,
+    holder: Mutex<Option<(u64, CommandChild)>>,
     workspace: Mutex<Option<Url>>,
     /// Origins the native commands are already granted to.
     granted: Mutex<HashSet<String>>,
@@ -68,6 +68,7 @@ pub struct Service {
     started: AtomicU64,
     /// The run whose exit is a failure; zero while a restart or quit is under way.
     current: AtomicU64,
+    current_watch: tokio::sync::watch::Sender<u64>,
     reported: AtomicU64,
     /// The latest run whose start has connected or failed.
     settled: tokio::sync::watch::Sender<u64>,
@@ -87,6 +88,7 @@ impl Service {
             granted: Mutex::new(HashSet::new()),
             started: AtomicU64::new(0),
             current: AtomicU64::new(0),
+            current_watch: tokio::sync::watch::channel(0).0,
             reported: AtomicU64::new(0),
             settled: tokio::sync::watch::channel(0).0,
             quitting: AtomicBool::new(false),
@@ -121,6 +123,7 @@ impl Service {
     pub fn start(self: &Arc<Self>, app: &AppHandle, refresh_env: bool) {
         let run = self.started.fetch_add(1, Ordering::AcqRel) + 1;
         self.current.store(run, Ordering::Release);
+        self.current_watch.send_replace(run);
         let (service, app) = (self.clone(), app.clone());
         tauri::async_runtime::spawn(async move {
             let result = service.hold(&app, run, refresh_env).await;
@@ -140,6 +143,7 @@ impl Service {
             return;
         }
         self.current.store(0, Ordering::Release);
+        self.current_watch.send_replace(0);
         *self.workspace.lock().unwrap() = None;
         reset_local_runtime(app);
         window::close_sessions(app);
@@ -165,6 +169,7 @@ impl Service {
     pub async fn quit(&self, app: &AppHandle) -> Result<()> {
         self.quitting.store(true, Ordering::Release);
         self.current.store(0, Ordering::Release);
+        self.current_watch.send_replace(0);
         self.stop(app).await
     }
 
@@ -176,6 +181,15 @@ impl Service {
             }
             newer
         });
+    }
+
+    fn take_holder_for(&self, run: u64) -> Option<CommandChild> {
+        let mut holder = self.holder.lock().unwrap();
+        if holder.as_ref().is_some_and(|(owner, _)| *owner == run) {
+            holder.take().map(|(_, child)| child)
+        } else {
+            None
+        }
     }
 
     /// The bundled CLI on this Desktop home, before its subcommand.
@@ -246,23 +260,54 @@ impl Service {
                 let _ = child.kill();
                 return Ok(());
             }
-            *holder = Some(child);
+            *holder = Some((run, child));
         }
         let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut current_rx = self.current_watch.subscribe();
         let mut stderr = Vec::new();
         let mut connected = false;
+        enum StartupStep {
+            Superseded,
+            Event(Option<CommandEvent>),
+            TimedOut,
+        }
         loop {
             let event = if connected {
                 events.recv().await
             } else {
-                match tokio::time::timeout_at(deadline, events.recv()).await {
-                    Ok(event) => event,
-                    Err(_) => {
-                        if self.current.load(Ordering::Acquire) == run {
-                            let child = self.holder.lock().unwrap().take();
-                            if let Some(child) = child {
-                                let _ = child.kill();
+                let step = {
+                    use std::future::Future;
+                    let mut superseded =
+                        std::pin::pin!(current_rx.wait_for(|&active| active != run));
+                    let mut recv =
+                        std::pin::pin!(tokio::time::timeout_at(deadline, events.recv()));
+                    std::future::poll_fn(|cx| {
+                        if superseded.as_mut().poll(cx).is_ready() {
+                            return std::task::Poll::Ready(StartupStep::Superseded);
+                        }
+                        match recv.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Ok(event)) => {
+                                std::task::Poll::Ready(StartupStep::Event(event))
                             }
+                            std::task::Poll::Ready(Err(_)) => {
+                                std::task::Poll::Ready(StartupStep::TimedOut)
+                            }
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    })
+                    .await
+                };
+                match step {
+                    StartupStep::Superseded => {
+                        if let Some(child) = self.take_holder_for(run) {
+                            let _ = child.kill();
+                        }
+                        return Ok(());
+                    }
+                    StartupStep::Event(event) => event,
+                    StartupStep::TimedOut => {
+                        if let Some(child) = self.take_holder_for(run) {
+                            let _ = child.kill();
                         }
                         return Err(Failure::new(
                             Stage::LocalService,
@@ -282,7 +327,7 @@ impl Service {
                         continue;
                     }
                     if let Err(error) = self.open(app, url) {
-                        if let Some(child) = self.holder.lock().unwrap().take() {
+                        if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
                         return Err(Failure::new(Stage::WebInitialization, error.to_string()));
@@ -301,7 +346,7 @@ impl Service {
                         reset_local_runtime(app);
                         window::close_sessions(app);
                         crate::quick::discard(app);
-                        if let Some(child) = self.holder.lock().unwrap().take() {
+                        if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
                     }
@@ -576,7 +621,7 @@ impl Service {
             Ok(())
         }
         .await;
-        if let Some(holder) = self.holder.lock().unwrap().take() {
+        if let Some((_, holder)) = self.holder.lock().unwrap().take() {
             let _ = holder.kill();
         }
         result

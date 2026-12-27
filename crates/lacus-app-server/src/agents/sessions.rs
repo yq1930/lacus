@@ -582,14 +582,30 @@ impl AgentIndex {
                 let events = if top == 0 {
                     Vec::new()
                 } else {
-                    lease
-                        .session
-                        .query(
-                            &request.branch_id,
-                            newest_history_query(top, limit, request.omit_request_bodies),
-                        )
-                        .await?
-                        .events
+                    let query = newest_history_query(top, limit, request.omit_request_bodies);
+                    if lease.session.ended_head(&request.branch_id).is_some() {
+                        lease
+                            .session
+                            .session_service::<lacus_agent_capabilities::timeline_tree::TreeCommands>(
+                            )?
+                            .query(request.branch_id.clone(), query)
+                            .await?
+                            .events
+                    } else {
+                        match lease.session.query(&request.branch_id, query.clone()).await {
+                            Ok(page) => page.events,
+                            Err(AgentError::BranchEnded(_)) => {
+                                lease
+                                    .session
+                                    .session_service::<lacus_agent_capabilities::timeline_tree::TreeCommands>(
+                                    )?
+                                    .query(request.branch_id.clone(), query)
+                                    .await?
+                                    .events
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
                 };
                 return Ok(HistoryPage { through, events });
             }

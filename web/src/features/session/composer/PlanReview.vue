@@ -10,6 +10,7 @@ import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { extractSymbols, type FileSymbol } from "../../panes/files/file-symbols"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
@@ -95,7 +96,11 @@ function inDetailPanel(): boolean {
 }
 
 function onFeedbackKeydown(event: KeyboardEvent): void {
-  if (feedbackComposing.value || event.isComposing || event.keyCode === 229) return
+  if (feedbackComposing.value || event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation() }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -132,7 +137,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
   if (busy.value || sent.value) return
@@ -221,6 +226,7 @@ onBeforeUnmount(() => {
 })
 watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
 watch(draftKey, () => {
+  feedbackComposing.value = false
   busy.value = false
   error.value = ""
   activeIndex.value = 0
@@ -322,6 +328,7 @@ async function decide(approved: boolean): Promise<void> {
             :aria-label="t('plan.feedback')"
             :disabled="busy || sent"
             @focus="activeIndex = 2"
+            @blur="feedbackComposing = false"
             @compositionstart="feedbackComposing = true"
             @compositionend="feedbackComposing = false"
             @keydown="onFeedbackKeydown"

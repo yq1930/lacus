@@ -659,6 +659,7 @@ const zhCN: Messages = {
   "composer.readingFiles": "正在读取附件…",
   "composer.attachmentLimit": "每次最多添加 20 个附件。",
   "composer.fileTooLarge": "{name} 过大，请缩小文件后重试。",
+  "composer.emptyFile": "{name} 是空文件，无法附加。",
   "composer.imagesTooLarge": "图片附件总量过大，请减少或压缩图片。",
   "composer.unsupportedFile": "{name} 不是支持的图片、PDF、Word/Excel/PowerPoint 或 UTF-8 文本/代码文件。",
   "composer.officeLegacy": "{name} 已加密或是旧版格式，请另存为未加密的 .docx、.xlsx 或 .pptx 后再附加。",

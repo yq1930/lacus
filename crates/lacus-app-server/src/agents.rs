@@ -136,6 +136,11 @@ struct SessionSlot {
     /// Incremented by every `acquire`: while it stays unchanged and `uses`
     /// stays 0, no lease has held the Session (idle unload §6.1).
     acquired: AtomicU64,
+    /// Set while `session.close` is shutting down a loaded Session: live
+    /// callers (such as `approval.respond`) may still reach the closing
+    /// instance, while no concurrent `acquire` may restore from storage once
+    /// the Session leaves the Agent map.
+    closing: AtomicBool,
     /// Set by `session.close` and by a delete's close: the Session does not
     /// load again in this process (S5c D5).
     closed: AtomicBool,
@@ -274,8 +279,11 @@ impl AgentDirectory {
     /// Registration of a scope that finished apply. A first load completes
     /// the entry with the instance it created; a scope that applies again
     /// in an existing instance enters directly.
-    fn register(&self, host: Arc<AgentHost>) {
+    fn register(&self, host: Arc<AgentHost>, abandoned: &AtomicBool) {
         let mut inner = self.inner.lock().expect("agent index");
+        if abandoned.load(Ordering::Acquire) {
+            return;
+        }
         match inner.instances.get(&host.agent_id).cloned() {
             Some(view) if !inner.pending.contains_key(&host.agent_id) => {
                 inner
@@ -294,6 +302,33 @@ impl AgentDirectory {
         inner.agents.remove(agent_id);
         inner.pending.remove(agent_id);
         inner.versions.retain(|_, (owner, _)| owner != agent_id);
+    }
+    /// Drops only the specific `host` instance from the directory so a late or
+    /// abandoned scope shutdown cannot evict a healthy replacement with the
+    /// same `agent_id`.
+    fn forget_host(&self, host: &Arc<AgentHost>) {
+        let mut inner = self.inner.lock().expect("agent index");
+        if inner
+            .pending
+            .get(&host.agent_id)
+            .is_some_and(|pending| Arc::ptr_eq(pending, host))
+        {
+            inner.pending.remove(&host.agent_id);
+        }
+        let owns_live = inner
+            .agents
+            .get(&host.agent_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.host, host));
+        let owns_closing = inner
+            .closing
+            .get(&host.agent_id)
+            .is_some_and(|closing| Arc::ptr_eq(closing, host));
+        if owns_live {
+            inner.agents.remove(&host.agent_id);
+        }
+        if owns_live || owns_closing {
+            inner.versions.retain(|_, (owner, _)| owner != &host.agent_id);
+        }
     }
 }
 /// Provides the [`AgentDirectory`] and the `sessions` service. Neither
@@ -616,17 +651,50 @@ impl AgentIndex {
             .versions
             .insert(session_id.to_owned(), (agent_id.to_owned(), version));
     }
-    pub fn remove_version(&self, session_id: &str) {
-        if self.session_store.is_some() {
-            if let Some((_, slot)) = self.owned_slot(session_id) {
-                slot.closed.store(true, Ordering::Release);
+    /// `session.close`: coordinates against `acquire`/`delete`/`unload_idle`
+    /// under a short admission-gate lock without holding the gate across
+    /// `session.close().await` (preventing deadlocks with Session-scoped
+    /// plugins like `SessionTitle` and letting in-flight `approval.respond`
+    /// reach a closing Session), while preventing any concurrent `acquire`
+    /// from restoring a closed Session from storage.
+    pub(crate) async fn close_session(&self, id: &str) -> lacus_agent_runtime::Result<()> {
+        let Some((host, slot)) = self.owned_slot(id) else {
+            if self.session_store.is_none() {
+                let mut inner = self.directory.inner.lock().expect("agent index");
+                inner.versions.remove(id);
+                inner.sessions.remove(id);
             }
-            return;
+            return Ok(());
+        };
+        let close_wait = {
+            let _gate = slot.gate.lock().await;
+            slot.closing.store(true, Ordering::Release);
+            match host.agent.get_session(id) {
+                Some(session) => Some(if session.is_closing() {
+                    session.closed()
+                } else {
+                    session.close()
+                }),
+                None => {
+                    slot.closed.store(true, Ordering::Release);
+                    None
+                }
+            }
+        };
+        let result = match close_wait {
+            Some(fut) => fut.await,
+            None => Ok(()),
+        };
+        {
+            let _gate = slot.gate.lock().await;
+            slot.closed.store(true, Ordering::Release);
+            if self.session_store.is_none() {
+                let mut inner = self.directory.inner.lock().expect("agent index");
+                inner.versions.remove(id);
+                inner.sessions.remove(id);
+            }
         }
-        self.slot(session_id).closed.store(true, Ordering::Release);
-        let mut inner = self.directory.inner.lock().unwrap();
-        inner.versions.remove(session_id);
-        inner.sessions.remove(session_id);
+        result
     }
     /// Sessions can also close through the runtime fault supervisor.
     /// Versions of a closing Agent stay until its settlement forgets them.
@@ -752,6 +820,13 @@ impl AgentIndex {
                     .unwrap()
                     .unavailable_sessions
                     .insert(owner.session_id, error);
+            } else {
+                self.directory
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .unavailable_sessions
+                    .remove(&owner.session_id);
             }
         }
         Ok(())
@@ -860,12 +935,18 @@ impl AgentIndex {
             }
             return Err(AgentError::Closed(id.into()));
         };
-        let _gate = slot.gate.lock().await;
         if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
             return Err(AgentError::Closed(id.into()));
         }
-        let session = match host.agent.get_session(id) {
-            Some(session) => session,
+        let gate = Arc::clone(&slot.gate).lock_owned().await;
+        if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
+            return Err(AgentError::Closed(id.into()));
+        }
+        let (session, _gate) = match host.agent.get_session(id) {
+            Some(session) => (session, gate),
+            None if slot.closing.load(Ordering::Acquire) => {
+                return Err(AgentError::Closed(id.into()));
+            }
             None if self.session_store.is_some() => {
                 if let Some(settings) = &self.settings {
                     let config = self
@@ -883,14 +964,26 @@ impl AgentIndex {
                             AgentError::fault("project authorization", error.to_string())
                         })?;
                 }
-                let session = host.agent.restore_session(id.into()).await?;
-                let ctx = self.ctx.get().expect("AgentsPlugin apply sets its context");
-                ctx.parallel(SessionRestored {
-                    agent_id: host.agent_id.clone(),
-                    session_id: id.to_owned(),
-                })
-                .await?;
-                session
+                let restore_host = host.clone();
+                let ctx = self
+                    .ctx
+                    .get()
+                    .expect("AgentsPlugin apply sets its context")
+                    .clone();
+                let restore_id = id.to_owned();
+                let restore_task = tokio::spawn(async move {
+                    let _gate = gate;
+                    let session = restore_host.agent.restore_session(restore_id.clone()).await?;
+                    ctx.parallel(SessionRestored {
+                        agent_id: restore_host.agent_id.clone(),
+                        session_id: restore_id,
+                    })
+                    .await?;
+                    Ok::<(Session, tokio::sync::OwnedMutexGuard<()>), AgentError>((session, _gate))
+                });
+                restore_task
+                    .await
+                    .map_err(|error| AgentError::fault("session restore", error.to_string()))??
             }
             None => return Err(AgentError::Closed(id.into())),
         };
@@ -1577,36 +1670,9 @@ impl AgentIndex {
         Ok(())
     }
 
-    /// Removes `id` with its admission gate held: its led members, its owned
-    /// Agents, its close, what the store holds of it, and its slot. The
-    /// caller drops the gate and the slot and sweeps after this returns.
-    async fn remove_locked(
-        &self,
-        id: &str,
-        slot: &Arc<SessionSlot>,
-    ) -> lacus_agent_runtime::Result<bool> {
-        if let Some(records) = &self.records {
-            for member in records.led_members(id).await? {
-                Box::pin(self.delete(&member)).await?;
-            }
-        }
-        self.remove_self_locked(id, slot).await
-    }
-
-    /// Removes `id` itself (its owned Agents, loaded Session, stored rows, and
-    /// slot flags) assuming `id`'s gate is held and any led members were
-    /// already removed.
-    async fn remove_self_locked(
-        &self,
-        id: &str,
-        slot: &Arc<SessionSlot>,
-    ) -> lacus_agent_runtime::Result<bool> {
-        if let Some(records) = &self.records {
-            for agent_id in records.owned_agents(id).await? {
-                let _ = self.close(&agent_id).await;
-                records.delete(&agent_id).await?;
-            }
-        }
+    /// Closes a loaded Session before deleting its members, owned Agents, or
+    /// stored rows so an active turn cannot spawn new delegations mid-delete.
+    async fn close_loaded_for_delete(&self, id: &str, slot: &Arc<SessionSlot>) -> (bool, bool) {
         let loaded = self
             .host_by_session(id)
             .and_then(|host| host.agent.get_session(id));
@@ -1616,12 +1682,61 @@ impl AgentIndex {
                 tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
             }
         }
-        let unloaded = loaded.is_none() && !slot.closed.load(Ordering::Acquire);
+        let had_loaded = loaded.is_some();
+        let unloaded = !had_loaded && !slot.closed.load(Ordering::Acquire);
+        (had_loaded, unloaded)
+    }
+
+    /// Removes `id` with its admission gate held: closes its loaded Session
+    /// first, then removes its led members, its owned Agents, what the store
+    /// holds of it, and its slot. The caller drops the gate and the slot and
+    /// sweeps after this returns.
+    async fn remove_locked(
+        &self,
+        id: &str,
+        slot: &Arc<SessionSlot>,
+    ) -> lacus_agent_runtime::Result<bool> {
+        let (had_loaded, unloaded) = self.close_loaded_for_delete(id, slot).await;
+        if let Some(records) = &self.records {
+            for member in records.led_members(id).await? {
+                Box::pin(self.delete(&member)).await?;
+            }
+        }
+        self.finish_remove_self_locked(id, slot, had_loaded, unloaded)
+            .await
+    }
+
+    /// Removes `id` itself (its loaded Session, owned Agents, stored rows, and
+    /// slot flags) assuming `id`'s gate is held and any led members were
+    /// already removed.
+    async fn remove_self_locked(
+        &self,
+        id: &str,
+        slot: &Arc<SessionSlot>,
+    ) -> lacus_agent_runtime::Result<bool> {
+        let (had_loaded, unloaded) = self.close_loaded_for_delete(id, slot).await;
+        self.finish_remove_self_locked(id, slot, had_loaded, unloaded)
+            .await
+    }
+
+    async fn finish_remove_self_locked(
+        &self,
+        id: &str,
+        slot: &Arc<SessionSlot>,
+        had_loaded: bool,
+        unloaded: bool,
+    ) -> lacus_agent_runtime::Result<bool> {
+        if let Some(records) = &self.records {
+            for agent_id in records.owned_agents(id).await? {
+                let _ = self.close(&agent_id).await;
+                records.delete(&agent_id).await?;
+            }
+        }
         let stored = match &self.session_store {
             Some(store) => store.delete_session(id).await?,
             None => false,
         };
-        let deleted = stored || (self.session_store.is_none() && loaded.is_some());
+        let deleted = stored || (self.session_store.is_none() && had_loaded);
         let owner = {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let owner = inner.versions.remove(id);
@@ -1922,12 +2037,14 @@ impl AgentIndex {
             .get()
             .expect("AgentsPlugin apply sets the loader")
             .clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
         let spec = AgentSpec {
             builder: self.builder.clone(),
             agent_id: agent_id.clone(),
             default,
             profile,
             owner,
+            abandoned: abandoned.clone(),
         };
         let mut creation = tokio::spawn(async move {
             #[cfg(test)]
@@ -1937,18 +2054,30 @@ impl AgentIndex {
         let instance = match tokio::time::timeout(self.startup_timeout, &mut creation).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
-                self.forget(&agent_id);
+                {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    abandoned.store(true, Ordering::Release);
+                    inner.pending.remove(&agent_id);
+                }
                 return Err(AgentOpError::Build(AgentError::Build(error.to_string())));
             }
             Ok(Err(error)) => {
-                self.forget(&agent_id);
+                {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    abandoned.store(true, Ordering::Release);
+                    inner.pending.remove(&agent_id);
+                }
                 return Err(AgentOpError::Build(AgentError::fault(
                     "agent creation",
                     error.to_string(),
                 )));
             }
             Err(_) => {
-                self.forget(&agent_id);
+                {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    abandoned.store(true, Ordering::Release);
+                    inner.pending.remove(&agent_id);
+                }
                 tokio::spawn(async move {
                     if let Ok(Ok(instance)) = creation.await {
                         let _ = instance.view.shutdown().await;
@@ -2021,18 +2150,17 @@ impl AgentIndex {
                 .expect_err("Agent record write failed"),
             ));
         }
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .agents
-            .insert(
+        {
+            let mut inner = self.directory.inner.lock().expect("agent index");
+            inner.unavailable_agents.remove(&agent_id);
+            inner.agents.insert(
                 agent_id,
                 Entry {
                     host: host.clone(),
                     view,
                 },
             );
+        }
         Ok(host)
     }
     /// Drops an Agent from the directory; see [`AgentDirectory::forget`].
@@ -2316,6 +2444,7 @@ struct AgentSpec {
     default: bool,
     profile: AgentProfile,
     owner: Option<String>,
+    abandoned: Arc<AtomicBool>,
 }
 
 /// Registers the module of the Agent instance's plugin.
@@ -2371,12 +2500,11 @@ impl Plugin for AgentScopePlugin {
         });
         let owner = host.clone();
         let unloading = directory.clone();
-        let agent_id = spec.agent_id.clone();
         ctx.effect(move || async move {
-            unloading.forget(&agent_id);
+            unloading.forget_host(&owner);
             owner.agent.close().await.map_err(Into::into)
         })?;
-        directory.register(host);
+        directory.register(host, &spec.abandoned);
         Ok(())
     }
 }

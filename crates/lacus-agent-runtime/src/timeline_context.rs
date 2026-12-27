@@ -465,7 +465,7 @@ impl TimelineContext {
         let mut log = self.timeline.watch();
         let mut phase = self.loop_watch().await?;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.dispatcher.failure().or_else(|| self.timeline.failure()) {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -563,10 +563,11 @@ impl TimelineContext {
     ) -> Result<u64> {
         let interrupt = self.commit_interrupt(reason, scope, written)?;
         let mut dispatch = self.dispatcher.watch();
+        let mut log = self.timeline.watch();
         let mut phase = self.loop_watch().await?;
         let mut settled_through = None;
         loop {
-            if let Some(error) = self.dispatcher.failure() {
+            if let Some(error) = self.dispatcher.failure().or_else(|| self.timeline.failure()) {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -581,6 +582,7 @@ impl TimelineContext {
             }
             tokio::select! {
                 _ = dispatch.changed() => {},
+                _ = log.changed() => {},
                 changed = phase.changed() => if changed.is_err() {
                     phase = self.loop_watch().await?;
                 },
@@ -609,7 +611,10 @@ impl TimelineContext {
     /// dispatch has not reached yet. A line that is closing or failed has
     /// none: nothing runs on it, and its own close settles what it holds.
     pub(crate) fn is_running(&self) -> bool {
-        if self.is_closing() || self.dispatcher.failure().is_some() {
+        if self.is_closing()
+            || self.dispatcher.failure().is_some()
+            || self.timeline.failure().is_some()
+        {
             return false;
         }
         !self.turn_idle()

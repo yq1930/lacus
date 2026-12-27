@@ -713,19 +713,22 @@ impl Session {
         if !lifecycle.refuse_holds() {
             return Ok(false);
         }
+        if !self.0.close.try_claim() {
+            return Ok(false);
+        }
         tails.into_iter().for_each(TailLock::freeze);
         self.0.owner.unloading.cancel();
-        self.finish(true).await?;
+        self.finish(true, true).await?;
         Ok(true)
     }
     pub fn close(&self) -> BoxFuture<'static, Result<()>> {
-        self.finish(false)
+        self.finish(false, false)
     }
-    fn finish(&self, unloading: bool) -> BoxFuture<'static, Result<()>> {
+    fn finish(&self, unloading: bool, claimed: bool) -> BoxFuture<'static, Result<()>> {
         self.0.owner.closing.cancel();
         self.0.owner.lifecycle.advance(SessionPhase::Closing);
         let this = self.clone();
-        self.0.close.start(&self.0.handle, async move {
+        let work = async move {
             let span = tracing::info_span!(
                 "session.close",
                 session_id = %this.id(),
@@ -795,7 +798,12 @@ impl Session {
                 },
             );
             AgentError::aggregate(errors)
-        })
+        };
+        if claimed {
+            self.0.close.run_claimed(&self.0.handle, work)
+        } else {
+            self.0.close.start(&self.0.handle, work)
+        }
     }
 }
 

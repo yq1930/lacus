@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { Check, ChevronRight } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { shortcutContext } from "../../../app/shortcuts"
@@ -52,6 +53,7 @@ const hovered = ref<string>()
 const focused = ref<string>()
 const activeIndex = ref(0)
 const otherField = ref<HTMLInputElement>()
+const otherComposing = ref(false)
 const totalChoices = computed(() => current.value.options.length + (current.value.allowCustom ? 1 : 0))
 /** `null` once a question without previews unmounts it. */
 const previewPane = ref<HTMLElement | null>()
@@ -223,6 +225,7 @@ onDeactivated(detach)
 watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
 // The next question replaces the controls focus was on; it moves to that question's choice, or its first option.
 watch(step, () => {
+  otherComposing.value = false
   hovered.value = undefined
   focused.value = undefined
   activeIndex.value = 0
@@ -243,6 +246,7 @@ onBeforeUnmount(() => {
   if (chat.views[props.sessionId]?.questions.some((ask) => ask.branchId === branchId && ask.requestId === requestId && ask.callId === callId) !== true) drafts.forget(draftKey.value)
 })
 watch(draftKey, () => {
+  otherComposing.value = false
   error.value = ""
   busy.value = false
 })
@@ -296,7 +300,7 @@ function moveStep(delta: 1 | -1): void {
 
 /** Enter in the typed answer: on to the next question, or the answers from the last. */
 function submit(): void {
-  if (busy.value || sent.value) return
+  if (otherComposing.value || recentlyComposing() || busy.value || sent.value) return
   if (last.value) void send(false)
   else next()
 }
@@ -308,7 +312,11 @@ function typeAnswer(question: AskQuestion, text: string): void {
 }
 
 function onOtherKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (otherComposing.value || event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation() }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -434,6 +442,9 @@ async function send(decline: boolean): Promise<void> {
                   :placeholder="t('question.otherPlaceholder')"
                   :aria-label="t('question.other')"
                   @focus="activeIndex = current.options.length"
+                  @blur="otherComposing = false"
+                  @compositionstart="otherComposing = true"
+                  @compositionend="otherComposing = false"
                   @input="typeAnswer(current, ($event.target as HTMLInputElement).value)"
                   @keydown="onOtherKeydown"
                 >

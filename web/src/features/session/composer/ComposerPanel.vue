@@ -9,7 +9,7 @@ import { linkMentions, unlinkMentions, type FileMention } from "../../../mention
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, estimateTextTokens, formatShare, formatTokens, formatUsd } from "./usage-format"
 import { copyText } from "../../../clipboard"
-import { useDialogImeGuard } from "../../../components/dialog-ime"
+import { recentlyComposing, useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -941,7 +941,11 @@ function applyHistoryEntry(entry: HistoryEntry, append = false): void {
 function onHistorySearchKeydown(event: KeyboardEvent): void {
   const historyModR = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r"
   if (historyModR) event.preventDefault()
-  if (event.isComposing || historyComposing.value || event.keyCode === 229) return
+  if (event.isComposing || historyComposing.value || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation() }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -1393,15 +1397,18 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       const sentPastes = target.pastes
       const sentFiles = target.files
       const outgoingText = linkMentions(outgoing, sentMentions)
-      const payload = {
-        text: outgoingText,
-        images: sentImages.map((image) => image.block),
-        pastes: sentPastes.map((paste) => paste.text),
-        ...(sentFiles.length ? { files: sentFiles.map(({ id: _id, ...file }) => file) } : {}),
-      }
-      if (new TextEncoder().encode(JSON.stringify(payload)).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
+      const images = sentImages.map((image) => image.block)
+      const pastes = sentPastes.map((paste) => paste.text)
+      const files = sentFiles.length ? sentFiles.map(({ id: _id, ...file }) => file) : undefined
+      // Pastes and document/text files upload through separate `attachment.put`
+      // RPC calls when the server stores attachments; only the submit frame's
+      // own text, inline images, and attachment references count toward its cap.
+      const framePayload = props.storesPastes
+        ? { text: outgoingText, images, attachmentCount: pastes.length + (files?.length ?? 0), fileNames: sentFiles.map((file) => file.name) }
+        : { text: outgoingText, images, pastes, ...(files ? { files } : {}) }
+      if (new TextEncoder().encode(JSON.stringify(framePayload)).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
       const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
-      await sender(outgoingText, { images: payload.images, pastes: payload.pastes, ...(payload.files ? { files: payload.files } : {}) })
+      await sender(outgoingText, { images, pastes, ...(files ? { files } : {}) })
       const sentCwd = props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd
       recordPromptHistory(outgoingText, {
         ...(props.sessionId ? { sessionId: props.sessionId } : {}),
@@ -1921,6 +1928,7 @@ defineExpose({
               :placeholder="t('composer.historySearchPlaceholder')"
               :aria-label="t('composer.historySearchPlaceholder')"
               :aria-activedescendant="filteredHistory.length > 0 ? `${historyMenuId}-${historySearchIndex}` : undefined"
+              @blur="historyComposing = false"
               @keydown="onHistorySearchKeydown"
               @compositionstart="historyComposing = true"
               @compositionend="historyComposing = false"

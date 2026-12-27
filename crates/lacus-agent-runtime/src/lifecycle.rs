@@ -23,20 +23,31 @@ impl<T: Clone + Send + Sync + 'static> CloseOnce<T> {
     pub fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
+    pub fn try_claim(&self) -> bool {
+        !self.started.swap(true, Ordering::AcqRel)
+    }
+    pub fn run_claimed(
+        &self,
+        handle: &tokio::runtime::Handle,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> rutis::host::BoxFuture<'static, Result<T>> {
+        let send = self.result.clone();
+        handle.spawn(async move {
+            let result = AssertUnwindSafe(work)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(AgentError::fault("close", "cleanup task panicked")));
+            send.send_replace(Some(result));
+        });
+        self.wait()
+    }
     pub fn start(
         &self,
         handle: &tokio::runtime::Handle,
         work: impl Future<Output = Result<T>> + Send + 'static,
     ) -> rutis::host::BoxFuture<'static, Result<T>> {
-        if !self.started.swap(true, Ordering::AcqRel) {
-            let send = self.result.clone();
-            handle.spawn(async move {
-                let result = AssertUnwindSafe(work)
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|_| Err(AgentError::fault("close", "cleanup task panicked")));
-                send.send_replace(Some(result));
-            });
+        if self.try_claim() {
+            return self.run_claimed(handle, work);
         }
         self.wait()
     }

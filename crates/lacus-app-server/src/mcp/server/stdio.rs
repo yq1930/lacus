@@ -249,9 +249,7 @@ impl Transport<RoleClient> for StdioTransport {
                     {
                         Ok(Ok(status)) => {
                             #[cfg(unix)]
-                            {
-                                self.pid = None;
-                            }
+                            kill_process_group(self.pid.take());
                             format!("MCP server exited ({status})")
                         }
                         Ok(Err(_)) => "MCP server exited; status unavailable".into(),
@@ -277,15 +275,15 @@ impl Transport<RoleClient> for StdioTransport {
     async fn close(&mut self) -> Result<()> {
         self.stopping.cancel();
         self.write.lock().await.take();
-        #[cfg(unix)]
-        let pid = self.pid.take();
         match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
             Ok(result) => {
+                #[cfg(unix)]
+                kill_process_group(self.pid.take());
                 result.map_err(|_| McpServerError::Cleanup)?;
             }
             Err(_) => {
                 #[cfg(unix)]
-                kill_process_group(pid);
+                kill_process_group(self.pid.take());
                 self.child
                     .kill()
                     .await

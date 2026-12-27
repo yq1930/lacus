@@ -13,7 +13,7 @@ const ACCOUNT = "account"
 const BUILTIN = "duckduckgo"
 const BUILTIN_ALIAS = "builtin"
 const isBuiltin = (kind: string): boolean => kind === BUILTIN || kind === BUILTIN_ALIAS
-const normalizeKind = (raw: string | undefined): string => raw === undefined ? BUILTIN : isBuiltin(raw) ? BUILTIN : raw
+const normalizeKind = (raw: string | undefined): string => raw === undefined ? ACCOUNT : isBuiltin(raw) ? BUILTIN : raw
 const services: { kind: string; label: [string, string]; endpoint: string }[] = [
   { kind: "duckduckgo", label: ["Built-in Free Search (DuckDuckGo, no API key)", "内置免费搜索（DuckDuckGo，无需 API Key）"], endpoint: "https://html.duckduckgo.com/html/" },
   { kind: "brave", label: ["Brave Search", "Brave Search"], endpoint: "https://api.search.brave.com/res/v1/web/search" },
@@ -28,7 +28,7 @@ const s = useSettingsText()
 const connection = useConnectionStore()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const snapshot = ref<WebSearchSettings>()
-const kind = ref(BUILTIN)
+const kind = ref(ACCOUNT)
 const apiKey = ref("")
 const endpoint = ref("")
 const proxy = ref("")

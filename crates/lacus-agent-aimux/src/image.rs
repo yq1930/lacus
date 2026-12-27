@@ -517,13 +517,7 @@ pub async fn execute_image(
             .await
         }
         BackendRoute::Google
-            if !connection
-                .model_id
-                .rsplit('/')
-                .next()
-                .unwrap_or(&connection.model_id)
-                .to_ascii_lowercase()
-                .starts_with("gemini-") =>
+            if !normalize_google_model_id(&connection.model_id).starts_with("gemini-") =>
         {
             execute_google_imagen(&base_url, connection, request, fetch_fn, signal).await
         }
@@ -538,6 +532,14 @@ pub async fn execute_image(
     };
     bridge.abort();
     outcome
+}
+
+fn normalize_google_model_id(model_id: &str) -> String {
+    model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase()
 }
 
 fn build_aimux_image_model(
@@ -571,7 +573,8 @@ fn build_aimux_image_model(
                 ..GoogleProviderSettings::default()
             })
             .map_err(|e| e.to_string())?;
-            Ok(Arc::new(provider.image(model_id)))
+            let normalized = normalize_google_model_id(model_id);
+            Ok(Arc::new(provider.image(normalized.as_str())))
         }
         BackendRoute::Bedrock => {
             let bedrock = connection
@@ -718,23 +721,41 @@ fn build_aimux_image_model(
     }
 }
 
+async fn race_abort<T>(
+    signal: &AbortSignal,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if signal.is_aborted() {
+        return Err("Image request was cancelled".into());
+    }
+    tokio::select! {
+        biased;
+        () = signal.cancelled() => Err("Image request was cancelled".into()),
+        result = fut => result,
+    }
+}
+
 async fn read_response_bytes(
     response: aimux_provider_utils::FetchResponse,
     limit: usize,
+    signal: &AbortSignal,
 ) -> Result<(http::StatusCode, Vec<u8>), String> {
-    let status = response.status();
-    let mut stream = response.bytes_stream();
-    let mut out = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Failed reading image response: {e}"))?;
-        if out.len().saturating_add(chunk.len()) > limit {
-            return Err(format!(
-                "Image response exceeded safety size limit ({limit} bytes)"
-            ));
+    race_abort(signal, async move {
+        let status = response.status();
+        let mut stream = response.bytes_stream();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("Failed reading image response: {e}"))?;
+            if out.len().saturating_add(chunk.len()) > limit {
+                return Err(format!(
+                    "Image response exceeded safety size limit ({limit} bytes)"
+                ));
+            }
+            out.extend_from_slice(&chunk);
         }
-        out.extend_from_slice(&chunk);
-    }
-    Ok((status, out))
+        Ok((status, out))
+    })
+    .await
 }
 
 fn build_http_headers_for_route(
@@ -766,36 +787,15 @@ fn build_http_headers(
     build_http_headers_for_route(connection, BackendRoute::OpenAICompatible, content_type)
 }
 
-fn is_global_ip(ip: std::net::IpAddr) -> bool {
+fn is_benchmark_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || octets[0] == 0
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
-                || octets[0] >= 240)
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
         }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_global_ip(std::net::IpAddr::V4(v4));
-            }
-            let segs = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xfe00) == 0xfc00
-                || (segs[0] & 0xffc0) == 0xfe80
-                || (segs[0] & 0xffc0) == 0xfec0
-                || (segs[0] == 0x2001 && segs[1] == 0x0db8))
-        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_benchmark_ip(std::net::IpAddr::V4(v4))),
     }
 }
 
@@ -826,6 +826,8 @@ async fn validate_download_url(
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
         || host == "metadata.google.internal"
         || host == "metadata.goog"
         || host == "instance-data"
@@ -833,29 +835,39 @@ async fn validate_download_url(
         return Err(format!("Refusing to download image from restricted host {host:?}"));
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !is_global_ip(ip) {
+        if !aimux_core::download_guard::is_public_download_address(ip) {
             return Err(format!("Refusing to download image from private address {ip}"));
         }
         return Ok(if has_proxy { Vec::new() } else { vec![ip] });
     }
-    if !has_proxy {
-        let port = url.port_or_known_default().unwrap_or(443);
-        let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|error| format!("Failed to resolve image host {host:?}: {error}"))?
-            .map(|addr| addr.ip())
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("Image host {host:?} did not resolve to any address"));
+    let port = url.port_or_known_default().unwrap_or(443);
+    match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(iter) => {
+            let addrs: Vec<std::net::IpAddr> = iter.map(|addr| addr.ip()).collect();
+            if addrs.is_empty() {
+                if has_proxy {
+                    return Ok(Vec::new());
+                }
+                return Err(format!("Image host {host:?} did not resolve to any address"));
+            }
+            if has_proxy && addrs.iter().all(|ip| is_benchmark_ip(*ip)) {
+                // Fake-IP DNS proxies (e.g. Clash/Mihomo/Surge) synthesize
+                // 198.18.0.0/15 locally; defer hostname resolution to the proxy.
+                return Ok(Vec::new());
+            }
+            if let Some(bad) = addrs
+                .iter()
+                .find(|ip| !aimux_core::download_guard::is_public_download_address(**ip))
+            {
+                return Err(format!(
+                    "Refusing to download image from non-public address {bad}"
+                ));
+            }
+            Ok(if has_proxy { Vec::new() } else { addrs })
         }
-        if let Some(bad) = addrs.iter().find(|ip| !is_global_ip(**ip)) {
-            return Err(format!(
-                "Refusing to download image from non-public address {bad}"
-            ));
-        }
-        return Ok(addrs);
+        Err(_) if has_proxy => Ok(Vec::new()),
+        Err(error) => Err(format!("Failed to resolve image host {host:?}: {error}")),
     }
-    Ok(Vec::new())
 }
 
 /// Downloads a provider-returned image URL using an unauthenticated GET request
@@ -886,19 +898,24 @@ async fn download_image_url(
     let timeout = network.timeout_ms.map(std::time::Duration::from_millis);
     let mut followed = 0usize;
     loop {
-        let validated_ips = validate_download_url(&current_url, hop_trusted, has_proxy).await?;
+        let validated_ips =
+            race_abort(&signal, validate_download_url(&current_url, hop_trusted, has_proxy))
+                .await?;
         let mut req = FetchRequest::new(http::Method::GET, current_url.clone());
         req.signal = Some(signal.clone());
         req.timeout = timeout;
         req.credentials = aimux_provider_utils::RequestCredentials::Omit;
-        let response = if validated_ips.is_empty() {
-            transport.fetch(req).await
-        } else {
-            PinnedFetch::new(validated_ips, transport.proxy().clone())
-                .fetch(req)
-                .await
-        }
-        .map_err(|e| format!("Failed to download generated image: {e}"))?;
+        let response = race_abort(&signal, async {
+            if validated_ips.is_empty() {
+                transport.fetch(req).await
+            } else {
+                PinnedFetch::new(validated_ips, transport.proxy().clone())
+                    .fetch(req)
+                    .await
+            }
+            .map_err(|e| format!("Failed to download generated image: {e}"))
+        })
+        .await?;
         if matches!(response.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response
                 .headers()
@@ -923,7 +940,7 @@ async fn download_image_url(
             followed += 1;
             continue;
         }
-        let (status, bytes) = read_response_bytes(response, MAX_DOWNLOAD_BYTES).await?;
+        let (status, bytes) = read_response_bytes(response, MAX_DOWNLOAD_BYTES, &signal).await?;
         if !status.is_success() {
             return Err(format!("Image download failed with HTTP {status}"));
         }
@@ -1067,12 +1084,15 @@ async fn post_json(
     req.body = serde_json::to_vec(payload)
         .map_err(|e| format!("Failed encoding JSON body: {e}"))?
         .into();
-    req.signal = Some(signal);
-    let response = fetch_fn
-        .fetch(req)
-        .await
-        .map_err(|e| format!("Image API request failed: {e}"))?;
-    read_response_bytes(response, MAX_DOWNLOAD_BYTES).await
+    req.signal = Some(signal.clone());
+    let response = race_abort(&signal, async {
+        fetch_fn
+            .fetch(req)
+            .await
+            .map_err(|e| format!("Image API request failed: {e}"))
+    })
+    .await?;
+    read_response_bytes(response, MAX_DOWNLOAD_BYTES, &signal).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1115,12 +1135,15 @@ async fn post_multipart_edit(
     let mut req = FetchRequest::new(http::Method::POST, url);
     req.headers = build_http_headers(connection, Some(&content_type))?;
     req.body = bytes.into();
-    req.signal = Some(signal);
-    let response = fetch_fn
-        .fetch(req)
-        .await
-        .map_err(|e| format!("Image edit API request failed: {e}"))?;
-    read_response_bytes(response, MAX_DOWNLOAD_BYTES).await
+    req.signal = Some(signal.clone());
+    let response = race_abort(&signal, async {
+        fetch_fn
+            .fetch(req)
+            .await
+            .map_err(|e| format!("Image edit API request failed: {e}"))
+    })
+    .await?;
+    read_response_bytes(response, MAX_DOWNLOAD_BYTES, &signal).await
 }
 
 /// OpenRouter image generation/editing via `POST /chat/completions` with `modalities: ["image", "text"]`.
@@ -1294,10 +1317,7 @@ async fn execute_google_imagen(
     } else {
         base_url.trim_end_matches('/')
     };
-    let model_path = connection
-        .model_id
-        .strip_prefix("models/")
-        .unwrap_or(&connection.model_id);
+    let model_path = normalize_google_model_id(&connection.model_id);
     let url = format!("{base}/models/{model_path}:predict");
 
     let mut parameters = serde_json::Map::new();
@@ -1331,12 +1351,15 @@ async fn execute_google_imagen(
     let mut req = FetchRequest::new(http::Method::POST, parsed_url);
     req.headers = headers;
     req.body = body_bytes.into();
-    req.signal = Some(signal);
-    let resp = fetch_fn
-        .fetch(req)
-        .await
-        .map_err(|e| format!("Google Imagen request failed: {e}"))?;
-    let (status, body) = read_response_bytes(resp, MAX_DOWNLOAD_BYTES).await?;
+    req.signal = Some(signal.clone());
+    let resp = race_abort(&signal, async {
+        fetch_fn
+            .fetch(req)
+            .await
+            .map_err(|e| format!("Google Imagen request failed: {e}"))
+    })
+    .await?;
+    let (status, body) = read_response_bytes(resp, MAX_DOWNLOAD_BYTES, &signal).await?;
     if !status.is_success() {
         let snippet: String = String::from_utf8_lossy(&body).chars().take(400).collect();
         return Err(format!("Google Imagen API returned HTTP {status}: {snippet}"));

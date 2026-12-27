@@ -874,7 +874,7 @@ async fn run_verify_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
             return VerifyOutcome {
@@ -888,11 +888,31 @@ async fn run_verify_command(
             };
         }
     };
+    struct ProcessGroupGuard(Option<u32>);
+    impl Drop for ProcessGroupGuard {
+        fn drop(&mut self) {
+            kill_process_group(self.0.take());
+        }
+    }
     let pid = child.id();
+    let mut pgid_guard = ProcessGroupGuard(pid);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+
+    let run_bounded = async {
+        let out_fut = read_tail_bounded(stdout, MAX_CAPTURE_BYTES);
+        let err_fut = read_tail_bounded(stderr, MAX_CAPTURE_BYTES);
+        let wait_fut = child.wait();
+        let (out, err, status) = tokio::join!(out_fut, err_fut, wait_fut);
+        Ok::<_, std::io::Error>((status?, out?, err?))
+    };
 
     let output = tokio::select! {
         _ = cancel.cancelled() => {
-            kill_process_group(pid);
+            kill_process_group(pgid_guard.0.take());
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             return VerifyOutcome {
                 passed: false,
                 exit_code: None,
@@ -903,23 +923,24 @@ async fn run_verify_command(
                 output_excerpt: "Verification cancelled.".into(),
             };
         }
-        res = tokio::time::timeout(timeout, child.wait_with_output()) => res,
+        res = tokio::time::timeout(timeout, run_bounded) => res,
     };
 
+    kill_process_group(pgid_guard.0.take());
     let duration_ms = started.elapsed().as_millis() as u64;
     match output {
-        Ok(Ok(out)) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            if !out.stderr.is_empty() {
+        Ok(Ok((status, out, err))) => {
+            let mut combined = String::from_utf8_lossy(&out).into_owned();
+            if !err.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
-                combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                combined.push_str(&String::from_utf8_lossy(&err));
             }
-            let exit_code = out.status.code();
-            let zero_test = out.status.success() && is_zero_test_false_pass(command, &combined);
-            let hides_failure = out.status.success() && shell_hides_failure(command, &combined);
-            let passed = out.status.success() && !zero_test && !hides_failure;
+            let exit_code = status.code();
+            let zero_test = status.success() && is_zero_test_false_pass(command, &combined);
+            let hides_failure = status.success() && shell_hides_failure(command, &combined);
+            let passed = status.success() && !zero_test && !hides_failure;
             // Keep the tail of output (where test summaries & errors live).
             let excerpt = tail_chars(combined.trim(), MAX_VERIFY_OUTPUT_CHARS);
             VerifyOutcome {
@@ -933,7 +954,8 @@ async fn run_verify_command(
             }
         }
         Ok(Err(error)) => {
-            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             VerifyOutcome {
                 passed: false,
                 exit_code: None,
@@ -945,7 +967,8 @@ async fn run_verify_command(
             }
         }
         Err(_) => {
-            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             VerifyOutcome {
                 passed: false,
                 exit_code: None,
@@ -957,6 +980,36 @@ async fn run_verify_command(
             }
         }
     }
+}
+
+async fn read_tail_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut reader) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut ring = std::collections::VecDeque::with_capacity(max_bytes.min(16 * 1024));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let slice = if n >= max_bytes {
+            ring.clear();
+            &buf[n - max_bytes..]
+        } else {
+            let overflow = ring.len().saturating_add(n).saturating_sub(max_bytes);
+            if overflow > 0 {
+                ring.drain(..overflow);
+            }
+            &buf[..n]
+        };
+        ring.extend(slice.iter().copied());
+    }
+    Ok(ring.into_iter().collect())
 }
 
 #[cfg(unix)]

@@ -26,6 +26,8 @@ type Store = {
   stops: Map<string, () => void>
   persisted: Record<string, StoredDraft>
   dirty: Set<string>
+  deleted: Set<string>
+  hydrating: Set<string>
   present: Record<string, boolean>
   timer?: ReturnType<typeof setTimeout>
   scope: ReturnType<typeof effectScope>
@@ -159,19 +161,23 @@ function readStored(): Record<string, StoredDraft> {
   }
 }
 
-function materializeDirty(store: Store): void {
-  if (store.dirty.size === 0) return
+function materializeDirty(store: Store): Set<string> {
+  const touched = new Set<string>()
+  if (store.dirty.size === 0) return touched
   const now = Date.now()
   for (const key of store.dirty) {
     const draft = store.drafts.get(key)
     if (draft === undefined) continue
+    touched.add(key)
     const files = storableFiles(draft.files)
     const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0 && files.length === 0
     if (empty) {
       delete store.persisted[key]
       delete store.present[key]
+      store.deleted.add(key)
       continue
     }
+    store.deleted.delete(key)
     store.persisted[key] = {
       text: draft.text,
       mentions: draft.mentions.map((mention) => ({ label: mention.label, path: mention.path })),
@@ -181,42 +187,80 @@ function materializeDirty(store: Store): void {
     }
   }
   store.dirty.clear()
-  pruneStored(store.persisted, store.present)
+  return touched
+}
+
+function replaceRecord(target: Record<string, StoredDraft>, next: Record<string, StoredDraft>): void {
+  for (const key of Object.keys(target)) {
+    if (!(key in next)) delete target[key]
+  }
+  for (const [key, value] of Object.entries(next)) target[key] = value
+}
+
+function syncPresent(store: Store): void {
+  for (const key of Object.keys(store.present)) {
+    if (!(key in store.persisted) && !store.dirty.has(key)) delete store.present[key]
+  }
+  for (const key of Object.keys(store.persisted)) store.present[key] = true
+  for (const key of store.dirty) store.present[key] = true
+}
+
+function persistMerged(storage: Storage, merged: Record<string, StoredDraft>): boolean {
+  try {
+    if (Object.keys(merged).length === 0 && typeof storage.removeItem === "function") {
+      storage.removeItem(STORAGE_KEY)
+      return true
+    }
+    storage.setItem(STORAGE_KEY, JSON.stringify(merged))
+    return true
+  } catch (cause) {
+    if (!isQuotaExceeded(cause)) return false
+  }
+  const entries = Object.entries(merged)
+    .map(([key, draft]) => ({ key, bytes: utf8ByteLength(JSON.stringify({ [key]: draft })) }))
+    .sort((left, right) => right.bytes - left.bytes)
+  for (const entry of entries) {
+    delete merged[entry.key]
+    try {
+      if (Object.keys(merged).length === 0 && typeof storage.removeItem === "function") {
+        storage.removeItem(STORAGE_KEY)
+        return true
+      }
+      storage.setItem(STORAGE_KEY, JSON.stringify(merged))
+      return true
+    } catch (cause) {
+      if (!isQuotaExceeded(cause)) return false
+    }
+  }
+  return false
 }
 
 function writeStored(store: Store): void {
   clearTimeout(store.timer)
   store.timer = undefined
-  materializeDirty(store)
   const storage = localStore()
-  if (storage === undefined) return
-  try {
-    if (Object.keys(store.persisted).length === 0 && typeof storage.removeItem === "function") {
-      storage.removeItem(STORAGE_KEY)
-      return
-    }
-    storage.setItem(STORAGE_KEY, JSON.stringify(store.persisted))
+  const touched = materializeDirty(store)
+  if (storage === undefined) {
+    pruneStored(store.persisted)
+    store.deleted.clear()
+    syncPresent(store)
     return
-  } catch (cause) {
-    if (!isQuotaExceeded(cause)) return
   }
-  const entries = Object.entries(store.persisted)
-    .map(([key, draft]) => ({ key, bytes: utf8ByteLength(JSON.stringify({ [key]: draft })) }))
-    .sort((left, right) => right.bytes - left.bytes)
-  for (const entry of entries) {
-    delete store.persisted[entry.key]
-    delete store.present[entry.key]
-    try {
-      if (Object.keys(store.persisted).length === 0 && typeof storage.removeItem === "function") {
-        storage.removeItem(STORAGE_KEY)
-        return
-      }
-      storage.setItem(STORAGE_KEY, JSON.stringify(store.persisted))
-      return
-    } catch (cause) {
-      if (!isQuotaExceeded(cause)) return
-    }
+  const merged = readStored()
+  for (const key of store.deleted) delete merged[key]
+  for (const key of touched) {
+    const value = store.persisted[key]
+    if (value !== undefined) merged[key] = value
+    else delete merged[key]
   }
+  pruneStored(merged)
+  if (persistMerged(storage, merged)) {
+    replaceRecord(store.persisted, merged)
+  } else {
+    pruneStored(store.persisted)
+  }
+  store.deleted.clear()
+  syncPresent(store)
 }
 
 function scheduleWrite(store: Store): void {
@@ -225,17 +269,20 @@ function scheduleWrite(store: Store): void {
 }
 
 function persistDraft(store: Store, key: string, draft: ComposerDraft): void {
+  if (store.hydrating.has(key)) return
   const hasTextFiles = draft.files.some((file) => file.pdfBase64 === undefined && file.officeBase64 === undefined)
   const empty = draft.text.trim() === "" && draft.mentions.length === 0 && draft.pastes.length === 0 && !hasTextFiles
   if (empty) {
     store.dirty.delete(key)
     if (!(key in store.persisted) && !store.present[key]) return
+    store.deleted.add(key)
     delete store.persisted[key]
     delete store.present[key]
     // Clearing a draft removes its stored item at once, so a reload cannot bring it back.
     writeStored(store)
     return
   }
+  store.deleted.delete(key)
   store.present[key] = true
   store.dirty.add(key)
   scheduleWrite(store)
@@ -252,18 +299,83 @@ function hydrateDraft(draft: ComposerDraft, stored: StoredDraft): void {
   if (maxId >= draft.nextId) draft.nextId = maxId
 }
 
-function createStore(): Store {
+function syncCachedDraft(store: Store, key: string, draft: ComposerDraft, stored: StoredDraft | undefined): void {
+  if (store.dirty.has(key) || store.deleted.has(key) || draft.sending || draft.reading > 0) return
+  const retainedFiles = draft.files.filter((file) => file.pdfBase64 !== undefined || file.officeBase64 !== undefined)
+  store.hydrating.add(key)
+  try {
+    if (stored === undefined) {
+      draft.text = ""
+      draft.mentions = []
+      draft.pastes = []
+      draft.files = retainedFiles
+    } else {
+      draft.text = stored.text
+      draft.mentions = stored.mentions.map((mention) => ({ ...mention }))
+      draft.pastes = stored.pastes.map((paste) => ({ ...paste }))
+      const storedFiles = (stored.files ?? []).map((file) => ({ ...file }))
+      draft.files = [...storedFiles, ...retainedFiles]
+      const maxPasteId = draft.pastes.reduce((max, paste) => Math.max(max, paste.id), 0)
+      const maxFileId = draft.files.reduce((max, file) => Math.max(max, file.id), 0)
+      const maxId = Math.max(maxPasteId, maxFileId)
+      if (maxId >= draft.nextId) draft.nextId = maxId
+    }
+  } finally {
+    store.hydrating.delete(key)
+  }
+}
+
+function createStore(app: App): Store {
   const persisted = readStored()
   const present = reactive<Record<string, boolean>>({})
   for (const key of Object.keys(persisted)) present[key] = true
-  return { drafts: new Map(), kept: new Map(), stops: new Map(), persisted, dirty: new Set(), present, scope: effectScope(true) }
+  const store: Store = {
+    drafts: new Map(),
+    kept: new Map(),
+    stops: new Map(),
+    persisted,
+    dirty: new Set(),
+    deleted: new Set(),
+    hydrating: new Set(),
+    present,
+    scope: effectScope(true),
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const flushPending = (): void => {
+      if (store.timer !== undefined || store.dirty.size > 0 || store.deleted.size > 0) writeStored(store)
+    }
+    const onStorage = (event: StorageEvent): void => {
+      if (event.key !== null && event.key !== STORAGE_KEY) return
+      const latest = readStored()
+      for (const key of store.deleted) delete latest[key]
+      for (const key of store.dirty) {
+        const local = store.persisted[key]
+        if (local !== undefined) latest[key] = local
+      }
+      replaceRecord(store.persisted, latest)
+      for (const [key, draft] of store.drafts) syncCachedDraft(store, key, draft, latest[key])
+      syncPresent(store)
+    }
+    window.addEventListener("storage", onStorage)
+    window.addEventListener("pagehide", flushPending)
+    window.addEventListener("beforeunload", flushPending)
+    if (typeof app.onUnmount === "function") {
+      app.onUnmount(() => {
+        flushPending()
+        window.removeEventListener("storage", onStorage)
+        window.removeEventListener("pagehide", flushPending)
+        window.removeEventListener("beforeunload", flushPending)
+      })
+    }
+  }
+  return store
 }
 
 export function useComposerDrafts() {
   const app = getCurrentInstance()!.appContext.app
   let store = applications.get(app)
   if (!store) {
-    store = createStore()
+    store = createStore(app)
     applications.set(app, store)
   }
   const { drafts, kept, persisted, present } = store
@@ -314,11 +426,13 @@ export function useComposerDrafts() {
       for (const key of Object.keys(persisted)) {
         if (!key.startsWith(prefix)) continue
         delete persisted[key]
+        store!.deleted.add(key)
         removed = true
       }
       for (const key of Object.keys(present)) {
         if (!key.startsWith(prefix)) continue
         delete present[key]
+        store!.deleted.add(key)
         removed = true
       }
       if (removed) writeStored(store!)

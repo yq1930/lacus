@@ -142,6 +142,8 @@ type Channel = {
   dirty: { transcript: boolean; meta: boolean; branches: boolean }
   /** Set once history has applied: what arrives after this happens now and may alert the user. */
   live: boolean
+  /** Suppresses desktop notifications while initial `session.attach` replays already-pending approvals. */
+  replayingAttach: boolean
   /** The questions, plan reviews and approvals already seen waiting, so each alerts once: a reconnect sends the waiting approvals again. */
   asked: Set<string>
   /** While `syncing`, every notification waits here so history applies first. */
@@ -292,6 +294,7 @@ export const useChatStore = defineStore("chat", () => {
       syncSeq: 0,
       resyncPending: false,
       live: false,
+      replayingAttach: false,
       asked: new Set(),
       queued: [],
       historyQueue: [],
@@ -323,6 +326,7 @@ export const useChatStore = defineStore("chat", () => {
       return
     }
     const seq = ++channel.syncSeq
+    const wasLive = channel.live
     channel.syncing = true
     const { view } = channel
     const current = () => seq === channel.syncSeq && channels.get(view.sessionId) === channel
@@ -376,7 +380,9 @@ export const useChatStore = defineStore("chat", () => {
         view.status = "ready"
         view.error = ""
         // Flush historical questions/reviews while `channel.live` is still false so
-        // they seed `channel.asked` without firing desktop notifications or badges.
+        // they seed `channel.asked` without firing desktop notifications or badges;
+        // live mode turns on now so queued live events (`turn-end`, `show_pane`)
+        // replay normally while `replayingAttach` silences initial attach approval alerts.
         flush(channel)
         channel.live = true
         void autoReviews(view.sessionId, MAIN_BRANCH).then((reviews) => {
@@ -402,8 +408,13 @@ export const useChatStore = defineStore("chat", () => {
           const isClosed = (): boolean => view.status === "closed"
           if (mainSyncedRef.value && !isClosed()) {
             channel.main.syncing = false
-            for (const notification of pending) receive(notification)
-            if (!isClosed()) flush(channel)
+            channel.replayingAttach = !wasLive
+            try {
+              for (const notification of pending) receive(notification)
+              if (!isClosed()) flush(channel)
+            } finally {
+              channel.replayingAttach = false
+            }
             if (channel.resyncPending && !isClosed()) {
               channel.resyncPending = false
               void sync(channel)
@@ -464,7 +475,7 @@ export const useChatStore = defineStore("chat", () => {
 
   function alertUser(channel: Channel, key: TranslationKey): void {
     // The main window alerts for every Session; a Session window would alert twice.
-    if (!channel.live || !inDesktopShell || soloWindow) return
+    if (!channel.live || channel.replayingAttach || !inDesktopShell || soloWindow) return
     const prefs = usePreferencesStore()
     if (!prefs.desktopNotify) return
     if (key === "desktop.runFinished" && !prefs.desktopNotifyFinished) return

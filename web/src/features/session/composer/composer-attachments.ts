@@ -100,6 +100,7 @@ export function useComposerAttachments(draft: ComputedRef<ComposerDraft>, option
             if (!textAllowed || /\.(pdf|docx?|xlsx?|pptx?|zip|gz|7z|rar|exe|dmg|mp[34]|mov|wav|bin)$/i.test(file.name) || (file.type.startsWith("image/") && file.type !== "image/svg+xml")) throw new Error(t("composer.unsupportedFile", { name: file.name }))
             const bytes = await file.arrayBuffer()
             const value = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+            if (value.length === 0) throw new Error(t("composer.emptyFile", { name: file.name }))
             if (value.includes("\0")) throw new Error(t("composer.unsupportedFile", { name: file.name }))
             if (new TextEncoder().encode(JSON.stringify(value)).length > 12 * 1024 * 1024) { target.error = t("composer.fileTooLarge", { name: file.name }); continue }
             if (count(target) < MAX_ATTACHMENTS) target.files = [...target.files, { id: ++target.nextId, name: file.name, text: value }]

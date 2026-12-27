@@ -164,19 +164,24 @@ export function useAutoRecoverErrors(): void {
     isLiveFailureSignal: boolean,
   ): void {
     const key = branchKey(view.sessionId, branchId)
-    if (view.status === "ready" && !baselineTurnEnd.has(key) && lastTurnEnd === undefined) {
-      // Brand-new session or freshly created branch observed before its first turn
-      // completes: anchor baseline at 0 so a live first-turn failure auto-recovers.
-      baselineTurnEnd.set(key, 0)
+    if (view.status === "ready" && !baselineTurnEnd.has(key) && (running || lastTurnEnd === undefined)) {
+      // Brand-new session, freshly created branch, or a branch first observed
+      // while a live turn is already in progress: anchor baseline at the
+      // current finished turn (or 0) so the active turn can auto-recover if
+      // it fails or is interrupted by a daemon restart.
+      baselineTurnEnd.set(key, lastTurnEnd ?? 0)
     }
     const wasRunning = wasRunningByBranch.has(key)
     if (running) wasRunningByBranch.add(key)
     else wasRunningByBranch.delete(key)
     if (running || stopping) {
-      stopJob(key)
+      const active = jobs.get(key)
+      // Do not cancel our own in-flight compact-and-retry job when `compact()`
+      // briefly flips the session's running flag before `retry()` starts.
+      if (active?.state.running !== true) stopJob(key)
       // A fresh run started by the user (not our own auto-recovery) gets a clean
       // retry budget if it later hits a transient error.
-      if (running && !wasRunning && !selfTriggeredBranches.delete(key)) {
+      if (running && !wasRunning && active?.state.running !== true && !selfTriggeredBranches.delete(key)) {
         attemptsByBranch.delete(key)
       }
       return
@@ -300,6 +305,8 @@ export function useAutoRecoverErrors(): void {
             selfTriggeredBranches.delete(key)
             return
           }
+          // Re-arm after compact so retry's own running edge keeps the attempt count.
+          selfTriggeredBranches.add(key)
         }
         await chat.retry(view.sessionId, branchId)
       } catch {

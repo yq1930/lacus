@@ -49,13 +49,16 @@ function lineDisplay(text: string, marker: string): PanelLine[] {
     for (const [index, line] of text.slice(0, headBoundary - 1).split("\n").entries()) {
       lines.push({ number: index + 1, text: line })
     }
+  } else if (HEAD_PANEL_CHARS > 0) {
+    lines.push({ number: 1, text: text.slice(0, HEAD_PANEL_CHARS) })
   }
   lines.push({ text: marker, omitted: true })
-  const tailLimit = text.length - TAIL_PANEL_CHARS
+  const headConsumed = headBoundary > 0 ? headBoundary : HEAD_PANEL_CHARS
+  const tailLimit = Math.max(headConsumed, text.length - TAIL_PANEL_CHARS)
   let tailStart = tailLimit
   if (tailStart > 0 && text.charAt(tailStart - 1) !== "\n") {
     const newline = text.indexOf("\n", tailStart)
-    tailStart = newline === -1 ? text.length : newline + 1
+    tailStart = newline === -1 || newline === text.length - 1 ? tailLimit : newline + 1
   }
   if (tailStart < text.length) {
     let lineNumber = 1

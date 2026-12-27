@@ -642,7 +642,13 @@ impl Transformer for XaiResponsesStream {
                 .ok()
                 .and_then(|event| event.get("type"))
                 .and_then(Value::as_str),
-            Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+            Some(
+                "response.done"
+                    | "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "error",
+            )
         ) {
             self.terminal_seen = true;
         }

@@ -473,6 +473,20 @@ function onKey(event: KeyboardEvent): void {
   }
   const command = matchShortcut(event, keys)
   if (command === undefined) return
+  // Alt+<key> without Cmd/Ctrl types dead-key accents on macOS (e.g. Option+E)
+  // and AltGr (which sets ctrlKey+altKey on Windows) types characters — never
+  // hijack editable fields or terminals.
+  if ((event.altKey && !event.metaKey && !event.ctrlKey) || event.getModifierState?.("AltGraph")) {
+    const target = event.target
+    if (
+      target instanceof HTMLElement
+      && (target.isContentEditable
+        || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
+        || target.closest(".xterm") !== null)
+    ) {
+      return
+    }
+  }
   // An open dialog keeps the keyboard; one a shortcut opened still closes with its own keys.
   const dialog = document.querySelector("dialog[open]:not(.drawer-content)")
   const own = TOGGLED_DIALOGS[command]

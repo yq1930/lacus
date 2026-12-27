@@ -85,6 +85,7 @@ fn panic(failures: &Dispatcher, name: &str, payload: Box<dyn std::any::Any + Sen
 /// the read took: facts at or below it were folded already.
 struct Held {
     holding: bool,
+    aborted: bool,
     covered: u64,
     events: Vec<Arc<AgentEvent>>,
 }
@@ -98,6 +99,7 @@ pub struct DispatchState {
 #[derive(Clone)]
 pub struct Dispatcher {
     state: Arc<watch::Sender<DispatchState>>,
+    draining: Arc<watch::Sender<usize>>,
     instance: InstanceId,
     timeline: Timeline,
 }
@@ -112,6 +114,7 @@ impl Dispatcher {
                 })
                 .0,
             ),
+            draining: Arc::new(watch::channel(0).0),
             instance,
             timeline,
         }
@@ -170,6 +173,7 @@ impl Dispatcher {
         rebuild: Arc<dyn Fn() -> BoxFuture<'static, Result<u64>> + Send + Sync>,
         handler: Arc<dyn Fn(AgentEvent) -> BoxFuture<'static, Result<()>> + Send + Sync>,
     ) -> Result<()> {
+        let consumer_name = name.clone();
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         let handler: Arc<Handler> = Arc::new(move |event: Arc<AgentEvent>| {
             let handler = handler.clone();
@@ -177,9 +181,33 @@ impl Dispatcher {
         });
         let held = Arc::new(std::sync::Mutex::new(Held {
             holding: true,
+            aborted: false,
             covered: 0,
             events: Vec::new(),
         }));
+        struct ConsumeGuard {
+            draining: Arc<watch::Sender<usize>>,
+            held: Arc<std::sync::Mutex<Held>>,
+            completed: bool,
+        }
+        impl Drop for ConsumeGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+                    held.aborted = true;
+                    held.events.clear();
+                }
+                self.draining.send_modify(|count| {
+                    *count = count.saturating_sub(1);
+                });
+            }
+        }
+        self.draining.send_modify(|count| *count += 1);
+        let mut guard = ConsumeGuard {
+            draining: self.draining.clone(),
+            held: held.clone(),
+            completed: false,
+        };
         let live = handler.clone();
         let staging = held.clone();
         self.subscribe(ctx, name, &keys, move |event| {
@@ -187,7 +215,10 @@ impl Dispatcher {
             let staging = staging.clone();
             Box::pin(async move {
                 {
-                    let mut held = staging.lock().unwrap();
+                    let mut held = staging.lock().unwrap_or_else(|e| e.into_inner());
+                    if held.aborted {
+                        return Ok(());
+                    }
                     if held.holding {
                         held.events.push(event);
                         return Ok(());
@@ -206,13 +237,37 @@ impl Dispatcher {
                 let mut held = held.lock().unwrap();
                 if held.events.is_empty() {
                     held.holding = false;
+                    guard.completed = true;
                     break;
                 }
                 std::mem::take(&mut held.events)
             };
             for event in batch {
                 if event.sequence > through {
-                    handler(event).await?;
+                    let future = match catch_unwind(AssertUnwindSafe(|| handler(event))) {
+                        Ok(future) => future,
+                        Err(panic) => {
+                            let _ = self::panic(self, &consumer_name, panic);
+                            return Err(AgentError::fault(
+                                consumer_name,
+                                "handler panicked during rebuild drain",
+                            ));
+                        }
+                    };
+                    match AssertUnwindSafe(future).catch_unwind().await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            self.fail(error);
+                            return Ok(());
+                        }
+                        Err(panic) => {
+                            let _ = self::panic(self, &consumer_name, panic);
+                            return Err(AgentError::fault(
+                                consumer_name,
+                                "handler panicked during rebuild drain",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -295,6 +350,18 @@ impl Dispatcher {
             };
             if let Err(error) = ctx.serial(committed).await {
                 self.fail(AgentError::from(error));
+                return;
+            }
+            if *self.draining.borrow() > 0 {
+                let mut draining = self.draining.subscribe();
+                let wait = draining.wait_for(|count| *count == 0);
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = wait => {}
+                }
+            }
+            if self.failure().is_some() {
                 return;
             }
             timeline.dispatched(event.sequence);

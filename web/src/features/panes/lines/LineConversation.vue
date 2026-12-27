@@ -13,6 +13,7 @@ import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import ApprovalPrompt from "../../session/composer/ApprovalPrompt.vue"
 import ComposerPanel from "../../session/composer/ComposerPanel.vue"
+import PlanReview from "../../session/composer/PlanReview.vue"
 import QuestionPrompt from "../../session/composer/QuestionPrompt.vue"
 import TimelineView from "../../session/transcript/TimelineView.vue"
 import TurnChangesDialog from "../../session/transcript/TurnChangesDialog.vue"
@@ -38,6 +39,7 @@ const approvalKeyboard = computed(() => ui.approvalKeyboard(props.sessionId, pro
 /** Whether this line's question cards may take focus, by the approvals' rule. */
 const promptKeyboard = computed(() => ui.approvalKeyboard(props.sessionId, props.branchId, [{ branchId: props.branchId }]))
 const questions = computed(() => view.value?.questions.filter((ask) => ask.branchId === props.branchId) ?? [])
+const reviews = computed(() => view.value?.reviews.filter((review) => review.branchId === props.branchId) ?? [])
 const rulesAvailable = computed(() => connection.supports("permission.rules") && connection.supports("permission.set_rules"))
 const searchFiles = computed(() => view.value?.methods.includes("session.files.search") ? (query: string) => chat.searchFiles(props.sessionId, query) : undefined)
 const fileChanges = computed(() => view.value?.methods.includes("session.files.changes") === true && view.value.methods.includes("session.files.rewind"))
@@ -232,9 +234,9 @@ onBeforeUnmount(detachKeys)
         :run-started-at="branch?.turnStartedAt"
         :retry="branch?.retry"
         :auto-recovery="autoRecoveryFor(sessionId, branchId)"
-        :quotable="open && !approval && questions.length === 0"
+        :quotable="open && !approval && questions.length === 0 && reviews.length === 0"
         :continuable-turn="connection.phase === 'connected' ? branch.lastTurnEnd : undefined"
-        :branchable="open && !approval && questions.length === 0"
+        :branchable="open && !approval && questions.length === 0 && reviews.length === 0"
         :file-changes="fileChanges"
         :empty="t('lines.empty')"
         variant="panel"
@@ -254,6 +256,9 @@ onBeforeUnmount(detachKeys)
       </div>
       <div v-else-if="questions.length" class="line-approval question-prompts">
         <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
+      </div>
+      <div v-else-if="reviews.length" class="line-approval question-prompts">
+        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
       </div>
       <ComposerPanel
         v-else-if="open"

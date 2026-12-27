@@ -1459,13 +1459,13 @@ impl BranchFold {
                     }
                 }
                 if let Some(user) = &data.user {
-                    let text = extract_user_input_text(user);
-                    if !text.is_empty() {
+                    let summary = extract_user_input_summary(user);
+                    if !summary.is_empty() {
                         self.cancel_active_audit();
                         match data.effective_mode() {
                             InputMode::Queue => {
                                 self.pending_queued_operator_inputs
-                                    .insert(event.id.clone(), text);
+                                    .insert(event.id.clone(), summary);
                                 if !self.turn.active {
                                     self.operator_input_seq = event.sequence;
                                 }
@@ -1475,7 +1475,7 @@ impl BranchFold {
                                 {
                                     self.recent_operator_prompts.pop_front();
                                 }
-                                self.recent_operator_prompts.push_back(text);
+                                self.recent_operator_prompts.push_back(summary);
                                 if !self.turn.active {
                                     self.operator_input_seq = event.sequence;
                                     self.reset_task_on_next_turn = true;
@@ -1483,7 +1483,7 @@ impl BranchFold {
                             }
                         }
                     }
-                } else {
+                } else if data.user.is_none() {
                     for block in &data.blocks {
                         let InputBlock::Raw { text, .. } = block;
                         if text.starts_with(VERIFICATION_GATE_OPEN) {
@@ -1507,10 +1507,12 @@ impl BranchFold {
             EventKind::InputApplied(data) => {
                 if let Some(text) = self.pending_queued_operator_inputs.remove(&data.input_id) {
                     self.cancel_active_audit();
-                    if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
-                        self.recent_operator_prompts.pop_front();
+                    if !text.is_empty() {
+                        if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS {
+                            self.recent_operator_prompts.pop_front();
+                        }
+                        self.recent_operator_prompts.push_back(text);
                     }
-                    self.recent_operator_prompts.push_back(text);
                     let mode = data.mode.unwrap_or(InputMode::Queue);
                     if mode == InputMode::Queue {
                         self.operator_input_seq = event.sequence;
@@ -3088,17 +3090,34 @@ fn clip_chars(text: &str, max: usize) -> String {
     }
 }
 
-fn extract_user_input_text(user: &lacus_agent_types::UserInput) -> String {
+fn extract_user_input_summary(user: &lacus_agent_types::UserInput) -> String {
     let mut out = Vec::new();
+    let mut has_image = false;
+    let mut has_skill = false;
     for block in &user.content {
-        if let ContentBlock::Text { text } = block {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("<lacus-skill ") {
-                out.push(trimmed);
+        match block {
+            ContentBlock::Text { text } => {
+                let trimmed = text.trim();
+                if trimmed.starts_with("<lacus-skill ") {
+                    has_skill = true;
+                } else if !trimmed.is_empty() {
+                    out.push(trimmed);
+                }
+            }
+            ContentBlock::Image { .. } => {
+                has_image = true;
             }
         }
     }
-    out.join("\n")
+    if !out.is_empty() {
+        return out.join("\n");
+    }
+    match (has_skill, has_image) {
+        (true, true) => "[skill + image attachment]".to_owned(),
+        (true, false) => "[skill input]".to_owned(),
+        (false, true) => "[image attachment]".to_owned(),
+        (false, false) => String::new(),
+    }
 }
 
 fn tool_content_text(content: &ToolContent) -> String {

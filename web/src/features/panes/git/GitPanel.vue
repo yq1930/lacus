@@ -503,9 +503,12 @@ function applyChanges(found: GitChanges): void {
 }
 
 async function refresh(): Promise<void> {
-  const directory = cwd.value
-  if (directory === undefined || connection.phase !== "connected") return
   const request = ++generation
+  const directory = cwd.value
+  if (directory === undefined || connection.phase !== "connected") {
+    loading.value = false
+    return
+  }
   loading.value = true
   rememberChangesRevision(directory)
   const wantChanges = treeMode.value
@@ -526,9 +529,12 @@ async function refresh(): Promise<void> {
 }
 
 async function reloadAfterChange(): Promise<void> {
-  const directory = cwd.value
-  if (directory === undefined || connection.phase !== "connected") return
   const request = ++generation
+  const directory = cwd.value
+  if (directory === undefined || connection.phase !== "connected") {
+    loading.value = false
+    return
+  }
   loading.value = true
   rememberChangesRevision(directory)
   const wantChanges = treeMode.value
@@ -990,7 +996,12 @@ watch(() => props.sessionId, () => {
 }, { flush: "sync" })
 watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
 watch(() => connection.phase, (phase) => {
-  if (phase === "connected") void refresh()
+  if (phase === "connected") {
+    void refresh()
+  } else {
+    ++generation
+    loading.value = false
+  }
 })
 watch(treeMode, (available) => {
   if (!available) {

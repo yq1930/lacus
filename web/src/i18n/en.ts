@@ -657,6 +657,7 @@ const en = {
   "composer.readingFiles": "Reading attachments…",
   "composer.attachmentLimit": "Attach up to 20 items at a time.",
   "composer.fileTooLarge": "{name} is too large. Use a smaller file.",
+  "composer.emptyFile": "{name} is empty and cannot be attached.",
   "composer.imagesTooLarge": "Images are too large in total. Remove or compress an image.",
   "composer.unsupportedFile": "{name} is not a supported image, PDF, Word/Excel/PowerPoint or UTF-8 text/code file.",
   "composer.officeLegacy": "{name} is encrypted or in an older format. Save it as an unencrypted .docx, .xlsx or .pptx and attach it again.",

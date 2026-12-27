@@ -130,7 +130,7 @@ async function save(): Promise<void> {
     const p = props.provider
     const requestedModels = [...new Set(models.value.split(/[\n,]/).map((v) => v.trim()).filter(Boolean))]
     const entries: ModelEntry[] = requestedModels.map((modelId) => probed.value?.find((m) => m.modelId === modelId) ?? { modelId, displayName: modelId, status: "active", capabilities: { modalities: ["text"], toolCalling: true, streaming: true, structuredOutput: true, vision: false, audio: false, reasoning: false } })
-      .map((entry) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(numericText(contextLimit.value)), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(numericText(outputLimit.value)) } }))
+      .map(({ metadata: _metadata, ...entry }) => ({ ...entry, capabilities: { ...entry.capabilities, contextWindow: entry.capabilities.contextWindow ?? Number(numericText(contextLimit.value)), maxOutputTokens: entry.capabilities.maxOutputTokens ?? Number(numericText(outputLimit.value)) } }))
     const result = await connection.client.call(p ? "provider.update" : "provider.create", p ? { providerId: p.providerId, expectedVersion: version.value, patch: patch() } : { providerId: id.value, displayName: name.value, enabled: enabled.value, connection: newConnection(), models: entries }, readManagementProvider)
     if (!mounted) return
     key.value = ""

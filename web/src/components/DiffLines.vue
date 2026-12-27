@@ -69,7 +69,7 @@ type JumpableDiffLine = DiffLine & { newLine?: number; oldLine?: number }
 /** The line this row opens at in the new file, when the diff names one. */
 function targetLine(line: DiffLine): number | undefined {
   const extended = line as JumpableDiffLine
-  return extended.newLine ?? extended.oldLine ?? line.line
+  return extended.newLine ?? line.line ?? extended.oldLine
 }
 
 function canJump(line: DiffLine): boolean {

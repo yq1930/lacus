@@ -203,6 +203,15 @@ fn env_proxy(target_url: &Url, host: &str) -> Option<Url> {
         .find_map(|value| proxy_url(Some(&value)).ok().flatten())
 }
 
+fn is_restricted_hostname(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost" | "metadata.google.internal" | "metadata.goog" | "instance-data"
+    ) || [".localhost", ".local", ".internal", ".home.arpa"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
 fn ambient_proxy_eligible(host: &str) -> bool {
     if host.is_empty() {
         return false;
@@ -210,10 +219,10 @@ fn ambient_proxy_eligible(host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return is_public_ip(ip);
     }
-    if matches!(host, "localhost" | "test" | "local" | "invalid") {
+    if is_restricted_hostname(host) || matches!(host, "test" | "local" | "invalid") {
         return false;
     }
-    ![".test", ".local", ".invalid", ".localhost"]
+    ![".test", ".invalid"]
         .iter()
         .any(|suffix| host.ends_with(suffix))
 }
@@ -411,10 +420,10 @@ impl Policy {
             });
         }
         let allowed_host = hosts.contains(host);
-        if !allowed_host && (host == "localhost" || host.ends_with(".localhost")) {
+        if !allowed_host && is_restricted_hostname(host) {
             return Err(WebError::new(
                 "blocked_address",
-                "Localhost names are blocked.",
+                "Local, internal, or metadata hostnames are blocked.",
             ));
         }
         Ok(Self {
@@ -1279,8 +1288,7 @@ async fn send_once(
 
 fn is_tunnel_hostname(host: &str) -> bool {
     !host.is_empty()
-        && host != "localhost"
-        && !host.ends_with(".localhost")
+        && !is_restricted_hostname(host)
         && host.parse::<IpAddr>().is_err()
         && domain(host).as_deref() == Some(host)
 }

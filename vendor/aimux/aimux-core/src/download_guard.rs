@@ -153,7 +153,7 @@ fn validate_resolved_download_addresses(
     Ok(validated)
 }
 
-fn is_public_download_address(address: IpAddr) -> bool {
+pub fn is_public_download_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
             let [a, b, c, _] = address.octets();

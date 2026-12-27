@@ -14,6 +14,7 @@ import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
 import { copyText } from "../../../clipboard"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
@@ -62,9 +63,17 @@ const drafts = useComposerDrafts()
 const pending = ref(false)
 const error = ref("")
 const draftKey = computed(() => `session:${props.sessionId}:approval:${JSON.stringify([props.request.branchId, props.request.requestId])}`)
-const kept = computed(() => drafts.keep(draftKey.value, () => ({ feedback: undefined as string | undefined })))
+const kept = computed(() => drafts.keep(draftKey.value, () => ({ feedback: undefined as string | undefined, steered: false })))
 /** The words sent with a denial; undefined while that field is closed. */
-const feedback = computed({ get: () => kept.value.feedback, set: (value) => { kept.value.feedback = value } })
+const feedback = computed({
+  get: () => kept.value.feedback,
+  set: (value) => {
+    if (kept.value.feedback !== value) {
+      kept.value.feedback = value
+      kept.value.steered = false
+    }
+  },
+})
 const feedbackField = ref<HTMLInputElement>()
 
 const isMember = computed(() => props.request.call.name === "member_approval_allow")
@@ -295,14 +304,17 @@ function openFeedback(): void {
 }
 
 async function denyWithFeedback(): Promise<void> {
-  if (feedbackComposing.value) return
+  if (feedbackComposing.value || recentlyComposing()) return
   const words = feedback.value?.trim() ?? ""
   if (words === "") return respond("deny")
   if (pending.value) return
   pending.value = true
   error.value = ""
   try {
-    await chat.submit(props.sessionId, props.request.branchId, words, undefined, "steer")
+    if (!kept.value.steered) {
+      await chat.submit(props.sessionId, props.request.branchId, words, undefined, "steer")
+      kept.value.steered = true
+    }
     await chat.respond(props.sessionId, props.request, "deny")
     markApproved()
     drafts.forget(draftKey.value)
@@ -313,7 +325,11 @@ async function denyWithFeedback(): Promise<void> {
 }
 
 function onFeedbackKeydown(event: KeyboardEvent): void {
-  if (feedbackComposing.value || event.isComposing || event.keyCode === 229) return
+  if (feedbackComposing.value || event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter") event.preventDefault()
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation() }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -474,9 +490,11 @@ onDeactivated(detach)
 
 /** Closing the feedback field takes the focused field away; focus goes back to the card. */
 function closeFeedback(): void {
+  feedbackComposing.value = false
   feedback.value = undefined
   void nextTick(() => card.value?.focus({ preventScroll: true }))
 }
+watch(() => props.request.requestId, () => { feedbackComposing.value = false })
 onBeforeUnmount(() => {
   unmounted = true
   ++memberLoadSeq
@@ -647,6 +665,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
             :disabled="pending"
             :placeholder="t('prompt.feedbackPlaceholder')"
             :aria-label="t('prompt.feedbackPlaceholder')"
+            @blur="feedbackComposing = false"
             @compositionstart="feedbackComposing = true"
             @compositionend="feedbackComposing = false"
             @keydown="onFeedbackKeydown"
