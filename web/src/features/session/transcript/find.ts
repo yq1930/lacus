@@ -5,6 +5,7 @@
  * a folded work group or step to show it.
  */
 import type { TimelineRow } from "../../../projection"
+import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTokens, type Translate } from "../composer/usage-format"
 import { sectionText, toolPanel } from "./tool-panel"
 import type { DisplayRow } from "./work"
@@ -103,7 +104,7 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
   const row = entry.row
   const part = (text: string): FindPart[] => text.trim() === "" ? [] : [{ scope: ROW_SCOPE, opens: false, text }]
   switch (row.kind) {
-    case "user": return part(shown(row.text))
+    case "user": return part(shown(withoutLoadedReferences(row.text, row.skills ?? [])))
     case "assistant": return part(markdownPlain(shown(row.text)))
     case "error": return part(context.failureHeading(row.text) ?? shown(row.text))
     case "interrupted": return part(context.t(row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart"))

@@ -167,6 +167,7 @@ export async function applyEfficiencyPreset(
     if (controller.setting !== undefined && controller.setting.enabled !== target.suggestion) {
       await controller.setEnabled(target.suggestion)
       if (controller.error !== "") throw new Error(controller.error)
+      if (controller.setting?.enabled !== target.suggestion) throw new Error("The prompt suggestion setting did not change")
     }
   } else {
     const connection = useConnectionStore()

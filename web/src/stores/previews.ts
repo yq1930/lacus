@@ -210,9 +210,10 @@ export const usePreviewsStore = defineStore("previews", () => {
     return task
   }
 
-  /** Shows `url` (an address on this computer) in the Session's preview, as part of the running server that serves its origin. */
-  async function show(sessionId: string, url: string, serverId?: string, focus = true): Promise<void> {
+  /** Shows `url` (an address on this computer) in the Session's preview, as part of the running server that serves its origin. Where `stillShown` turns false while opening, the preview is left as it was. */
+  async function show(sessionId: string, url: string, serverId?: string, focus = true, stillShown?: () => boolean): Promise<void> {
     await showPreview(url)
+    if (stillShown !== undefined && !stillShown()) return
     const origin = new URL(url).origin
     const owner = serverId ?? servers.value[sessionId]?.find((server) => !server.exited && server.url !== undefined && new URL(server.url).origin === origin)?.terminalId
     previews.value = { ...previews.value, [sessionId]: { url, ...(owner === undefined ? {} : { serverId: owner }), reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
@@ -245,13 +246,22 @@ export const usePreviewsStore = defineStore("previews", () => {
     else panes.show(sessionId, "preview")
   }
 
-  /** Shows the server the Session's panes remember, once its servers are found, where it still runs and nothing else was shown. */
-  async function restore(sessionId: string): Promise<void> {
+  /** Shows the server the Session's panes remember, once its servers are found, where it still runs, its panel is still the one shown and nothing else was shown. */
+  async function restore(sessionId: string, wanted?: () => boolean): Promise<void> {
+    const stillShown = (): boolean => {
+      if (wanted !== undefined && !wanted()) return false
+      const layout = panes.of(sessionId)
+      return layout.open && layout.view === "preview"
+    }
+    if (!stillShown()) return
     const saved = panes.of(sessionId).preview
     if (saved === undefined || previews.value[sessionId] !== undefined) return
     const server = find(sessionId, saved.serverId)
-    if (server === undefined || server.exited) panes.setPreview(sessionId, undefined)
-    else await show(sessionId, saved.url, saved.serverId)
+    if (server === undefined || server.exited) {
+      if (stillShown()) panes.setPreview(sessionId, undefined)
+      return
+    }
+    await show(sessionId, saved.url, saved.serverId, false, stillShown)
   }
 
   function reload(sessionId: string): void {

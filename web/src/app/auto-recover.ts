@@ -99,12 +99,14 @@ export function cancelAutoRecovery(sessionId: string, branchId: string = MAIN_BR
   if (current !== undefined) {
     rememberBounded(cancelledTurnEnds, turnKey(sessionId, branchId, current.turnEnd))
   }
+  selfTriggeredBranches.delete(key)
   stopJob(key)
 }
 
 /** Clears a pending countdown when the user manually clicks Retry or submits a new message. */
 export function clearAutoRecovery(sessionId: string, branchId: string = MAIN_BRANCH): void {
   const key = branchKey(sessionId, branchId)
+  selfTriggeredBranches.delete(key)
   stopJob(key)
   attemptsByBranch.delete(key)
 }
@@ -184,6 +186,9 @@ export function useAutoRecoverErrors(): void {
     const existing = jobs.get(key)
     if (existing !== undefined && existing.state.turnEnd === lastTurnEnd) return
     if (existing !== undefined) stopJob(key)
+    // A newer turn end means any earlier auto-triggered retry has finished, even
+    // if its running state was never observed; a later user run must reset cleanly.
+    selfTriggeredBranches.delete(key)
 
     const row = latestRecoverableRow(rows, lastTurnEnd)
     if (row === undefined) {
