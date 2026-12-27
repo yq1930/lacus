@@ -207,7 +207,11 @@ impl WorkspaceTools {
         Ok(result)
     }
 
-    async fn view(&self, value: serde_json::Value) -> Result<serde_json::Value, RpcError> {
+    async fn view(
+        &self,
+        value: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value, RpcError> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -223,7 +227,7 @@ impl WorkspaceTools {
             self.platform.home.clone(),
             self.output_dir.clone(),
         );
-        tokio::task::spawn_blocking(move || files::view::view(&cwd, &home, &output, &path))
+        tokio::task::spawn_blocking(move || files::view::view(&cwd, &home, &output, &path, &cancel))
             .await
             .map_err(|error| RpcError::app(-32000, "file_read_failed", error.to_string()))?
     }
@@ -605,7 +609,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             SEARCH_METHOD => search(mentions, root, value).await,
-                            READ_METHOD => tools.view(value).await,
+                            READ_METHOD => tools.view(value, cancel).await,
                             LIST_METHOD => tools.list(value).await,
                             GREP_METHOD => tools.grep(value, cancel).await,
                             SAVE_METHOD => tools.save(value, cancel).await,

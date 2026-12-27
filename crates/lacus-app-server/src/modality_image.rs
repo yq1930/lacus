@@ -17,7 +17,7 @@ use lacus_agent_capabilities::{
     images::{TOOL_IMAGE_BASE64_BYTES, scale_image},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionConfig, TimelineIdentity};
+use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionConfig, SessionIdentity};
 use lacus_agent_types::{
     ContentBlock, ImageSource, ImageSourceType, Message, MessageContent, MessagePart, ModelId,
     Role, ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource,
@@ -378,7 +378,7 @@ impl DynPlugin for ModalityImagePlugin {
 struct ModalityToolsSessionPlugin {
     tools: Key<ToolRegistry>,
     config: Key<SessionConfig>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<SessionIdentity>,
     runtime: Key<ModalityRuntime>,
     auxiliary: Key<AuxiliaryModelHost>,
 }

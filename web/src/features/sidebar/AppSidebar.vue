@@ -509,7 +509,7 @@ onBeforeUnmount(() => {
         @copy="copyPath"
       />
       <p v-if="sessions.error && !sessions.loaded" class="sidebar-empty" role="alert">{{ sessions.error }}</p>
-      <p v-else-if="sessions.loaded && pinned.length === 0 && visible.length === 0 && custom.length === 0" class="sidebar-empty">{{ t(query || focusFilter !== "all" ? "sidebar.noMatches" : "sidebar.noWorkspaces") }}</p>
+      <p v-else-if="sessions.loaded && pinned.length === 0 && custom.length === 0 && (ui.sidebarGroupBy === 'project' ? visible.length === 0 : flat.every((group) => group.sessions.length === 0))" class="sidebar-empty">{{ t(query || focusFilter !== "all" ? "sidebar.noMatches" : "sidebar.noWorkspaces") }}</p>
       <template v-if="ui.sidebarGroupBy !== 'project'">
         <SidebarSessionGroup
           v-for="group in flat"

@@ -1089,11 +1089,13 @@ async fn track(
     start: Option<u64>,
     deadline: DateTime<Utc>,
 ) -> Result<(), SchedulerError> {
+    const TIMEOUT_REASON: &str = "scheduled run timed out";
     let mut after = start.map(|sequence| sequence.saturating_sub(1));
     let mut consumed = false;
     let mut applied = false;
     let mut interrupted = false;
     let mut stopped = false;
+    let mut withdraw_for_timeout = false;
     loop {
         let mut cutoff: Option<u64> = None;
         loop {
@@ -1129,8 +1131,14 @@ async fn track(
             }
             for event in events {
                 match event.kind {
+                    EventKind::InputWithdraw(data)
+                        if data.input_id == input_id
+                            && data.reason.as_deref() == Some(TIMEOUT_REASON) =>
+                    {
+                        withdraw_for_timeout = true;
+                    }
                     EventKind::InputDeleted(data) if data.input_id == input_id && !consumed => {
-                        let (state, detail) = if stopped {
+                        let (state, detail) = if stopped || withdraw_for_timeout {
                             (RunState::TimedOut, "withdrawn_at_deadline")
                         } else {
                             (RunState::Cancelled, "withdrawn")
@@ -1157,6 +1165,11 @@ async fn track(
                                     (RunState::Completed, "completed".into())
                                 }
                                 TurnOutcome::Failed { error } => (RunState::Failed, error),
+                                TurnOutcome::Cancelled { reason }
+                                    if reason == TIMEOUT_REASON =>
+                                {
+                                    (RunState::TimedOut, "timed_out".to_owned())
+                                }
                                 TurnOutcome::Cancelled { reason } => (RunState::Cancelled, reason),
                             }
                         };
@@ -1178,7 +1191,7 @@ async fn track(
                     shared.sessions.as_ref(),
                     "withdraw",
                     json!({"sessionId": session_id, "branchId": "main", "inputId": input_id,
-                        "reason": "scheduled run timed out"}),
+                        "reason": TIMEOUT_REASON}),
                 )
                 .await;
                 if let Ok(Ok(value)) = &withdrawn
@@ -1196,7 +1209,7 @@ async fn track(
                 sessions(
                     shared.sessions.as_ref(),
                     "stop",
-                    json!({"sessionId": session_id, "branchId": "main", "reason": "scheduled run timed out"}),
+                    json!({"sessionId": session_id, "branchId": "main", "reason": TIMEOUT_REASON}),
                 )
                 .await,
                 Ok(Ok(_))

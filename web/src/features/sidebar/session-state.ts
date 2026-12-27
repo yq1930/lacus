@@ -16,7 +16,8 @@ export function useSessionState(): (session: SessionSummary) => SessionState {
   const ui = useUiStore()
   return (session) => {
     const view = chat.views[session.sessionId]
-    const waiting = view === undefined ? (session.pendingApprovals ?? 0) > 0 : view.approvals.length > 0 || view.questions.length > 0 || view.reviews.length > 0
+    const loadedWaiting = view !== undefined && (view.approvals.length > 0 || view.questions.length > 0 || view.reviews.length > 0)
+    const waiting = loadedWaiting || ((view === undefined || view.status !== "ready") && (session.pendingApprovals ?? 0) > 0)
     if (waiting) return "waiting"
     if (session.running) return "running"
     if (view?.failedTurn !== undefined) return "failed"

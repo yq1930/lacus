@@ -130,7 +130,7 @@ export function useAttentionItems(): {
 
     for (const [sessionId, view] of Object.entries(chat.views)) {
       if (view === undefined || view.status === "closed") continue
-      seenSessions.add(sessionId)
+      if (view.status === "ready" || view.approvals.length > 0) seenSessions.add(sessionId)
 
       for (const approval of view.approvals) {
         const isMember = approval.call.name === "member_approval_allow"
@@ -177,7 +177,7 @@ export function useAttentionItems(): {
       }
     }
 
-    for (const session of sessions.listed) {
+    for (const session of sessions.byId.values()) {
       if (seenSessions.has(session.sessionId)) continue
       const pending = session.pendingApprovals ?? 0
       if (pending <= 0) continue

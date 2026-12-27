@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -389,14 +389,17 @@ async fn run_bounded_input(
                 truncated: true,
             });
         }
-        if let Some(error) = written? {
-            return Err(Failure::Failed(error.to_string()));
-        }
+        let written = written?;
         let code = child
             .wait()
             .await
             .map_err(|error| Failure::Failed(error.to_string()))?
             .code();
+        if let Some(error) = written
+            && (error.kind() != std::io::ErrorKind::BrokenPipe || code == Some(0))
+        {
+            return Err(Failure::Failed(error.to_string()));
+        }
         Ok(Bounded {
             stdout: out,
             stderr: err,
@@ -1664,6 +1667,16 @@ impl GitWorkspace {
             return reply(json!({}));
         }
         let paths = validate_paths(&root, &request.paths).await?;
+        let mut tracked_cmd = git(dir);
+        tracked_cmd
+            .args(["-c", "core.quotepath=false", "ls-files", "-z", "--"])
+            .args(&paths);
+        let tracked_output = run(tracked_cmd, GIT_TIMEOUT).await.map_err(git_failed)?;
+        let tracked: Vec<PathBuf> = tracked_output
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect();
         let mut listed = git(dir);
         listed
             .args([
@@ -1677,13 +1690,31 @@ impl GitWorkspace {
             ])
             .args(&paths);
         let untracked_output = run(listed, GIT_TIMEOUT).await.map_err(git_failed)?;
-        let untracked: HashSet<PathBuf> = untracked_output
+        let untracked: Vec<PathBuf> = untracked_output
             .split('\0')
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
             .collect();
-        let (untracked_paths, tracked_paths): (Vec<PathBuf>, Vec<PathBuf>) =
-            paths.into_iter().partition(|path| untracked.contains(path));
+        let mut tracked_paths = Vec::new();
+        let mut untracked_paths = Vec::new();
+        for path in paths {
+            let has_tracked = tracked.iter().any(|p| p == &path || p.starts_with(&path));
+            let has_untracked = untracked.iter().any(|p| p == &path || p.starts_with(&path));
+            if has_tracked {
+                tracked_paths.push(path.clone());
+                if has_untracked && request.include_untracked {
+                    untracked_paths.push(path);
+                }
+            } else if has_untracked
+                || tokio::fs::symlink_metadata(dir.join(&path))
+                    .await
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                untracked_paths.push(path);
+            } else {
+                tracked_paths.push(path);
+            }
+        }
         if !untracked_paths.is_empty() && !request.include_untracked {
             return Err(RpcError::invalid(
                 "includeUntracked must be true to remove untracked files",

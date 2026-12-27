@@ -42,23 +42,24 @@ const wechat = computed(() => {
 async function cancelAttempt(current: LoginAttempt): Promise<void> {
   await connection.client.call(`${namespace.value}.login.cancel`, { ...target.value, attemptId: current.attemptId }, readAck)
 }
-async function poll(): Promise<void> {
+async function poll(clearError = true): Promise<void> {
   const current = attempt.value
   const epoch = generation
   if (!current || busy.value || polling.value || connection.phase !== "connected") return
   clearTimeout(timer)
   polling.value = true
-  error.value = ""
+  if (clearError) error.value = ""
   try {
     const status = await connection.client.call(`${namespace.value}.login.status`, { ...target.value, attemptId: current.attemptId }, readLoginStatus)
     if (!mounted || generation !== epoch) return
     if (status === "pending") {
-      timer = setTimeout(() => void poll(), 1500)
+      timer = setTimeout(() => void poll(clearError), 1500)
     } else {
       attempt.value = undefined
       callback.value = ""
       if (status === "completed") {
-        await useModelsStore().load()
+        error.value = ""
+        await useModelsStore().load(true)
         if (!mounted || generation !== epoch) return
         emit("finished")
       } else error.value = t(status)
@@ -101,7 +102,10 @@ async function finish(): Promise<void> {
     await connection.client.call(`${namespace.value}.login.browser.complete`, { ...target.value, attemptId: current.attemptId, callbackUrl: callback.value.trim() }, readAck)
     if (mounted && epoch === generation) timer = setTimeout(() => void poll(), 100)
   } catch (cause) {
-    if (mounted && epoch === generation) error.value = messageFrom(cause)
+    if (mounted && epoch === generation) {
+      error.value = messageFrom(cause)
+      if (attempt.value !== undefined) timer = setTimeout(() => void poll(false), 1500)
+    }
   } finally {
     callback.value = ""
     if (mounted && epoch === generation) busy.value = false
@@ -172,7 +176,7 @@ onBeforeUnmount(() => {
         <button class="ui-button" data-variant="secondary" type="button" :disabled="busy" @click="cancel">{{ t("cancel") }}</button>
       </div>
     </template>
-    <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }} <button v-if="attempt && !busy" class="ui-button" data-variant="ghost" type="button" :disabled="polling || connection.phase !== 'connected'" @click="poll">{{ t("retry") }}</button></p>
+    <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }} <button v-if="attempt && !busy" class="ui-button" data-variant="ghost" type="button" :disabled="polling || connection.phase !== 'connected'" @click="poll()">{{ t("retry") }}</button></p>
   </form>
 </template>
 

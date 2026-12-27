@@ -417,7 +417,17 @@ watch(() => props.sessionId, (sessionId) => {
 }, { immediate: true })
 watch(() => preview.value.url, (url) => { address.value = url ?? "" }, { immediate: true })
 watch(() => connection.phase, (phase, before) => {
-  if (phase === "connected" && before !== "connected" && configs.value?.error !== undefined) void previews.loadConfigs(props.sessionId)
+  if (phase !== "connected" || before === "connected") return
+  const sessionId = props.sessionId
+  if (configs.value?.error !== undefined) void previews.loadConfigs(sessionId)
+  if (!restoreReady) {
+    const seq = ++restoreSeq
+    void previews.discover(sessionId).then(() => {
+      if (seq !== restoreSeq || props.sessionId !== sessionId) return
+      restoreReady = true
+      requestRestore()
+    }).catch(() => undefined)
+  }
 })
 // The logs follow the end of the output while the reader is there.
 watch(() => shown.value?.logs, async () => {

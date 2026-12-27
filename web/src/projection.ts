@@ -393,7 +393,7 @@ export class Projection {
         if (this.turnStart !== undefined) this.turnToolSteps += 1
         if (visible) {
           const review = this.autoReviews.get(content.callId)
-          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, startedAt: event.createAt, ...(review === undefined ? {} : { review }) }))
+          this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${event.sequence}-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, sequence: event.sequence, startedAt: event.createAt, ...(review === undefined ? {} : { review }) }))
         }
         if (content.name === "present") this.presentCalls.add(content.callId)
         break
@@ -523,16 +523,28 @@ export class Projection {
   /** Shows a request's output that is not written yet. */
   progress(progress: ModelProgress): void {
     const requestId = progress.requestId
-    if (requestId === undefined) return
+    if (requestId === undefined || !this.requestStarts.has(requestId)) return
     if (progress.thinking !== "") {
       const thought = this.openThinking(requestId)
       thought.progress = { text: progress.thinking, offset: progress.thinkingOffset }
       this.update(thought.index, { text: shown(thought) }, true)
+    } else {
+      const thought = this.thoughts.get(requestId)
+      if (thought !== undefined && thought.progress !== undefined) {
+        thought.progress = undefined
+        this.update(thought.index, { text: shown(thought) }, true)
+      }
     }
     if (progress.text !== "") {
       const answer = this.openAnswer(requestId)
       answer.progress = { text: progress.text, offset: progress.textOffset }
       this.update(answer.index, { text: shown(answer) }, true)
+    } else {
+      const answer = this.answers.get(requestId)
+      if (answer !== undefined && answer.progress !== undefined) {
+        answer.progress = undefined
+        this.update(answer.index, { text: shown(answer) }, true)
+      }
     }
   }
 
@@ -553,8 +565,17 @@ export class Projection {
     if (known?.reason === reason && known.blocked === blocked) return false
     const review = { reason, blocked }
     this.autoReviews.set(callId, review)
-    const index = this.tools.get(callId) ?? this.rows.findIndex((row) => row.kind === "tool" && row.callId === callId)
-    if (index < 0) return false
+    let index = this.tools.get(callId)
+    if (index === undefined) {
+      for (let i = this.rows.length - 1; i >= 0; i -= 1) {
+        const row = this.rows[i]!
+        if (row.kind === "tool" && row.callId === callId) {
+          index = i
+          break
+        }
+      }
+    }
+    if (index === undefined) return false
     this.update(index, { review })
     return true
   }

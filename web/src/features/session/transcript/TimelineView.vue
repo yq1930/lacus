@@ -505,7 +505,11 @@ const replyKey = computed(() => {
     for (let index = rows.length - 1; index >= 0; index -= 1) {
       const row = rows[index]!
       if (row.kind === "user") return undefined
-      if (row.kind === "assistant") return row.streaming ? undefined : row.key
+      if (row.kind === "assistant") {
+        if (row.streaming) return undefined
+        if (row.text === "") continue
+        return row.key
+      }
     }
   }
   return undefined

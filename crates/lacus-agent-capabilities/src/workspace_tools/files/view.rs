@@ -7,7 +7,7 @@
 
 use super::super::file_reads::TextEncoding;
 use super::office::{self, OFFICE_MAX_BYTES, Office, ZIP_MAGIC};
-use super::read::{PARSE_STACK_BYTES, PARSE_TIMEOUT};
+use super::read::{PARSE_PERMITS, PARSE_STACK_BYTES, PARSE_TIMEOUT, block_on};
 use super::{
     NotRegular, codec, hex, open_regular, read::BINARY_EXTENSIONS, resolve_path, revision,
 };
@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 use std::{
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
+use tokio_util::sync::CancellationToken;
 
 /// Text past this many bytes is cut at its last whole line.
 const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -39,7 +41,13 @@ struct Location {
 /// Reads `input` (absolute, `~/…` or relative to `cwd`) for display. Only a
 /// file under `cwd` or `output` is served; any other path is
 /// `file_outside_workspace`.
-pub(crate) fn view(cwd: &Path, home: &Path, output: &Path, input: &str) -> Result<Value, RpcError> {
+pub(crate) fn view(
+    cwd: &Path,
+    home: &Path,
+    output: &Path,
+    input: &str,
+    cancel: &CancellationToken,
+) -> Result<Value, RpcError> {
     let (path, location) = locate(cwd, home, input)?;
     let roots =
         [cwd, output].map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned()));
@@ -114,7 +122,7 @@ pub(crate) fn view(cwd: &Path, home: &Path, output: &Path, input: &str) -> Resul
     if let Some(office) = extension.as_deref().and_then(Office::from_extension)
         && bytes.starts_with(ZIP_MAGIC)
     {
-        return office_text(reply, office, file, bytes, size, input);
+        return office_text(reply, office, file, bytes, size, input, cancel);
     }
     if bytes.starts_with(PDF_MAGIC)
         || extension.is_some_and(|extension| BINARY_EXTENSIONS.contains(&extension.as_str()))
@@ -236,6 +244,7 @@ fn office_text(
     mut bytes: Vec<u8>,
     size: u64,
     input: &str,
+    cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
     if size > OFFICE_MAX_BYTES {
         return Ok(binary(reply));
@@ -251,7 +260,7 @@ fn office_text(
     if bytes.len() as u64 > OFFICE_MAX_BYTES {
         return Ok(binary(reply));
     }
-    let Some(extracted) = extract_office(office, bytes, input)? else {
+    let Some(extracted) = extract_office(office, bytes, input, cancel)? else {
         return Ok(binary(reply));
     };
     let mut text = String::new();
@@ -280,12 +289,28 @@ fn extract_office(
     office: Office,
     bytes: Vec<u8>,
     input: &str,
+    cancel: &CancellationToken,
 ) -> Result<Option<office::OfficeText>, RpcError> {
+    let permit = block_on(async {
+        let semaphore = Arc::clone(&PARSE_PERMITS);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            permit = semaphore.acquire_owned() => permit.ok(),
+        }
+    });
+    let Some(permit) = permit else {
+        return Err(RpcError::interrupted());
+    };
+    if cancel.is_cancelled() {
+        return Err(RpcError::interrupted());
+    }
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("lacus-view-office".into())
         .stack_size(PARSE_STACK_BYTES)
         .spawn(move || {
+            let _permit = permit;
             let parsed = std::panic::catch_unwind(|| office::extract(office, &bytes));
             let _ = sender.send(parsed);
         });
@@ -294,6 +319,9 @@ fn extract_office(
     }
     let deadline = Instant::now() + PARSE_TIMEOUT;
     loop {
+        if cancel.is_cancelled() {
+            return Err(RpcError::interrupted());
+        }
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(Ok(Ok(extracted))) => return Ok(Some(extracted)),
             Ok(Ok(Err(_))) | Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {

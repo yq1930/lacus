@@ -43,12 +43,29 @@ const signedIn = computed(() => provider.value?.account?.state.authenticated ===
 const title = computed(() => identity.value?.name || identity.value?.email || t("account"))
 const signInTitle = computed(() => provider.value?.displayName ? text(`Sign in to ${provider.value.displayName}`, `登录 ${provider.value.displayName}`) : t("signIn"))
 const meters = computed(() => usage.value ? usageMeters(usage.value, { credits: t("credits"), hours: (n) => t("windowHours", { n }), days: (n) => t("windowDays", { n }) }) : [])
+const DETERMINISTIC_RESET_ERRORS = new Set([
+  "account_invalid_input",
+  "account_reset_denied",
+  "account_reset_blocked",
+  "account_required",
+  "account_changed",
+  "account_recovery_required",
+  "account_identity_rejected",
+  "account_invalid_store",
+  "account_unsupported_schema",
+])
+
 watch([() => provider.value?.providerId, () => identity.value?.issuer, () => identity.value?.subject, signedIn], () => {
   ++loadSeq
   ++batchesSeq
   pendingReset.value = undefined
   usage.value = undefined
   referral.value = undefined
+}, { flush: "sync" })
+watch(() => usage.value?.subscriptionId, (subscriptionId) => {
+  if (subscriptionId !== undefined && pendingReset.value !== undefined && pendingReset.value.subscriptionId !== subscriptionId) {
+    pendingReset.value = undefined
+  }
 }, { flush: "sync" })
 function syncAccount(): void {
   void import("../../stores/account").then(({ useAccountStore }) => { void useAccountStore().refresh() }).catch(() => undefined)
@@ -102,7 +119,7 @@ async function recover(): Promise<void> {
   try {
     await connection.client.call("account.recover", { providerId: recoveryProvider.value }, readAck)
     if (unmounted) return
-    await Promise.all([load(), useModelsStore().load()])
+    await Promise.all([load(), useModelsStore().load(true)])
     if (unmounted) return
     syncAccount()
   } catch (cause) {
@@ -123,7 +140,7 @@ async function logout(): Promise<void> {
     await connection.client.call("account.logout", { providerId: current.providerId }, readAck)
     if (unmounted) return
     pendingReset.value = undefined
-    await Promise.all([load(), useModelsStore().load()])
+    await Promise.all([load(), useModelsStore().load(true)])
     if (unmounted) return
     syncAccount()
   } catch (cause) {
@@ -177,7 +194,18 @@ async function applyReset(resetType: "window" | "monthly_full"): Promise<void> {
     if (unmounted) return
     if (batchesOpen.value) await loadBatches()
     if (unmounted) return
-  } catch (cause) { if (!unmounted) resetError.value = `${messageFrom(cause)} ${text("Retry the same reset to safely check its result; no second credit will be consumed.", "请重试同一种重置以安全确认结果；不会重复消耗额度。")}` }
+  } catch (cause) {
+    if (!unmounted) {
+      const deterministic = cause instanceof RpcError
+        && (cause.code === -32602 || (cause.appError !== undefined && DETERMINISTIC_RESET_ERRORS.has(cause.appError)))
+      if (deterministic) {
+        pendingReset.value = undefined
+        resetError.value = messageFrom(cause)
+      } else {
+        resetError.value = `${messageFrom(cause)} ${text("Retry the same reset to safely check its result; no second credit will be consumed.", "请重试同一种重置以安全确认结果；不会重复消耗额度。")}`
+      }
+    }
+  }
   finally { if (!unmounted) saving.value = false }
 }
 function safeFormatDate(iso: string | number | undefined, mode: "date" | "datetime"): string {

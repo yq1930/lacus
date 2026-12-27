@@ -724,21 +724,13 @@ export function createMarkdownTable(tableComponent: Component): Component {
       onMounted(() => { void nextTick(enhanceSortableTable) })
       watch([renderedNode, sortCol, sortDir, () => props.node.loading], () => { void nextTick(enhanceSortableTable) })
 
-      function exportCsv(): void {
-        if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return
+      async function exportCsv(): Promise<void> {
         const csv = `\ufeff${tableCsv(renderedNode.value)}\r\n`
-        const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
-        const url = URL.createObjectURL(blob)
         try {
-          const anchor = document.createElement("a")
-          anchor.href = url
-          anchor.download = "table.csv"
-          anchor.style.display = "none"
-          document.body.append(anchor)
-          anchor.click()
-          anchor.remove()
-        } finally {
-          URL.revokeObjectURL(url)
+          const saved = await saveFile("table.csv", csv, "text/csv;charset=utf-8")
+          if (saved !== undefined) toast.push({ tone: "success", title: t("export.saved"), description: saved })
+        } catch (cause) {
+          toast.push({ tone: "danger", title: t("export.saveFailed"), description: cause instanceof Error ? cause.message : String(cause) })
         }
       }
       async function copy(text: string): Promise<void> {
@@ -779,7 +771,7 @@ export function createMarkdownTable(tableComponent: Component): Component {
               "data-variant": "ghost",
               "data-size": "xs",
               "aria-label": t("markdown.exportCsv"),
-              onClick: () => exportCsv(),
+              onClick: () => void exportCsv(),
             }, [h(Download, { "aria-hidden": "true" }), t("markdown.exportCsv")]),
           )
         }
@@ -805,6 +797,9 @@ export function createMarkdownTable(tableComponent: Component): Component {
 async function svgToPngBlob(markup: string, fallbackWidth: number, fallbackHeight: number): Promise<Blob> {
   const parser = new DOMParser()
   const doc = parser.parseFromString(markup, "image/svg+xml")
+  if (doc.querySelector("parsererror") !== null) {
+    throw new Error("Could not parse SVG markup")
+  }
   const svg = doc.documentElement
   if (!svg.getAttribute("xmlns")) svg.setAttribute("xmlns", "http://www.w3.org/2000/svg")
   const viewBox = svg.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number)
@@ -838,10 +833,14 @@ async function svgToPngBlob(markup: string, fallbackWidth: number, fallbackHeigh
   ctx.scale(scale, scale)
   ctx.drawImage(image, 0, 0, width, height)
   return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob === null) reject(new Error("PNG encoding failed"))
-      else resolve(blob)
-    }, "image/png")
+    try {
+      canvas.toBlob((blob) => {
+        if (blob === null) reject(new Error("PNG encoding failed"))
+        else resolve(blob)
+      }, "image/png")
+    } catch (cause) {
+      reject(cause instanceof Error ? cause : new Error(String(cause)))
+    }
   })
 }
 
@@ -878,9 +877,12 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
       function renderedSvg(): string {
         const svg = svgElement()
         if (svg === null) return ""
+        if (typeof XMLSerializer === "function") {
+          const serialized = new XMLSerializer().serializeToString(svg)
+          if (serialized !== "") return serialized
+        }
         const outer = (svg as { outerHTML?: unknown }).outerHTML
-        if (typeof outer === "string" && outer !== "") return outer
-        return typeof XMLSerializer === "function" ? new XMLSerializer().serializeToString(svg) : ""
+        return typeof outer === "string" ? outer : ""
       }
       function openPreview(): void {
         const context = link?.value

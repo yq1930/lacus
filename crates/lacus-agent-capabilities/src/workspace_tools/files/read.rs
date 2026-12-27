@@ -53,7 +53,7 @@ pub(super) const PARSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// them must not overflow the stack of the process hosting every Session.
 pub(super) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// How many document parsers may run at once, including abandoned ones.
-static PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
+pub(super) static PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
 
 /// Known binary extensions, refused once the head shows the content is not an
@@ -1735,7 +1735,7 @@ fn off_thread<T: Send + 'static>(
 }
 
 /// Polls one cancellation-aware permit future without a runtime context.
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(super) fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(std::thread::Thread);
     impl Wake for ThreadWaker {
         fn wake(self: Arc<Self>) {

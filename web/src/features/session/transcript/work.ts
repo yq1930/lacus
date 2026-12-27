@@ -126,6 +126,8 @@ export function groupRows(rows: readonly TimelineRow[], view: TranscriptView = "
         continue
       }
       work.push(toToolItem(row))
+    } else if (row.kind === "assistant" && row.text === "" && !row.streaming) {
+      continue
     } else {
       flush()
       display.push({ key: row.key, kind: "row", row })

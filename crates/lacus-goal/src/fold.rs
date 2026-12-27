@@ -216,6 +216,10 @@ pub struct Fold {
     pub evaluations: BTreeMap<u64, String>,
     /// The first conclusion input from each evaluation's own evaluator.
     pub conclusions: BTreeMap<u64, u64>,
+    /// The parsed first conclusion for each evaluation, retained for rebuild recovery.
+    pub conclusion_details: BTreeMap<u64, (u64, Conclusion)>,
+    /// Evaluations for which an `evaluated_continuation` has already been written.
+    pub evaluated_continuations: BTreeSet<u64>,
     /// Sequence of the latest live keyed goal block.
     pub last_block: u64,
     /// The lines this branch opened that ended.
@@ -247,6 +251,7 @@ enum FoldEntry {
         is_operator: bool,
         after: Option<String>,
         is_continuation: bool,
+        evaluated_continuation: Option<u64>,
         conclusion: Option<Conclusion>,
         goal_blocks: Vec<GoalBlock>,
     },
@@ -308,6 +313,14 @@ impl FoldEntry {
                     .and_then(|attrs| attrs.get("kind"))
                     .map(String::as_str)
                     == Some("continuation");
+                let evaluated_continuation = is_continuation
+                    .then(|| {
+                        first
+                            .as_ref()
+                            .and_then(|attrs| attrs.get("evaluation"))
+                            .and_then(|value| sequence_of(value))
+                    })
+                    .flatten();
                 let conclusion = first_text.and_then(conclusion_of);
                 let mut goal_blocks = Vec::new();
                 for raw in &data.blocks {
@@ -351,6 +364,7 @@ impl FoldEntry {
                     is_operator,
                     after,
                     is_continuation,
+                    evaluated_continuation,
                     conclusion,
                     goal_blocks,
                 })
@@ -447,6 +461,7 @@ impl Fold {
                 is_operator,
                 after,
                 is_continuation,
+                evaluated_continuation,
                 conclusion,
                 goal_blocks,
             } => {
@@ -465,12 +480,17 @@ impl Fold {
                 if *is_continuation {
                     self.continuations.push(*sequence);
                 }
+                if let Some(evaluation) = evaluated_continuation {
+                    self.evaluated_continuations.insert(*evaluation);
+                }
                 if let Some(conclusion) = conclusion {
                     let evaluation = conclusion.evaluation;
                     if self.evaluations.get(&evaluation) == Some(&conclusion.evaluator)
                         && !self.conclusions.contains_key(&evaluation)
                     {
                         self.conclusions.insert(evaluation, *sequence);
+                        self.conclusion_details
+                            .insert(evaluation, (*sequence, conclusion.clone()));
                     }
                 }
                 for block in goal_blocks {
@@ -677,7 +697,10 @@ pub fn decide_conclusion(
     if fold.conclusions.get(&evaluation).copied() != Some(sequence) {
         return None;
     }
-    if !fold.is_current(evaluation) || !fold.running() {
+    if !fold.is_current(evaluation)
+        || !fold.running()
+        || fold.evaluated_continuations.contains(&evaluation)
+    {
         return None;
     }
     Some(match conclusion.result {

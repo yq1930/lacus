@@ -159,6 +159,7 @@ struct OpenDoc {
     version: i32,
     hash: [u8; 32],
     last_used: u64,
+    synced_at_rev: u64,
 }
 
 struct DocGuard<'a> {
@@ -300,7 +301,7 @@ impl Server {
                 operation.name()
             )));
         }
-        let (_doc_guard, _, _) = self.sync_document(query, deadline, cancel).await?;
+        let (_doc_guard, _, _, _) = self.sync_document(query, deadline, cancel).await?;
         let document = json!({ "uri": query.uri });
         let mut params = json!({ "textDocument": document });
         if operation.needs_position() {
@@ -374,8 +375,7 @@ impl Server {
         let initialized = self.ready(deadline, cancel).await?;
         let key = diagnostics_key(query.uri);
         let mut changed = self.diagnostics_changed.subscribe();
-        let before_uri_rev = self.cached_diagnostics_rev(&key);
-        let (_doc_guard, doc_changed, doc_version) =
+        let (_doc_guard, _doc_changed, doc_version, synced_at_rev) =
             self.sync_document(query, deadline, cancel).await?;
         let supports_pull = !matches!(
             initialized.capabilities.get("diagnosticProvider"),
@@ -392,21 +392,18 @@ impl Server {
                 )
                 .await?;
             let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
-                self.cached_diagnostics(&key).unwrap_or_default()
+                self.fresh_diagnostics(&key, synced_at_rev, doc_version)
+                    .unwrap_or_default()
             } else {
                 let parsed = report_diagnostics(&outcome).ok_or_else(|| {
                     LspError::failed(format!("{id} sent a malformed diagnostics result."))
                 })?;
                 // Merge pull results with pushed `publishDiagnostics` (e.g. rust-analyzer
                 // checkOnSave cargo diagnostics) so neither diagnostic channel erases the other.
-                // When the document just changed, merge only fresh post-sync pushes so stale
-                // pre-edit cached errors are never resurrected.
+                // Merge only pushes newer than the document's last sync revision so stale
+                // pre-edit cached errors are never resurrected even when sync_document ran earlier.
                 let mut merged = parsed;
-                let pushed = if doc_changed {
-                    self.fresh_diagnostics(&key, before_uri_rev, doc_version)
-                } else {
-                    self.cached_diagnostics(&key)
-                };
+                let pushed = self.fresh_diagnostics(&key, synced_at_rev, doc_version);
                 if let Some(pushed) = pushed {
                     for item in pushed {
                         let duplicate = merged.iter().any(|existing| {
@@ -424,16 +421,17 @@ impl Server {
             };
             return Ok(Answer::Diagnostics(diagnostics));
         }
-        if !doc_changed && let Some(diagnostics) = self.cached_diagnostics(&key) {
+        if let Some(diagnostics) = self.fresh_diagnostics(&key, synced_at_rev, doc_version) {
             return Ok(Answer::Diagnostics(diagnostics));
         }
         // Push-only servers publish asynchronously after didOpen/didChange.
         // Wait for a fresh notification whose version is at least `doc_version`
+        // and whose revision is strictly newer than when this version was synced,
         // so an in-flight stale push from a previous revision never wins.
         let wait_until = (Instant::now() + Duration::from_millis(1_200)).min(deadline);
         let mut before = *changed.borrow();
         loop {
-            if let Some(diagnostics) = self.fresh_diagnostics(&key, before_uri_rev, doc_version) {
+            if let Some(diagnostics) = self.fresh_diagnostics(&key, synced_at_rev, doc_version) {
                 return Ok(Answer::Diagnostics(diagnostics));
             }
             if Instant::now() >= wait_until {
@@ -450,12 +448,7 @@ impl Server {
             };
             before = *revision;
         }
-        if doc_changed {
-            return Ok(Answer::DiagnosticsPending);
-        }
-        Ok(Answer::Diagnostics(
-            self.cached_diagnostics(&key).unwrap_or_default(),
-        ))
+        Ok(Answer::DiagnosticsPending)
     }
 
     /// Warms up the server by completing `initialize` and sending `didOpen`+`didSave`
@@ -542,14 +535,6 @@ impl Server {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    fn cached_diagnostics(&self, key: &str) -> Option<Vec<Diagnostic>> {
-        let diagnostics = self
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        diagnostics.get(key).map(|entry| entry.items.clone())
-    }
-
     fn fresh_diagnostics(
         &self,
         key: &str,
@@ -586,8 +571,9 @@ impl Server {
         query: &Query<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<(DocGuard<'_>, bool, u64), LspError> {
+    ) -> Result<(DocGuard<'_>, bool, u64, u64), LspError> {
         let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
+        let key = diagnostics_key(query.uri);
         let mut documents = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(LspError::cancelled()),
@@ -611,12 +597,18 @@ impl Server {
         if let Some(document) = documents.get_mut(query.uri) {
             document.last_used = last_used;
             if document.hash == hash {
-                return Ok((guard, false, u64::try_from(document.version).unwrap_or(0)));
+                return Ok((
+                    guard,
+                    false,
+                    u64::try_from(document.version).unwrap_or(0),
+                    document.synced_at_rev,
+                ));
             }
             let version = document
                 .version
                 .checked_add(1)
                 .expect("document version overflow");
+            let synced_at_rev = self.cached_diagnostics_rev(&key);
             self.notify_before(
                 "textDocument/didChange",
                 json!({
@@ -641,7 +633,8 @@ impl Server {
                 .await;
             document.version = version;
             document.hash = hash;
-            return Ok((guard, true, u64::try_from(version).unwrap_or(0)));
+            document.synced_at_rev = synced_at_rev;
+            return Ok((guard, true, u64::try_from(version).unwrap_or(0), synced_at_rev));
         }
         if documents.len() >= MAX_OPEN_DOCS {
             let oldest = {
@@ -654,6 +647,10 @@ impl Server {
             };
             if let Some(oldest) = oldest {
                 documents.remove(&oldest);
+                self.diagnostics
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&diagnostics_key(&oldest));
                 self.notify_before(
                     "textDocument/didClose",
                     json!({ "textDocument": { "uri": oldest } }),
@@ -663,6 +660,7 @@ impl Server {
                 .map_err(|fault| self.failure(fault))?;
             }
         }
+        let synced_at_rev = self.cached_diagnostics_rev(&key);
         self.notify_before(
             "textDocument/didOpen",
             json!({ "textDocument": {
@@ -691,9 +689,10 @@ impl Server {
                 version: 1,
                 hash,
                 last_used,
+                synced_at_rev,
             },
         );
-        Ok((guard, true, 1))
+        Ok((guard, true, 1, synced_at_rev))
     }
 
     /// Asks the server to shut down and exit, then stops the process if it

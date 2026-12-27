@@ -5,6 +5,7 @@ import { Plus, Search, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
+import { RpcError } from "../../rpc/client"
 import { readManagement, type ManagementModel, type ManagementProvider } from "../../rpc/management"
 import { readAck } from "../../rpc/read"
 import type { ProviderModel } from "../../rpc/protocol"
@@ -99,7 +100,7 @@ const tierOptions = computed<UiSelectOption[]>(() => [
 const completing = computed(() => (original.value?.missingLimits.length ?? 0) > 0)
 function snapshot(): string { return JSON.stringify([modelId.value, name.value, numericText(context.value), numericText(output.value), tools.value, vision.value, reasoning.value, efforts.value, effort.value, tier.value, endpoint.value]) }
 watch(() => editing.value && snapshot() !== baseline.value, (value) => { dirty.value = value }, { flush: "sync" })
-function open(model?: ManagementModel): void {
+function syncForm(model?: ManagementModel): void {
   original.value = model
   modelId.value = model?.model.modelId ?? ""
   name.value = model?.model.displayName ?? ""
@@ -115,8 +116,20 @@ function open(model?: ManagementModel): void {
   tier.value = preferences?.serviceTier ?? ""
   endpoint.value = model?.endpointOverride ?? ""
   expectedVersion.value = props.provider.version
-  error.value = ""
   baseline.value = snapshot()
+}
+watch(() => props.provider.version, (version) => {
+  if (!editing.value || dirty.value) return
+  if (original.value === undefined) {
+    expectedVersion.value = version
+    return
+  }
+  const fresh = (props.provider.models ?? []).find((entry) => entry.model.modelId === original.value?.model.modelId)
+  if (fresh !== undefined) syncForm(fresh)
+})
+function open(model?: ManagementModel): void {
+  syncForm(model)
+  error.value = ""
   editing.value = true
 }
 async function close(): Promise<void> {
@@ -127,12 +140,28 @@ async function close(): Promise<void> {
 }
 async function mutate(method: string, params: Record<string, unknown>, version = props.provider.version): Promise<ManagementProvider> {
   const providerId = props.provider.providerId
-  await connection.client.call(method, { providerId, expectedVersion: version, ...params }, readAck)
+  try {
+    await connection.client.call(method, { providerId, expectedVersion: version, ...params }, readAck)
+  } catch (cause) {
+    if (cause instanceof RpcError && cause.appError === "provider_conflict") {
+      try {
+        const view = await connection.client.call("provider.management", { providerId }, readManagement)
+        const fresh = view.providers.find((p) => p.providerId === providerId)
+        if (fresh !== undefined) {
+          emit("updated", fresh)
+          if (editing.value) expectedVersion.value = fresh.version
+        }
+      } catch {
+        // Keep the original conflict error.
+      }
+    }
+    throw cause
+  }
   const view = await connection.client.call("provider.management", { providerId }, readManagement)
   const updated = view.providers.find((p) => p.providerId === providerId)
   if (!updated) throw new Error(view.errors[0]?.message ?? t("unavailable"))
   emit("updated", updated)
-  await useModelsStore().load()
+  await useModelsStore().load(true)
   return updated
 }
 async function toggle(model: ManagementModel): Promise<void> {

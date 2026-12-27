@@ -45,6 +45,8 @@ export type ClientHandlers = {
 }
 
 const REQUEST_TIMEOUT_MS = 30_000
+const CONNECT_TIMEOUT_MS = 10_000
+const CONNECT_PROBE_GRACE_MS = 3_000
 const HEARTBEAT_INTERVAL_MS = 20_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 const PROBE_TIMEOUT_MS = 5_000
@@ -63,6 +65,9 @@ export class RpcClient {
   private pending = new Map<number, Pending>()
   private heartbeat: ReturnType<typeof setInterval> | undefined
   private retry: ReturnType<typeof setTimeout> | undefined
+  private connectTimer: ReturnType<typeof setTimeout> | undefined
+  private openedAt = 0
+  private epoch = 0
   private attempt = 0
   private connectedOnce = false
   private stopped = false
@@ -79,7 +84,11 @@ export class RpcClient {
 
   stop(): void {
     this.stopped = true
+    this.epoch += 1
     clearTimeout(this.retry)
+    this.retry = undefined
+    clearTimeout(this.connectTimer)
+    this.connectTimer = undefined
     clearInterval(this.heartbeat)
     this.heartbeat = undefined
     this.socket?.close()
@@ -89,6 +98,7 @@ export class RpcClient {
   retryNow(): void {
     if (this.socket !== undefined || this.stopped) return
     clearTimeout(this.retry)
+    this.retry = undefined
     this.open()
   }
 
@@ -106,7 +116,13 @@ export class RpcClient {
       this.retryNow()
       return
     }
-    if (!this.handshaken || this.probing) return
+    if (!this.handshaken) {
+      if (socket.readyState === WebSocket.CONNECTING && Date.now() - this.openedAt > CONNECT_PROBE_GRACE_MS) {
+        this.abandon(socket)
+      }
+      return
+    }
+    if (this.probing) return
     this.probing = true
     void this.ping(PROBE_TIMEOUT_MS).finally(() => {
       this.probing = false
@@ -137,24 +153,41 @@ export class RpcClient {
 
   private open(): void {
     if (this.socket !== undefined || this.stopped) return
+    clearTimeout(this.retry)
+    this.retry = undefined
+    clearTimeout(this.connectTimer)
+    this.connectTimer = undefined
+    const epoch = ++this.epoch
+    this.openedAt = Date.now()
     this.handlers.phase(this.connectedOnce ? "reconnecting" : "connecting")
     const scheme = location.protocol === "https:" ? "wss:" : "ws:"
     const socket = new WebSocket(`${scheme}//${location.host}/ws`)
     this.socket = socket
     let opened = false
+    this.connectTimer = setTimeout(() => {
+      if (this.socket === socket && socket.readyState === WebSocket.CONNECTING) {
+        this.abandon(socket)
+      }
+    }, CONNECT_TIMEOUT_MS)
     socket.onopen = () => {
+      if (this.socket !== socket) return
+      clearTimeout(this.connectTimer)
+      this.connectTimer = undefined
       opened = true
       void this.handshake()
     }
     socket.onmessage = (event) => this.receive(event.data)
-    socket.onclose = () => this.closed(socket, opened)
+    socket.onclose = () => this.closed(socket, opened, epoch)
   }
 
-  private closed(socket: WebSocket, opened: boolean): void {
+  private closed(socket: WebSocket, opened: boolean, epoch: number): void {
     if (this.socket !== socket) return
     this.socket = undefined
     this.handshaken = false
+    clearTimeout(this.connectTimer)
+    this.connectTimer = undefined
     clearInterval(this.heartbeat)
+    this.heartbeat = undefined
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
       pending.reject(new ConnectionLost("Connection closed"))
@@ -162,7 +195,7 @@ export class RpcClient {
     }
     if (this.stopped) return
     if (opened) this.schedule()
-    else void this.diagnoseRefusal()
+    else void this.diagnoseRefusal(epoch)
   }
 
   /**
@@ -172,9 +205,11 @@ export class RpcClient {
    */
   private abandon(socket: WebSocket): void {
     if (this.socket !== socket) return
+    socket.onopen = null
+    socket.onclose = null
     socket.onmessage = null
     socket.close()
-    this.closed(socket, true)
+    this.closed(socket, true, this.epoch)
   }
 
   /** Pings the current socket; one that does not answer is abandoned. A reply, even an error, shows it is alive. */
@@ -220,14 +255,14 @@ export class RpcClient {
    * the access cookie is still valid. Any other outcome (entry down, closing)
    * is retried.
    */
-  private async diagnoseRefusal(): Promise<void> {
+  private async diagnoseRefusal(epoch: number): Promise<void> {
     let signedOut = false
     try {
       signedOut = (await fetch("/api/auth/session", { cache: "no-store" })).status === 401
     } catch {
       signedOut = false
     }
-    if (this.stopped) return
+    if (this.stopped || epoch !== this.epoch || this.socket !== undefined) return
     if (signedOut) {
       this.stopped = true
       this.handlers.phase("unauthenticated")
@@ -239,10 +274,14 @@ export class RpcClient {
   private schedule(): void {
     // A probe may have reconnected while the refusal was being diagnosed.
     if (this.socket !== undefined || this.stopped) return
+    clearTimeout(this.retry)
     this.handlers.phase(this.connectedOnce ? "reconnecting" : "connecting")
     const delay = BACKOFF_MS[Math.min(this.attempt, BACKOFF_MS.length - 1)]!
     this.attempt += 1
-    this.retry = setTimeout(() => this.open(), delay)
+    this.retry = setTimeout(() => {
+      this.retry = undefined
+      this.open()
+    }, delay)
   }
 
   private receive(data: unknown): void {

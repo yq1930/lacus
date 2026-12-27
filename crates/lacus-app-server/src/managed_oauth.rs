@@ -322,7 +322,7 @@ impl Service {
             let _refresh_guard = s.lock_refresh(&c).await?;
             let mut lease = s.lease(&c).await?;
             let record = s.read(&mut lease, &c).await?;
-            s.refresh(lease, record, true, &c).await?;
+            s.refresh(lease, record, true, None, &c).await?;
             Ok(())
         })
         .await
@@ -1029,7 +1029,7 @@ impl Service {
         if let Some(lease) = self.reusable(&record, rejected)? {
             return Ok(lease);
         }
-        self.refresh(lease, record, false, cancel).await
+        self.refresh(lease, record, false, rejected, cancel).await
     }
     /// The record's lease when it needs no token request, after checking that
     /// it still belongs to the rejected account.
@@ -1061,6 +1061,7 @@ impl Service {
         lease: FileLease,
         mut record: Record,
         new_account: bool,
+        rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
@@ -1074,6 +1075,7 @@ impl Service {
         {
             return Err(OAuthError::InvalidStore("credential revision exhausted"));
         }
+        let expected_generation = record.state.as_ref().map(|state| state.generation);
         let stamp = (
             record
                 .state
@@ -1128,6 +1130,30 @@ impl Service {
             current.digest.clone(),
         ) != stamp
         {
+            if self.stopping.is_cancelled() {
+                return Err(OAuthError::Closed);
+            }
+            if cancel.is_cancelled() {
+                return Err(OAuthError::Cancelled);
+            }
+            if !new_account {
+                current.revision()?;
+                let current_tokens = current.tokens.as_ref().ok_or(OAuthError::Missing)?;
+                let current_state = current
+                    .state
+                    .as_ref()
+                    .ok_or(OAuthError::RecoveryRequired)?;
+                if expected_generation
+                    .is_some_and(|generation| generation != current_state.generation)
+                    || current_tokens.account_id != account_id
+                {
+                    return Err(OAuthError::AccountChanged);
+                }
+                if let Some(lease) = self.reusable(&current, rejected)? {
+                    return Ok(lease);
+                }
+                return Err(OAuthError::Transient(None));
+            }
             return self.credential_lease(&current);
         }
         if !new_account {

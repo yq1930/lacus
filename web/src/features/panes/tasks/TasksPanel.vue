@@ -193,7 +193,7 @@ async function poll(): Promise<void> {
 watch(tasks, (items) => {
   if (!items.some((task) => key(task) === selectedKey.value)) selectedKey.value = items[0] ? key(items[0]) : ""
 }, { immediate: true })
-watch([selectedKey, () => props.sessionId, () => selected.value?.finish, () => connection.phase], (next, previous) => {
+watch([selectedKey, () => props.sessionId, () => selected.value?.finish, () => connection.phase, canRead], (next, previous) => {
   invalidate()
   if (next[0] !== previous?.[0] || next[1] !== previous?.[1]) { output.value = ""; stopError.value = "" }
   if (next[0] !== previous?.[0]) { outputQuery.value = ""; outputMatchIndex.value = 0 }

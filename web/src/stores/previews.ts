@@ -149,6 +149,7 @@ export const usePreviewsStore = defineStore("previews", () => {
   const logsOpen = ref(false)
   const following = new Set<string>()
   const discovering = new Map<string, Promise<void>>()
+  const loadingConfigs = new Map<string, Promise<void>>()
   /** The Sessions whose preview showed the model's browser in this window. */
   const browserShown = new Set<string>()
 
@@ -175,15 +176,23 @@ export const usePreviewsStore = defineStore("previews", () => {
   }
 
   /** Reads the project's launch file; a missing one declares no servers. */
-  async function loadConfigs(sessionId: string): Promise<void> {
-    try {
-      const view = await chat.readFile(sessionId, LAUNCH_FILE)
-      const list = view.kind === "text" ? parseLaunch(view.text) : []
-      configs.value = { ...configs.value, [sessionId]: { list } }
-    } catch (cause) {
-      const missing = cause instanceof RpcError && cause.appError === "file_not_found"
-      configs.value = { ...configs.value, [sessionId]: missing ? { list: [] } : { error: message(cause) } }
-    }
+  function loadConfigs(sessionId: string): Promise<void> {
+    const inflight = loadingConfigs.get(sessionId)
+    if (inflight !== undefined) return inflight
+    const task = (async () => {
+      try {
+        const view = await chat.readFile(sessionId, LAUNCH_FILE)
+        const list = view.kind === "text" ? parseLaunch(view.text) : []
+        configs.value = { ...configs.value, [sessionId]: { list } }
+      } catch (cause) {
+        const missing = cause instanceof RpcError && cause.appError === "file_not_found"
+        configs.value = { ...configs.value, [sessionId]: missing ? { list: [] } : { error: message(cause) } }
+      }
+    })().finally(() => {
+      if (loadingConfigs.get(sessionId) === task) loadingConfigs.delete(sessionId)
+    })
+    loadingConfigs.set(sessionId, task)
+    return task
   }
 
   /** Finds the Session's servers still running from before this page load and follows their output. */
@@ -192,6 +201,9 @@ export const usePreviewsStore = defineStore("previews", () => {
     const pending = discovering.get(sessionId)
     if (pending !== undefined) return pending
     const task = (async () => {
+      if (configs.value[sessionId] === undefined || configs.value[sessionId]?.error !== undefined) {
+        await loadConfigs(sessionId)
+      }
       const listed = await connection.client.call("terminal.list", { owner: sessionId }, readTerminals)
       const known = servers.value[sessionId] ?? []
       const found = listed.filter((terminal) => terminal.command !== undefined && !known.some((server) => server.terminalId === terminal.terminalId))
@@ -199,8 +211,25 @@ export const usePreviewsStore = defineStore("previews", () => {
       const current = servers.value[sessionId] ?? []
       const fresh = found.filter((terminal) => !current.some((server) => server.terminalId === terminal.terminalId))
       if (fresh.length === 0) return
-      servers.value = { ...servers.value, [sessionId]: [...current, ...fresh.map((terminal) => ({ terminalId: terminal.terminalId, name: terminal.title, ready: false, exited: terminal.exited, logs: "" }))] }
-      for (const terminal of fresh) void follow(sessionId, terminal.terminalId)
+      const declared = configs.value[sessionId]?.list ?? []
+      const matched = fresh.map((terminal) => {
+        const config = declared.find((entry) => entry.name === terminal.title)
+        const url = config?.url ?? (config?.port === undefined ? undefined : `http://localhost:${config.port}/`)
+        return {
+          terminal,
+          port: config?.port,
+          server: {
+            terminalId: terminal.terminalId,
+            name: terminal.title,
+            ...(url === undefined ? {} : { url }),
+            ready: false,
+            exited: terminal.exited,
+            logs: "",
+          },
+        }
+      })
+      servers.value = { ...servers.value, [sessionId]: [...current, ...matched.map((item) => item.server)] }
+      for (const item of matched) void follow(sessionId, item.terminal.terminalId, item.port)
     })()
     discovering.set(sessionId, task)
     const settle = (): void => {
@@ -261,6 +290,11 @@ export const usePreviewsStore = defineStore("previews", () => {
       if (stillShown()) panes.setPreview(sessionId, undefined)
       return
     }
+    update(sessionId, saved.serverId, (current) => ({
+      ...current,
+      url: current.url ?? saved.url,
+      ready: true,
+    }))
     await show(sessionId, saved.url, saved.serverId, false, stillShown)
   }
 
@@ -353,12 +387,14 @@ export const usePreviewsStore = defineStore("previews", () => {
           continue
         }
         cursor = chunk.cursor
-        const logs = `${chunk.reset ? "" : server.logs}${cleanLog(chunk.data)}`.slice(-LOG_MAX)
-        const named = server.ready ? undefined : servedUrl(logs, port)
-        const ready = server.ready || named !== undefined || (server.url !== undefined && Date.now() - started > READY_AFTER_MS)
-        const url = server.url ?? named
+        const latest = find(sessionId, terminalId)
+        if (latest === undefined) return
+        const logs = `${chunk.reset ? "" : latest.logs}${cleanLog(chunk.data)}`.slice(-LOG_MAX)
+        const named = latest.ready ? undefined : servedUrl(logs, port)
+        const ready = latest.ready || named !== undefined || (latest.url !== undefined && Date.now() - started > READY_AFTER_MS)
+        const url = latest.url ?? named
         update(sessionId, terminalId, (current) => ({ ...current, logs, ready, ...(url === undefined ? {} : { url }), exited: chunk.exited, ...(chunk.exitCode === undefined ? {} : { exitCode: chunk.exitCode }) }))
-        if (ready && !server.ready && url !== undefined) {
+        if (ready && !latest.ready && url !== undefined) {
           const preview = previews.value[sessionId]
           if (preview?.serverId === terminalId) {
             try {

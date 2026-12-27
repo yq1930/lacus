@@ -55,7 +55,7 @@ export const useAccountStore = defineStore("account", () => {
   async function signOut(): Promise<void> {
     if (providerId.value === undefined) return
     await connection.client.call("account.logout", { providerId: providerId.value }, readAck)
-    await Promise.all([refresh(), useModelsStore().load()])
+    await Promise.all([refresh(), useModelsStore().load(true)])
   }
 
   return { providerId, name, email, plan, loaded, refresh, signOut }

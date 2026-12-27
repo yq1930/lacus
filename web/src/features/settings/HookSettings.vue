@@ -265,8 +265,10 @@ async function remove(row: HookRow): Promise<void> {
   if (await confirm.value?.open(s("Delete this hook?", "删除这个钩子？"), { confirmLabel: s("Delete", "删除"), detail: row.command }) !== true) return
   const document = catalog.value?.userDocument
   if (!document) return
-  const removed = await run(() => save(withoutHandler(document, row)))
-  if (removed && editing.value?.event === row.event && editing.value.group === row.group && editing.value.index === row.index) finishEditing()
+  const place = placeNow(row)
+  if (place === undefined) return
+  const removed = await run(() => save(withoutHandler(document, place)))
+  if (removed && editing.value?.event === place.event && editing.value.group === place.group && editing.value.index === place.index) finishEditing()
 }
 
 async function setAllDisabled(disabled: boolean): Promise<void> {

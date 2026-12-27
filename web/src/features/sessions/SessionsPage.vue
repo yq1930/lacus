@@ -232,7 +232,12 @@ async function bulk(kind: Kind): Promise<void> {
 }
 
 function dropArchived(sessionIds: readonly string[]): void {
-  if (archived.value !== undefined && sessionIds.length > 0) archived.value = { ...archived.value, sessions: archived.value.sessions.filter((session) => !sessionIds.includes(session.sessionId)) }
+  if (archived.value === undefined || sessionIds.length === 0) return
+  const remaining = archived.value.sessions.filter((session) => !sessionIds.includes(session.sessionId))
+  archived.value = { ...archived.value, sessions: remaining }
+  if (filter.value === "archived" && remaining.length === 0 && archived.value.nextCursor !== undefined && !archivedBusy.value) {
+    void loadArchived(true)
+  }
 }
 
 /** What a row's menu asks, as the sidebar answers it. */
@@ -392,8 +397,8 @@ onBeforeUnmount(() => {
               />
             </ul>
           </section>
-          <button v-if="filter === 'archived' && archived?.nextCursor" type="button" class="ui-button sessions-more" data-variant="secondary" data-size="sm" :disabled="archivedBusy" @click="loadArchived(true)">{{ t("sessions.loadMore") }}</button>
         </template>
+        <button v-if="filter === 'archived' && archived?.nextCursor" type="button" class="ui-button sessions-more" data-variant="secondary" data-size="sm" :disabled="archivedBusy" @click="loadArchived(true)">{{ t("sessions.loadMore") }}</button>
       </div>
 
       <div v-if="selecting" class="sessions-selection" role="toolbar" :aria-label="t('sessions.select')">

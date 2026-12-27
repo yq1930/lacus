@@ -299,7 +299,7 @@ async function clearAll(): Promise<void> {
 }
 
 watch(cwd, (next, before) => {
-  if (!mounted || before === "" || next === before) return
+  if (!mounted || busy.value || next === before) return
   error.value = ""
   void readList().catch((cause) => { if (mounted) error.value = messageFrom(cause) })
 })

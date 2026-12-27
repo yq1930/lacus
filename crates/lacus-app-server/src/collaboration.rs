@@ -912,6 +912,7 @@ struct Op {
     /// Covered by a `stop/interrupt`: no result input.
     suppressed: bool,
     delivered: bool,
+    written: bool,
     /// Cause of a refusal, handed to the waiting tool call with `delivered`.
     detail: Option<String>,
     waiter: Option<Waiter>,
@@ -1064,6 +1065,7 @@ impl CollaborationSession {
                     request,
                     suppressed: false,
                     delivered: false,
+                    written: false,
                     detail: None,
                     waiter: Some(sender),
                 },
@@ -1850,6 +1852,7 @@ impl CollaborationSession {
             request,
             suppressed: false,
             delivered: false,
+            written: false,
             detail: None,
             waiter: None,
         });
@@ -1958,8 +1961,11 @@ impl CollaborationSession {
         let Some(branch) = state.branches.get_mut(branch_id) else {
             return;
         };
-        if !written
-            && let Some(mut op) = branch.ops.remove(op)
+        if written {
+            if let Some(op) = branch.ops.get_mut(op) {
+                op.written = true;
+            }
+        } else if let Some(mut op) = branch.ops.remove(op)
             && let Some(waiter) = op.waiter.take()
         {
             waiter.send_replace(Some((
@@ -2105,7 +2111,7 @@ impl CollaborationSession {
         permission: Option<PermissionPolicy>,
     ) -> Result<CollaborationDelivery, Failure> {
         let sender = self.sender()?;
-        let (peer, new) = match &data.target {
+        let (mut peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
                 self.collaboration
                     .establish(
@@ -2138,11 +2144,10 @@ impl CollaborationSession {
                 agent_id,
                 session_id,
             } => {
-                let mut peer = self
+                let peer = self
                     .collaboration
                     .member(&self.session_id, agent_id, session_id)
                     .await?;
-                peer.worktree = self.restore_worktree(&peer).await?;
                 (peer, false)
             }
         };
@@ -2201,6 +2206,15 @@ impl CollaborationSession {
                 },
             );
         }
+        if !new {
+            match self.restore_worktree(&peer).await {
+                Ok(worktree) => peer.worktree = worktree,
+                Err(error) => {
+                    self.state.lock().unwrap().requests.remove(&member);
+                    return Err(error);
+                }
+            }
+        }
         let mut task = self.message_input(&sender, data.prompt.clone(), InputMode::Queue);
         if let Some(made) = &peer.worktree {
             task.blocks.push(worktree_block(made));
@@ -2220,6 +2234,14 @@ impl CollaborationSession {
                     }
                     self.discard_worktree(worktree.as_ref()).await;
                     return Err(member_create_failed(error.to_string()));
+                }
+                if peer.worktree.is_some()
+                    && let (Some(worktrees), Some(leader)) =
+                        (&self.collaboration.worktrees, self.cwd())
+                {
+                    let _ = worktrees
+                        .settle(Path::new(&peer.session.config().cwd), &leader)
+                        .await;
                 }
                 return Err(Refusal::MemberClosed.into());
             }
@@ -2649,7 +2671,7 @@ impl CollaborationSession {
                     branch
                         .ops
                         .iter()
-                        .filter(|(_, op)| !op.delivered)
+                        .filter(|(_, op)| !op.delivered && !op.written)
                         .map(|(id, _)| id.clone())
                         .collect()
                 });
@@ -3927,6 +3949,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
                         "collaboration/delivered",
                         "collaboration/result",
                         "input/message",
+                        "input/applied",
                         "input/consumed",
                         "input/deleted",
                         "step/tool-call",

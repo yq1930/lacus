@@ -223,8 +223,17 @@ impl FileTools {
                 "The turn has not ended; undo its file changes after it ends",
             ));
         }
-        paths.sort();
-        if paths.is_empty() || paths.windows(2).any(|pair| pair[0] == pair[1]) {
+        paths.sort_by(|a, b| {
+            super::normalized_write_key(Path::new(a))
+                .cmp(&super::normalized_write_key(Path::new(b)))
+                .then_with(|| a.cmp(b))
+        });
+        if paths.is_empty()
+            || paths.windows(2).any(|pair| {
+                super::normalized_write_key(Path::new(&pair[0]))
+                    == super::normalized_write_key(Path::new(&pair[1]))
+            })
+        {
             return Err(RpcError::invalid("paths must name distinct files"));
         }
         let mut records = Vec::with_capacity(paths.len());

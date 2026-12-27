@@ -530,8 +530,10 @@ pub fn marker_of(text: &str, element: &str) -> Option<Marker> {
     while let Some(equals) = attrs[at..].find('=') {
         let equals = at + equals;
         let name_start = attrs[..equals]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |index| index + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(0, |(index, c)| index + c.len_utf8());
         let quoted = attrs[equals + 1..]
             .strip_prefix('"')
             .and_then(|after| after.find('"').map(|quote| (after, quote)));
@@ -556,7 +558,7 @@ pub fn value(text: &str, label: &str) -> Option<String> {
     let marker = format!("\n{label}\n");
     let start = text.find(&marker)?;
     let end = text.rfind("\n\n")?;
-    if end < start {
+    if end < start + marker.len() {
         return None;
     }
     Some(unescape(&text[start + marker.len()..end]))

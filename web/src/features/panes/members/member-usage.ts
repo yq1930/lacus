@@ -49,8 +49,8 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
       const view = chat.views[sessionId]
       if (view !== undefined && !view.methods.includes("session.usage.report")) continue
       const state = `${key}|${view?.running === true ? "running" : "idle"}|${view === undefined ? "noview" : "view"}`
-      if (attempted.get(sessionId) === state) continue
-      attempted.set(sessionId, state)
+      if (attempted.get(key) === state) continue
+      attempted.set(key, state)
       const token = ++tokenSeq
       latest.set(key, token)
       void chat.usageReport(sessionId).then((report) => {
@@ -61,7 +61,7 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
         const target = chat.views[sessionId]
         if (target !== undefined) target.usageReport = report
       }).catch(() => {
-        if (latest.get(key) === token) attempted.delete(sessionId)
+        if (latest.get(key) === token) attempted.delete(key)
       })
     }
   }

@@ -334,6 +334,7 @@ impl Owner {
         // The decisions the previous generation owed are taken once, before
         // any live event.
         self.decide_end();
+        self.recover_evaluations();
         self.settle();
         self.budget_decide();
         let start = self.state.lock().unwrap().start;
@@ -624,6 +625,50 @@ impl Owner {
         });
     }
 
+    /// Recovers pending evaluator conclusions and ended/failed evaluations that
+    /// were not yet acted upon before a reload.
+    fn recover_evaluations(self: &Arc<Self>) {
+        let (pending_conclusions, failed_evaluations) = {
+            let state = self.state.lock().unwrap();
+            let fold = &state.fold;
+            let pending_conclusions: Vec<(u64, Conclusion)> = fold
+                .conclusion_details
+                .values()
+                .filter(|(seq, conclusion)| match fold::decide_conclusion(fold, *seq, conclusion) {
+                    Some(ConclusionAction::Continue) => {
+                        !fold.turn_open()
+                            && !fold.interrupted()
+                            && fold.turn_start <= conclusion.evaluation
+                            && fold
+                                .turn_end
+                                .is_none_or(|end| end.sequence <= conclusion.evaluation)
+                    }
+                    Some(_) => true,
+                    None => false,
+                })
+                .cloned()
+                .collect();
+            let failed_evaluations: Vec<u64> = fold
+                .evaluations
+                .iter()
+                .filter(|(evaluation, evaluator)| {
+                    fold.running()
+                        && fold.is_current(**evaluation)
+                        && !fold.conclusions.contains_key(*evaluation)
+                        && (fold.ended.contains(*evaluator) || fold.failed.contains(*evaluator))
+                })
+                .map(|(evaluation, _)| *evaluation)
+                .collect();
+            (pending_conclusions, failed_evaluations)
+        };
+        for (sequence, conclusion) in pending_conclusions {
+            self.concluded(sequence, conclusion);
+        }
+        for evaluation in failed_evaluations {
+            self.evaluation_failed(evaluation);
+        }
+    }
+
     /// The decision a live `turn/end` at `sequence` takes: the evaluator
     /// role's report, or the branch's own turn-end decision.
     fn turn_decision(self: &Arc<Self>, sequence: u64, turn_start: u64, end: TurnEndData) {
@@ -777,7 +822,12 @@ impl Owner {
     fn evaluation_failed(self: &Arc<Self>, evaluation: u64) {
         self.task(format!("failed:{evaluation}"), move |owner| {
             Box::pin(async move {
-                let current = owner.state.lock().unwrap().fold.is_current(evaluation);
+                let current = {
+                    let state = owner.state.lock().unwrap();
+                    state.fold.running()
+                        && state.fold.is_current(evaluation)
+                        && !state.fold.conclusions.contains_key(&evaluation)
+                };
                 if !current {
                     return Ok(());
                 }

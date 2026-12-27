@@ -58,7 +58,7 @@ function onMessage(event: MessageEvent): void {
       target.postMessage({ lacusWidget: "show", html: widgetDocument(code.value, widgetTheme()) }, "*")
       return
     case "height":
-      if (typeof data.height !== "number") return
+      if (showCode.value || typeof data.height !== "number" || !Number.isFinite(data.height) || data.height <= 0) return
       height.value = clampHeight(data.height)
       rememberHeight(code.value, height.value)
       return

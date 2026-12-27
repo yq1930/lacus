@@ -457,6 +457,7 @@ onBeforeUnmount(() => {
         :terminal-id="terminal.terminalId"
         :session-id="sessionId"
         :visible="terminal.terminalId === active"
+        :panel-active="panelActive"
         @exited="onTerminalExited"
         @gone="terminals.forget(sessionId, $event)"
         @restart="reopenTerminal()"

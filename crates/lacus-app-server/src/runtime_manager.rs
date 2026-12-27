@@ -572,6 +572,11 @@ impl RuntimeService {
     /// configuration that does not read fails here and leaves the runtime as it
     /// was.
     pub fn install(self: &Arc<Self>, kind: Kind) -> Result<(), String> {
+        let _guard = self.config.lock().unwrap();
+        self.install_locked(kind)
+    }
+
+    fn install_locked(self: &Arc<Self>, kind: Kind) -> Result<(), String> {
         let fresh = self.runtimes.lock().unwrap().reload()?.plan(kind).clone();
         let index = Self::index(kind);
         // The decision, the plan it decides on and the command that plan starts
@@ -708,7 +713,7 @@ impl RuntimeService {
             let _ = std::fs::remove_file(&partial);
             return Err(format!("{}: {error}", path.display()));
         }
-        self.install(kind)
+        self.install_locked(kind)
     }
 
     /// Acquires `kind` and provides its launch command; `None` when the

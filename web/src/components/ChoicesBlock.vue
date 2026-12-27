@@ -51,6 +51,7 @@ const composing = ref(false)
 const canSendOther = computed(() => otherText.value.trim() !== "" && sending.value === undefined)
 
 let listening = false
+let active = false
 
 watch(choices, () => {
   activeIndex.value = 0
@@ -152,7 +153,7 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function attach(): void {
-  if (listening || !interactive.value || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  if (!active || listening || !interactive.value || typeof window === "undefined" || typeof window.addEventListener !== "function") return
   window.addEventListener("keydown", onWindowKeydown)
   listening = true
 }
@@ -163,10 +164,22 @@ function detach(): void {
   listening = false
 }
 
-onMounted(attach)
-onActivated(attach)
-onDeactivated(detach)
-onBeforeUnmount(detach)
+onMounted(() => {
+  active = true
+  attach()
+})
+onActivated(() => {
+  active = true
+  attach()
+})
+onDeactivated(() => {
+  active = false
+  detach()
+})
+onBeforeUnmount(() => {
+  active = false
+  detach()
+})
 
 function insertToComposer(choice: string): void {
   if (insertPrompt === undefined) return

@@ -59,18 +59,24 @@ function alignedSection(localLines: readonly string[], snippetLines: readonly st
   const last = [...snippetLines].reverse().find((line) => line.trim() !== "")
   if (first === undefined || last === undefined) return undefined
   const matches: Array<{ start: number; end: number }> = []
-  for (let index = 0; index < localLines.length && matches.length < 4; index++) {
+  for (let index = 0; index < localLines.length && matches.length < 8; index++) {
     if (localLines[index]!.trim() !== first.trim()) continue
     if (index + snippetLines.length <= localLines.length && equalLines(localLines.slice(index, index + snippetLines.length), snippetLines)) {
-      matches.push({ start: index, end: index + snippetLines.length })
-      break
+      return { start: index, end: index + snippetLines.length }
     }
-    for (let end = index; end < localLines.length; end++) {
-      if (localLines[end]!.trim() === last.trim()) {
-        matches.push({ start: index, end: end + 1 })
-        break
+    const limit = Math.min(localLines.length, index + Math.max(snippetLines.length * 4, snippetLines.length + 200))
+    let bestEnd = -1
+    let bestDelta = Infinity
+    for (let end = index; end < limit; end++) {
+      if (localLines[end]!.trim() !== last.trim()) continue
+      const delta = Math.abs(end + 1 - index - snippetLines.length)
+      if (delta < bestDelta) {
+        bestDelta = delta
+        bestEnd = end
+        if (delta === 0) break
       }
     }
+    if (bestEnd !== -1) matches.push({ start: index, end: bestEnd + 1 })
   }
   if (matches.length === 0) return undefined
   return matches.sort((left, right) =>
@@ -121,17 +127,50 @@ const analysis = computed<{ diff: DiffLine[]; oldLines: string[]; newLines: stri
 const patch = computed(() => {
   const { diff, offset, identical } = analysis.value
   if (identical) return ""
-  const body: string[] = []
-  let oldCount = 0
-  let newCount = 0
-  for (const line of diff.filter((item) => item.omitted === undefined).slice(0, MAX_PATCH_LINES)) {
-    body.push(`${line.sign}${line.text}`)
-    if (line.sign === " " || line.sign === "-") oldCount++
-    if (line.sign === " " || line.sign === "+") newCount++
+  const hunks: string[] = []
+  let oldLine = offset
+  let newLine = offset
+  let hunkOldStart = oldLine
+  let hunkNewStart = newLine
+  let hunkOldCount = 0
+  let hunkNewCount = 0
+  let hunkLines: string[] = []
+  let emitted = 0
+  const flush = (): void => {
+    if (hunkLines.length === 0) return
+    const os = hunkOldCount === 0 ? Math.max(0, hunkOldStart - 1) : hunkOldStart
+    const ns = hunkNewCount === 0 ? Math.max(0, hunkNewStart - 1) : hunkNewStart
+    hunks.push(`@@ -${os},${hunkOldCount} +${ns},${hunkNewCount} @@\n${hunkLines.join("\n")}`)
+    hunkLines = []
+    hunkOldCount = 0
+    hunkNewCount = 0
   }
-  const oldStart = oldCount === 0 ? 0 : offset
-  const newStart = newCount === 0 ? 0 : offset
-  return `--- a/${props.path}\n+++ b/${props.path}\n@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${body.join("\n")}\n`
+  for (const item of diff) {
+    if (item.omitted !== undefined) {
+      flush()
+      oldLine += item.omitted
+      newLine += item.omitted
+      continue
+    }
+    if (emitted >= MAX_PATCH_LINES) break
+    if (hunkLines.length === 0) {
+      hunkOldStart = oldLine
+      hunkNewStart = newLine
+    }
+    hunkLines.push(`${item.sign}${item.text}`)
+    emitted += 1
+    if (item.sign === " " || item.sign === "-") {
+      hunkOldCount += 1
+      oldLine += 1
+    }
+    if (item.sign === " " || item.sign === "+") {
+      hunkNewCount += 1
+      newLine += 1
+    }
+  }
+  flush()
+  if (hunks.length === 0) return ""
+  return `--- a/${props.path}\n+++ b/${props.path}\n${hunks.join("\n")}\n`
 })
 
 function close(): void {

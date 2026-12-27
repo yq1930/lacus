@@ -61,6 +61,7 @@ pub(super) struct Route {
     id: String,
     pub(super) descriptor: MemberApprovalDescriptor,
     input_id: String,
+    applied_seq: Option<u64>,
     turn_id: Option<String>,
 }
 
@@ -366,6 +367,7 @@ impl CollaborationSession {
             id: source.approval_id,
             descriptor: source.descriptor,
             input_id: event.id.clone(),
+            applied_seq: None,
             turn_id: None,
         })
     }
@@ -561,6 +563,25 @@ impl CollaborationSession {
                         removed.push((source.approval_id, undecided()));
                     }
                 }
+                EventKind::InputApplied(data) => {
+                    for route in branch.approvals.values_mut() {
+                        if route.input_id == data.input_id {
+                            route.applied_seq = Some(event.sequence);
+                        }
+                    }
+                }
+                EventKind::StopInterrupt(_) => removed.extend(
+                    branch
+                        .approvals
+                        .iter()
+                        .filter(|(_, route)| {
+                            route.turn_id.is_none()
+                                && route
+                                    .applied_seq
+                                    .is_some_and(|applied| applied < event.sequence)
+                        })
+                        .map(|(id, _)| (id.clone(), undecided())),
+                ),
                 EventKind::InputConsumed(data) => {
                     let turn = branch.current_turn.clone();
                     for route in branch.approvals.values_mut() {

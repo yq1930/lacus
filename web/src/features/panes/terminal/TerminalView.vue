@@ -25,7 +25,7 @@ import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-searc
  * One server terminal drawn by xterm.js: it replays the output the server
  * kept, then long-polls `terminal.read`, and sends keystrokes and its size.
  */
-const props = withDefaults(defineProps<{ terminalId: string; sessionId: string; visible?: boolean }>(), { visible: true })
+const props = withDefaults(defineProps<{ terminalId: string; sessionId: string; visible?: boolean; panelActive?: boolean }>(), { visible: true, panelActive: true })
 const emit = defineEmits<{ exited: [terminalId: string, exitCode?: number]; gone: [terminalId: string]; restart: []; activity: [terminalId: string] }>()
 const { t } = useI18n()
 const connection = useConnectionStore()
@@ -45,7 +45,8 @@ let fit: FitAddon | undefined
 let resizeObserver: ResizeObserver | undefined
 let themeObserver: MutationObserver | undefined
 let disposed = false
-let active = true
+let active = false
+let initStarted = false
 let cursor = 0
 let writes = Promise.resolve()
 let sentSize = ""
@@ -622,14 +623,19 @@ function detachObservers(): void {
   frame = 0
 }
 
-onMounted(async () => {
+async function initTerminal(): Promise<void> {
+  if (initStarted || disposed) return
   const element = host.value
-  if (element === undefined) return
+  if (element === undefined || !element.isConnected) return
+  initStarted = true
   const fontFamily = getComputedStyle(element).getPropertyValue("--font-mono").trim()
   // xterm measures its cell once; the web font has to be there first.
   await document.fonts.load(`${terminalFontSize()}px ${fontFamily}`).catch(() => [])
-  const stillActive = active
   if (disposed) return
+  if (!active || !element.isConnected) {
+    initStarted = false
+    return
+  }
   const fontSize = terminalFontSize()
   terminal = new Terminal({ fontFamily, fontSize, lineHeight: 1.2, cursorBlink: true, scrollback: 5000, theme: theme(element), allowProposedApi: true })
   fit = new FitAddon()
@@ -658,7 +664,7 @@ onMounted(async () => {
   terminal.onScroll((position) => { updateScroll(position) })
   terminal.onWriteParsed(() => { updateScroll() })
   updateScroll()
-  if (!stillActive) return
+  if (!active) return
   if (props.visible) {
     fitSize()
     attachObservers()
@@ -668,6 +674,48 @@ onMounted(async () => {
     if (findOpen.value && findTerm.value !== "") runSearch()
   }
   void pump()
+}
+
+function activateView(): void {
+  if (disposed) return
+  active = true
+  if (terminal === undefined) {
+    void initTerminal()
+    return
+  }
+  if (props.visible) {
+    attachObservers()
+    const element = host.value
+    terminal.options.theme = theme(element)
+    fitSize()
+    if (findOpen.value) findInput.value?.focus()
+    else if (panes.focused) terminal.focus()
+  }
+  if (!exited) void pump()
+}
+
+function deactivateView(): void {
+  active = false
+  ++pumpGeneration
+  stopConnected?.()
+  stopConnected = undefined
+  detachObservers()
+  clearTimeout(findTimer)
+  findTimer = undefined
+  cancelAnimationFrame(frame)
+  frame = 0
+}
+
+onMounted(() => {
+  if (props.panelActive && host.value?.isConnected === true) activateView()
+})
+
+watch(() => props.panelActive, (isActive) => {
+  if (isActive) {
+    if (host.value?.isConnected === true) activateView()
+  } else {
+    deactivateView()
+  }
 })
 
 watch(() => props.visible, (visible) => {
@@ -690,29 +738,10 @@ watch(() => props.visible, (visible) => {
 })
 
 onActivated(() => {
-  active = true
-  if (props.visible) {
-    attachObservers()
-    const element = host.value
-    if (terminal !== undefined) terminal.options.theme = theme(element)
-    fitSize()
-    if (findOpen.value) findInput.value?.focus()
-    else if (panes.focused) terminal?.focus()
-  }
-  if (!disposed && !exited && terminal !== undefined) void pump()
+  if (props.panelActive) activateView()
 })
 
-onDeactivated(() => {
-  active = false
-  ++pumpGeneration
-  stopConnected?.()
-  stopConnected = undefined
-  detachObservers()
-  clearTimeout(findTimer)
-  findTimer = undefined
-  cancelAnimationFrame(frame)
-  frame = 0
-})
+onDeactivated(deactivateView)
 
 onBeforeUnmount(() => {
   disposed = true

@@ -60,7 +60,7 @@ export const useFilesStore = defineStore("files", () => {
   const saveSeq = new Map<string, number>()
   const openSeq = new Map<string, number>()
   const folderSeq = new Map<string, number>()
-  const restoring = new Set<string>()
+  const restoring = new Map<string, Promise<void>>()
 
   watch(wrap, (value) => { try { localStorage.setItem(WRAP_KEY, String(value)) } catch { /* kept for this page load */ } })
   watch(tree, (value) => { try { localStorage.setItem(TREE_KEY, String(value)) } catch { /* kept for this page load */ } })
@@ -109,10 +109,12 @@ export const useFilesStore = defineStore("files", () => {
 
   /** Opens the tabs the Session's panes remember, once per page load, unless files were opened meanwhile. */
   async function restore(sessionId: string): Promise<void> {
+    if (bySession.value[sessionId] !== undefined) return
+    const inflight = restoring.get(sessionId)
+    if (inflight !== undefined) return inflight
     const saved = panes.of(sessionId).files
-    if (bySession.value[sessionId] !== undefined || restoring.has(sessionId) || saved === undefined || saved.paths.length === 0) return
-    restoring.add(sessionId)
-    try {
+    if (saved === undefined || saved.paths.length === 0) return
+    const task = (async () => {
       let transientError = false
       const read = await Promise.all(saved.paths.map((path) =>
         chat.readFile(sessionId, path).catch((cause: unknown) => {
@@ -127,9 +129,11 @@ export const useFilesStore = defineStore("files", () => {
       if (transientError && opened.length === 0) return
       bySession.value = { ...bySession.value, [sessionId]: opened }
       active.value = { ...active.value, [sessionId]: opened.find((file) => file.path === saved.active)?.path ?? opened.at(-1)?.path }
-    } finally {
-      restoring.delete(sessionId)
-    }
+    })().finally(() => {
+      if (restoring.get(sessionId) === task) restoring.delete(sessionId)
+    })
+    restoring.set(sessionId, task)
+    return task
   }
 
   /**
@@ -141,6 +145,7 @@ export const useFilesStore = defineStore("files", () => {
   async function open(sessionId: string, path: string, lines?: { line: number; endLine?: number }, keep = false, focus = true): Promise<boolean> {
     const request = (openSeq.get(sessionId) ?? 0) + 1
     openSeq.set(sessionId, request)
+    const restoreTask = bySession.value[sessionId] === undefined ? restore(sessionId) : undefined
     let view: FileView
     try {
       view = await chat.readFile(sessionId, path)
@@ -149,6 +154,7 @@ export const useFilesStore = defineStore("files", () => {
       if (cause instanceof RpcError && cause.appError === "file_outside_workspace") return false
       throw cause
     }
+    if (restoreTask !== undefined) await restoreTask
     if (request !== openSeq.get(sessionId)) return true
     if (view.kind === "directory") return false
     const named = lines ?? (view.line === undefined ? undefined : { line: view.line, endLine: view.endLine })
@@ -263,6 +269,7 @@ export const useFilesStore = defineStore("files", () => {
     const saveId = bumpSaveSeq(sessionId, path)
     bumpFileVersion(sessionId, path)
     const text = file.draft
+    const previousText = normalize(file.view.text)
     const revision = force ? undefined : file.view.revision
     update(sessionId, path, (current) => ({ ...current, saving: true }))
     try {
@@ -272,10 +279,14 @@ export const useFilesStore = defineStore("files", () => {
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
         const { draft: _, ...rest } = current
-        const unchanged = current.draft === text
+        const nextDraft = current.draft === text
+          ? undefined
+          : current.draft === undefined
+            ? (previousText === text ? undefined : previousText)
+            : current.draft
         return {
           ...rest,
-          ...(unchanged ? {} : { draft: current.draft }),
+          ...(nextDraft === undefined ? {} : { draft: nextDraft }),
           saving: false,
           stale: false,
           view: { ...current.view, text, size: saved.size, revision: saved.revision, ...(saved.modified === undefined ? {} : { modified: saved.modified }) },
