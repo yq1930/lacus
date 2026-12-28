@@ -1367,26 +1367,27 @@ function readingPlace(): ReadingPlace | undefined {
  * view when the rows arrive stays where it was. That is read as they arrive, not as the load
  * starts, so a scroll the reader made meanwhile, as a flick carries on, stays too.
  */
-async function showOlder(load = props.loadOlder): Promise<void> {
+async function showOlder(load = props.loadOlder): Promise<boolean> {
   following.value = false
   const arrival = { place: readingPlace(), arrived: false }
   arriving = arrival
   try {
-    if (!await load?.()) return
+    if (!(await load?.())) return false
     await nextTick()
   } finally {
     if (arriving === arrival) arriving = undefined
   }
   const element = viewport.value
   const place = arrival.place
-  if (!arrival.arrived || place === undefined || element === undefined) return
+  if (!arrival.arrived || place === undefined || element === undefined) return true
   const index = visibleSettled.value.findIndex((row) => String(row.key) === place.key)
   const activeIndex = index === -1 ? visibleActive.value.findIndex((row) => String(row.key) === place.key) : -1
   const position = index >= 0 ? index : activeIndex < 0 ? -1 : visibleSettled.value.length + activeIndex
-  if (position === -1) return
+  if (position === -1) return true
   virtualizer.value.getTotalSize()
   const start = virtualizer.value.measurementsCache[position]?.start
   if (start !== undefined) element.scrollTop = start + (list.value?.offsetTop ?? 0) - place.top
+  return true
 }
 
 // Read before the rows that arrived are laid out, and before measuring them moves the view.
@@ -1410,10 +1411,14 @@ function loadOlderNearTop(): void {
   if (following.value && !fits) return
   fetchingOlder = true
   // Rows that fit keep following their end; anywhere else the reader keeps their row.
-  const done: Promise<unknown> = following.value ? load() : showOlder()
-  void done.finally(() => {
+  const done: Promise<boolean> = following.value ? load() : showOlder()
+  // Retry only after rows arrived: a load turned away while history resyncs would otherwise
+  // retry in place, spinning the microtask queue until the resync never gets to run.
+  void done.then((loaded) => {
     fetchingOlder = false
-    if (attached) void nextTick(loadOlderNearTop)
+    if (attached && loaded) void nextTick(loadOlderNearTop)
+  }, () => {
+    fetchingOlder = false
   })
 }
 
