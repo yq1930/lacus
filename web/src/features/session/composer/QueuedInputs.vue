@@ -112,10 +112,15 @@ async function saveAndSteer(): Promise<void> {
   try {
     const result = await chat.withdrawInput(props.sessionId, editing.item.id, { content })
     if (unmounted) return
-    if (result.status === "deleted" || result.steer !== undefined) {
+    if (result.status === "deleted") {
       await closeEditor()
       if (unmounted) return
       toast.push({ tone: "success", title: t("queue.steerSaved") })
+    } else if (result.steer !== undefined) {
+      // The message was already adopted by the run; the edited text went in as a new steer.
+      await closeEditor()
+      if (unmounted) return
+      toast.push({ tone: "info", title: t("queue.notHeldSteered") })
     } else {
       notHeld.value = true
       toast.push({ tone: "info", title: t("queue.notHeld") })
@@ -249,8 +254,17 @@ async function mergeAll(): Promise<void> {
     if (remaining > 0) {
       // Items the run adopted keep their own copy: the merged message holds only what was removed.
       const kept = mergeContent([first, ...rest.filter((item) => removed.has(item))])
-      await chat.editQueuedInput(sessionId, edited.inputId ?? first.id, { content: kept }).catch(() => undefined)
-      if (unmounted) return
+      try {
+        const corrected = await chat.editQueuedInput(sessionId, edited.inputId ?? first.id, { content: kept })
+        if (unmounted) return
+        if (corrected.status === "notHeld") {
+          toast.push({ tone: "info", title: t("queue.notHeld") })
+          return
+        }
+      } catch (cause) {
+        if (!unmounted) toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+        return
+      }
       toast.push({ tone: "info", title: t("queue.mergePartial", { merged: removed.size + 1, remaining }) })
     } else {
       toast.push({ tone: "success", title: t("queue.merged", { count: snapshot.length }) })
