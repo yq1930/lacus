@@ -66,6 +66,8 @@ async function load(): Promise<void> {
     return
   }
   loading.value = true
+  usage.value = undefined
+  error.value = ""
   try {
     const value = await connection.client.call("account.usage", { providerId }, readUsage)
     if (request !== generation) return
