@@ -48,7 +48,7 @@ let priceReading = 0
 const BOOST_LEVELS: readonly BoostLevelSetting[] = ["off", "balanced", "max"]
 const savingBoost = ref(false)
 const boostAvailable = computed(() => supportsIntelligenceBoost() && connection.phase === "connected")
-const boostLevel = computed<BoostLevelSetting>(() => currentIntelligenceBoost.value?.level ?? "balanced")
+const boostLevel = computed<BoostLevelSetting | undefined>(() => currentIntelligenceBoost.value?.level)
 watch(boostAvailable, (available) => {
   if (available && currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
 }, { immediate: true })
@@ -58,21 +58,21 @@ function boostLevelLabel(level: BoostLevelSetting): string {
   return t("composer.boostBalanced")
 }
 const activeBoostFlags = computed(() => {
-  if (boostLevel.value === "off") return []
   const settings = currentIntelligenceBoost.value
+  if (settings === undefined || settings.level === "off") return []
   const flags: string[] = []
-  if (settings?.preCompletionGate !== false) flags.push(t("details.boostFlagGate"))
-  if (settings?.criticReview !== false) {
-    flags.push(settings?.criticModel !== undefined
+  if (settings.preCompletionGate !== false) flags.push(t("details.boostFlagGate"))
+  if (settings.criticReview !== false) {
+    flags.push(settings.criticModel !== undefined
       ? `${t("details.boostFlagCritic")}:${models.nameOf(settings.criticModel)}`
-      : settings?.toolEnabledCritic !== false
+      : settings.toolEnabledCritic !== false
         ? t("details.boostFlagToolCritic")
         : t("details.boostFlagCritic"))
   }
-  if (settings?.autoEscalation !== false) flags.push(t("details.boostFlagEscalation"))
-  if (settings !== undefined && settings.bestOfN >= 2) flags.push(`Best-of-${settings.bestOfN}`)
-  if (settings?.smartContextCeiling !== false) flags.push(t("details.boostFlagCeiling"))
-  if (settings?.modelAwareGuidance !== false) flags.push(t("details.boostFlagGuidance"))
+  if (settings.autoEscalation !== false) flags.push(t("details.boostFlagEscalation"))
+  if (settings.bestOfN >= 2) flags.push(`Best-of-${settings.bestOfN}`)
+  if (settings.smartContextCeiling !== false) flags.push(t("details.boostFlagCeiling"))
+  if (settings.modelAwareGuidance !== false) flags.push(t("details.boostFlagGuidance"))
   return flags
 })
 async function setBoostLevel(level: BoostLevelSetting): Promise<void> {
@@ -326,9 +326,12 @@ async function compactContext(): Promise<void> {
     if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: result.status === "completed" ? "success" : "info", title: t(result.status === "completed" ? "context.compacted" : "context.compactSkipped") })
     if (view.value?.methods.includes("session.context.usage") === true) {
-      const reading = await chat.usage(sessionId)
-      if (unmounted || props.sessionId !== sessionId) return
-      if (view.value?.sessionId === sessionId) view.value.contextUsage = reading
+      try {
+        const reading = await chat.usage(sessionId)
+        if (!unmounted && props.sessionId === sessionId && view.value?.sessionId === sessionId) view.value.contextUsage = reading
+      } catch {
+        // The compaction already succeeded; a failed usage refresh leaves the earlier reading in place.
+      }
     }
   } catch (cause) {
     if (unmounted || props.sessionId !== sessionId) return

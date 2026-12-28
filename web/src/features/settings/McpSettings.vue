@@ -490,11 +490,6 @@ async function finishAuth(cancel = false): Promise<void> {
   const submittedCallback = callback.value
   busy.value = true
   error.value = ""
-  if (cancel) {
-    callback.value = ""
-    authorization.value = undefined
-    authorizingId.value = ""
-  }
   try {
     await connection.client.call(cancel ? "mcp.auth.cancel" : "mcp.auth.complete", { attemptId, ...(!cancel ? { callbackUrl: submittedCallback } : {}) }, readAck)
     if (!mounted) return

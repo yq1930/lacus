@@ -584,12 +584,13 @@ export function definedAgentsDocument(agents: readonly DefinedAgent[]): Record<s
 }
 
 /** An agent a plugin brings: its name with the plugin's prefix, what it is for, and the Lacus tools it is limited to, when it is. */
-export type PluginAgent = { name: string; description: string; tools: string[] | undefined }
+export type PluginAgent = { name: string; description: string; instructions: string; tools: string[] | undefined }
 function readAgentView(item: unknown): PluginAgent {
   const agent = object(item)
   return {
     name: string(agent.name),
     description: string(agent.description),
+    instructions: string(agent.instructions),
     tools: agent.tools === undefined || agent.tools === null ? undefined : array(agent.tools, string),
   }
 }

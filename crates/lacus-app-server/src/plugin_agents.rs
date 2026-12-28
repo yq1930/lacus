@@ -686,6 +686,7 @@ struct PluginView {
 struct AgentView {
     name: String,
     description: String,
+    instructions: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<String>>,
 }
@@ -759,6 +760,7 @@ impl DynPlugin for PluginAgentsPlugin {
                                             .map(|agent| AgentView {
                                                 name: agent.name,
                                                 description: agent.description,
+                                                instructions: agent.instructions,
                                                 tools: agent.tools,
                                             })
                                             .collect(),
@@ -784,6 +786,7 @@ impl DynPlugin for PluginAgentsPlugin {
                                     .map(|agent| AgentView {
                                         name: agent.name,
                                         description: agent.description,
+                                        instructions: agent.instructions,
                                         tools: agent.tools,
                                     })
                                     .collect();
