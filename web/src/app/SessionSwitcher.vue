@@ -937,6 +937,7 @@ onBeforeUnmount(stopStoredCommands)
             tabindex="-1"
             :aria-label="rowPinned(row) ? t('sidebar.unpin') : t('sidebar.pin')"
             v-tooltip="rowPinned(row) ? t('sidebar.unpin') : t('sidebar.pin')"
+            @mousedown.prevent
             @click.stop="togglePinRow(row)"
           >
             <PinOff v-if="rowPinned(row)" aria-hidden="true" /><Pin v-else aria-hidden="true" />
@@ -950,6 +951,7 @@ onBeforeUnmount(stopStoredCommands)
             tabindex="-1"
             :aria-label="t('sidebar.markRead')"
             v-tooltip="t('sidebar.markRead')"
+            @mousedown.prevent
             @click.stop="markRowRead(row)"
           >
             <CheckCheck aria-hidden="true" />
@@ -963,6 +965,7 @@ onBeforeUnmount(stopStoredCommands)
             tabindex="-1"
             :aria-label="t('switcher.openInSplit')"
             v-tooltip="{ text: t('switcher.openInSplit'), keys: `${altKey}↵` }"
+            @mousedown.prevent
             @click.stop="openSplit(row)"
           >
             <Columns2 aria-hidden="true" />

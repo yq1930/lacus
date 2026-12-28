@@ -690,6 +690,8 @@ function activateView(): void {
     fitSize()
     if (findOpen.value) findInput.value?.focus()
     else if (panes.focused) terminal.focus()
+    // A query typed just before the view was hidden had its search timer cleared; search it now.
+    if (findOpen.value && findQuery.value !== findTerm.value) findTerm.value = findQuery.value
   }
   if (!exited) void pump()
 }
