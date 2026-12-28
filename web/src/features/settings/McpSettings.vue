@@ -27,6 +27,7 @@ const editing = ref(false)
 const editorRevision = ref("")
 const authorization = ref<ReturnType<typeof readMcpAuthStart>>()
 const authorizingId = ref("")
+const authorizingSource = ref<McpEntry["source"]>("user")
 const callback = ref("")
 const clientSecret = ref("")
 const detail = ref<{ server: McpEntry; inspection: McpInspection }>()
@@ -134,6 +135,13 @@ function probeFor(server: McpEntry): McpProbe | undefined {
 }
 function probeKey(server: McpEntry): string {
   return `${loadedCwd.value}\0${server.source}:${server.id}`
+}
+function forgetProbe(source: McpEntry["source"], id: string): void {
+  const key = `${loadedCwd.value}\0${source}:${id}`
+  if (probeCache.value[key] === undefined) return
+  const next = { ...probeCache.value }
+  delete next[key]
+  probeCache.value = next
 }
 async function copyToolName(name: string): Promise<void> {
   try {
@@ -360,6 +368,7 @@ async function save(): Promise<void> {
       await connection.client.call("mcp.save", { ...scope(), id, source: form.source, expectedVersion: revision(form.source), configuration: configuration(form) }, readAck)
     }
     if (!mounted) return
+    forgetProbe(form.source, id)
     draft.value = undefined
     await read()
     if (!mounted) return
@@ -392,8 +401,7 @@ async function testServer(server?: McpEntry): Promise<void> {
     const probe = await connection.client.call("mcp.test", params, readMcpTest)
     if (!mounted) return
     testResult.value = { id, probe }
-    const key = server === undefined ? `${loadedCwd.value}\0${source}:${id}` : probeKey(server)
-    probeCache.value = { ...probeCache.value, [key]: probe }
+    if (server !== undefined) probeCache.value = { ...probeCache.value, [probeKey(server)]: probe }
     await read()
     if (!mounted) return
     await refreshDetail()
@@ -423,9 +431,11 @@ async function action(method: string, server: McpEntry): Promise<void> {
       }
       authorization.value = attempt
       authorizingId.value = server.id
+      authorizingSource.value = server.source
     }
     else await connection.client.call(method, params, readAck)
     if (!mounted) return
+    if (method === "mcp.remove" || method === "mcp.auth.logout") forgetProbe(server.source, server.id)
     await read()
     if (!mounted) return
     await refreshDetail()
@@ -441,6 +451,7 @@ async function removeInvalid(entry: McpInvalidEntry): Promise<void> {
   try {
     await connection.client.call("mcp.remove", { ...scope(), id: entry.id, source: entry.source, expectedVersion: revision(entry.source) }, readAck)
     if (!mounted) return
+    forgetProbe(entry.source, entry.id)
     await read()
   } catch (cause) { if (mounted) error.value = messageFrom(cause) }
   finally { if (!mounted) return; busy.value = false }
@@ -471,6 +482,8 @@ async function move(server: McpEntry): Promise<void> {
   try {
     await connection.client.call("mcp.move", { ...scope(), id: server.id, from, to, expectedFromVersion, expectedToVersion }, readAck)
     if (!mounted) return
+    forgetProbe(server.source, server.id)
+    forgetProbe(to, server.id)
     draft.value = undefined
     detail.value = undefined
     clientSecret.value = ""
@@ -493,9 +506,11 @@ async function finishAuth(cancel = false): Promise<void> {
   try {
     await connection.client.call(cancel ? "mcp.auth.cancel" : "mcp.auth.complete", { attemptId, ...(!cancel ? { callbackUrl: submittedCallback } : {}) }, readAck)
     if (!mounted) return
+    if (!cancel) forgetProbe(authorizingSource.value, authorizingId.value)
     callback.value = ""
     authorization.value = undefined
     authorizingId.value = ""
+    authorizingSource.value = "user"
     await read()
     if (!mounted) return
     await refreshDetail()
@@ -503,9 +518,11 @@ async function finishAuth(cancel = false): Promise<void> {
     if (!mounted) return
     const closed = cause instanceof RpcError && cause.appError === "mcp_auth_attempt_closed"
     if (closed) {
+      forgetProbe(authorizingSource.value, authorizingId.value)
       callback.value = ""
       authorization.value = undefined
       authorizingId.value = ""
+      authorizingSource.value = "user"
     }
     if (!(cancel && closed)) error.value = messageFrom(cause)
     if (closed) {
