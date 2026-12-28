@@ -38,6 +38,7 @@ async function open(target: WorkflowDefinition, workspace: string, reportTo: Ses
 }
 
 function close(): void {
+  if (starting.value) return
   ++generation
   dialog.value?.close()
 }
@@ -63,6 +64,7 @@ async function start(): Promise<void> {
       ...(report.value && session.value ? { report_to: { session_id: session.value.sessionId, branch_id: MAIN_BRANCH } } : {}),
     }, readStartedRun)
     if (request !== generation) return
+    starting.value = false
     close()
     emit("started", runId)
   } catch (cause) {

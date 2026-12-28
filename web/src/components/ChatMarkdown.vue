@@ -72,6 +72,7 @@ import { useAppearanceStore } from "../stores/appearance"
 import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
 import { localUrl, usePreviewsStore } from "../stores/previews"
+import { isAbsolutePath } from "../stores/sessions"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useSecretMask } from "../secret-mask"
@@ -231,7 +232,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   if (path === undefined) return
   event.preventDefault()
   const context = link?.value
-  const absolute = /^[/~]/.test(path) ? path : context === undefined ? undefined : `${context.base.replace(/\/+$/, "")}/${path}`
+  const absolute = /^[/~]/.test(path) || isAbsolutePath(path) ? path : context === undefined ? undefined : `${context.base.replace(/\/+$/, "")}/${path}`
   if (absolute !== undefined && context?.filePane === true && !event.metaKey && files.readable(context.sessionId)) {
     try {
       if (await files.open(context.sessionId, absolute, markdownLinkLines(href))) return
