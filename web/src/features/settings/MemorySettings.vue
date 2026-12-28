@@ -20,6 +20,7 @@ type Scope = "user" | "project"
 type Draft = Memory & { scope: Scope; type: MemoryType; projectCwd?: string }
 
 const NAME_MAX = 64
+const DESCRIPTION_MAX = 200
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 const s = useSettingsText()
@@ -95,6 +96,9 @@ function clearFilters(): void {
 }
 const slugHint = computed(() => s("Lowercase words joined by hyphens, e.g. prefers-pnpm.", "小写单词用连字符连接，例如 prefers-pnpm。"))
 const draftName = computed(() => draft.value?.name.trim() ?? "")
+const descriptionChars = computed(() => (draft.value === undefined ? 0 : [...draft.value.description].length))
+const contentChars = computed(() => (draft.value === undefined ? 0 : [...draft.value.content].length))
+const descriptionError = computed(() => descriptionChars.value > DESCRIPTION_MAX ? s(`Use at most ${DESCRIPTION_MAX} characters.`, `最多 ${DESCRIPTION_MAX} 个字符。`) : "")
 const draftNameError = computed(() => {
   if (draft.value === undefined || !creating.value) return ""
   const name = draftName.value
@@ -242,6 +246,7 @@ async function save(): Promise<void> {
   const current = draft.value
   if (!current || busy.value || !mounted) return
   if (creating.value && !nameValid.value) return
+  if (descriptionError.value !== "") return
   const targetCwd = current.projectCwd ?? cwd.value
   const isNew = creating.value
   busy.value = true
@@ -427,8 +432,9 @@ onBeforeUnmount(() => {
               <small v-else id="memory-name-hint" class="ui-field-hint">{{ slugHint }}</small>
             </label>
             <label>
-              <span class="memory-field-head"><span>{{ s('Description', '描述') }}</span><small class="memory-counter">{{ draft.description.length }}/200</small></span>
-              <input v-model="draft.description" class="ui-field" data-size="md" maxlength="200" required>
+              <span class="memory-field-head"><span>{{ s('Description', '描述') }}</span><small class="memory-counter">{{ descriptionChars }}/{{ DESCRIPTION_MAX }}</small></span>
+              <input v-model="draft.description" class="ui-field" data-size="md" required :aria-invalid="descriptionError ? 'true' : undefined" :aria-describedby="descriptionError ? 'memory-description-hint' : undefined">
+              <small v-if="descriptionError" id="memory-description-hint" class="ui-field-hint" data-tone="danger">{{ descriptionError }}</small>
             </label>
             <label>
               <span>{{ s('Type', '类型') }}</span>
@@ -441,7 +447,7 @@ onBeforeUnmount(() => {
                   <button type="button" :aria-pressed="!previewMode" @click="previewMode = false">{{ s('Write', '编写') }}</button>
                   <button type="button" :aria-pressed="previewMode" @click="previewMode = true">{{ s('Preview', '预览') }}</button>
                 </div>
-                <small class="memory-counter">{{ draft.content === '' ? 0 : draft.content.split('\n').length }} {{ s('lines', '行') }} · {{ draft.content.length }} {{ s('chars', '字符') }}</small>
+                <small class="memory-counter">{{ draft.content === '' ? 0 : draft.content.split('\n').length }} {{ s('lines', '行') }} · {{ contentChars }} {{ s('chars', '字符') }}</small>
               </div>
               <textarea v-if="!previewMode" v-model="draft.content" class="ui-field memory-content" rows="12" spellcheck="false" required />
               <div v-else class="memory-preview ui-field" role="region" :aria-label="s('Preview', '预览')">
@@ -454,7 +460,7 @@ onBeforeUnmount(() => {
           <footer class="ui-dialog-footer">
             <button v-if="!creating" type="button" class="ui-button memory-delete" data-variant="danger" :disabled="busy || projectLoading || !connection.supports('memory.delete')" @click="remove(draft.scope, draft.name, draft.projectCwd ?? cwd)">{{ s('Delete', '删除') }}</button>
             <button type="button" class="ui-button" data-variant="secondary" :disabled="busy" @click="closeEditor">{{ s('Cancel', '取消') }}</button>
-            <button type="submit" class="ui-button" data-variant="primary" :disabled="busy || !dirty || !nameValid || !connection.supports('memory.write')">{{ s('Save', '保存') }}</button>
+            <button type="submit" class="ui-button" data-variant="primary" :disabled="busy || !dirty || !nameValid || descriptionError !== '' || !connection.supports('memory.write')">{{ s('Save', '保存') }}</button>
           </footer>
         </form>
       </template>
