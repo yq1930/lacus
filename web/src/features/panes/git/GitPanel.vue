@@ -132,6 +132,7 @@ const onGitTreeKeydown = useDiffListKeyboard({
   },
 })
 const committing = ref(false)
+const generatingCommit = ref(false)
 const pending = ref<string>()
 const expanded = ref<Record<string, boolean>>({})
 const diffs = ref<Record<string, DiffState>>({})
@@ -170,7 +171,7 @@ const failed = computed(() => pullRequest.value?.available === true && pullReque
 const historyListId = computed(() => `git-recent-commits-${props.sessionId}`)
 const treeMode = computed(() => git.changesAvailable && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined)
 const treeCount = computed(() => workingTree.value === undefined ? 0 : workingTree.value.staged.length + workingTree.value.unstaged.length + workingTree.value.untracked.length)
-const busy = computed(() => pending.value !== undefined || committing.value)
+const busy = computed(() => pending.value !== undefined || committing.value || generatingCommit.value)
 const needsStageAll = computed(() => workingTree.value !== undefined && workingTree.value.staged.length === 0 && (workingTree.value.unstaged.length > 0 || workingTree.value.untracked.length > 0))
 const notes = computed(() => ui.reviewNotes[props.sessionId] ?? [])
 const drafting = ref<{ key: string; file: string; line: DiffLine }>()
@@ -616,8 +617,6 @@ function pathSummary(files: readonly GitChangedFile[]): string {
   return listed.join(", ")
 }
 
-const generatingCommit = ref(false)
-
 function cleanGeneratedCommit(raw: string): string {
   let text = raw.trim()
   const fenced = /^```(?:text|git|commit|markdown)?\s*\n([\s\S]*?)\n```$/i.exec(text)
@@ -761,11 +760,14 @@ async function runStage(action: "stage" | "unstage", options: { paths?: string[]
       await apply(options)
     }
     if (!stillCurrent(sessionId, directory, token)) return
-    await reloadAfterChange()
   } catch (cause) {
     if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t(action === "stage" ? "git.stageFailed" : "git.unstageFailed"), description: message(cause) })
   } finally {
-    if (stillCurrent(sessionId, directory, token)) pending.value = undefined
+    if (stillCurrent(sessionId, directory, token)) {
+      pending.value = undefined
+      // A batch that failed partway still changed the index; show what Git now holds either way.
+      await reloadAfterChange()
+    }
   }
 }
 
@@ -781,7 +783,7 @@ async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void
   const sessionId = props.sessionId
   const directory = cwd.value
   const token = sessionGeneration
-  if (directory === undefined || busy.value || !git.discardAvailable || connection.phase !== "connected") return
+  if (directory === undefined || busy.value || !git.discardAvailable || connection.phase !== "connected" || file.status === "U") return
   const untracked = group.key === "untracked"
   const prompt = t(untracked ? "git.discardUntrackedConfirm" : "git.discardUnstagedConfirm", { path: file.path })
   if (!await confirm.value?.open(prompt, { confirmLabel: t("git.discard"), variant: "danger" })) return
@@ -1298,7 +1300,7 @@ async function removeWorktree(): Promise<void> {
             rows="2"
             :placeholder="t('git.commitPlaceholder')"
             :aria-label="t('git.commitMessage')"
-            :disabled="committing"
+            :disabled="committing || generatingCommit"
             @keydown="onCommitKeydown"
           />
           <div class="git-commit-actions">
@@ -1357,7 +1359,7 @@ async function removeWorktree(): Promise<void> {
                 <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" :aria-label="group.action === 'stage' ? t('git.stage') : t('git.unstage')" v-tooltip="group.action === 'stage' ? t('git.stage') : t('git.unstage')" @click="group.action === 'stage' ? stageFile(row.file) : unstageFile(row.file)">
                   <Plus v-if="group.action === 'stage'" aria-hidden="true" /><Minus v-else aria-hidden="true" />
                 </button>
-                <button v-if="git.discardAvailable && group.key !== 'staged'" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" :aria-label="group.key === 'untracked' ? t('git.discardUntracked') : t('git.discardUnstaged')" v-tooltip="group.key === 'untracked' ? t('git.discardUntracked') : t('git.discardUnstaged')" @click="discardFile(group, row.file)">
+                <button v-if="git.discardAvailable && group.key !== 'staged' && row.file.status !== 'U'" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="busy || connection.phase !== 'connected'" :aria-label="group.key === 'untracked' ? t('git.discardUntracked') : t('git.discardUnstaged')" v-tooltip="group.key === 'untracked' ? t('git.discardUntracked') : t('git.discardUnstaged')" @click="discardFile(group, row.file)">
                   <RotateCcw aria-hidden="true" />
                 </button>
               </div>
