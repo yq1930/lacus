@@ -108,6 +108,8 @@ function onKeydown(event: KeyboardEvent): void {
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
   if (busy.value || sent.value) return
+  // A key means the keyboard drives the next choice; an earlier pointer press must not make it advance.
+  pointedAt = Number.NEGATIVE_INFINITY
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
   if (primary && !event.altKey && !event.shiftKey && event.key === "Enter") {
     event.preventDefault()

@@ -9,7 +9,7 @@ import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
 import { resolveToolDisplay, type DiffLine } from "./tool-display"
 import { EXPANDED_SECTIONS, hasToolDetails, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
-import { editStats, readPaths, type WorkItem } from "./work"
+import { editStats, readPaths, readResultLines, searchResultMatches, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
 import { shortcutText } from "../../../app/shortcuts"
@@ -220,10 +220,12 @@ const resultSummary = computed(() => {
   if (raw === "") return ""
   const cleaned = stripAnsi(shown.value(raw))
   if (call.category === "read") {
-    const count = cleaned.split(/\r?\n/).length
+    const count = readResultLines(cleaned)
     return count > 0 ? t("work.resultReadLines", { count }, count) : ""
   }
   if (call.category === "search") {
+    const matches = searchResultMatches(cleaned)
+    if (matches !== undefined) return matches > 0 ? t("work.resultMatches", { count: matches }, matches) : t("work.resultNoMatches")
     const lines = cleaned.split(/\r?\n/).filter((line) => line.trim() !== "")
     return lines.length > 0 ? t("work.resultMatches", { count: lines.length }, lines.length) : t("work.resultNoMatches")
   }

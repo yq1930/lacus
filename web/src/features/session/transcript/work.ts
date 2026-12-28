@@ -458,6 +458,18 @@ export function compactPath(path: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
 }
 
+/** Content lines of a `read` result: the tool numbers each line it returns, `N<TAB>text`. */
+export function readResultLines(text: string): number {
+  return text.split(/\r?\n/).filter((line) => /^\d+\t/.test(line)).length
+}
+
+/** Match count a `search` result's heading reports, or undefined when its text has no heading. */
+export function searchResultMatches(text: string): number | undefined {
+  const heading = text.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? ""
+  const found = /^Matched (?:at least )?(\d+) (?:records|files)\b/.exec(heading)
+  return found === null ? undefined : Number(found[1])
+}
+
 /** A read call's line range suffix, when it asked for an offset or limit. */
 function readRange(input: Record<string, unknown>): string {
   const offset = typeof input.offset === "number" && Number.isFinite(input.offset) && input.offset >= 1 ? Math.floor(input.offset) : undefined
