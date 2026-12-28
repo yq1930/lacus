@@ -13,6 +13,7 @@ import { readManagement, readReferral, readResetBatches, readUsage, type Account
 import { readAccountProviders, readAck } from "../../rpc/read"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { formatTokens } from "../session/composer/usage-format"
 import ProviderAuthFlow from "./ProviderAuthFlow.vue"
 import { messageFrom } from "./context"
 import { planPrice, planStatus, usageMeters } from "./plan"
@@ -44,6 +45,9 @@ const signedIn = computed(() => provider.value?.account?.state.authenticated ===
 const title = computed(() => identity.value?.name || identity.value?.email || t("account"))
 const signInTitle = computed(() => provider.value?.displayName ? text(`Sign in to ${provider.value.displayName}`, `登录 ${provider.value.displayName}`) : t("signIn"))
 const meters = computed(() => usage.value ? usageMeters(usage.value, { credits: t("credits"), hours: (n) => t("windowHours", { n }), days: (n) => t("windowDays", { n }) }) : [])
+function amount(value: number, unit: string | undefined): string {
+  return unit === "tokens" ? formatTokens(value) : value.toLocaleString(locale.value)
+}
 const DETERMINISTIC_RESET_ERRORS = new Set([
   "account_invalid_input",
   "account_reset_denied",
@@ -274,7 +278,7 @@ onBeforeUnmount(() => {
         <p v-if="usageError" class="ui-banner" data-tone="danger" role="alert">{{ usageError }}</p>
         <div v-if="usage?.plan" class="settings-identity"><div class="settings-identity-text"><strong>{{ usage.plan.name }}</strong><p><template v-if="usage.plan.status">{{ planStatus(usage.plan.status, text) }}</template><span v-if="usage.plan.expiresAt"> · {{ text("until", "到期") }} {{ safeFormatDate(usage.plan.expiresAt, "date") }}</span></p><p v-if="usage.plan.priceAmount !== undefined">{{ planPrice(usage.plan, locale, text) }}</p><p v-if="usage.plan.cancelAtPeriodEnd">{{ text("Cancels at the end of this term", "将在本期结束后取消") }}</p><p v-if="usage.plan.lastTermStatus">{{ text("Previous term", "上一周期") }}: {{ usage.plan.lastTermStatus }} · {{ usage.plan.lastTermStart }} — {{ usage.plan.lastTermEnd }}</p></div></div>
         <div v-for="meter in meters" :key="meter.id" class="settings-meter">
-          <div class="settings-meter-label"><span>{{ meter.label }}</span><span v-if="meter.unlimited">{{ t("unlimited") }}</span><span v-else><template v-if="meter.used !== undefined">{{ meter.used.toLocaleString() }}</template><template v-if="meter.total !== undefined"> / {{ meter.total.toLocaleString() }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ t("remaining") }} {{ meter.remaining.toLocaleString() }}</template></span></div>
+          <div class="settings-meter-label"><span>{{ meter.label }}</span><span v-if="meter.unlimited">{{ t("unlimited") }}</span><span v-else><template v-if="meter.used !== undefined">{{ amount(meter.used, meter.unit) }}</template><template v-if="meter.total !== undefined"> / {{ amount(meter.total, meter.unit) }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ t("remaining") }} {{ amount(meter.remaining, meter.unit) }}</template></span></div>
           <div
             v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined"
             class="ui-progress"
