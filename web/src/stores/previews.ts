@@ -390,11 +390,12 @@ export const usePreviewsStore = defineStore("previews", () => {
         const latest = find(sessionId, terminalId)
         if (latest === undefined) return
         const logs = `${chunk.reset ? "" : latest.logs}${cleanLog(chunk.data)}`.slice(-LOG_MAX)
-        const named = latest.ready ? undefined : servedUrl(logs, port)
-        const ready = latest.ready || named !== undefined || (latest.url !== undefined && Date.now() - started > READY_AFTER_MS)
+        const named = !latest.ready || latest.url === undefined ? servedUrl(logs, port) : undefined
+        const ready = latest.ready || named !== undefined || Date.now() - started > READY_AFTER_MS
         const url = latest.url ?? named
         update(sessionId, terminalId, (current) => ({ ...current, logs, ready, ...(url === undefined ? {} : { url }), exited: chunk.exited, ...(chunk.exitCode === undefined ? {} : { exitCode: chunk.exitCode }) }))
-        if (ready && !latest.ready && url !== undefined) {
+        const opened = (ready && !latest.ready) || (named !== undefined && latest.url === undefined)
+        if (opened && url !== undefined) {
           const preview = previews.value[sessionId]
           if (preview?.serverId === terminalId) {
             try {
