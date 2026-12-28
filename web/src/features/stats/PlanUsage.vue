@@ -57,6 +57,7 @@ async function load(): Promise<void> {
   const request = ++generation
   if (connection.phase !== "connected" || providerId === undefined || account.name === undefined) {
     usage.value = undefined
+    error.value = ""
     loading.value = false
     return
   }

@@ -32,6 +32,8 @@ function same(left: ModelId, right: ModelId): boolean {
 const switching = new Set<string>()
 /** Live failures already weighed, by Session and turn: each is acted on once. */
 const weighed = new Set<string>()
+/** Weighed failures whose catalog re-read failed: revisited once the catalog loads again. */
+const unverified = new Set<string>()
 /**
  * What failed in this page, which no later switch picks: a provider id, or a provider and model id.
  * The catalog may still list them (an exhausted quota); the model menu still offers them.
@@ -71,8 +73,13 @@ export function useModelFallback(options: { view: () => SessionView | undefined;
     const sessionId = view.sessionId
     let reason: ReturnType<typeof unavailability>
     const failed = view.failedTurn
-    if (failed !== undefined && !weighed.has(`${sessionId}\n${failed.turnId}`)) {
-      weighed.add(`${sessionId}\n${failed.turnId}`)
+    const failureKey = failed === undefined ? undefined : `${sessionId}\n${failed.turnId}`
+    if (failureKey !== undefined && unverified.has(failureKey) && models.error === "") {
+      weighed.delete(failureKey)
+      unverified.delete(failureKey)
+    }
+    if (failed !== undefined && failureKey !== undefined && !weighed.has(failureKey)) {
+      weighed.add(failureKey)
       if (failed.model === undefined || same(failed.model, current)) reason = unavailability(failed.error)
     }
     if (reason === "provider") failing.add(current.providerId)
@@ -82,6 +89,8 @@ export function useModelFallback(options: { view: () => SessionView | undefined;
     try {
       // A failure can come from a change the store has not read yet: read the catalogs again.
       await models.load()
+      // Without the catalogs the switch cannot be decided: revisit this failure once a load succeeds.
+      if (failureKey !== undefined && models.error !== "") unverified.add(failureKey)
       let next: ModelId | undefined
       if (reason === "stale" && models.usable(current)) next = current
       else if (reason !== undefined || models.unusable(current)) next = await models.fallback(options.cwd() ?? "", current, (model) => failing.has(model.providerId) || failing.has(failingKey(model)))
