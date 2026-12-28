@@ -39,7 +39,7 @@ const mac = shortcutContext().mac
 const approveKeys = mac ? "⌘↵" : "Ctrl+↵"
 const reviseKeys = mac ? "⇧⌘↵" : "Shift+Ctrl+↵"
 const draftKey = computed(() => `session:${props.sessionId}:plan:${JSON.stringify([props.review.branchId, props.review.requestId, props.review.callId])}`)
-const kept = computed(() => drafts.keep(draftKey.value, () => ({ feedback: "", steered: false, sent: false })))
+const kept = computed(() => drafts.keep(draftKey.value, () => ({ feedback: "", steered: "", sent: false })))
 const feedback = computed({ get: () => kept.value.feedback, set: (value) => { kept.value.feedback = value } })
 const hasNotes = computed(() => feedback.value.trim() !== "")
 const activeIndex = ref(0)
@@ -240,11 +240,14 @@ async function decide(approved: boolean): Promise<void> {
   error.value = ""
   try {
     const notes = target.feedback.trim()
-    if (approved && notes !== "" && !target.steered) {
+    const steered = typeof target.steered === "string" ? target.steered : ""
+    const alreadySteered = notes !== "" && steered === notes
+    if (approved && notes !== "" && !alreadySteered) {
       await chat.submit(props.sessionId, props.review.branchId, notes, undefined, "steer")
-      target.steered = true
+      target.steered = notes
     }
-    await chat.reviewPlan(props.sessionId, props.review, approved, target.feedback)
+    // Notes an earlier try already sent as a steer are not sent again as the plan's feedback.
+    await chat.reviewPlan(props.sessionId, props.review, approved, alreadySteered ? "" : target.feedback)
     target.sent = true
   } catch (cause) {
     error.value = cause instanceof RpcError && cause.appError === "plan_not_pending" ? t("plan.notPending") : cause instanceof Error && cause.message ? cause.message : t("plan.failed")

@@ -112,7 +112,7 @@ async function saveAndSteer(): Promise<void> {
   try {
     const result = await chat.withdrawInput(props.sessionId, editing.item.id, { content })
     if (unmounted) return
-    if (result.status === "deleted") {
+    if (result.status === "deleted" || result.steer !== undefined) {
       await closeEditor()
       if (unmounted) return
       toast.push({ tone: "success", title: t("queue.steerSaved") })
@@ -156,7 +156,8 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   try {
     const result = await chat.withdrawInput(sessionId, item.id, steer ? item.user : undefined)
     if (unmounted) return
-    if (result.status === "notHeld") toast.push({ tone: "info", title: t("queue.notHeld") })
+    if (result.status === "notHeld") toast.push({ tone: "info", title: t(steer && result.steer !== undefined ? "queue.notHeldSteered" : "queue.notHeld") })
+    else if (steer && result.steer !== undefined) toast.push({ tone: "success", title: t("queue.steerSent") })
     else if (!steer) toast.push({ tone: "info", title: t("queue.removed"), action: { label: t("queue.putBack"), run: () => restoreQueued(drafts.get(`session:${sessionId}:main`), [item]) } })
   } catch (cause) {
     if (unmounted) return
@@ -200,18 +201,14 @@ async function moveItem(index: number, delta: -1 | 1): Promise<void> {
   }
 }
 
-async function mergeAll(): Promise<void> {
-  if (busy.value || !props.editable || props.items.length < 2) return
-  const snapshot = [...props.items]
-  const first = snapshot[0]!
-  const rest = snapshot.slice(1)
-  const texts = snapshot.map((item) => textOf(item).trim()).filter((value) => value !== "")
-  const attachments = snapshot.flatMap((item) =>
+function mergeContent(items: readonly QueuedInput[]): Array<Record<string, unknown>> {
+  const texts = items.map((item) => textOf(item).trim()).filter((value) => value !== "")
+  const attachments = items.flatMap((item) =>
     item.user.content.filter((block) => block.type !== "text").map((block) => ({ ...block })),
   )
   const seenSkills = new Set<string>()
   const skills: Array<Record<string, unknown>> = []
-  for (const item of snapshot) {
+  for (const item of items) {
     for (const block of skillBlocksOf(item)) {
       const key = typeof block.text === "string" ? block.text : ""
       if (key !== "" && !seenSkills.has(key)) {
@@ -220,12 +217,20 @@ async function mergeAll(): Promise<void> {
       }
     }
   }
-  if (texts.length === 0 && attachments.length === 0) return
-  const content: Array<Record<string, unknown>> = [
+  return [
     ...(texts.length > 0 ? [{ type: "text", text: texts.join("\n\n") }] : []),
     ...attachments,
     ...skills,
   ]
+}
+
+async function mergeAll(): Promise<void> {
+  if (busy.value || !props.editable || props.items.length < 2) return
+  const snapshot = [...props.items]
+  const first = snapshot[0]!
+  const rest = snapshot.slice(1)
+  const content = mergeContent(snapshot)
+  if (content.length === 0) return
   busy.value = true
   const sessionId = props.sessionId
   try {
@@ -236,15 +241,19 @@ async function mergeAll(): Promise<void> {
     }
     const outcomes = await Promise.allSettled(rest.map((item) => chat.withdrawInput(sessionId, item.id, undefined)))
     if (unmounted) return
-    let removed = 0
-    for (const outcome of outcomes) {
-      if (outcome.status === "fulfilled" && outcome.value.status === "deleted") removed++
-    }
-    const remaining = rest.length - removed
-    if (remaining === 0) {
-      toast.push({ tone: "success", title: t("queue.merged", { count: snapshot.length }) })
+    const removed = new Set<QueuedInput>()
+    outcomes.forEach((outcome, index) => {
+      if (outcome.status === "fulfilled" && outcome.value.status === "deleted") removed.add(rest[index]!)
+    })
+    const remaining = rest.length - removed.size
+    if (remaining > 0) {
+      // Items the run adopted keep their own copy: the merged message holds only what was removed.
+      const kept = mergeContent([first, ...rest.filter((item) => removed.has(item))])
+      await chat.editQueuedInput(sessionId, edited.inputId ?? first.id, { content: kept }).catch(() => undefined)
+      if (unmounted) return
+      toast.push({ tone: "info", title: t("queue.mergePartial", { merged: removed.size + 1, remaining }) })
     } else {
-      toast.push({ tone: "info", title: t("queue.mergePartial", { merged: removed + 1, remaining }) })
+      toast.push({ tone: "success", title: t("queue.merged", { count: snapshot.length }) })
     }
   } catch (cause) {
     if (unmounted) return

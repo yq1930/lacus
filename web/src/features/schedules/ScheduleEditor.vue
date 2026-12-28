@@ -6,7 +6,8 @@ import UiSelect, { type UiSelectEntry, type UiSelectOption } from "../../compone
 import { canChooseWorkspace, chooseWorkspace } from "../../desktop"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import type { PermissionPreset } from "../../rpc/protocol"
-import { readSavedJob, type ScheduleJob, type ScheduleMode } from "../../rpc/schedule"
+import { RpcError } from "../../rpc/client"
+import { readSavedJob, readScheduleJobs, type ScheduleJob, type ScheduleMode } from "../../rpc/schedule"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
@@ -249,7 +250,22 @@ async function save(): Promise<void> {
     emit("saved", job)
     close()
   } catch (cause) {
-    if (request === generation) error.value = cause instanceof Error ? cause.message : String(cause)
+    if (request !== generation) return
+    const conflict = cause instanceof RpcError && cause.appError === "schedule_conflict"
+    error.value = conflict ? t("schedules.conflict") : cause instanceof Error ? cause.message : String(cause)
+    if (conflict && editing.value !== undefined) {
+      // Take the job's new revision so a deliberate second save goes through.
+      const jobId = editing.value.id
+      try {
+        const jobs = await connection.client.call("schedule.list", {}, readScheduleJobs)
+        if (request === generation && editing.value?.id === jobId) {
+          const latest = jobs.find((job) => job.id === jobId)
+          if (latest !== undefined) editing.value = latest
+        }
+      } catch {
+        // The conflict message stands; saving again conflicts until the list can be read.
+      }
+    }
   } finally {
     if (request === generation) saving.value = false
   }
