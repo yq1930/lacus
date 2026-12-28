@@ -8,7 +8,11 @@ import type { SessionState } from "./session-state"
 export type SessionGroup = { key: string; label: TranslationKey; sessions: SessionSummary[] }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" })
-const DAY_MS = 86_400_000
+
+/** The local midnight `days` calendar days before `now`, across daylight-saving changes. */
+function localMidnight(now: Date, days: number): number {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - days).getTime()
+}
 
 /** By last activity, by the name the row shows, or newest created first. */
 export function sortSessions(sessions: readonly SessionSummary[], sortBy: SidebarSortBy): SessionSummary[] {
@@ -19,11 +23,10 @@ export function sortSessions(sessions: readonly SessionSummary[], sortBy: Sideba
 
 /** By the day of the last activity, or of creation when sorted by it: today, yesterday, the past week and older. */
 export function groupByDate(sessions: readonly SessionSummary[], sortBy: SidebarSortBy, now: Date): SessionGroup[] {
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   const days = [
-    { key: "today", label: "sidebar.date.today", from: today },
-    { key: "yesterday", label: "sidebar.date.yesterday", from: today - DAY_MS },
-    { key: "week", label: "sidebar.date.week", from: today - 6 * DAY_MS },
+    { key: "today", label: "sidebar.date.today", from: localMidnight(now, 0) },
+    { key: "yesterday", label: "sidebar.date.yesterday", from: localMidnight(now, 1) },
+    { key: "week", label: "sidebar.date.week", from: localMidnight(now, 6) },
     { key: "older", label: "sidebar.date.older", from: -Infinity },
   ] as const
   const sorted = sortSessions(sessions, sortBy)
