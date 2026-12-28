@@ -191,8 +191,10 @@ export type PermissionState = { version: number; policy: PermissionPolicy }
 /** A message the server holds in the queue of a running branch. */
 export type QueuedInput = { id: string; text: string; skills?: string[]; user: UserInput }
 
-/** `session.input.withdraw`: the queued input was removed, or the server had already adopted it. */
-export type WithdrawResult = { status: "deleted" } | { status: "notHeld" }
+/** The steer input a withdraw with a replacement wrote, which arrives as its own event. */
+export type SteerRef = { inputId: string; sequence: number }
+/** `session.input.withdraw`: the queued input was removed, or the server had already adopted it; a steer adds the replacement it wrote. */
+export type WithdrawResult = { status: "deleted" | "notHeld"; steer?: SteerRef }
 export type QueueEditResult = { status: "edited"; inputId?: string } | { status: "notHeld" }
 
 export type MemberOutcome = "completed" | "failed" | "cancelled"

@@ -11,9 +11,12 @@ function readUserInput(user: Json, at: string): UserInput {
 /** `session.input.withdraw`'s status; a steer adds a replacement input that arrives as its own event. */
 export function readWithdrawResult(value: unknown): WithdrawResult {
   const at = "session.input.withdraw"
-  const status = str(obj(value, at), "status", at)
-  if (status === "deleted" || status === "notHeld") return { status }
-  fail(`${at}.status`, "deleted or notHeld")
+  const raw = obj(value, at)
+  const status = str(raw, "status", at)
+  if (status !== "deleted" && status !== "notHeld") fail(`${at}.status`, "deleted or notHeld")
+  if (raw.steer === undefined) return { status }
+  const steer = obj(raw.steer, `${at}.steer`)
+  return { status, steer: { inputId: str(steer, "inputId", `${at}.steer`), sequence: num(steer, "sequence", `${at}.steer`) } }
 }
 
 export function readQueueEditResult(value: unknown): QueueEditResult {

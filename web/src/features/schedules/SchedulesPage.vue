@@ -57,8 +57,11 @@ function message(cause: unknown): string {
 }
 
 async function load(): Promise<void> {
-  if (unmounted || connection.phase !== "connected") return
+  if (unmounted) return
   const request = ++generation
+  clearTimeout(soon)
+  soon = undefined
+  if (connection.phase !== "connected") return
   now.value = Date.now()
   try {
     const found = await connection.client.call("schedule.list", {}, readScheduleJobs)
@@ -68,7 +71,6 @@ async function load(): Promise<void> {
     const runs = found.map((job) => `${job.lastRun?.runId}:${job.lastRun?.state}`).join()
     if (seenRuns !== undefined && runs !== seenRuns) void sessions.refresh()
     seenRuns = runs
-    clearTimeout(soon)
     if (found.some((job) => job.lastRun !== undefined && ["launching", "submitted", "running"].includes(job.lastRun.state))) {
       soon = setTimeout(() => { if (!unmounted) void load() }, ACTIVE_REFRESH_MS)
     }
