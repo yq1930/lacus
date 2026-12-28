@@ -1061,7 +1061,7 @@ export const useChatStore = defineStore("chat", () => {
     refreshTimer = setTimeout(() => {
       const sessions = useSessionsStore()
       sessions.announce()
-      void sessions.refresh()
+      void sessions.refresh(true)
     }, 500)
   }
 

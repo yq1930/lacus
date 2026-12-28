@@ -981,6 +981,7 @@ function onHistorySearchKeydown(event: KeyboardEvent): void {
 
 watch(() => props.draftKey, () => {
   smartContextSeq++
+  composing.value = false
   resetMention()
   forgetRecall()
   if (historySearchOpen.value) {
@@ -1165,6 +1166,8 @@ onActivated(() => {
 onDeactivated(() => {
   composerActive = false
   smartContextSeq++
+  composing.value = false
+  focused.value = false
   cancelResizeFrame()
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
@@ -2052,7 +2055,7 @@ defineExpose({
             @click="updateMention"
             @paste="onPaste"
             @focus="focused = true"
-            @blur="focused = false"
+            @blur="focused = false; composing = false"
             @compositionstart="composing = true"
             @compositionend="composing = false"
           />

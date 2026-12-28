@@ -242,6 +242,7 @@ async function removeMarket(name: string): Promise<void> {
 }
 
 function openInstall(): void {
+  ime.composing.value = false
   installError.value = ""
   if (installDialog.value && !installDialog.value.open) installDialog.value.showModal()
 }
@@ -332,8 +333,8 @@ onBeforeUnmount(() => {
       <PluginMarkets v-show="tab === 'markets'" :markets="markets" :loading="loadingMarkets" :busy="busy" :can-add="canAdd" :can-update="canUpdate" :can-remove="canRemove" :add="addMarket" @update="updateMarket" @remove="removeMarket" />
     </div>
 
-    <dialog ref="installDialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-install-title`" :aria-describedby="`${id}-install-note`" @close="onInstallDialogClose" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-      <form class="settings-form" @submit.prevent="install">
+    <dialog ref="installDialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-install-title`" :aria-describedby="`${id}-install-note`" @close="onInstallDialogClose" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+      <form class="settings-form" @keydown="ime.onFormKeydown" @submit.prevent="install">
         <header class="ui-dialog-header">
           <div>
             <h2 :id="`${id}-install-title`" class="ui-dialog-title">{{ s('Install plugin', '安装插件') }}</h2>

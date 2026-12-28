@@ -96,6 +96,9 @@ struct OccupyingTask {
     delivered: usize,
     description: String,
     ended: Arc<Notify>,
+    /// Set by `ShellSession::stop` while interrupting/terminating so concurrent
+    /// commands keep waiting on `ended` and cannot write into the dying PTY.
+    stopping: bool,
 }
 
 enum BackgroundKind {
@@ -673,7 +676,11 @@ impl ShellSession {
                     fg.output = inner.retained[pos + fg.start_marker.len()..].to_owned();
                 }
             }
-            if let Some(occ) = inner.occupying.as_mut().filter(|occ| occ.started) {
+            if let Some(occ) = inner
+                .occupying
+                .as_mut()
+                .filter(|occ| occ.started && !occ.stopping)
+            {
                 occ.pending.push_str(text);
             }
             let matched: Vec<(String, String)> = inner
@@ -795,7 +802,12 @@ impl ShellSession {
                 inner.shell_exit = Some(note);
             }
             inner.had_reset = true;
-            if let Some(mut occ) = inner.occupying.take() {
+            if inner
+                .occupying
+                .as_ref()
+                .is_some_and(|occ| !occ.stopping || self.lifecycle.is_cancelled())
+                && let Some(mut occ) = inner.occupying.take()
+            {
                 let text = occ.commit(occ.pending.len());
                 if !text.is_empty() {
                     commits.push((occ.output_path.clone(), text));
@@ -1056,13 +1068,17 @@ impl ShellSession {
                 }
             }
             if tokio::time::Instant::now() >= deadline {
-                let mut inner = self.inner.lock().await;
-                inner.foreground = None;
-                if let Some(mut pty) = inner.pty.take() {
+                let pty = {
+                    let mut inner = self.inner.lock().await;
+                    inner.foreground = None;
+                    let pty = inner.pty.take();
+                    inner.shell_exit = Some("[shell was terminated]".into());
+                    inner.had_reset = true;
+                    pty
+                };
+                if let Some(mut pty) = pty {
                     let _ = pty.terminate().await;
                 }
-                inner.shell_exit = Some("[shell was terminated]".into());
-                inner.had_reset = true;
                 return Ok(ToolResult::error(
                     "[Command interrupted; the shell was terminated and reset]",
                 ));
@@ -1134,6 +1150,7 @@ impl ShellSession {
                 delivered: 0,
                 description: description.clone(),
                 ended: Arc::new(Notify::new()),
+                stopping: false,
             };
             self.timeline
                 .append(
@@ -1388,71 +1405,130 @@ impl ShellSession {
     }
 
     /// Stops a task by id.
-    pub async fn stop(&self, task_id: &str) -> Result<ExecEndedData, TaskError> {
-        let occupying = {
+    pub async fn stop(self: &Arc<Self>, task_id: &str) -> Result<ExecEndedData, TaskError> {
+        let occupying_stop = {
             let mut inner = self.inner.lock().await;
-            if inner
+            if let Some(occ) = inner
                 .occupying
-                .as_ref()
-                .is_some_and(|task| task.task_id == task_id)
+                .as_mut()
+                .filter(|task| task.task_id == task_id && !task.stopping)
             {
-                inner.occupying.take()
+                occ.stopping = true;
+                let text = occ.commit(occ.pending.len());
+                Some((occ.output_path.clone(), occ.end_marker.clone(), text))
             } else {
                 None
             }
         };
-        if let Some(mut occ) = occupying {
-            let text = occ.commit(occ.pending.len());
-            if !text.is_empty() {
-                self.append_output(occ.output_path.clone(), text).await;
-            }
-            {
-                let mut inner = self.inner.lock().await;
-                if let Some(pty) = inner.pty.as_mut() {
-                    let _ = pty.write(b"\x03");
+        if let Some((output_path, end_marker, text)) = occupying_stop {
+            // Run the interrupt/termination/settlement sequence in a tracked
+            // task so caller cancellation cannot strand `inner.occupying` with
+            // `stopping = true` and deadlock subsequent shell commands.
+            let session = Arc::clone(self);
+            let task_id_owned = task_id.to_owned();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tracker = self.tasks.lock().await.clone();
+            tracker.spawn(async move {
+                struct PanicClear {
+                    session: Arc<ShellSession>,
+                    task_id: String,
+                    settled: bool,
                 }
-            }
-            let deadline = tokio::time::Instant::now() + STOP_WAIT;
-            let mut found = false;
-            loop {
-                let notified = self.output_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let state = {
-                    let inner = self.inner.lock().await;
-                    (
-                        inner.pty.is_none(),
-                        inner.retained.contains(&occ.end_marker),
-                    )
+                impl Drop for PanicClear {
+                    fn drop(&mut self) {
+                        if self.settled {
+                            return;
+                        }
+                        if let Ok(mut inner) = self.session.inner.try_lock()
+                            && let Some(occ) = inner
+                                .occupying
+                                .take_if(|task| task.task_id == self.task_id)
+                        {
+                            inner.occupy_tail =
+                                Some(tail_bytes(&occ.capture, OUTPUT_LIMIT).to_owned());
+                            inner.occupy_exit = Some("[Command interrupted]".into());
+                            occ.ended.notify_waiters();
+                        }
+                    }
+                }
+                let mut guard = PanicClear {
+                    session: Arc::clone(&session),
+                    task_id: task_id_owned.clone(),
+                    settled: false,
                 };
-                if state.0 || state.1 {
-                    found = state.1;
-                    break;
+                if !text.is_empty() {
+                    session.append_output(output_path, text).await;
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    break;
+                {
+                    let mut inner = session.inner.lock().await;
+                    if let Some(pty) = inner.pty.as_mut() {
+                        let _ = pty.write(b"\x03");
+                    }
                 }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep_until(deadline) => {}
+                let deadline = tokio::time::Instant::now() + STOP_WAIT;
+                let mut found = false;
+                loop {
+                    let notified = session.output_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let state = {
+                        let inner = session.inner.lock().await;
+                        (inner.pty.is_none(), inner.retained.contains(&end_marker))
+                    };
+                    if state.0 || state.1 {
+                        found = state.1;
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
                 }
-            }
-            if !found {
-                let mut inner = self.inner.lock().await;
-                if let Some(mut pty) = inner.pty.take() {
-                    let _ = pty.terminate().await;
+                if !found {
+                    let pty = {
+                        let mut inner = session.inner.lock().await;
+                        let pty = inner.pty.take();
+                        inner.shell_exit = Some("[shell was terminated]".into());
+                        inner.had_reset = true;
+                        pty
+                    };
+                    if let Some(mut pty) = pty {
+                        let _ = pty.terminate().await;
+                    }
                 }
-                inner.shell_exit = Some("[shell was terminated]".into());
-                inner.had_reset = true;
-            }
-            let data = ExecEndedData {
+                let finished = {
+                    let mut inner = session.inner.lock().await;
+                    if let Some(occ) = inner
+                        .occupying
+                        .take_if(|task| task.task_id == task_id_owned)
+                    {
+                        inner.occupy_tail = Some(tail_bytes(&occ.capture, OUTPUT_LIMIT).to_owned());
+                        inner.occupy_exit = Some("[Command interrupted]".into());
+                        Some((occ.description, occ.ended))
+                    } else {
+                        None
+                    }
+                };
+                let data = ExecEndedData {
+                    task_id: task_id_owned,
+                    status: ExecStatus::Cancelled,
+                    result: ToolResult::text("Command interrupted."),
+                };
+                if let Some((description, ended)) = finished {
+                    session.settle(data.clone(), &description);
+                    ended.notify_waiters();
+                }
+                guard.settled = true;
+                let _ = tx.send(data);
+            });
+            return Ok(rx.await.unwrap_or_else(|_| ExecEndedData {
                 task_id: task_id.to_owned(),
                 status: ExecStatus::Cancelled,
                 result: ToolResult::text("Command interrupted."),
-            };
-            self.settle(data.clone(), &occ.description);
-            occ.ended.notify_waiters();
-            return Ok(data);
+            }));
         }
         let task = {
             let mut inner = self.inner.lock().await;
@@ -1560,6 +1636,12 @@ fn advance_occupying(inner: &mut Inner) -> OccupyAdvance {
             finished: None,
         };
     };
+    if occ.stopping {
+        return OccupyAdvance {
+            commit: None,
+            finished: None,
+        };
+    }
     if !occ.started {
         let Some(pos) = retained.rfind(&occ.start_marker) else {
             return OccupyAdvance {
@@ -1679,14 +1761,16 @@ impl DynPlugin for ShellSessionPlugin {
             let service = session.clone();
             ctx.effect(move || async move {
                 service.lifecycle.cancel();
-                {
+                let pty = {
                     let mut inner = service.inner.lock().await;
-                    if let Some(mut pty) = inner.pty.take() {
-                        let _ = pty.terminate().await;
-                    }
+                    let pty = inner.pty.take();
                     for queued in inner.queue.drain(..) {
                         let _ = queued.done.send(Err("shell session closed".into()));
                     }
+                    pty
+                };
+                if let Some(mut pty) = pty {
+                    let _ = pty.terminate().await;
                 }
                 service.output_notify.notify_waiters();
                 let tasks = service.tasks.lock().await.clone();

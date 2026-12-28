@@ -333,7 +333,12 @@ impl Owner {
                     "sessionId": self.id, "branchId":"main", "after":after, "through":through,
                     "atLeast":through.is_none().then_some(sequence),
                 }]).into()).map_err(|_| ())?;
-                let mut page = settle(call).await.map_err(|_| ())?.json().map_err(|_| ())?;
+                let settled = tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => return Ok("skipped"),
+                    settled = settle(call) => settled,
+                };
+                let mut page = settled.map_err(|_| ())?.json().map_err(|_| ())?;
                 if page["ok"] != true {
                     return Err(());
                 }

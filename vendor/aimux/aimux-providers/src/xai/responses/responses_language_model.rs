@@ -1280,9 +1280,23 @@ impl XaiResponsesStream {
                         } else {
                             // output_item.done
                             *has_function_call = true;
-                            ongoing_tool_calls.remove(&output_index);
+                            let had_start = ongoing_tool_calls.remove(&output_index).is_some();
                             let arguments =
                                 item.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
+                            if !had_start {
+                                controller.enqueue(StreamPart::ToolInputStart {
+                                    id: call_id.to_string(),
+                                    tool_name: name.to_string(),
+                                    provider_executed: None,
+                                    dynamic: None,
+                                    title: None,
+                                    provider_metadata: item_metadata.clone(),
+                                });
+                                if !arguments.is_empty() {
+                                    controller
+                                        .tool_input_delta(call_id.to_string(), arguments.to_string());
+                                }
+                            }
                             controller.tool_input_end(call_id.to_string());
                             let input = arguments.to_string();
                             controller.enqueue(StreamPart::ToolCall(RawToolCall {
@@ -1315,9 +1329,22 @@ impl XaiResponsesStream {
         }
     }
 
-    /// Close the open text blocks and emit `Finish`: at the end of the
+    /// Close the open text and reasoning blocks and emit `Finish`: at the end of the
     /// body, or right after an error event.
     fn finish(&mut self, controller: &mut Controller) {
+        // Close any remaining open reasoning blocks so strict_stream never fails.
+        for (item_id, _) in std::mem::take(&mut self.active_reasoning) {
+            let block_id = format!("reasoning-{item_id}");
+            let meta = if item_id.is_empty() {
+                json!({})
+            } else {
+                json!({ "itemId": item_id })
+            };
+            controller.enqueue(StreamPart::ReasoningEnd {
+                id: block_id,
+                provider_metadata: Some(crate::xai::options::xai_metadata(meta)),
+            });
+        }
         // Close any remaining open text blocks.
         for block_id in std::mem::take(&mut self.content_blocks) {
             controller.text_end(block_id);

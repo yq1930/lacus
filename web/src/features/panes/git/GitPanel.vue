@@ -1054,7 +1054,7 @@ function hunkFilePatch(row: TreeRow, hunk: { header: string; patch: string }): s
 }
 
 function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | "discard")[] {
-  if (!git.applyPatchAvailable || group.key === "untracked" || row.file.status === "?" || row.file.status === "R" || row.file.status === "C" || row.file.oldPath !== undefined || row.file.binary || row.diff?.diff?.truncated === true) return []
+  if (!git.applyPatchAvailable || group.key === "untracked" || row.file.status === "?" || row.file.status === "R" || row.file.status === "C" || row.file.status === "U" || row.file.oldPath !== undefined || row.file.binary || row.diff?.diff?.truncated === true) return []
   return group.staged ? ["unstage"] : ["stage", "discard"]
 }
 

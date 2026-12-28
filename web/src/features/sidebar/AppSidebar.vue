@@ -272,14 +272,33 @@ let scrollFrame: number | undefined
 
 function reorder(cwd: string, target: Drop): void {
   if (cwd === target.cwd) return
-  const paths = visible.value.map((item) => item.cwd)
-  const from = paths.indexOf(cwd)
-  if (from < 0 || !paths.includes(target.cwd)) return
-  paths.splice(from, 1)
-  const destination = paths.indexOf(target.cwd) + (target.side === "after" ? 1 : 0)
+  const visiblePaths = visible.value.map((item) => item.cwd)
+  if (!visiblePaths.includes(cwd) || !visiblePaths.includes(target.cwd)) return
+  const known = new Set(sessions.workspaces.map((workspace) => workspace.cwd))
+  const full: string[] = []
+  const seen = new Set<string>()
+  for (const path of ui.workspaceOrder) {
+    if (known.has(path) && !seen.has(path)) {
+      seen.add(path)
+      full.push(path)
+    }
+  }
+  const remaining = ui.sidebarSortBy === "alpha"
+    ? [...sessions.workspaces].sort((left, right) => left.name.localeCompare(right.name))
+    : sessions.workspaces
+  for (const workspace of remaining) {
+    if (!seen.has(workspace.cwd)) {
+      seen.add(workspace.cwd)
+      full.push(workspace.cwd)
+    }
+  }
+  const from = full.indexOf(cwd)
+  if (from < 0 || !full.includes(target.cwd)) return
+  full.splice(from, 1)
+  const destination = full.indexOf(target.cwd) + (target.side === "after" ? 1 : 0)
   if (destination === from) return
-  paths.splice(destination, 0, cwd)
-  ui.workspaceOrder = paths
+  full.splice(destination, 0, cwd)
+  ui.workspaceOrder = full
 }
 
 function moveWorkspace(cwd: string, offset: -1 | 1): void {

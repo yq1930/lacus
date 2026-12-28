@@ -37,13 +37,23 @@ pub fn open(url: &str) -> bool {
             "linux" => "xdg-open",
             _ => return false,
         };
-        Command::new(program)
+        match Command::new(program)
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
+        {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("lacus-browser-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

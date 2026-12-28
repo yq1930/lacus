@@ -2085,7 +2085,10 @@ pub fn terminate_job(pid: u32) -> io::Result<()> {
         let pgid = valid_unix_pid(pid)?;
         // SAFETY: plain syscall on the validated positive process group.
         if unsafe { libc::kill(-pgid, libc::SIGTERM) } != 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
         }
         Ok(())
     }

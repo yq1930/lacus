@@ -6,6 +6,7 @@ import { Menu, PanelLeftOpen, X } from "lucide-vue-next"
 import AppSidebar from "../features/sidebar/AppSidebar.vue"
 import DetailPanel from "../features/panes/DetailPanel.vue"
 import ToastRegion from "../components/ToastRegion.vue"
+import { recentlyComposing } from "../components/dialog-ime"
 import ChatPage from "../features/session/ChatPage.vue"
 import { useAutoArchive } from "./auto-archive"
 import { useAutoFix } from "./auto-fix"
@@ -415,7 +416,7 @@ const keys = shortcutContext()
  * nothing focused, outside text fields and dialogs.
  */
 function interruptPane(event: KeyboardEvent): Pane | undefined {
-  if (event.repeat || event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return undefined
+  if (event.repeat || event.isComposing || event.keyCode === 229 || recentlyComposing() || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return undefined
   if (document.querySelector("dialog[open]") !== null) return undefined
   const target = event.target
   if (!(target instanceof HTMLElement) || target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return undefined
@@ -430,7 +431,7 @@ function onKey(event: KeyboardEvent): void {
     // Escape that cancels an input method's candidates is the input method's.
     // While a modal dialog is open, let the dialog handle Escape rather than
     // collapsing an underlying <details> popover.
-    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
     if (document.querySelector("dialog[open]") !== null) return
     const menus = document.querySelectorAll<HTMLDetailsElement>(POPOVERS)
     for (const menu of menus) menu.open = false

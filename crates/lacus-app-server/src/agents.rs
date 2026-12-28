@@ -132,21 +132,51 @@ pub enum AgentOpError {
 #[derive(Default)]
 struct SessionSlot {
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes multi-phase deletes for this Session without blocking live
+    /// callers (`acquire`, `session.close`, plugins) while teardown awaits.
+    delete_gate: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
     /// Incremented by every `acquire`: while it stays unchanged and `uses`
     /// stays 0, no lease has held the Session (idle unload §6.1).
     acquired: AtomicU64,
-    /// Set while `session.close` is shutting down a loaded Session: live
-    /// callers (such as `approval.respond`) may still reach the closing
+    /// Set while `session.close` or a delete is shutting down a Session: live
+    /// callers (such as `approval.respond`) may still reach a closing loaded
     /// instance, while no concurrent `acquire` may restore from storage once
     /// the Session leaves the Agent map.
     closing: AtomicBool,
-    /// Set by `session.close` and by a delete's close: the Session does not
-    /// load again in this process (S5c D5).
+    /// Set by `session.close` and by a delete that closed a loaded Session or
+    /// removed stored rows: the Session does not load again in this process (S5c D5).
     closed: AtomicBool,
     /// Set with `closed` by a delete that leaves no rows of the Session: no
     /// close of it must outlive the slot.
     deleted: AtomicBool,
+    /// Set when a delete starts for an unloaded (or idle-unloading) Session
+    /// that was not previously closed, consumed once stored rows are removed
+    /// so `UnloadedSessionDeleted` is announced exactly once.
+    unloaded_pending: AtomicBool,
+}
+
+/// Rolls back `slot.closing` / `slot.unloaded_pending` when a delete of an
+/// unloaded Session fails before removing its stored rows (S5c D5).
+struct ClosingRollback {
+    slot: Arc<SessionSlot>,
+    armed: bool,
+}
+impl ClosingRollback {
+    fn new(slot: Arc<SessionSlot>, armed: bool) -> Self {
+        Self { slot, armed }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for ClosingRollback {
+    fn drop(&mut self) {
+        if self.armed && !self.slot.closed.load(Ordering::Acquire) {
+            self.slot.closing.store(false, Ordering::Release);
+            self.slot.unloaded_pending.store(false, Ordering::Release);
+        }
+    }
 }
 /// An accepted request or subscription pins one loaded instance.
 pub(crate) struct SessionUse {
@@ -935,57 +965,71 @@ impl AgentIndex {
             }
             return Err(AgentError::Closed(id.into()));
         };
-        if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
-            return Err(AgentError::Closed(id.into()));
-        }
-        let gate = Arc::clone(&slot.gate).lock_owned().await;
-        if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
-            return Err(AgentError::Closed(id.into()));
-        }
-        let (session, _gate) = match host.agent.get_session(id) {
-            Some(session) => (session, gate),
-            None if slot.closing.load(Ordering::Acquire) => {
+        let (session, _gate) = loop {
+            if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
                 return Err(AgentError::Closed(id.into()));
             }
-            None if self.session_store.is_some() => {
-                if let Some(settings) = &self.settings {
-                    let config = self
-                        .session_store
-                        .as_ref()
-                        .unwrap()
-                        .timeline_store()
-                        .session_config(id)
-                        .await?
-                        .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
-                    settings
-                        .authorize_project(config.cwd.into(), &self.stopping)
-                        .await
-                        .map_err(|error| {
-                            AgentError::fault("project authorization", error.to_string())
-                        })?;
-                }
-                let restore_host = host.clone();
-                let ctx = self
-                    .ctx
-                    .get()
-                    .expect("AgentsPlugin apply sets its context")
-                    .clone();
-                let restore_id = id.to_owned();
-                let restore_task = tokio::spawn(async move {
-                    let _gate = gate;
-                    let session = restore_host.agent.restore_session(restore_id.clone()).await?;
-                    ctx.parallel(SessionRestored {
-                        agent_id: restore_host.agent_id.clone(),
-                        session_id: restore_id,
-                    })
-                    .await?;
-                    Ok::<(Session, tokio::sync::OwnedMutexGuard<()>), AgentError>((session, _gate))
-                });
-                restore_task
-                    .await
-                    .map_err(|error| AgentError::fault("session restore", error.to_string()))??
+            let gate = Arc::clone(&slot.gate).lock_owned().await;
+            if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
+                return Err(AgentError::Closed(id.into()));
             }
-            None => return Err(AgentError::Closed(id.into())),
+            match host.agent.get_session(id) {
+                Some(session) if session.is_unloading() => {
+                    if slot.closing.load(Ordering::Acquire) || slot.closed.load(Ordering::Acquire) {
+                        return Err(AgentError::Closed(id.into()));
+                    }
+                    // An idle unload released the admission gate before awaiting
+                    // teardown; wait for it to finish without holding the gate,
+                    // then restore from storage.
+                    let wait = session.closed();
+                    drop(gate);
+                    let _ = wait.await;
+                    continue;
+                }
+                Some(session) => break (session, gate),
+                None if slot.closing.load(Ordering::Acquire) => {
+                    return Err(AgentError::Closed(id.into()));
+                }
+                None if self.session_store.is_some() => {
+                    if let Some(settings) = &self.settings {
+                        let config = self
+                            .session_store
+                            .as_ref()
+                            .unwrap()
+                            .timeline_store()
+                            .session_config(id)
+                            .await?
+                            .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
+                        settings
+                            .authorize_project(config.cwd.into(), &self.stopping)
+                            .await
+                            .map_err(|error| {
+                                AgentError::fault("project authorization", error.to_string())
+                            })?;
+                    }
+                    let restore_host = host.clone();
+                    let ctx = self
+                        .ctx
+                        .get()
+                        .expect("AgentsPlugin apply sets its context")
+                        .clone();
+                    let restore_id = id.to_owned();
+                    let restore_task = tokio::spawn(async move {
+                        let _gate = gate;
+                        let session = restore_host.agent.restore_session(restore_id.clone()).await?;
+                        ctx.parallel(SessionRestored {
+                            agent_id: restore_host.agent_id.clone(),
+                            session_id: restore_id,
+                        })
+                        .await?;
+                        Ok::<(Session, tokio::sync::OwnedMutexGuard<()>), AgentError>((session, _gate))
+                    });
+                    break restore_task
+                        .await
+                        .map_err(|error| AgentError::fault("session restore", error.to_string()))??;
+                }
+                None => return Err(AgentError::Closed(id.into())),
+            }
         };
         slot.uses.fetch_add(1, Ordering::AcqRel);
         slot.acquired.fetch_add(1, Ordering::AcqRel);
@@ -1024,16 +1068,26 @@ impl AgentIndex {
                 if slot.closed.load(Ordering::Acquire) || slot.uses.load(Ordering::Acquire) > 0 {
                     continue;
                 }
-                if marks.get(id).is_some_and(|(_, marked)| *marked == acquired)
-                    && let Ok(_gate) = slot.gate.try_lock()
-                    && slot.acquired.load(Ordering::Acquire) == acquired
-                {
-                    match session.unload_if_idle().await {
-                        Ok(true) => {
+                let unload = if marks.get(id).is_some_and(|(_, marked)| *marked == acquired) {
+                    if let Ok(_gate) = slot.gate.try_lock()
+                        && !slot.closed.load(Ordering::Acquire)
+                        && !slot.closing.load(Ordering::Acquire)
+                        && slot.uses.load(Ordering::Acquire) == 0
+                        && slot.acquired.load(Ordering::Acquire) == acquired
+                    {
+                        session.begin_unload_if_idle()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(finish) = unload {
+                    match finish.await {
+                        Ok(()) => {
                             tracing::debug!(session_id = id, "Idle Session unloaded");
                             continue;
                         }
-                        Ok(false) => {}
                         Err(error) => {
                             tracing::warn!(session_id = id, %error, "Idle Session unload failed");
                             continue;
@@ -1561,6 +1615,12 @@ impl AgentIndex {
     ) -> lacus_agent_runtime::Result<Session> {
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
+        if slot.closing.load(Ordering::Acquire) || slot.closed.load(Ordering::Acquire) {
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            return Err(AgentError::Closed(id.into()));
+        }
         let created = creation.await;
         match &created {
             Ok(_) => self.insert_version(id, agent_id, version),
@@ -1588,14 +1648,58 @@ impl AgentIndex {
     /// Session in use is closed and removed as before;
     /// [`Self::delete_if_inactive`] is the delete that refuses it.
     pub(crate) async fn delete(&self, id: &str) -> lacus_agent_runtime::Result<bool> {
-        Self::check_session_id(id)?;
-        let slot = self.slot(id);
-        let gate = slot.gate.lock().await;
-        let deleted = self.remove_locked(id, &slot).await?;
-        drop(gate);
-        drop(slot);
-        self.directory.inner.lock().expect("agent index").sweep();
-        Ok(deleted)
+        let mut active = HashSet::new();
+        self.delete_inner(id, &mut active).await
+    }
+
+    fn delete_inner<'a>(
+        &'a self,
+        id: &'a str,
+        active: &'a mut HashSet<String>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = lacus_agent_runtime::Result<bool>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            Self::check_session_id(id)?;
+            if !active.insert(id.to_owned()) {
+                return Ok(false);
+            }
+            let slot = self.slot(id);
+            let _delete_gate = Arc::clone(&slot.delete_gate).lock_owned().await;
+            // Phase 1: seal closing (and `closed` if a live loaded Session is
+            // being closed) under the admission gate, then release the gate
+            // before awaiting shutdown so Session-scoped plugins (e.g.
+            // SessionTitle) cannot deadlock on `slot.gate`.
+            let (had_loaded, close_wait, mut rollback) = {
+                let _gate = slot.gate.lock().await;
+                self.begin_close_for_delete(id, &slot)
+            };
+            if let Some(fut) = close_wait
+                && let Err(error) = fut.await
+            {
+                tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
+            }
+            if let Some(records) = &self.records {
+                let mut members = records.led_members(id).await?;
+                members.sort();
+                for member in members {
+                    self.delete_inner(&member, active).await?;
+                }
+            }
+            let deleted = {
+                let _gate = slot.gate.lock().await;
+                let deleted = self.finish_remove_self_locked(id, &slot, had_loaded).await?;
+                if slot.closed.load(Ordering::Acquire) {
+                    rollback.disarm();
+                }
+                deleted
+            };
+            drop(rollback);
+            drop(_delete_gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(deleted)
+        })
     }
 
     /// `session.delete` with `requireInactive`: a Session that is in use is
@@ -1609,30 +1713,67 @@ impl AgentIndex {
         id: &str,
     ) -> lacus_agent_runtime::Result<DeleteOutcome> {
         Self::check_session_id(id)?;
-        // Hold the root session's gate first, then acquire every recursive led
-        // member's gate top-down (sorted among siblings) so concurrent `acquire`
-        // or `delete` calls cannot race with the inactivity check or deadlock.
+        // Acquire delete gates top-down before taking any admission `gate`, so
+        // lock ordering is strictly `ancestor.delete_gate -> descendant.delete_gate
+        // -> ancestor.gate -> descendant.gate` and no gate is held while waiting
+        // on another Session's delete or teardown.
         let root_slot = self.slot(id);
-        let root_gate = root_slot.gate.lock().await;
-        let mut locked_members: Vec<(String, Arc<SessionSlot>, tokio::sync::OwnedMutexGuard<()>)> =
+        let _root_delete_gate = Arc::clone(&root_slot.delete_gate).lock_owned().await;
+        let mut member_delete_gates: Vec<(String, Arc<SessionSlot>, tokio::sync::OwnedMutexGuard<()>)> =
             Vec::new();
         let mut seen = HashSet::from([id.to_owned()]);
-        let mut frontier = vec![id.to_owned()];
-        while let Some(current) = frontier.pop() {
-            if let Some(records) = &self.records {
-                let mut children = records.led_members(&current).await?;
-                children.sort();
-                for member in children {
-                    if seen.insert(member.clone()) {
-                        Self::check_session_id(&member)?;
-                        let member_slot = self.slot(&member);
-                        let member_gate = Arc::clone(&member_slot.gate).lock_owned().await;
-                        locked_members.push((member.clone(), member_slot, member_gate));
-                        frontier.push(member);
+        let (root_gate, locked_members) = loop {
+            let mut frontier: Vec<String> = std::iter::once(id.to_owned())
+                .chain(member_delete_gates.iter().map(|(member, _, _)| member.clone()))
+                .collect();
+            while let Some(current) = frontier.pop() {
+                if let Some(records) = &self.records {
+                    let mut children = records.led_members(&current).await?;
+                    children.sort();
+                    for member in children {
+                        if seen.insert(member.clone()) {
+                            Self::check_session_id(&member)?;
+                            let member_slot = self.slot(&member);
+                            let member_delete_gate =
+                                Arc::clone(&member_slot.delete_gate).lock_owned().await;
+                            member_delete_gates.push((
+                                member.clone(),
+                                member_slot,
+                                member_delete_gate,
+                            ));
+                            frontier.push(member);
+                        }
                     }
                 }
             }
-        }
+            let root_gate = Arc::clone(&root_slot.gate).lock_owned().await;
+            let mut member_gates = Vec::with_capacity(member_delete_gates.len());
+            for (member, member_slot, _) in &member_delete_gates {
+                let gate = Arc::clone(&member_slot.gate).lock_owned().await;
+                member_gates.push((member.clone(), Arc::clone(member_slot), gate));
+            }
+            let mut discovered_new = false;
+            if let Some(records) = &self.records {
+                for parent in std::iter::once(id)
+                    .chain(member_delete_gates.iter().map(|(member, _, _)| member.as_str()))
+                {
+                    for child in records.led_members(parent).await? {
+                        if !seen.contains(&child) {
+                            discovered_new = true;
+                            break;
+                        }
+                    }
+                    if discovered_new {
+                        break;
+                    }
+                }
+            }
+            if !discovered_new {
+                break (root_gate, member_gates);
+            }
+            drop(member_gates);
+            drop(root_gate);
+        };
         let reason = if let Some(reason) = self.in_use_reason_self(id) {
             Some(reason)
         } else {
@@ -1641,22 +1782,67 @@ impl AgentIndex {
                     .map(|reason| format!("its member {member} is in use: {reason}"))
             })
         };
-        let outcome = match reason {
-            Some(reason) => DeleteOutcome::InUse(reason),
-            None => {
-                // Remove deepest members first while every gate is held.
-                for (member, member_slot, _) in locked_members.iter().rev() {
-                    self.remove_self_locked(member, member_slot).await?;
-                }
-                let deleted = self.remove_self_locked(id, &root_slot).await?;
-                DeleteOutcome::Removed(deleted)
+        if let Some(reason) = reason {
+            drop(locked_members);
+            drop(root_gate);
+            drop(member_delete_gates);
+            drop(_root_delete_gate);
+            drop(root_slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            return Ok(DeleteOutcome::InUse(reason));
+        }
+        // Phase 1: under all held gates, seal every slot and start their
+        // session shutdowns, then release all admission gates (keeping all
+        // delete gates) before awaiting so member collaboration delivery or
+        // SessionTitle cannot deadlock on the leader or member gate.
+        let mut members_to_delete = Vec::with_capacity(locked_members.len());
+        let mut close_waits = Vec::with_capacity(locked_members.len() + 1);
+        for (member, member_slot, member_gate) in locked_members {
+            let (had_loaded, close_wait, rollback) =
+                self.begin_close_for_delete(&member, &member_slot);
+            if let Some(fut) = close_wait {
+                close_waits.push((member.clone(), fut));
             }
-        };
-        drop(locked_members);
+            members_to_delete.push((member, member_slot, had_loaded, rollback));
+            drop(member_gate);
+        }
+        let (root_had_loaded, root_close_wait, mut root_rollback) =
+            self.begin_close_for_delete(id, &root_slot);
+        if let Some(fut) = root_close_wait {
+            close_waits.push((id.to_owned(), fut));
+        }
         drop(root_gate);
+        // Phase 2: await all session teardowns without holding any admission gates.
+        for (closing_id, fut) in close_waits.into_iter().rev() {
+            if let Err(error) = fut.await {
+                tracing::error!(%error, session_id = closing_id, "Session cleanup failed before its delete");
+            }
+        }
+        // Phase 3: remove deepest members first, then root.
+        for (member, member_slot, had_loaded, mut rollback) in members_to_delete.into_iter().rev() {
+            let _gate = member_slot.gate.lock().await;
+            self.finish_remove_self_locked(&member, &member_slot, had_loaded)
+                .await?;
+            if member_slot.closed.load(Ordering::Acquire) {
+                rollback.disarm();
+            }
+        }
+        let deleted = {
+            let _gate = root_slot.gate.lock().await;
+            let deleted = self
+                .finish_remove_self_locked(id, &root_slot, root_had_loaded)
+                .await?;
+            if root_slot.closed.load(Ordering::Acquire) {
+                root_rollback.disarm();
+            }
+            deleted
+        };
+        drop(root_rollback);
+        drop(member_delete_gates);
+        drop(_root_delete_gate);
         drop(root_slot);
         self.directory.inner.lock().expect("agent index").sweep();
-        Ok(outcome)
+        Ok(DeleteOutcome::Removed(deleted))
     }
 
     /// The id names `command-output/<id>`, so only a single path component
@@ -1670,53 +1856,49 @@ impl AgentIndex {
         Ok(())
     }
 
-    /// Closes a loaded Session before deleting its members, owned Agents, or
-    /// stored rows so an active turn cannot spawn new delegations mid-delete.
-    async fn close_loaded_for_delete(&self, id: &str, slot: &Arc<SessionSlot>) -> (bool, bool) {
+    /// Seals a slot under its admission gate and returns any loaded Session's
+    /// shutdown future to be awaited after dropping the gate, along with a
+    /// rollback guard for unloaded Sessions (S5c D5).
+    fn begin_close_for_delete(
+        &self,
+        id: &str,
+        slot: &Arc<SessionSlot>,
+    ) -> (
+        bool,
+        Option<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = lacus_agent_runtime::Result<()>> + Send>,
+            >,
+        >,
+        ClosingRollback,
+    ) {
+        let was_closed = slot.closed.load(Ordering::Acquire);
         let loaded = self
             .host_by_session(id)
             .and_then(|host| host.agent.get_session(id));
-        if let Some(session) = &loaded {
+        let is_active_loaded = loaded.as_ref().is_some_and(|session| !session.is_unloading());
+        slot.closing.store(true, Ordering::Release);
+        let arm_rollback = if is_active_loaded {
             slot.closed.store(true, Ordering::Release);
-            if let Err(error) = session.close().await {
-                tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
+            false
+        } else {
+            if !was_closed {
+                slot.unloaded_pending.store(true, Ordering::Release);
             }
-        }
-        let had_loaded = loaded.is_some();
-        let unloaded = !had_loaded && !slot.closed.load(Ordering::Acquire);
-        (had_loaded, unloaded)
-    }
-
-    /// Removes `id` with its admission gate held: closes its loaded Session
-    /// first, then removes its led members, its owned Agents, what the store
-    /// holds of it, and its slot. The caller drops the gate and the slot and
-    /// sweeps after this returns.
-    async fn remove_locked(
-        &self,
-        id: &str,
-        slot: &Arc<SessionSlot>,
-    ) -> lacus_agent_runtime::Result<bool> {
-        let (had_loaded, unloaded) = self.close_loaded_for_delete(id, slot).await;
-        if let Some(records) = &self.records {
-            for member in records.led_members(id).await? {
-                Box::pin(self.delete(&member)).await?;
+            !was_closed
+        };
+        let close_wait = loaded.map(|session| {
+            if session.is_closing() {
+                session.closed()
+            } else {
+                session.close()
             }
-        }
-        self.finish_remove_self_locked(id, slot, had_loaded, unloaded)
-            .await
-    }
-
-    /// Removes `id` itself (its loaded Session, owned Agents, stored rows, and
-    /// slot flags) assuming `id`'s gate is held and any led members were
-    /// already removed.
-    async fn remove_self_locked(
-        &self,
-        id: &str,
-        slot: &Arc<SessionSlot>,
-    ) -> lacus_agent_runtime::Result<bool> {
-        let (had_loaded, unloaded) = self.close_loaded_for_delete(id, slot).await;
-        self.finish_remove_self_locked(id, slot, had_loaded, unloaded)
-            .await
+        });
+        (
+            is_active_loaded,
+            close_wait,
+            ClosingRollback::new(Arc::clone(slot), arm_rollback),
+        )
     }
 
     async fn finish_remove_self_locked(
@@ -1724,7 +1906,6 @@ impl AgentIndex {
         id: &str,
         slot: &Arc<SessionSlot>,
         had_loaded: bool,
-        unloaded: bool,
     ) -> lacus_agent_runtime::Result<bool> {
         if let Some(records) = &self.records {
             for agent_id in records.owned_agents(id).await? {
@@ -1737,6 +1918,7 @@ impl AgentIndex {
             None => false,
         };
         let deleted = stored || (self.session_store.is_none() && had_loaded);
+        let announce_unloaded = stored && slot.unloaded_pending.swap(false, Ordering::AcqRel);
         let owner = {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let owner = inner.versions.remove(id);
@@ -1751,7 +1933,7 @@ impl AgentIndex {
             let agent_id = agent_id.clone();
             self.release_owned(&agent_id).await;
         }
-        if let Some((agent_id, _)) = owner.filter(|_| unloaded && stored) {
+        if let Some((agent_id, _)) = owner.filter(|_| announce_unloaded) {
             let (_, root) = self
                 .loader
                 .get()

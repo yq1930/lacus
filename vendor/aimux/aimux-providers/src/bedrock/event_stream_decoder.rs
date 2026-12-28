@@ -222,6 +222,53 @@ pub fn decode_messages(data: &[u8]) -> Vec<EventStreamMessage> {
                 0 | 1 => {
                     // Bool true/false: no value bytes
                 }
+                2 => {
+                    // Byte: 1 byte
+                    if h_offset + 1 > header_end {
+                        break;
+                    }
+                    h_offset += 1;
+                }
+                3 => {
+                    // Short: 2 bytes
+                    if h_offset + 2 > header_end {
+                        break;
+                    }
+                    h_offset += 2;
+                }
+                4 => {
+                    // Int32: 4 bytes
+                    if h_offset + 4 > header_end {
+                        break;
+                    }
+                    h_offset += 4;
+                }
+                5 | 8 => {
+                    // Int64 / Timestamp: 8 bytes
+                    if h_offset + 8 > header_end {
+                        break;
+                    }
+                    h_offset += 8;
+                }
+                6 => {
+                    // Byte array: 2-byte length + value
+                    if h_offset + 2 > header_end {
+                        break;
+                    }
+                    let val_len = u16::from_be_bytes([data[h_offset], data[h_offset + 1]]) as usize;
+                    h_offset += 2;
+                    if h_offset + val_len > header_end {
+                        break;
+                    }
+                    h_offset += val_len;
+                }
+                9 => {
+                    // UUID: 16 bytes
+                    if h_offset + 16 > header_end {
+                        break;
+                    }
+                    h_offset += 16;
+                }
                 _ => {
                     // Unknown type; skip remaining headers to avoid misparsing.
                     break;

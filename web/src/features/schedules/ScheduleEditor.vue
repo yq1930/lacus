@@ -71,8 +71,7 @@ const intervalUnitOptions = computed<UiSelectOption[]>(() => [
 ])
 const policyOptions = computed<UiSelectOption[]>(() => policies.value.map((preset) => ({ value: preset, label: t(POLICY_LABELS[preset]) })))
 const modelOptions = computed<UiSelectEntry[]>(() => {
-  const entries: UiSelectEntry[] = []
-  if (editing.value?.model === undefined) entries.push({ value: "", label: t("schedules.defaultModel") })
+  const entries: UiSelectEntry[] = [{ value: "", label: t("schedules.defaultModel") }]
   if (model.value !== "" && !modelChoices.value.some((group) => group.models.some((entry) => entry.key === model.value))) {
     entries.push({ value: model.value, label: model.value.split("\n")[1] ?? model.value })
   }
@@ -238,7 +237,7 @@ async function save(): Promise<void> {
         schedule,
         mode: mode.value,
         policy: policy.value,
-        ...(providerId && modelId ? { model: { providerId, modelId } } : {}),
+        ...(providerId && modelId ? { model: { providerId, modelId } } : editing.value !== undefined ? { model: null } : {}),
         max_run_minutes: Math.round(maxRunMinutes.value),
         catch_up: catchUp.value,
         enabled: enabled.value,

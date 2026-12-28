@@ -431,6 +431,14 @@ struct SaveParams {
 /// A management save (TS `managementJob`): a partial job, with the `id` of the
 /// job it updates and its `enabled` state. An omitted field keeps the stored
 /// value; a new job needs a name, schedule, prompt and cwd.
+fn nullable_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagementPatch {
@@ -446,8 +454,8 @@ struct ManagementPatch {
     prompt: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default)]
-    model: Option<ModelSelection>,
+    #[serde(default, deserialize_with = "nullable_option")]
+    model: Option<Option<ModelSelection>>,
     #[serde(default)]
     mode: Option<Mode>,
     #[serde(default)]
@@ -845,8 +853,8 @@ pub struct JobPatch {
     prompt: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default)]
-    model: Option<ModelSelection>,
+    #[serde(default, deserialize_with = "nullable_option")]
+    model: Option<Option<ModelSelection>>,
     #[serde(default)]
     mode: Option<Mode>,
     #[serde(default)]
@@ -979,7 +987,7 @@ fn merge(
                 schedule,
                 prompt,
                 cwd: patch.cwd.unwrap_or_else(|| caller_cwd.to_owned()),
-                model: patch.model,
+                model: patch.model.flatten(),
                 agent_id: None,
                 mode: patch.mode,
                 session_id: None,
@@ -994,7 +1002,7 @@ fn merge(
             schedule: patch.schedule.unwrap_or_else(|| before.schedule.clone()),
             prompt: patch.prompt.unwrap_or_else(|| before.prompt.clone()),
             cwd: patch.cwd.unwrap_or_else(|| before.cwd.clone()),
-            model: patch.model.or_else(|| before.model.clone()),
+            model: patch.model.unwrap_or_else(|| before.model.clone()),
             agent_id: before.agent_id.clone(),
             mode: Some(patch.mode.unwrap_or_else(|| before.mode.clone())),
             session_id: None,

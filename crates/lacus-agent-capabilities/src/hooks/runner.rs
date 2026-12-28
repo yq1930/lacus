@@ -1896,10 +1896,12 @@ impl DynPlugin for HooksBranchPlugin {
                 )
                 .await?;
             let closing = tracker.clone();
+            let cancel_for_cleanup = branch.cancel.clone();
             let runtime_for_cleanup = runtime.clone();
             let branch_id_for_cleanup = identity.branch_id.clone();
             let permission_ptr = Arc::as_ptr(&permission) as usize;
             ctx.effect(move || async move {
+                cancel_for_cleanup.cancel();
                 {
                     let mut permissions = runtime_for_cleanup
                         .permissions
@@ -1925,7 +1927,12 @@ impl DynPlugin for HooksBranchPlugin {
             )?;
             let owner = branch.clone();
             tracker.spawn(async move {
-                if !lifecycle.activated().await {
+                let active = tokio::select! {
+                    biased;
+                    _ = owner.cancel.cancelled() => false,
+                    active = lifecycle.activated() => active,
+                };
+                if !active {
                     return;
                 }
                 owner.start_session().await;

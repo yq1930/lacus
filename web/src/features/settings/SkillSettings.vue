@@ -200,6 +200,7 @@ function resetInstall(): void {
 }
 function openInstall(): void {
   if (!connection.supports("skills.preview")) mode.value = "package"
+  ime.composing.value = false
   dialogError.value = ""
   if (installDialog.value && !installDialog.value.open) installDialog.value.showModal()
 }
@@ -307,7 +308,7 @@ onBeforeUnmount(() => {
       <h2 data-route-heading tabindex="-1">{{ s('Skills', '技能') }}</h2>
       <p>{{ s('Choose the skills the agent may use.', '选择 Agent 可以使用的技能。') }}</p>
     </header>
-    <form class="settings-panel settings-scope" @submit.prevent="load()">
+    <form class="settings-panel settings-scope" @keydown="ime.onFormKeydown" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false" @submit.prevent="load()">
       <label>
         <span>{{ s('Project folder (optional)', '项目文件夹（可选）') }}</span>
         <input v-model="cwd" class="ui-field" data-size="md" :disabled="busy" placeholder="/path/to/project" :aria-describedby="catalog ? 'skills-loaded-scope' : undefined">
@@ -382,7 +383,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <header class="ui-dialog-header">
         <div><h2 id="skill-install-title" class="ui-dialog-title">{{ s('Add skills', '添加技能') }}</h2></div>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeInstall"><X aria-hidden="true" /></button>
@@ -391,7 +392,7 @@ onBeforeUnmount(() => {
         <button type="button" role="radio" :aria-checked="mode === 'pick'" :disabled="busy || !connection.supports('skills.preview')" @click="mode = 'pick'">{{ s('Pick from a source', '从来源挑选') }}</button>
         <button type="button" role="radio" :aria-checked="mode === 'package'" :disabled="busy || !connection.supports('plugin.install')" @click="mode = 'package'">{{ s('Skill package', '技能包') }}</button>
       </div>
-      <form v-if="mode === 'pick'" class="settings-form" @submit.prevent="preview ? install(false) : loadPreview()">
+      <form v-if="mode === 'pick'" class="settings-form" @keydown="ime.onFormKeydown" @submit.prevent="preview ? install(false) : loadPreview()">
         <p class="ui-dialog-description">{{ s('Preview the skills of a local folder or Git repository, then install only the ones you choose into your personal skills.', '预览本地目录或 Git 仓库里的技能，只把选中的安装到个人技能。') }}</p>
         <fieldset class="settings-fieldset" :disabled="busy">
           <InstallSourceFields :source="source" path-placeholder="/path/to/skills" git-placeholder="https://github.com/owner/skills.git" />
@@ -421,7 +422,7 @@ onBeforeUnmount(() => {
           <button v-else class="ui-button" type="submit" data-variant="primary" :disabled="busy || !source.location.trim()">{{ busy ? s('Reading…', '正在读取…') : s('Preview', '预览') }}</button>
         </footer>
       </form>
-      <form v-else class="settings-form" @submit.prevent="installPackage">
+      <form v-else class="settings-form" @keydown="ime.onFormKeydown" @submit.prevent="installPackage">
         <p class="ui-dialog-description">{{ s('A Lacus skill package declares its skills folder in lacus-plugin.json and may carry plugin code. Turn it on under Skill packages after installing.', 'Lacus 技能包在 lacus-plugin.json 里声明技能目录，也可能带有插件代码。安装后在「技能包」里启用。') }}</p>
         <fieldset class="settings-fieldset" :disabled="busy">
           <InstallSourceFields :source="packageSource" path-placeholder="/path/to/skill-package" git-placeholder="https://github.com/owner/skills.git" />

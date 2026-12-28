@@ -25,7 +25,7 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
     #[error(transparent)]
-    Storage(#[from] FileStorageError),
+    Storage(FileStorageError),
     #[error("invalid OAuth store: {0}")]
     InvalidStore(&'static str),
     #[error("OAuth account schema is unsupported")]
@@ -58,6 +58,15 @@ pub enum OAuthError {
     InvalidResponse(&'static str),
     #[error("OAuth worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
+}
+impl From<FileStorageError> for OAuthError {
+    fn from(error: FileStorageError) -> Self {
+        match error {
+            FileStorageError::Cancelled => Self::Cancelled,
+            FileStorageError::Closed => Self::Closed,
+            other => Self::Storage(other),
+        }
+    }
 }
 pub type Result<T> = std::result::Result<T, OAuthError>;
 
@@ -231,6 +240,7 @@ enum AttemptKind {
 pub struct Service {
     files: Arc<FileStorage>,
     path: FilePath,
+    refresh_lock_path: FilePath,
     key: &'static str,
     state_key: &'static str,
     config: Config,
@@ -251,8 +261,11 @@ impl Service {
     {
         let task = {
             let _guard = self.admission.lock().unwrap();
-            if self.stopping.is_cancelled() || cancel.is_cancelled() {
+            if self.stopping.is_cancelled() {
                 return Err(OAuthError::Closed);
+            }
+            if cancel.is_cancelled() {
+                return Err(OAuthError::Cancelled);
             }
             self.tasks.spawn(f(self.clone(), cancel.clone()))
         };
@@ -320,6 +333,7 @@ impl Service {
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
             let _refresh_guard = s.lock_refresh(&c).await?;
+            let _refresh_lease = s.refresh_lease(&c).await?;
             let mut lease = s.lease(&c).await?;
             let record = s.read(&mut lease, &c).await?;
             s.refresh(lease, record, true, None, &c).await?;
@@ -371,6 +385,7 @@ impl Service {
             .map_err(|_| OAuthError::Config("HTTP client"))?;
         Ok(Arc::new(Self {
             path: files.path(root, AUTH_FILE)?,
+            refresh_lock_path: files.path(root, &format!("auth.{key}.refresh"))?,
             files,
             key,
             state_key,
@@ -389,21 +404,31 @@ impl Service {
             .unwrap_or_default()
             .as_millis() as u64
     }
-    async fn lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
+    async fn lock_path(&self, path: &FilePath, cancel: &CancellationToken) -> Result<FileLease> {
         loop {
-            if cancel.is_cancelled() || self.stopping.is_cancelled() {
+            if self.stopping.is_cancelled() {
                 return Err(OAuthError::Closed);
             }
-            match self.files.lock(&self.path, cancel).await {
+            if cancel.is_cancelled() {
+                return Err(OAuthError::Cancelled);
+            }
+            match self.files.lock(path, cancel).await {
                 Ok(x) => return Ok(x),
                 Err(FileStorageError::Locked) => tokio::select! {
+                    biased;
                     _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-                    _ = cancel.cancelled() => return Err(OAuthError::Closed),
+                    _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
                     _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 },
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+    async fn lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
+        self.lock_path(&self.path, cancel).await
+    }
+    async fn refresh_lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
+        self.lock_path(&self.refresh_lock_path, cancel).await
     }
     async fn read(&self, lease: &mut FileLease, cancel: &CancellationToken) -> Result<Record> {
         let document = match lease.read(cancel).await {
@@ -808,12 +833,17 @@ impl Service {
                 .expires_at = expires_at;
             drop(attempts);
             let _admission = self.admission.lock().unwrap();
-            if self.stopping.is_cancelled()
-                || cancel.is_cancelled()
-                || attempt_cancel.is_cancelled()
-            {
+            if self.stopping.is_cancelled() {
                 attempt_cancel.cancel();
                 return Err(OAuthError::Closed);
+            }
+            if cancel.is_cancelled() {
+                attempt_cancel.cancel();
+                return Err(OAuthError::Cancelled);
+            }
+            if attempt_cancel.is_cancelled() {
+                attempt_cancel.cancel();
+                return Err(OAuthError::AttemptClosed);
             }
             let owner = self.clone();
             self.tasks.spawn(async move {
@@ -1024,6 +1054,7 @@ impl Service {
             return Ok(lease);
         }
         let _refresh_guard = self.lock_refresh(cancel).await?;
+        let _refresh_lease = self.refresh_lease(cancel).await?;
         let mut lease = self.lease(cancel).await?;
         let record = self.read(&mut lease, cancel).await?;
         if let Some(lease) = self.reusable(&record, rejected)? {
@@ -1064,8 +1095,11 @@ impl Service {
         rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
-        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+        if self.stopping.is_cancelled() {
             return Err(OAuthError::Closed);
+        }
+        if cancel.is_cancelled() {
+            return Err(OAuthError::Cancelled);
         }
         if !new_account
             && record
@@ -1093,16 +1127,18 @@ impl Service {
                 ("client_id", tokens.client_id.as_str()),
             ])
             .send();
+        // Do not abort an in-flight rotating refresh token exchange on caller
+        // cancellation: the server may have already consumed the old single-use
+        // refresh token, so let the bounded HTTP request finish and persist the
+        // new token before returning `OAuthError::Cancelled` to the caller.
         let response = tokio::select! {
             biased;
             _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-            _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
             response = sent => response.map_err(|_| OAuthError::Transient(None))?,
         };
         let (status, value) = tokio::select! {
             biased;
             _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-            _ = cancel.cancelled() => return Err(OAuthError::Cancelled),
             result = response_json(response) => result?,
         };
         let error = if status.is_success() {
@@ -1208,8 +1244,11 @@ impl Service {
         let mut lease = self.lease(cancel).await?;
         let record = self.read(&mut lease, cancel).await?;
         let mut attempts = self.attempts.lock().await;
-        if self.stopping.is_cancelled() || cancel.is_cancelled() {
+        if self.stopping.is_cancelled() {
             return Err(OAuthError::Closed);
+        }
+        if cancel.is_cancelled() {
+            return Err(OAuthError::Cancelled);
         }
         self.persist(&mut lease, record, None, true).await?;
         for a in attempts.values_mut() {
@@ -1259,7 +1298,7 @@ impl Service {
         tokio::select! {
             biased;
             _ = self.stopping.cancelled() => Err(OAuthError::Closed),
-            _ = caller.cancelled() => Err(OAuthError::Closed),
+            _ = caller.cancelled() => Err(OAuthError::Cancelled),
             _ = attempt.cancelled() => Err(OAuthError::AttemptClosed),
             _ = tokio::time::sleep(Duration::from_millis(expires.saturating_sub(Self::now()))) => Err(OAuthError::AttemptClosed),
             result = operation => result,

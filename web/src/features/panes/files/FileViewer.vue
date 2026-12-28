@@ -159,7 +159,7 @@ const diffScopeStatus = computed(() => cwd.value === undefined || relativePath.v
 
 const fileHunkActions = computed<readonly ("stage" | "unstage" | "discard")[]>(() => {
   const status = diffScopeStatus.value ?? gitStatus.value
-  if (!git.applyPatchAvailable || diffBinary.value || diffTruncated.value || status === undefined || status === "?" || status === "R" || status === "C") return []
+  if (!git.applyPatchAvailable || diffBinary.value || diffTruncated.value || status === undefined || status === "?" || status === "R" || status === "C" || status === "U") return []
   return diffStaged.value ? ["unstage"] : ["stage", "discard"]
 })
 

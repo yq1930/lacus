@@ -100,9 +100,10 @@ async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, R
     let command = branch.service::<AgentLoop>()?.compact()?;
     let publication = branch.publication();
     let mut watch = publication.watch();
+    let mut dispatch = branch.dispatch_watch();
     let mut after = command;
     loop {
-        let head = watch.borrow_and_update().0;
+        let (head, closed) = *watch.borrow_and_update();
         if head > after {
             let result = branch
                 .query(TimelineQuery {
@@ -150,8 +151,22 @@ async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, R
             }
             after = head;
         }
+        if let Some(error) = publication
+            .failure()
+            .or_else(|| dispatch.borrow_and_update().failure.clone())
+        {
+            return Err(error.into());
+        }
+        if closed || branch.is_closing() {
+            return Err(RpcError::closed());
+        }
         tokio::select! {
             changed = watch.changed() => {
+                if changed.is_err() {
+                    return Err(RpcError::closed());
+                }
+            }
+            changed = dispatch.changed() => {
                 if changed.is_err() {
                     return Err(RpcError::closed());
                 }

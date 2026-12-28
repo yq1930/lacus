@@ -176,10 +176,14 @@ export function readGitEmpty(value: unknown): void {
   obj(value, "reply")
 }
 
+function isDiffHeader(line: string): boolean {
+  return line.startsWith("diff --git ") || line.startsWith("diff --cc ") || line.startsWith("diff --combined ")
+}
+
 /**
- * Display lines of a `git diff` unified diff: file headers and hunk metadata
- * are skipped, hunk ranges become line numbers, and a gap between hunks is an
- * omitted row counting the unchanged lines between them.
+ * Display lines of a `git diff` unified or combined (`diff --cc`) diff: file
+ * headers and hunk metadata are skipped, hunk ranges become line numbers, and a
+ * gap between hunks is an omitted row counting the unchanged lines between them.
  */
 export function parseGitDiff(unified: string): DiffLine[] {
   const lines: DiffLine[] = []
@@ -188,6 +192,7 @@ export function parseGitDiff(unified: string): DiffLine[] {
   let oldLine = 0
   let newLine = 0
   let inHunk = false
+  let combinedCols = 1
   let hunkSeen = false
   let hunkHeader: DiffLine | undefined
   let hunkPatch: string[] | undefined
@@ -198,31 +203,61 @@ export function parseGitDiff(unified: string): DiffLine[] {
     hunkPatch = undefined
   }
   for (const text of raw) {
-    if (text.startsWith("diff --git ")) {
+    if (isDiffHeader(text)) {
       flushHunk()
       inHunk = false
+      combinedCols = 1
       continue
     }
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(text)
+    const hunk = /^(@{2,}) (.+?) \1(.*)$/.exec(text)
     if (hunk !== null) {
-      flushHunk()
-      const nextOld = Number(hunk[1])
-      const nextNew = Number(hunk[2])
-      if (hunkSeen && nextNew > newLine) lines.push({ sign: " ", text: "", omitted: nextNew - newLine })
-      oldLine = nextOld
-      newLine = nextNew
-      inHunk = true
-      hunkSeen = true
-      const context = (hunk[3] ?? "").trim()
-      const header: DiffLine = { sign: " ", text: "", header: text.trim(), ...(context === "" ? {} : { context }), patch: "" }
-      lines.push(header)
-      hunkHeader = header
-      hunkPatch = [`${text}\n`]
-      continue
+      const cols = hunk[1]!.length - 1
+      const ranges = hunk[2]!
+      const newMatch = cols === 1
+        ? /\+(\d+)(?:,\d+)?$/.exec(ranges)
+        : new RegExp(`^(?:-\\d+(?:,\\d+)? ){${cols}}\\+(\\d+)(?:,\\d+)?$`).exec(ranges)
+      const oldMatch = cols === 1 ? /^-(\d+)(?:,\d+)?/.exec(ranges) : null
+      if (newMatch !== null && (cols > 1 || oldMatch !== null)) {
+        flushHunk()
+        const nextOld = oldMatch !== null ? Number(oldMatch[1]) : 0
+        const nextNew = Number(newMatch[1])
+        if (hunkSeen && nextNew > newLine) lines.push({ sign: " ", text: "", omitted: nextNew - newLine })
+        oldLine = nextOld
+        newLine = nextNew
+        inHunk = true
+        combinedCols = cols
+        hunkSeen = true
+        const context = (hunk[3] ?? "").trim()
+        const header: DiffLine = { sign: " ", text: "", header: text.trim(), ...(context === "" ? {} : { context }), patch: "" }
+        lines.push(header)
+        hunkHeader = header
+        hunkPatch = [`${text}\n`]
+        continue
+      }
     }
     if (!inHunk) continue
+    if (text.startsWith("\\") || text.startsWith("Binary files ")) {
+      if (hunkPatch !== undefined) hunkPatch.push(`${text}\n`)
+      continue
+    }
+    if (combinedCols > 1) {
+      if (text.length < combinedCols) continue
+      const prefix = text.slice(0, combinedCols)
+      if (!/^[ +-]+$/.test(prefix)) continue
+      if (hunkPatch !== undefined) hunkPatch.push(`${text}\n`)
+      const body = text.slice(combinedCols)
+      if (prefix.includes("-")) {
+        lines.push({ sign: "-", text: body })
+      } else if (prefix.includes("+")) {
+        lines.push({ sign: "+", text: body, line: newLine })
+        newLine++
+      } else {
+        lines.push({ sign: " ", text: body, line: newLine })
+        newLine++
+      }
+      continue
+    }
     if (hunkPatch !== undefined) hunkPatch.push(`${text}\n`)
-    if (text.startsWith("\\") || text.startsWith("Binary files ")) continue
     if (text.startsWith("+")) {
       lines.push({ sign: "+", text: text.slice(1), line: newLine })
       newLine++
@@ -245,6 +280,8 @@ function diffPath(raw: string, prefix: string): string | undefined {
 }
 
 function headerDiffPath(line: string): string {
+  if (line.startsWith("diff --cc ")) return line.slice("diff --cc ".length)
+  if (line.startsWith("diff --combined ")) return line.slice("diff --combined ".length)
   const rest = line.startsWith("diff --git ") ? line.slice("diff --git ".length) : ""
   for (let at = 2; at < rest.length; at++) {
     if (!rest.startsWith(" b/", at)) continue
@@ -260,7 +297,7 @@ function commitFilePath(section: string): string {
   let newPath: string | undefined
   let header = ""
   for (const line of section.split("\n")) {
-    if (line.startsWith("diff --git ")) {
+    if (isDiffHeader(line)) {
       header = line
       continue
     }
@@ -301,7 +338,7 @@ export function parseMultiFileGitDiff(unified: string): GitCommitFileDiff[] {
     })
   }
   for (const line of unified.split("\n")) {
-    if (line.startsWith("diff --git ")) {
+    if (isDiffHeader(line)) {
       flush()
       current = [line]
     } else if (current !== undefined) {

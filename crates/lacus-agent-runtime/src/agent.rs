@@ -679,14 +679,17 @@ impl Session {
     /// Finalizers commit afterwards. A refused release never freezes a branch,
     /// so appends only wait briefly; a hold held at the call refuses it
     /// without taking a lock.
-    pub async fn unload_if_idle(&self) -> Result<bool> {
+    /// Synchronously claims and freezes an idle Session for unloading, returning
+    /// the asynchronous teardown future so callers can release admission locks
+    /// before awaiting plugin shutdown.
+    pub fn begin_unload_if_idle(&self) -> Option<BoxFuture<'static, Result<()>>> {
         let lifecycle = &self.0.owner.lifecycle;
         if self.is_closing()
             || self.failure().is_some()
             || self.0.owner.assembly.ephemeral_store.is_some()
             || self.in_use().is_some()
         {
-            return Ok(false);
+            return None;
         }
         // Every branch is checked under its commit lock before any is frozen,
         // so a refused release never rejects a concurrent append.
@@ -695,30 +698,30 @@ impl Session {
         // idle-unload.md §6.1).
         let mut branches = self.branches();
         branches.sort_by(|a, b| a.id.cmp(&b.id));
-        let Some(handles) = branches
+        let handles = branches
             .iter()
             .map(|info| self.0.tree.get(&info.id))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(false);
-        };
-        let Some(tails) = handles
+            .collect::<Option<Vec<_>>>()?;
+        let tails = handles
             .iter()
             .filter(|branch| !branch.0.is_closed())
             .map(|branch| branch.0.lock_idle())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(false);
-        };
+            .collect::<Option<Vec<_>>>()?;
         if !lifecycle.refuse_holds() {
-            return Ok(false);
+            return None;
         }
         if !self.0.close.try_claim() {
-            return Ok(false);
+            return None;
         }
         tails.into_iter().for_each(TailLock::freeze);
         self.0.owner.unloading.cancel();
-        self.finish(true, true).await?;
+        Some(self.finish(true, true))
+    }
+    pub async fn unload_if_idle(&self) -> Result<bool> {
+        let Some(finish) = self.begin_unload_if_idle() else {
+            return Ok(false);
+        };
+        finish.await?;
         Ok(true)
     }
     pub fn close(&self) -> BoxFuture<'static, Result<()>> {

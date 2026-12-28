@@ -117,6 +117,7 @@ function open(style?: OwnOutputStyle): void {
   draft.value = { name: style?.name ?? "", description: style?.description ?? "", instructions: style?.instructions ?? "", use: style === undefined }
   editing.value = style?.name ?? ""
   original.value = JSON.stringify(draft.value)
+  ime.composing.value = false
   dialogError.value = ""
   filled.value = ""
   if (editor.value && !editor.value.open) editor.value.showModal()
@@ -273,7 +274,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="style-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -282,7 +283,7 @@ onBeforeUnmount(() => {
           </div>
           <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeEditor"><X aria-hidden="true" /></button>
         </header>
-        <form class="settings-form style-form" @submit.prevent="save">
+        <form class="settings-form style-form" @keydown="ime.onFormKeydown" @submit.prevent="save">
           <fieldset class="settings-fieldset" :disabled="busy">
             <label>
               <span>{{ s('Name', '名称') }}</span>

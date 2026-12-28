@@ -51,7 +51,7 @@ export const useSessionsStore = defineStore("sessions", () => {
   let peerRead: ReturnType<typeof setTimeout> | undefined
   peers?.addEventListener("message", () => {
     clearTimeout(peerRead)
-    peerRead = setTimeout(() => { if (useConnectionStore().phase === "connected") void refresh() }, 150)
+    peerRead = setTimeout(() => { if (useConnectionStore().phase === "connected") void refresh(true) }, 150)
   })
   /** Tells the other pages that the directory changed here. */
   function announce(): void {

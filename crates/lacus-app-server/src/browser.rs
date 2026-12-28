@@ -200,7 +200,7 @@ impl DynPlugin for BrowserSessionPlugin {
                 calls: AtomicU64::new(0),
                 closing: CancellationToken::new(),
                 idle: TaskTracker::new(),
-                idle_handle: Mutex::new(None),
+                idle_cancel: Mutex::new(None),
                 screen: Arc::new(Screen::new()),
                 kept: AtomicU64::new(0),
             });
@@ -210,8 +210,8 @@ impl DynPlugin for BrowserSessionPlugin {
             ctx.effect(move || async move {
                 browsers.forget(&session, &cleanup);
                 cleanup.closing.cancel();
-                if let Some(handle) = cleanup.idle_handle.lock().unwrap().take() {
-                    handle.abort();
+                if let Some(cancel) = cleanup.idle_cancel.lock().unwrap().take() {
+                    cancel.cancel();
                 }
                 cleanup.idle.close();
                 cleanup.idle.wait().await;
@@ -263,7 +263,7 @@ struct Browser {
     calls: AtomicU64,
     closing: CancellationToken,
     idle: TaskTracker,
-    idle_handle: Mutex<Option<tokio::task::AbortHandle>>,
+    idle_cancel: Mutex<Option<CancellationToken>>,
     screen: Arc<Screen>,
     /// When the user's input last kept the browser open, by [`Screen::now`].
     kept: AtomicU64,
@@ -361,13 +361,18 @@ impl Browser {
     }
 
     fn close_when_idle(self: &Arc<Self>, call: u64) {
-        if let Some(previous) = self.idle_handle.lock().unwrap().take() {
-            previous.abort();
+        let timer_cancel = CancellationToken::new();
+        {
+            let mut slot = self.idle_cancel.lock().unwrap();
+            if let Some(previous) = slot.replace(timer_cancel.clone()) {
+                previous.cancel();
+            }
         }
         let browser = self.clone();
-        let task = self.idle.spawn(async move {
+        self.idle.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(IDLE_CLOSE) => {}
+                _ = timer_cancel.cancelled() => return,
                 _ = browser.closing.cancelled() => return,
             }
             if browser.calls.load(Ordering::SeqCst) != call {
@@ -377,7 +382,6 @@ impl Browser {
                 page.close().await;
             }
         });
-        *self.idle_handle.lock().unwrap() = Some(task.abort_handle());
     }
 
     /// The user acted in the page: it stays open as after a call.

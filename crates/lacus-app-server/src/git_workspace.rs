@@ -1824,6 +1824,8 @@ impl GitWorkspace {
             "-c",
             "core.quotepath=false",
             "show",
+            "-m",
+            "--first-parent",
             "--patch",
             "--stat",
             "--no-color",

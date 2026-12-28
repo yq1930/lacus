@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowDown, ArrowUp, Paperclip } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import type { QueuedInput } from "../../../rpc/protocol"
 import { isLoadedSkillBlock } from "../../../rpc/read-events"
 import { useChatStore } from "../../../stores/chat"
@@ -12,6 +13,7 @@ import { restoreQueued } from "./queued-draft"
 
 const props = defineProps<{ sessionId: string; items: readonly QueuedInput[]; running: boolean; editable: boolean }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const chat = useChatStore()
 const toast = useToastStore()
 const drafts = useComposerDrafts()
@@ -47,9 +49,13 @@ function itemMeta(item: QueuedInput): { lines: number; chars: number } {
 function toggleExpanded(id: string): void {
   expandedId.value = expandedId.value === id ? undefined : id
 }
-watch(() => props.sessionId, () => { expandedId.value = undefined })
+watch(() => props.sessionId, () => {
+  expandedId.value = undefined
+  ime.composing.value = false
+})
 
 async function edit(item: QueuedInput, event: MouseEvent): Promise<void> {
+  ime.composing.value = false
   editButton = typeof HTMLElement !== "undefined" && event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   draft.value = { item, text: textOf(item) }
   notHeld.value = false
@@ -58,6 +64,7 @@ async function edit(item: QueuedInput, event: MouseEvent): Promise<void> {
 }
 
 async function closeEditor(): Promise<void> {
+  ime.composing.value = false
   draft.value = undefined
   await nextTick()
   editButton?.focus()
@@ -122,7 +129,13 @@ async function saveAndSteer(): Promise<void> {
 }
 
 function editKeys(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (ime.active(event)) {
+    if (event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -276,6 +289,9 @@ async function withdrawAll(): Promise<void> {
     if (!unmounted) busy.value = false
   }
 }
+onDeactivated(() => {
+  ime.composing.value = false
+})
 onBeforeUnmount(() => {
   unmounted = true
 })
@@ -316,7 +332,7 @@ onBeforeUnmount(() => {
         </li>
       </ol>
       <form v-if="draft" class="queue-editor" @submit.prevent="save" @keydown="editKeys">
-        <textarea ref="editor" v-model="draft.text" class="ui-field" data-size="md" rows="3" :readonly="busy" :aria-label="t('queue.editMessage')" />
+        <textarea ref="editor" v-model="draft.text" class="ui-field" data-size="md" rows="3" :readonly="busy" :aria-label="t('queue.editMessage')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" />
         <p v-if="unavailable && !busy" class="queue-edit-status" role="status">{{ t("queue.editUnavailable") }}</p>
         <div class="queue-edit-actions">
           <button type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="closeEditor">{{ t("common.cancel") }}</button>

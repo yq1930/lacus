@@ -407,6 +407,9 @@ impl BackgroundExec {
                 EventKind::StopInterrupt(data) if data.scope == InterruptScope::Branch => {
                     closing = true;
                 }
+                EventKind::BranchResume(_) => {
+                    closing = false;
+                }
                 EventKind::ExecStarted(data) => {
                     state.tasks.insert(
                         data.task_id.clone(),
@@ -620,6 +623,7 @@ impl DynPlugin for BackgroundExecPlugin {
                                     "exec/started",
                                     "exec/ended",
                                     "stop/interrupt",
+                                    "branch/resume",
                                     "input/message",
                                 ],
                             )

@@ -479,13 +479,15 @@ pub(crate) fn apply_smart_context_ceiling(
 pub struct IntelligenceBoostPlugin {
     settings: Key<SettingsService>,
     parts: Key<PartRegistry>,
+    managed_worktrees: Option<PathBuf>,
 }
 
 impl IntelligenceBoostPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, product_home: Option<PathBuf>) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             parts: names.key()?,
+            managed_worktrees: product_home.map(|home| home.join("worktrees")),
         })
     }
 }
@@ -504,14 +506,16 @@ impl DynPlugin for IntelligenceBoostPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
             settings.register_declared(ctx, source_declaration())?;
+            let managed_worktrees = self.managed_worktrees.clone();
             PartRegistry::register(
                 &parts,
                 ctx,
                 PartScope::Session,
                 "IntelligenceBoostSession",
-                |mount| {
+                move |mount| {
                     Ok(Some(Box::new(IntelligenceBoostSessionPlugin::new(
                         mount.names,
+                        managed_worktrees.clone(),
                     )?)))
                 },
             )?;
@@ -582,10 +586,11 @@ struct IntelligenceBoostSessionPlugin {
     identity: Key<SessionIdentity>,
     tools: Key<ToolRegistry>,
     active_model: Key<ActiveBoostModel>,
+    managed_worktrees: Option<PathBuf>,
 }
 
 impl IntelligenceBoostSessionPlugin {
-    fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, managed_worktrees: Option<PathBuf>) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             prompts: names.key()?,
@@ -594,6 +599,7 @@ impl IntelligenceBoostSessionPlugin {
             identity: names.key()?,
             tools: names.key()?,
             active_model: names.key()?,
+            managed_worktrees,
         })
     }
 }
@@ -666,6 +672,7 @@ impl DynPlugin for IntelligenceBoostSessionPlugin {
                         provider.clone(),
                         auxiliary,
                         active_model.clone(),
+                        self.managed_worktrees.clone(),
                     ),
                 )?;
             }

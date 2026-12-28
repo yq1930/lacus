@@ -158,13 +158,11 @@ function runRow(row: { executable: boolean; command?: ShortcutCommand }): void {
 }
 
 function onSearchKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || ime.composing.value) {
-    if (event.key === "Escape") event.preventDefault()
-    return
-  }
-  if (event.key === "Escape" && ime.recentlyComposing()) {
-    event.preventDefault()
-    event.stopPropagation()
+  if (ime.active(event)) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
     return
   }
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -215,7 +213,7 @@ function onClick(event: MouseEvent): void {
     </header>
     <div class="ui-field-wrap shortcuts-search">
       <Search aria-hidden="true" />
-      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')" @keydown="onSearchKeydown">
+      <input ref="field" v-model="query" class="ui-field" data-size="md" type="search" :placeholder="t('shortcuts.search')" :aria-label="t('shortcuts.search')" @blur="ime.composing.value = false" @keydown="onSearchKeydown">
       <span class="ui-badge shortcuts-count" data-mono>{{ shownRows.length }}</span>
     </div>
     <div class="shortcuts-filters" role="group" :aria-label="t('shortcuts.filter')">

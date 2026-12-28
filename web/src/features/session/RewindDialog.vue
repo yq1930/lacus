@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowLeft, ChevronRight, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
@@ -63,6 +63,7 @@ const search = ref("")
 const withChangesOnly = ref(false)
 const expandedFiles = ref(new Set<string>())
 let request = 0
+let activeRun = 0
 let unmounted = false
 
 type PreviewDiff = { lines: DiffLine[]; added: number; removed: number }
@@ -184,11 +185,14 @@ async function copyPath(path: string): Promise<void> {
 }
 
 function open(message?: RewindMessage): void {
+  ime.composing.value = false
   error.value = ""
   search.value = ""
   withChangesOnly.value = false
   picked.value = "both"
+  ++activeRun
   busy.value = false
+  loading.value = false
   picking.value = message === undefined
   if (message === undefined) {
     ++request
@@ -225,6 +229,7 @@ function choose(message: RewindMessage): void {
 function back(): void {
   const left = target.value?.key
   ++request
+  loading.value = false
   target.value = undefined
   error.value = ""
   void nextTick(() => list.value?.querySelector<HTMLButtonElement>(`[data-key="${CSS.escape(left ?? "")}"]`)?.focus())
@@ -232,6 +237,10 @@ function back(): void {
 
 function close(): void {
   ++request
+  ++activeRun
+  busy.value = false
+  loading.value = false
+  ime.composing.value = false
   target.value = undefined
   search.value = ""
   withChangesOnly.value = false
@@ -256,6 +265,7 @@ async function run(): Promise<void> {
   const message = target.value
   if (message === undefined || busy.value || loading.value || props.unavailable !== undefined || !scopes.value.includes(scope.value)) return
   const req = request
+  const runId = ++activeRun
   const sessionId = props.sessionId
   const chosen = scope.value
   busy.value = true
@@ -291,10 +301,11 @@ async function run(): Promise<void> {
   } catch (cause) {
     if (!unmounted && req === request) error.value = messageOf(cause)
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && runId === activeRun) busy.value = false
   }
 }
 
+onDeactivated(close)
 onBeforeUnmount(() => {
   unmounted = true
   close()
@@ -318,7 +329,7 @@ defineExpose({ open })
           <div class="rewind-list-tools">
             <div class="ui-field-wrap rewind-search">
               <Search aria-hidden="true" />
-              <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('rewind.searchPlaceholder')" :aria-label="t('rewind.searchPlaceholder')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+              <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('rewind.searchPlaceholder')" :aria-label="t('rewind.searchPlaceholder')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false">
             </div>
             <button type="button" class="ui-chip" :aria-pressed="withChangesOnly" @click="withChangesOnly = !withChangesOnly">{{ t("rewind.withChanges") }}<span v-if="changedMessageCount > 0" class="ui-badge" data-size="sm" data-mono>{{ changedMessageCount }}</span></button>
           </div>

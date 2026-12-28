@@ -797,11 +797,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 model_efficiency_settings::ModelEfficiencySettingsPlugin::new(names)?,
             ))
         })?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(
-                intelligence_boost::IntelligenceBoostPlugin::new(names)?,
-            ))
-        })?);
+        let boost_home = config.product_home.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(intelligence_boost::IntelligenceBoostPlugin::new(
+                    names,
+                    boost_home.clone(),
+                )?))
+            },
+        )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(web::WebPlugin::new(names)?))
         })?);

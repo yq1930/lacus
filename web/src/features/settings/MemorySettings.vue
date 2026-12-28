@@ -181,6 +181,7 @@ function toggle(): void {
 function showEditor(next: Draft): void {
   draft.value = next
   original.value = JSON.stringify(next)
+  ime.composing.value = false
   dialogError.value = ""
   previewMode.value = false
   if (editor.value && !editor.value.open) editor.value.showModal()
@@ -276,14 +277,28 @@ async function remove(scope: Scope, name: string, targetCwd = cwd.value): Promis
   if (busy.value || projectLoading.value || !mounted) return
   if (await confirm.value?.open(s(`Delete the memory “${name}”?`, `删除记忆“${name}”？`), { confirmLabel: s("Delete", "删除"), detail: s("This cannot be undone.", "删除后无法恢复。") }) !== true) return
   if (!mounted || busy.value || projectLoading.value || cwd.value !== targetCwd) return
-  const removed = await run(async () => {
-    await connection.client.call("memory.delete", { ...scopeOf(scope, targetCwd), name }, readAck)
-    if (!mounted || cwd.value !== targetCwd) return
-    await readList()
-  })
-  if (!mounted) return
   const openDraft = draft.value
-  if (removed && openDraft?.name === name && openDraft.scope === scope && (openDraft.projectCwd ?? cwd.value) === targetCwd) finishEditing()
+  const inDialog = openDraft !== undefined && openDraft.name === name && openDraft.scope === scope && (openDraft.projectCwd ?? cwd.value) === targetCwd
+  busy.value = true
+  if (inDialog) dialogError.value = ""
+  else error.value = ""
+  try {
+    await connection.client.call("memory.delete", { ...scopeOf(scope, targetCwd), name }, readAck)
+    if (!mounted) return
+    if (inDialog) finishEditing()
+    if (cwd.value !== targetCwd) return
+    try {
+      await readList()
+    } catch (cause) {
+      if (mounted) error.value = messageFrom(cause)
+    }
+  } catch (cause) {
+    if (!mounted) return
+    if (inDialog) dialogError.value = messageFrom(cause)
+    else error.value = messageFrom(cause)
+  } finally {
+    if (mounted) busy.value = false
+  }
 }
 
 async function clearAll(): Promise<void> {
@@ -386,7 +401,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -395,7 +410,7 @@ onBeforeUnmount(() => {
           </div>
           <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeEditor"><X aria-hidden="true" /></button>
         </header>
-        <form class="settings-form memory-form" @submit.prevent="save">
+        <form class="settings-form memory-form" @keydown="ime.onFormKeydown" @submit.prevent="save">
           <div class="memory-scope-row">
             <span class="memory-scope-label">{{ s('Scope', '范围') }}</span>
             <div class="ui-segmented" role="radiogroup" :aria-label="s('Scope', '范围')">

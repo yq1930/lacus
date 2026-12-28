@@ -1096,6 +1096,8 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
     }
     let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
+    let canonical_root = std::fs::canonicalize(into).map_err(|e| e.to_string())?;
     for entry in tar.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path().map_err(|e| e.to_string())?.into_owned();
@@ -1103,14 +1105,15 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
         if relative.as_os_str().is_empty() {
             continue;
         }
+        ensure_no_symlink_components(into, &relative)?;
         let destination = into.join(&relative);
         let kind = entry.header().entry_type();
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if let Some(parent) = relative.parent() {
+            create_dirs_no_symlink(into, parent)?;
         }
         match kind {
             tar::EntryType::Directory => {
-                std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?
+                create_dirs_no_symlink(into, &relative)?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let size = entry.header().size().map_err(|e| e.to_string())?;
@@ -1141,32 +1144,149 @@ fn unpack(name: &str, archive: &Path, into: &Path) -> Result<(), String> {
                 } else {
                     inside(&target)?
                 };
-                let mut depth = 0i32;
-                for component in resolved.components() {
-                    depth += match component {
-                        Component::Normal(_) => 1,
-                        Component::ParentDir => -1,
-                        Component::CurDir => 0,
-                        _ => return Err(format!("refusing link {}", path.display())),
-                    };
-                    if depth < 0 {
+                let normalized_target = normalize_archive_link_target(&resolved)
+                    .ok_or_else(|| format!("refusing link {}", path.display()))?;
+                ensure_no_symlink_components(into, &normalized_target)?;
+                if kind == tar::EntryType::Link || cfg!(windows) {
+                    let source_path = into.join(&normalized_target);
+                    let canonical_source =
+                        std::fs::canonicalize(&source_path).map_err(|e| e.to_string())?;
+                    if !canonical_source.starts_with(&canonical_root) {
                         return Err(format!("refusing link {}", path.display()));
                     }
-                }
-                if kind == tar::EntryType::Link || cfg!(windows) {
                     let mut source =
-                        std::fs::File::open(into.join(&resolved)).map_err(|e| e.to_string())?;
+                        std::fs::File::open(&canonical_source).map_err(|e| e.to_string())?;
                     let mut out = std::fs::File::create(&destination).map_err(|e| e.to_string())?;
                     copy_bounded(&mut source, &mut out, &mut remaining)?;
                 } else {
                     #[cfg(unix)]
-                    std::os::unix::fs::symlink(&target, &destination).map_err(|e| e.to_string())?;
+                    {
+                        let safe_target = canonical_relative_link_target(
+                            relative.parent().unwrap_or(Path::new("")),
+                            &normalized_target,
+                        );
+                        std::os::unix::fs::symlink(&safe_target, &destination)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Ensures no existing component along `root/relative` (including the final
+/// target itself) is a symlink, preventing symlink-chain Tar-Slip escapes.
+fn ensure_no_symlink_components(root: &Path, relative: &Path) -> Result<(), String> {
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(format!("refusing archive path {}", relative.display()));
+        };
+        cursor.push(segment);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink traversal {}",
+                    relative.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// Creates directory components under `root` one segment at a time after
+/// verifying no existing prefix is a symlink.
+fn create_dirs_no_symlink(root: &Path, relative: &Path) -> Result<(), String> {
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(format!("refusing archive path {}", relative.display()));
+        };
+        cursor.push(segment);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlink traversal {}",
+                    relative.display()
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing non-directory ancestor {}",
+                    relative.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cursor).map_err(|e| e.to_string())?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// Lexically normalizes a link target relative to the archive root, returning
+/// `None` if it is absolute or ever climbs above the root.
+fn normalize_archive_link_target(resolved: &Path) -> Option<PathBuf> {
+    let mut segments = Vec::new();
+    for component in resolved.components() {
+        match component {
+            Component::Normal(segment) => segments.push(segment),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segments.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(segments.into_iter().collect())
+}
+
+/// Builds a canonical relative symlink target from `parent` to `target` (both
+/// root-relative normal-only paths). The resulting path consists solely of
+/// leading `..` segments (at most `parent`'s depth) followed by normal segments,
+/// so no symlink written to disk can ever combine a traversed symlink with a
+/// subsequent `..` to escape the extraction root.
+#[cfg(unix)]
+fn canonical_relative_link_target(parent: &Path, target: &Path) -> PathBuf {
+    let parent_segs: Vec<_> = parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let target_segs: Vec<_> = target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let common = parent_segs
+        .iter()
+        .zip(target_segs.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..parent_segs.len() {
+        rel.push("..");
+    }
+    for seg in &target_segs[common..] {
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    }
 }
 
 fn unzip(

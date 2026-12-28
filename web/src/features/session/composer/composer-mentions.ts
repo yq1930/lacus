@@ -249,6 +249,9 @@ export function useMentionPicker(options: {
   function cancelSearch(): void {
     ++searchSeq
     clearTimeout(searchTimer)
+    searchTimer = undefined
+    searching.value = false
+    mention.value = undefined
   }
   onBeforeUnmount(cancelSearch)
   onDeactivated(cancelSearch)

@@ -148,6 +148,7 @@ enum Current {
     Absent,
     File([u8; 32]),
     Other,
+    Cancelled,
 }
 
 /// How a restorable file gets its content from before the turn back.
@@ -171,6 +172,7 @@ struct Restoration {
 /// A file a rewind stopped at; `done` when its own change happened anyway.
 struct Stop {
     done: bool,
+    cancelled: bool,
     message: String,
 }
 
@@ -425,11 +427,16 @@ fn file_revision(path: &Path, cancel: &CancellationToken) -> Option<[u8; 32]> {
 }
 
 fn current(path: &Path, cancel: &CancellationToken) -> Current {
+    if cancel.is_cancelled() {
+        return Current::Cancelled;
+    }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Current::Absent,
-        Ok(metadata) if metadata.is_file() => {
-            file_revision(path, cancel).map_or(Current::Other, Current::File)
-        }
+        Ok(metadata) if metadata.is_file() => match file_revision(path, cancel) {
+            Some(revision) => Current::File(revision),
+            None if cancel.is_cancelled() => Current::Cancelled,
+            None => Current::Other,
+        },
         _ => Current::Other,
     }
 }
@@ -456,24 +463,41 @@ fn assess_status(path: &Path, record: &Record, cancel: &CancellationToken) -> St
     }
 }
 
+enum AssessError {
+    Status(Status),
+    Cancelled,
+}
+
 /// How `path` gets back what it held before the turn, or why it cannot.
-fn assess(path: &Path, record: &Record, cancel: &CancellationToken) -> Result<Restore, Status> {
+fn assess(path: &Path, record: &Record, cancel: &CancellationToken) -> Result<Restore, AssessError> {
     let (Some(start), Some(end)) = (&record.start, record.end) else {
-        return Err(Status::Unrecorded);
+        return Err(AssessError::Status(Status::Unrecorded));
     };
     let now = current(path, cancel);
+    if now == Current::Cancelled {
+        return Err(AssessError::Cancelled);
+    }
     match start {
-        Start::Absent if now == Current::Absent => Err(Status::Restored),
-        Start::Kept { revision, .. } if now == Current::File(*revision) => Err(Status::Restored),
-        _ if now != Current::File(end) => Err(Status::Changed),
+        Start::Absent if now == Current::Absent => Err(AssessError::Status(Status::Restored)),
+        Start::Kept { revision, .. } if now == Current::File(*revision) => {
+            Err(AssessError::Status(Status::Restored))
+        }
+        _ if now != Current::File(end) => Err(AssessError::Status(Status::Changed)),
         Start::Absent => Ok(Restore::Remove { end }),
         Start::Kept {
             path: kept,
             revision: kept_revision,
-        } => match read_regular(kept) {
-            Some(bytes) if revision(&bytes) == *kept_revision => Ok(Restore::Write { bytes, end }),
-            _ => Err(Status::Unrecorded),
-        },
+        } => {
+            if cancel.is_cancelled() {
+                return Err(AssessError::Cancelled);
+            }
+            match read_regular(kept) {
+                Some(bytes) if revision(&bytes) == *kept_revision => {
+                    Ok(Restore::Write { bytes, end })
+                }
+                _ => Err(AssessError::Status(Status::Unrecorded)),
+            }
+        }
     }
 }
 
@@ -485,9 +509,13 @@ fn restore(
 ) -> Result<Restoration, RpcError> {
     let mut plan = Vec::with_capacity(records.len());
     for (path, record) in records {
+        if cancel.is_cancelled() {
+            return Err(RpcError::interrupted());
+        }
         match assess(Path::new(&path), &record, cancel) {
             Ok(restore) => plan.push((path, restore)),
-            Err(status) => {
+            Err(AssessError::Cancelled) => return Err(RpcError::interrupted()),
+            Err(AssessError::Status(status)) => {
                 let reason = match status {
                     Status::Restored => "already holds its content from before the turn",
                     Status::Changed => "changed after the turn",
@@ -506,7 +534,16 @@ fn restore(
     let mut done = Vec::with_capacity(plan.len());
     for (path, restore) in plan {
         if cancel.is_cancelled() {
-            break;
+            if done.is_empty() {
+                return Err(RpcError::interrupted());
+            }
+            return Ok(Restoration {
+                done,
+                failed: Some(Failure {
+                    path,
+                    message: "Cancelled before the file was restored".into(),
+                }),
+            });
         }
         let (action, outcome) = match restore {
             Restore::Remove { end } => (Action::Removed, remove(Path::new(&path), &end, cancel)),
@@ -516,6 +553,9 @@ fn restore(
             ),
         };
         if let Err(stop) = outcome {
+            if stop.cancelled && !stop.done && done.is_empty() {
+                return Err(RpcError::interrupted());
+            }
             if stop.done {
                 done.push((action, path.clone()));
             }
@@ -538,11 +578,15 @@ fn put_back(
     end: &[u8; 32],
     cancel: &CancellationToken,
 ) -> Result<(), Stop> {
-    let stop = |done, message: String| Stop { done, message };
+    let stop = |done, cancelled, message: String| Stop {
+        done,
+        cancelled,
+        message,
+    };
     let original = match open_regular(path) {
         Ok(Ok(file)) => file,
-        Ok(Err(NotRegular)) => return Err(stop(false, "Not a regular file".into())),
-        Err(error) => return Err(stop(false, error.to_string())),
+        Ok(Err(NotRegular)) => return Err(stop(false, false, "Not a regular file".into())),
+        Err(error) => return Err(stop(false, false, error.to_string())),
     };
     let display = path.display().to_string();
     match write_target(
@@ -558,26 +602,43 @@ fn put_back(
         Ok(Ok(())) => Ok(()),
         Ok(Err(result)) => Err(stop(
             result.effects.is_some(),
+            false,
             match result.content {
                 ToolContent::Text(message) => message,
                 ToolContent::Blocks(_) => "Failed to restore the file".into(),
             },
         )),
-        Err(Cancelled) => Err(stop(false, "Cancelled before the file was restored".into())),
+        Err(Cancelled) => Err(stop(
+            false,
+            true,
+            "Cancelled before the file was restored".into(),
+        )),
     }
 }
 
 /// Removes the file the turn created, which must still hold `end`.
 fn remove(path: &Path, end: &[u8; 32], cancel: &CancellationToken) -> Result<(), Stop> {
-    if current(path, cancel) != Current::File(*end) {
-        return Err(Stop {
-            done: false,
-            message: "The file changed while it was being restored".into(),
-        });
+    match current(path, cancel) {
+        Current::File(actual) if actual == *end => {}
+        Current::Cancelled => {
+            return Err(Stop {
+                done: false,
+                cancelled: true,
+                message: "Cancelled before the file was restored".into(),
+            });
+        }
+        _ => {
+            return Err(Stop {
+                done: false,
+                cancelled: false,
+                message: "The file changed while it was being restored".into(),
+            });
+        }
     }
     if let Err(error) = std::fs::remove_file(path) {
         return Err(Stop {
             done: false,
+            cancelled: false,
             message: error.to_string(),
         });
     }
@@ -587,6 +648,7 @@ fn remove(path: &Path, end: &[u8; 32], cancel: &CancellationToken) -> Result<(),
     {
         return Err(Stop {
             done: true,
+            cancelled: false,
             message: format!(
                 "The file was removed, but its directory could not be synced: {error}"
             ),

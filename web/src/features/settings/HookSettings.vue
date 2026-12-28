@@ -218,6 +218,7 @@ function open(row?: HookRow): void {
   }
   editing.value = row ? { ...row } : undefined
   original.value = JSON.stringify(draft.value)
+  ime.composing.value = false
   dialogError.value = ""
   if (editor.value && !editor.value.open) editor.value.showModal()
 }
@@ -293,6 +294,7 @@ async function setProjectEnabled(enabled: boolean): Promise<void> {
 function openSource(): void {
   const document = catalog.value?.userDocument
   if (!document) return
+  ime.composing.value = false
   clearSourceCopied()
   text.value = readableDocument(document)
   textOriginal.value = text.value
@@ -524,7 +526,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -539,7 +541,7 @@ onBeforeUnmount(() => {
             <small>{{ preset.hint }}</small>
           </button>
         </div>
-        <form class="settings-form hook-form" @submit.prevent="saveDraft">
+        <form class="settings-form hook-form" @keydown="ime.onFormKeydown" @submit.prevent="saveDraft">
           <fieldset class="settings-fieldset" :disabled="busy">
             <label>
               <span>{{ s('When', '时机') }}</span>
@@ -578,7 +580,7 @@ onBeforeUnmount(() => {
       </template>
     </dialog>
 
-    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel="ime.cancel($event, closeSource)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel="ime.cancel($event, closeSource)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <header class="ui-dialog-header">
         <div>
           <h2 id="hook-source-title" class="ui-dialog-title">{{ s('Edit hooks as JSON', '用 JSON 编辑钩子') }}</h2>
@@ -586,7 +588,7 @@ onBeforeUnmount(() => {
         </div>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeSource"><X aria-hidden="true" /></button>
       </header>
-      <form class="settings-form hook-form" @submit.prevent="saveSource">
+      <form class="settings-form hook-form" @keydown="ime.onFormKeydown" @submit.prevent="saveSource">
         <div class="hook-source-toolbar">
           <span class="ui-badge" data-size="sm" :data-tone="sourceValid ? 'success' : 'danger'">{{ sourceValid ? s('Valid', '有效') : s('Syntax error', '语法错误') }}</span>
           <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="copySource">

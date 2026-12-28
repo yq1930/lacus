@@ -775,8 +775,8 @@ const copiedHunk = ref<number>()
 let copiedHunkTimer: ReturnType<typeof setTimeout> | undefined
 
 function hunkRange(header: string): string {
-  const end = header.indexOf("@@", 2)
-  return end === -1 ? header : header.slice(0, end + 2)
+  const match = /^(@{2,}) .+? \1/.exec(header)
+  return match !== null ? match[0] : header
 }
 
 function hunkOfLine(index: number): DiffHunk | undefined {

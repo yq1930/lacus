@@ -294,6 +294,10 @@ const pageEl = ref<HTMLElement>()
 let unmounted = false
 const stoppingLocal = ref(false)
 
+function clearDrop(): void {
+  dropping.value = false
+}
+
 function onDragEnter(event: DragEvent): void {
   if (composer.value === undefined || !carriesFiles(event)) return
   event.preventDefault()
@@ -301,6 +305,10 @@ function onDragEnter(event: DragEvent): void {
 }
 
 function onDropOver(event: DragEvent): void {
+  if (composer.value === undefined || !carriesFiles(event)) {
+    dropping.value = false
+    return
+  }
   if (event.dataTransfer) event.dataTransfer.dropEffect = "copy"
 }
 
@@ -358,11 +366,15 @@ function attachNativeDrop(): void {
   if (nativeDropAttached || typeof window === "undefined") return
   nativeDropAttached = true
   window.addEventListener?.("lacus:drag-drop", onNativeDragDrop)
+  window.addEventListener?.("dragend", clearDrop)
+  window.addEventListener?.("blur", clearDrop)
 }
 function detachNativeDrop(): void {
   if (!nativeDropAttached || typeof window === "undefined") return
   nativeDropAttached = false
   window.removeEventListener?.("lacus:drag-drop", onNativeDragDrop)
+  window.removeEventListener?.("dragend", clearDrop)
+  window.removeEventListener?.("blur", clearDrop)
 }
 
 onMounted(() => {

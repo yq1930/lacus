@@ -12,6 +12,7 @@ import { useToastStore } from "../../../stores/toast"
 import { withKeys } from "../../../app/shortcuts"
 import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { fuzzyMatch, fuzzySegments } from "../../../fuzzy-match"
 import { formatModelPriceMeta, formatModelPriceTooltip, formatPriceNumber, type ModelPriceLabels } from "./model-meta"
 import { currentIntelligenceBoost, editIntelligenceBoost, hydrateIntelligenceBoost, supportsIntelligenceBoost } from "../../settings/intelligence-boost"
@@ -380,6 +381,7 @@ function optionTitle(option: Option): string {
 
 function close(): void {
   shiftX.value = 0
+  ime.composing.value = false
   clearSubmenuClose()
   openedByHover = false
   openSubmenu.value = null
@@ -572,6 +574,7 @@ function closeToTrigger(): void {
 async function onToggle(): Promise<void> {
   query.value = ""
   moreOpen.value = false
+  ime.composing.value = false
   clearSubmenuClose()
   openedByHover = false
   openSubmenu.value = null
@@ -630,10 +633,19 @@ async function makeDefault(): Promise<void> {
   finally { savingDefault.value = false }
 }
 
+const ime = useDialogImeGuard()
+
 /** Number keys pick a listed model; ArrowRight opens a submenu; Escape backs out one layer at a time. */
 function onKey(event: KeyboardEvent, fromInput = false): void {
   if (event.defaultPrevented) return
-  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+  if (ime.active(event)) {
+    if (fromInput && (event.key === "Enter" || event.key === "Escape")) {
+      event.preventDefault?.()
+      event.stopPropagation?.()
+    }
+    return
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault?.()
     if (openSubmenu.value !== null) {
@@ -733,7 +745,7 @@ defineExpose({ open: () => {
       <template v-else>
         <label v-if="showSearch" class="ui-menu-search model-search">
           <Search aria-hidden="true" />
-          <input ref="moreSearch" v-model="query" type="text" :placeholder="t('composer.searchModels')" :aria-label="t('composer.searchModels')" @keydown="onSearchInputKey">
+          <input ref="moreSearch" v-model="query" type="text" :placeholder="t('composer.searchModels')" :aria-label="t('composer.searchModels')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @keydown="onSearchInputKey">
         </label>
         <template v-if="searching">
           <div class="model-list model-results" role="group" :aria-label="t('composer.searchModels')">
@@ -1047,7 +1059,7 @@ defineExpose({ open: () => {
             <div v-if="moreOpen" :id="`${id}-more`" class="model-more" role="group" :aria-label="t('composer.moreModels')">
               <label v-if="!showSearch" class="ui-menu-search">
                 <Search aria-hidden="true" />
-                <input ref="moreSearch" v-model="query" type="text" :placeholder="t('composer.searchModels')" :aria-label="t('composer.searchModels')" @keydown="onSearchInputKey">
+                <input ref="moreSearch" v-model="query" type="text" :placeholder="t('composer.searchModels')" :aria-label="t('composer.searchModels')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" @keydown="onSearchInputKey">
               </label>
               <div class="model-more-list">
                 <p v-if="groups.length === 0" class="menu-empty">{{ t("composer.noModels") }}</p>

@@ -184,6 +184,7 @@ function open(agent?: DefinedAgent): void {
   }
   editing.value = agent?.name ?? ""
   original.value = JSON.stringify(draft.value)
+  ime.composing.value = false
   dialogError.value = ""
   if (editor.value && !editor.value.open) editor.value.showModal()
 }
@@ -390,7 +391,7 @@ onBeforeUnmount(() => {
       <p v-else-if="pluginAgents.length > 0" class="settings-panel settings-empty" role="status">{{ s('No matching subagents.', '没有匹配的子代理。') }}</p>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="subagent-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onDialogClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -399,7 +400,7 @@ onBeforeUnmount(() => {
           </div>
           <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeEditor"><X aria-hidden="true" /></button>
         </header>
-        <form class="settings-form subagent-form" @submit.prevent="save">
+        <form class="settings-form subagent-form" @keydown="ime.onFormKeydown" @submit.prevent="save">
           <fieldset class="settings-fieldset" :disabled="busy">
             <label>
               <span>{{ s('Name', '名称') }}</span>

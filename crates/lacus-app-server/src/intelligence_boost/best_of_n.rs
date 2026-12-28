@@ -56,6 +56,7 @@ pub(super) fn tool_contribution(
     provider: Option<Arc<ProviderService>>,
     auxiliary: Option<Arc<AuxiliaryModelHost>>,
     active_model: Arc<ActiveBoostModel>,
+    managed_worktrees: Option<PathBuf>,
 ) -> ToolContribution {
     ToolContribution {
         definition: ToolDefinition {
@@ -133,6 +134,7 @@ pub(super) fn tool_contribution(
             provider,
             auxiliary,
             active_model,
+            managed_worktrees,
         }),
     }
 }
@@ -144,6 +146,7 @@ struct EvaluateCandidatesHandler {
     provider: Option<Arc<ProviderService>>,
     auxiliary: Option<Arc<AuxiliaryModelHost>>,
     active_model: Arc<ActiveBoostModel>,
+    managed_worktrees: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -667,9 +670,16 @@ impl EvaluateCandidatesHandler {
 
         let mut cleaned = Vec::new();
         if input.cleanup_losers.unwrap_or(true) {
+            let canonical_repo = tokio::fs::canonicalize(&repo_root).await.ok();
+            let canonical_managed = match self.managed_worktrees.as_deref() {
+                Some(root) => tokio::fs::canonicalize(root).await.ok(),
+                None => None,
+            };
             for loser in input.loser_branches {
                 let loser = loser.trim();
-                // Safety invariant: only ever delete Lacus-created `lacus/*` branches.
+                // Safety invariant: only ever delete Lacus-created `lacus/*` branches,
+                // and never force-remove worktrees outside `<product home>/worktrees`
+                // (or the main repository root itself).
                 if !loser.starts_with("lacus/")
                     || !valid_branch_name(loser)
                     || loser == winner
@@ -678,6 +688,20 @@ impl EvaluateCandidatesHandler {
                     continue;
                 }
                 if let Some(wt_path) = worktrees_by_branch.get(loser) {
+                    let allowed = match (&canonical_managed, tokio::fs::canonicalize(wt_path).await)
+                    {
+                        (Some(managed), Ok(canonical_wt)) => {
+                            canonical_wt != *managed
+                                && canonical_wt.starts_with(managed)
+                                && canonical_repo
+                                    .as_ref()
+                                    .is_none_or(|repo| canonical_wt != *repo)
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        continue;
+                    }
                     let mut rm = git_workspace::git(&repo_root);
                     rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
                     let _ = git_workspace::run(rm, GIT_TIMEOUT).await;

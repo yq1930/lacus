@@ -49,13 +49,19 @@ fn declaration(description: &str) -> ToolDefinition {
                         "prompt": {"type": "string"},
                         "cwd": {"type": "string"},
                         "model": {
-                            "type": "object",
-                            "required": ["providerId", "modelId"],
-                            "additionalProperties": false,
-                            "properties": {
-                                "providerId": {"type": "string"},
-                                "modelId": {"type": "string"}
-                            }
+                            "description": "Optional model override; pass null on update to clear it back to the default model.",
+                            "anyOf": [
+                                {"type": "null"},
+                                {
+                                    "type": "object",
+                                    "required": ["providerId", "modelId"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "providerId": {"type": "string"},
+                                        "modelId": {"type": "string"}
+                                    }
+                                }
+                            ]
                         },
                         "mode": {"type": "string", "enum": ["create", "reuse"]},
                         "policy": {"type": "string", "enum": ["read-only", "ask", "workspace-write", "auto", "full-access"]},
