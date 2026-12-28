@@ -133,8 +133,9 @@ impl Screen {
         if (cols, rows) == (self.cols, self.rows) {
             return;
         }
+        let columns_changed = cols != self.cols;
         (self.cols, self.rows) = (cols, rows);
-        if self.pending {
+        if self.pending && columns_changed {
             self.col += 1;
             self.pending = false;
         }

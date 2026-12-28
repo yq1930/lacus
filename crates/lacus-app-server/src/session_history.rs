@@ -264,8 +264,8 @@ impl Request {
             match input.get(key) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::String(value)) => {
-                    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                    Ok((!value.is_empty()).then_some(value))
+                    let value = value.trim();
+                    Ok((!value.is_empty()).then(|| value.to_owned()))
                 }
                 Some(_) => Err(format!("{key} must be text.")),
             }
@@ -287,7 +287,9 @@ impl Request {
                 .ok_or_else(|| format!("limit must be a whole number from 1 to {MAX_LIMIT}."))?
                 as usize,
         };
-        let query = text("query")?;
+        let query = text("query")?
+            .map(|query| query.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|query| !query.is_empty());
         if let Some(query) = &query
             && (query.chars().count() > MAX_QUERY || query.contains('\0'))
         {
