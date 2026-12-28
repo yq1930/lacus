@@ -254,8 +254,9 @@ const rows = computed<Row[]>(() => {
 })
 const loading = computed(() => files.folders[props.sessionId]?.[""] === undefined)
 
-watch(changedCount, (count) => {
-  if (count !== 0) return
+watch([changes, changedCount], ([current, count]) => {
+  // An invalidated store drops its map while a mutation reloads it; keep the mode on across that gap.
+  if (current === undefined || count !== 0) return
   changedOnly.value = false
   changedCollapsed.value = {}
 })
