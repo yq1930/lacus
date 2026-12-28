@@ -136,7 +136,6 @@ const queryText = computed(() => (actionMode.value ? query.value.trimStart().sli
 const words = computed(() => queryText.value.toLocaleLowerCase().split(/\s+/).filter(Boolean))
 
 const searchesMessages = computed(() => bodySearch.value && (scope.value === "all" || scope.value === "messages"))
-const searchesSchedules = computed(() => scheduleSearch.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const routeSessionId = computed(() => typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
 const current = computed(() => props.pane === "split" ? (ui.visibleSplitSessionId ?? routeSessionId.value) : routeSessionId.value)
 const canPrefixedSearch = computed(() => route.name === "chat-session" && current.value !== undefined)
@@ -145,6 +144,7 @@ const turnPrefixed = computed(() => canPrefixedSearch.value && query.value.trimS
 const filePrefixText = computed(() => filePrefixed.value ? query.value.trimStart().slice(1).trim() : "")
 const turnPrefixText = computed(() => turnPrefixed.value ? query.value.trimStart().slice(1).trim() : "")
 const prefixed = computed(() => filePrefixed.value || turnPrefixed.value)
+const searchesSchedules = computed(() => scheduleSearch.value && !prefixed.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const highlightTerms = computed(() => filePrefixed.value || turnPrefixed.value
   ? (filePrefixed.value ? filePrefixText.value : turnPrefixText.value).toLocaleLowerCase().split(/\s+/).filter(Boolean)
   : words.value)

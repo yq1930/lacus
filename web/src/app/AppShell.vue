@@ -339,7 +339,7 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
   findInSession: (dry) => {
     if (route.name !== "chat-session") return false
     const id = sessionId.value
-    if (terminalPaneFocused() && id !== undefined) {
+    if (terminalPaneFocused() && id !== undefined && terminals.active[id] !== undefined) {
       if (!dry) panes.requestCommand(id, "terminal", "findInTerminal")
       return true
     }
@@ -378,12 +378,12 @@ const MENU_COMMANDS: readonly ShortcutCommand[] = ["newSession", "openSettings"]
 /** ⌘W: closes the focused terminal or file tab, else the window. */
 function closeTabOrWindow(): void {
   const id = sessionId.value
-  if (terminalPaneFocused() && id !== undefined) {
-    if (terminals.active[id] !== undefined) panes.requestCommand(id, "terminal", "closeTerminal")
+  if (terminalPaneFocused() && id !== undefined && terminals.active[id] !== undefined) {
+    panes.requestCommand(id, "terminal", "closeTerminal")
     return
   }
-  if (filesPaneFocused() && id !== undefined) {
-    if (files.active[id] !== undefined) panes.requestCommand(id, "files", "closeActiveTab")
+  if (filesPaneFocused() && id !== undefined && files.active[id] !== undefined) {
+    panes.requestCommand(id, "files", "closeActiveTab")
     return
   }
   void closeDesktopWindow().catch(() => undefined)

@@ -1,3 +1,4 @@
+import { fuzzyMatch } from "../../fuzzy-match"
 import type { TranslationKey } from "../../i18n"
 import type { SessionSummary } from "../../rpc/protocol"
 import { sessionName } from "../../stores/sessions"
@@ -12,6 +13,12 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 /** The local midnight `days` calendar days before `now`, across daylight-saving changes. */
 function localMidnight(now: Date, days: number): number {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() - days).getTime()
+}
+
+/** Whether a Session's title, preview or working directory matches the sidebar search. */
+export function sessionMatchesQuery(session: Pick<SessionSummary, "title" | "preview" | "cwd">, query: string): boolean {
+  if (query === "") return true
+  return [session.title, session.preview, session.cwd].some((value) => value !== undefined && fuzzyMatch(query, value) !== null)
 }
 
 /** By last activity, by the name the row shows, or newest created first. */
