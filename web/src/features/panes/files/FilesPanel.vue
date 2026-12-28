@@ -173,7 +173,8 @@ function mentionFile(file: OpenFile): void {
 async function saveAll(): Promise<void> {
   if (savingAll.value) return
   const sessionId = props.sessionId
-  const targets = list.value.filter((file) => file.draft !== undefined)
+  // A file already being saved decides its own outcome; this pass leaves it alone.
+  const targets = list.value.filter((file) => file.draft !== undefined && !file.saving)
   if (targets.length === 0) return
   savingAll.value = true
   let saved = 0
@@ -182,10 +183,7 @@ async function saveAll(): Promise<void> {
     for (const file of targets) {
       if (props.sessionId !== sessionId) return
       try {
-        await files.save(sessionId, file.path)
-        const current = files.bySession[sessionId]?.find((item) => item.path === file.path)
-        if (current === undefined || current.draft === undefined) saved += 1
-        else failed += 1
+        if (await files.save(sessionId, file.path)) saved += 1
       } catch {
         failed += 1
       }
@@ -194,8 +192,8 @@ async function saveAll(): Promise<void> {
     savingAll.value = false
   }
   if (props.sessionId !== sessionId) return
-  if (failed === 0) toast.push({ tone: "success", title: t("files.saveAllDone", { count: saved }, saved) })
-  else toast.push({ tone: "danger", title: t("files.saveAllFailed", { saved, failed }) })
+  if (failed > 0) toast.push({ tone: "danger", title: t("files.saveAllFailed", { saved, failed }) })
+  else if (saved > 0) toast.push({ tone: "success", title: t("files.saveAllDone", { count: saved }, saved) })
 }
 
 function cycleFile(step: 1 | -1): void {
