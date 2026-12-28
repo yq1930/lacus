@@ -14,6 +14,7 @@ import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
 import { sessionChanges, workspacePath } from "../features/panes/changes/session-changes"
+import { fileChangeKind, fileChangePath } from "../features/session/transcript/tool-display"
 import { fileLink } from "../mentions"
 import { canChooseWorkspace, openSessionWindow } from "../desktop"
 import type { FileCandidate, SessionChapter, SessionPrompt, SessionSearchHit, SessionSummary } from "../rpc/protocol"
@@ -268,11 +269,13 @@ const turnSearchEntries = computed<TurnSearchEntry[]>(() => {
     else if (row.kind === "turn-summary" && row.outcome === "failed") turn.error = true
     else if (row.kind === "tool") {
       if (row.result?.isError === true) turn.error = true
-      const name = row.name.trim().toLowerCase()
-      if ((name === "write" || name === "edit") && row.result !== undefined && row.result.isError !== true) {
-        const declared = row.result.filesWritten?.[0]
-        const path = typeof declared === "string" && declared !== "" ? declared : typeof row.input.path === "string" ? row.input.path : undefined
-        if (path !== undefined && path !== "") changed.add(path)
+      if (fileChangeKind(row.name) !== undefined && row.result !== undefined && row.result.isError !== true) {
+        const declared = row.result.filesWritten ?? []
+        if (declared.length > 0) for (const path of declared) changed.add(path)
+        else {
+          const path = fileChangePath(row.input)
+          if (path !== undefined && path !== "") changed.add(path)
+        }
       }
     }
   }

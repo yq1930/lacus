@@ -13,7 +13,7 @@ import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
 import { fileLanguage } from "../panes/files/file-language"
 import { approvalReason } from "../session/backend-text"
-import { diffLines, type DiffLine } from "../session/transcript/tool-display"
+import { diffLines, fileChangeKind, fileChangePath, type DiffLine } from "../session/transcript/tool-display"
 import { useAttentionItems, type AttentionItem } from "./attention-items"
 
 const DiffLines = defineAsyncComponent(() => import("../../components/DiffLines.vue"))
@@ -58,13 +58,13 @@ const DIFF_PREVIEW_LINES = 10
 
 function approvalDiff(item: Extract<AttentionItem, { kind: "approval" }>): { lines: DiffLine[]; shownLines: DiffLine[]; total: number; added: number; removed: number; lang?: string } | undefined {
   if (item.isMember) return undefined
-  const name = item.toolName.trim().toLowerCase()
+  const kind = fileChangeKind(item.toolName)
   const input = item.approval.call.input
-  const path = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : undefined
+  const path = fileChangePath(input)
   let rawLines: DiffLine[] = []
-  if (name === "edit") {
+  if (kind === "edit") {
     rawLines = diffLines(input, undefined)
-  } else if (name === "write" && typeof input.content === "string" && input.content !== "") {
+  } else if (kind === "write" && typeof input.content === "string" && input.content !== "") {
     rawLines = input.content.split("\n").map((text, index) => ({ sign: "+" as const, line: index + 1, text }))
   }
   if (rawLines.length === 0) return undefined
