@@ -192,16 +192,23 @@ function scanThoughtHeading(text: string, position: "first" | "last"): string {
   return found === "" ? "" : clipSummary(found)
 }
 
+/** How many fenced code blocks `text` opens or closes, one per line that starts with a fence. */
+function fenceCount(text: string): number {
+  return text.match(/^\s*(?:```|~~~)/gm)?.length ?? 0
+}
+
 /** A Markdown heading or standalone bold section title inside a thought, first or latest. */
 export function thoughtHeading(content: string, position: "first" | "last" = "last"): string {
   if (content.length > THOUGHT_SCAN_WINDOW) {
     if (position === "last") {
       const start = content.indexOf("\n", content.length - THOUGHT_SCAN_WINDOW)
-      const tail = start >= 0 ? content.slice(start + 1) : content.slice(-THOUGHT_SCAN_WINDOW)
-      const fences = tail.match(/^\s*(?:```|~~~)/gm)?.length ?? 0
-      if (fences % 2 === 0) {
-        const hit = scanThoughtHeading(tail, "last")
-        if (hit !== "") return hit
+      if (start >= 0) {
+        const tail = content.slice(start + 1)
+        // The tail scan starts outside a fence only when neither it nor the text before it leaves one open.
+        if (fenceCount(tail) % 2 === 0 && fenceCount(content.slice(0, start + 1)) % 2 === 0) {
+          const hit = scanThoughtHeading(tail, "last")
+          if (hit !== "") return hit
+        }
       }
     } else {
       const end = content.lastIndexOf("\n", THOUGHT_SCAN_WINDOW)

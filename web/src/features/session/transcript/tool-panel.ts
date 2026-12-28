@@ -40,53 +40,72 @@ const TAIL_PANEL_CHARS = MAX_PANEL_CHARS - HEAD_PANEL_CHARS
 
 type ClippedText = Pick<PanelSection, "copy" | "rawCopy" | "omittedChars" | "omittedLines" | "displayLines">
 
-function lineDisplay(text: string, marker: string): PanelLine[] {
-  const lines: PanelLine[] = []
+/**
+ * The char spans a clipped `lines` section shows: whole lines at both ends where they fit,
+ * else a cut line; `headPartial`/`tailPartial` say whether a cut line is shown only in part.
+ */
+function lineBounds(text: string): { headEnd: number; tailStart: number; headPartial: boolean; tailPartial: boolean } {
   const headBoundary = text.charAt(HEAD_PANEL_CHARS) === "\n"
     ? HEAD_PANEL_CHARS + 1
     : text.lastIndexOf("\n", HEAD_PANEL_CHARS - 1) + 1
-  if (headBoundary > 0) {
-    for (const [index, line] of text.slice(0, headBoundary - 1).split("\n").entries()) {
-      lines.push({ number: index + 1, text: line })
-    }
-  } else if (HEAD_PANEL_CHARS > 0) {
-    lines.push({ number: 1, text: text.slice(0, HEAD_PANEL_CHARS) })
-  }
-  lines.push({ text: marker, omitted: true })
-  const headConsumed = headBoundary > 0 ? headBoundary : HEAD_PANEL_CHARS
-  const tailLimit = Math.max(headConsumed, text.length - TAIL_PANEL_CHARS)
-  let tailStart = tailLimit
+  const headEnd = headBoundary > 0 ? headBoundary - 1 : HEAD_PANEL_CHARS
+  const headPartial = headEnd < text.length && text.charAt(headEnd) !== "\n"
+  let tailStart = Math.max(headEnd, text.length - TAIL_PANEL_CHARS)
   if (tailStart > 0 && text.charAt(tailStart - 1) !== "\n") {
     const newline = text.indexOf("\n", tailStart)
-    tailStart = newline === -1 || newline === text.length - 1 ? tailLimit : newline + 1
+    tailStart = newline === -1 || newline === text.length - 1 ? tailStart : newline + 1
   }
-  if (tailStart < text.length) {
-    let lineNumber = 1
-    for (let index = 0; index < tailStart; index++) {
-      if (text.charAt(index) === "\n") lineNumber++
-    }
-    for (const [index, line] of text.slice(tailStart).split("\n").entries()) {
-      lines.push({ number: lineNumber + index, text: line })
+  return { headEnd, tailStart, headPartial, tailPartial: tailStart > 0 && text.charAt(tailStart - 1) !== "\n" }
+}
+
+/** The line number at char `end` of `text`, counted from the start. */
+function lineNumberAt(text: string, end: number): number {
+  let number = 1
+  for (let index = 0; index < end; index++) if (text.charAt(index) === "\n") number++
+  return number
+}
+
+/** A clipped `lines` section: numbered head and tail lines, and the omitted span between them counted as shown. */
+function lineClip(text: string, t?: Translate): ClippedText {
+  const { headEnd, tailStart, headPartial, tailPartial } = lineBounds(text)
+  const omittedChars = tailStart - headEnd
+  const lastHeadLine = lineNumberAt(text, headEnd)
+  const firstTailLine = lineNumberAt(text, tailStart)
+  const omittedLines = firstTailLine === lastHeadLine
+    ? 1
+    : firstTailLine - lastHeadLine - 1 + (headPartial ? 1 : 0) + (tailPartial ? 1 : 0)
+  const marker = t === undefined ? `… ${omittedChars} …` : t("work.outputOmitted", { count: omittedChars })
+  const displayLines: PanelLine[] = []
+  if (headPartial) {
+    displayLines.push({ number: 1, text: text.slice(0, HEAD_PANEL_CHARS) })
+  } else {
+    for (const [index, line] of text.slice(0, headEnd).split("\n").entries()) {
+      displayLines.push({ number: index + 1, text: line })
     }
   }
-  return lines
+  displayLines.push({ text: marker, omitted: true })
+  for (const [index, line] of text.slice(tailStart).split("\n").entries()) {
+    displayLines.push({ number: firstTailLine + index, text: line })
+  }
+  return {
+    copy: `${text.slice(0, headEnd)}\n${marker}\n${text.slice(tailStart)}`,
+    rawCopy: text,
+    omittedChars,
+    omittedLines,
+    displayLines,
+  }
 }
 
 function clipDetails(text: string, t?: Translate, lines = false): ClippedText {
   if (text.length <= MAX_PANEL_CHARS) return { copy: text }
+  if (lines) return lineClip(text, t)
   const head = text.slice(0, HEAD_PANEL_CHARS)
   const tail = text.slice(text.length - TAIL_PANEL_CHARS)
   const omitted = text.slice(HEAD_PANEL_CHARS, text.length - TAIL_PANEL_CHARS)
   const omittedChars = omitted.length
   const omittedLines = omitted.length === 0 ? 0 : omitted.split("\n").length
   const marker = t === undefined ? `… ${omittedChars} …` : t("work.outputOmitted", { count: omittedChars })
-  return {
-    copy: `${head}\n${marker}\n${tail}`,
-    rawCopy: text,
-    omittedChars,
-    omittedLines,
-    ...(lines ? { displayLines: lineDisplay(text, marker) } : {}),
-  }
+  return { copy: `${head}\n${marker}\n${tail}`, rawCopy: text, omittedChars, omittedLines }
 }
 
 /** A batched `read` output split at its `==> path <==` headers, one section per file. */
@@ -100,7 +119,7 @@ function readSections(output: string, t?: Translate): PanelSection[] {
       sections.push({ id: `read-${sections.length}`, label: path, ...clipDetails(text, t), body: "pre", path })
     }
   }
-  for (const line of output.split("\n")) {
+  for (const line of output.split(/\r?\n/)) {
     const header = /^==> (.+) <==$/.exec(line)
     if (header !== null) {
       flush()
@@ -123,18 +142,33 @@ export function inputString(item: ToolItem, key: string): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined
 }
 
+/** The allowed-domain list of a web call's input, whichever naming the tool uses. */
+function webDomains(input: Record<string, unknown>): string[] {
+  const value = Array.isArray(input.allowedDomains) ? input.allowedDomains : Array.isArray(input.allowed_domains) ? input.allowed_domains : []
+  return value.filter((domain): domain is string => typeof domain === "string" && domain.trim() !== "")
+}
+
 /** O(1) check for whether `toolPanel(item, t)` would yield at least one section, avoiding diff/JSON work while collapsed. */
 export function hasToolDetails(item: ToolItem): boolean {
   const display = resolveToolDisplay(item.name, item.input)
   const hasOutput = (item.result?.text ?? "").trim() !== ""
   const isError = item.status === "error"
+  const name = item.name.trim().toLowerCase()
   switch (display.renderer) {
     case "command":
       return inputString(item, "command") !== undefined || hasOutput
     case "search":
-      return inputString(item, "pattern") !== undefined || inputString(item, "path") !== undefined || inputString(item, "query") !== undefined || hasOutput
+      return inputString(item, "pattern") !== undefined
+        || inputString(item, "path") !== undefined
+        || (name === "lsp" && inputString(item, "query") !== undefined)
+        || hasOutput
     case "web":
-      return inputString(item, "query") !== undefined || inputString(item, "url") !== undefined || hasOutput
+      return inputString(item, "query") !== undefined
+        || inputString(item, "url") !== undefined
+        || inputString(item, "question") !== undefined
+        || inputString(item, "prompt") !== undefined
+        || webDomains(item.input).length > 0
+        || hasOutput
     case "question":
       return (Array.isArray(item.input.questions) && item.input.questions.some((entry) => typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>).question === "string")) || (isError && hasOutput)
     case "file": {
@@ -181,7 +215,7 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
     const question = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>).question : undefined
     if (typeof question !== "string") return []
     const answer = item.result?.answers?.[index]
-    const chosen = answer === undefined ? [] : [...answer.selected, ...(answer.custom === undefined ? [] : [answer.custom])]
+    const chosen = answer === undefined ? [] : [...answer.selected, ...(answer.custom === undefined || answer.custom === "" ? [] : [answer.custom])]
     return [{ question, answer: item.result?.declined === true ? t("work.declined") : chosen.join(t("work.answerSeparator")) }]
   })
   const outputSection: PanelSection[] = outputText ? [{ id: "output", label: t("detail.output"), ...outputClip, body: "pre" }] : []
@@ -211,9 +245,7 @@ export function toolPanel(item: ToolItem, t: Translate): ToolPanel {
         if (query !== undefined) lines.push(query)
         if (url !== undefined) lines.push(url)
         if (question !== undefined) lines.push(question)
-        const domains = Array.isArray(item.input.allowedDomains)
-          ? item.input.allowedDomains.filter((d): d is string => typeof d === "string" && d.trim() !== "")
-          : []
+        const domains = webDomains(item.input)
         if (domains.length > 0) lines.push(`domains: ${domains.join(", ")}`)
         const summary = lines.join("\n")
         return [...(summary === "" ? [] : [{ id: "input", label: t("prompt.input"), copy: summary, body: "pre" as const }]), ...outputSection]
