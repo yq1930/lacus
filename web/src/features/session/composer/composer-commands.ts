@@ -176,10 +176,12 @@ export function useCommandMenu(options: {
     unmounted = true
     ++skillsSeq
   })
-  watch(() => prefix.value !== undefined, async (typing) => {
+  watch([() => prefix.value !== undefined, () => options.listSkills()] as const, async ([typing, list]) => {
     const seq = ++skillsSeq
-    const list = options.listSkills()
-    if (!typing || list === undefined) return
+    if (!typing || list === undefined) {
+      skills.value = []
+      return
+    }
     try {
       const found = await list()
       if (unmounted || seq !== skillsSeq) return
@@ -188,7 +190,7 @@ export function useCommandMenu(options: {
       if (unmounted || seq !== skillsSeq) return
       skills.value = []
     }
-  })
+  }, { immediate: true })
   const matches = computed<MenuEntry[]>(() => {
     const typed = prefix.value
     if (typed === undefined) return []

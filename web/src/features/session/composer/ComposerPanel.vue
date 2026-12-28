@@ -1251,11 +1251,31 @@ function snapshotDraft(target: ComposerDraft): DraftSnapshot {
   }
 }
 
+/** Puts a cleared draft's attachments back ahead of any added since, without dropping the new ones. */
+function restoreAttachments(target: ComposerDraft, snapshot: DraftSnapshot): void {
+  const mentions = [...snapshot.mentions]
+  for (const mention of target.mentions) {
+    if (!mentions.some((known) => known.label === mention.label && known.path === mention.path)) mentions.push(mention)
+  }
+  target.mentions = mentions
+  const mergeById = <T extends { id: number }>(saved: readonly T[], added: readonly T[]): T[] => {
+    const merged = [...saved]
+    for (const item of added) {
+      if (!merged.some((known) => known.id === item.id)) merged.push(item)
+    }
+    return merged
+  }
+  target.images = mergeById(snapshot.images, target.images)
+  target.pastes = mergeById(snapshot.pastes, target.pastes)
+  target.files = mergeById(snapshot.files, target.files)
+}
+
 function clearAllAttachmentsWithUndo(): void {
   const target = draft.value
   const count = attachmentTotal.value
   if (count < 3) return
   const snapshot = snapshotDraft(target)
+  smartContextSeq++
   const strippedText = stripMentionsFromText(target.text, activeMentions.value)
   target.text = strippedText
   target.mentions = []
@@ -1279,10 +1299,7 @@ function clearAllAttachmentsWithUndo(): void {
             target.text = `${snapshot.text}${snapshot.text.endsWith("\n") || target.text.startsWith("\n") ? "" : "\n"}${target.text}`
           }
         }
-        target.mentions = [...snapshot.mentions]
-        target.images = [...snapshot.images]
-        target.pastes = [...snapshot.pastes]
-        target.files = [...snapshot.files]
+        restoreAttachments(target, snapshot)
         void nextTick(resize)
       },
     },
@@ -1294,6 +1311,7 @@ function clearDraftWithUndo(): void {
   const target = draft.value
   if (!canClearDraft.value) return
   const snapshot = snapshotDraft(target)
+  smartContextSeq++
   target.text = ""
   target.mentions = []
   target.images = []
@@ -1307,11 +1325,10 @@ function clearDraftWithUndo(): void {
     action: {
       label: t("common.undo"),
       run: () => {
-        target.text = snapshot.text
-        target.mentions = [...snapshot.mentions]
-        target.images = [...snapshot.images]
-        target.pastes = [...snapshot.pastes]
-        target.files = [...snapshot.files]
+        const typed = target.text
+        const separator = snapshot.text === "" || typed === "" || snapshot.text.endsWith("\n") || typed.startsWith("\n") ? "" : "\n"
+        target.text = `${snapshot.text}${separator}${typed}`
+        restoreAttachments(target, snapshot)
         forgetRecall()
         void nextTick(() => {
           resize()
@@ -1720,7 +1737,7 @@ function onKeydown(event: KeyboardEvent): void {
     if (entry !== undefined) void completeMenuEntry(entry)
     return
   }
-  if (event.key === "Escape" && text.value.startsWith("/") && !dismissed.value) {
+  if (event.key === "Escape" && menuOpen.value && !dismissed.value) {
     event.preventDefault()
     event.stopPropagation()
     dismissed.value = true

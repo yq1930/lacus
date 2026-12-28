@@ -152,7 +152,8 @@ export function useMentionPicker(options: {
 
   function update(): void {
     const element = field.value
-    mention.value = element === undefined || search() === undefined ? undefined : mentionTrigger(element.value, element.selectionStart)
+    mention.value = element === undefined ? undefined : mentionTrigger(element.value, element.selectionStart)
+    if (dismissedKey.value !== undefined && dismissedKey.value !== key.value) dismissedKey.value = undefined
   }
 
   function decorate(found: FileCandidate[]): MentionCandidate[] {
@@ -163,11 +164,10 @@ export function useMentionPicker(options: {
       .map(({ candidate, badge }) => badge === undefined ? candidate : { ...candidate, badge })
   }
 
-  watch(() => mention.value?.query, (query) => {
+  watch([() => mention.value?.query, () => search()] as const, ([query, find]) => {
     const seq = ++searchSeq
     clearTimeout(searchTimer)
     active.value = 0
-    const find = search()
     if (query === undefined || find === undefined) {
       searching.value = false
       candidates.value = []
@@ -261,6 +261,6 @@ export function useMentionPicker(options: {
     move: (step: 1 | -1) => { if (candidates.value.length > 0) active.value = (active.value + step + candidates.value.length) % candidates.value.length },
     /** Escape closes the picker for this mention until the caret moves to another. */
     dismiss: () => { dismissedKey.value = key.value },
-    reset: () => { ++searchSeq; clearTimeout(searchTimer); searching.value = false; mention.value = undefined; candidates.value = [] },
+    reset: () => { ++searchSeq; clearTimeout(searchTimer); searching.value = false; mention.value = undefined; candidates.value = []; dismissedKey.value = undefined },
   }
 }
