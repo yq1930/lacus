@@ -790,12 +790,14 @@ function unescape(text: string): string {
 }
 
 function attr(text: string, name: string): string | undefined {
+  const close = text.indexOf(">")
+  const head = close < 0 ? text : text.slice(0, close)
   const needle = `${name}="`
-  const start = text.indexOf(needle)
+  const start = head.indexOf(needle)
   if (start < 0) return undefined
   const from = start + needle.length
-  const end = text.indexOf("\"", from)
-  return end < 0 ? undefined : text.slice(from, end)
+  const end = head.indexOf("\"", from)
+  return end < 0 ? undefined : head.slice(from, end)
 }
 
 function elementBody(text: string, close: string): string {
