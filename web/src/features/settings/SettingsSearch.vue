@@ -56,9 +56,19 @@ function clearQuery(): void {
   field.value?.focus()
 }
 
+let opening = false
 async function open(hit: SettingsHit): Promise<void> {
-  query.value = ""
-  await router.push({ path: `/settings/${hit.page}`, hash: hit.setting === undefined ? "" : `#setting-${hit.setting.id}` })
+  if (opening) return
+  const target = { path: `/settings/${hit.page}`, hash: hit.setting === undefined ? "" : `#setting-${hit.setting.id}` }
+  const destination = router.resolve(target)
+  opening = true
+  try {
+    await router.push(target)
+    // A blocked leave guard keeps the route (and the search) where it was.
+    if (router.currentRoute.value.fullPath === destination.fullPath) query.value = ""
+  } finally {
+    opening = false
+  }
 }
 
 function onKey(event: KeyboardEvent): void {

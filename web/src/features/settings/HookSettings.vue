@@ -267,7 +267,11 @@ async function remove(row: HookRow): Promise<void> {
   const document = catalog.value?.userDocument
   if (!document) return
   const place = placeNow(row)
-  if (place === undefined) return
+  if (place === undefined) {
+    error.value = s("This hook was changed or deleted elsewhere. The list was reloaded; check it before trying again.", "这个钩子在别处被修改或删除了。列表已重新载入，请检查后再试。")
+    await readCatalog().catch(() => undefined)
+    return
+  }
   const removed = await run(() => save(withoutHandler(document, place)))
   if (removed && editing.value?.event === place.event && editing.value.group === place.group && editing.value.index === place.index) finishEditing()
 }

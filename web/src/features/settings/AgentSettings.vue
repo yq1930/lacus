@@ -384,7 +384,9 @@ function chooseEfficiencyPreset(preset: EfficiencyPreset): void {
   }
   const target = EFFICIENCY_PRESETS[preset]
   const current = efficiency.value
-  const suggestionMatches = promptSuggestion.setting === undefined || promptSuggestion.setting.enabled === target.suggestion
+  const suggestionMatches = promptSuggestion.setting === undefined
+    ? promptSuggestion.error === ""
+    : promptSuggestion.setting.enabled === target.suggestion
   if (
     current !== undefined
     && current.cacheRetention === target.cacheRetention
@@ -673,7 +675,7 @@ onBeforeUnmount(() => { mounted = false })
           <h3 id="agent-prompt-suggestion">{{ s('Suggest the next message', '下一条消息建议') }}</h3>
           <p>{{ s('After a reply, the empty composer offers what you might send next. Turning it off saves one model request per turn.', '回复结束后，空输入框会显示下一条建议；关闭后每轮减少 1 次模型请求。') }}</p>
           <p v-if="promptSuggestion.error" class="ui-field-hint" data-tone="danger" role="alert">{{ promptSuggestion.error }}</p>
-          <p v-if="promptSuggestion.setting === undefined" class="ui-field-hint">{{ s('This server does not expose the suggestion setting.', '此服务器未提供建议设置。') }}</p>
+          <p v-if="promptSuggestion.setting === undefined && promptSuggestion.error === ''" class="ui-field-hint">{{ s('This server does not expose the suggestion setting.', '此服务器未提供建议设置。') }}</p>
         </div>
         <button type="button" role="switch" class="ui-switch" :aria-checked="promptSuggestion.setting?.enabled === true" aria-labelledby="agent-prompt-suggestion" :disabled="efficiencyBusy || promptSuggestion.setting === undefined" @click="togglePromptSuggestion" />
       </section>
