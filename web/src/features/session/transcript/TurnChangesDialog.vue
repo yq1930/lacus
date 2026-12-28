@@ -105,12 +105,14 @@ function shown(path: string): string {
 }
 
 async function openFile(path: string): Promise<void> {
+  const request = sequence
   try {
     const opened = await files.open(props.sessionId, path)
     if (!opened) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: shown(path) })
       return
     }
+    if (request !== sequence) return
     panes.open(props.sessionId, "files")
     close()
   } catch (cause) {
@@ -132,6 +134,7 @@ async function reload(): Promise<void> {
   const turn = turnId.value
   if (turn === undefined) return
   const request = ++sequence
+  loading.value = true
   try {
     const found = await props.load(turn)
     if (request === sequence) {
@@ -187,21 +190,24 @@ async function undo(): Promise<void> {
   busy.value = true
   notice.value = ""
   try {
-    const result = await props.rewind(turn, paths)
+    try {
+      const result = await props.rewind(turn, paths)
+      if (req !== sequence) return
+      const count = result.restored.length + result.removed.length
+      if (count > 0) toast.push({ tone: "success", title: t("timeline.filesRewound", { count }, count) })
+      if (result.failed !== undefined) notice.value = t("changes.stopped", { path: shown(result.failed.path), message: result.failed.message })
+      else if (count > 0 && !result.recorded) notice.value = t("changes.notRecorded")
+      if (notice.value === "") { close(); return }
+    } catch (cause) {
+      if (req !== sequence) return
+      notice.value = cause instanceof RpcError && cause.appError === "rewind_conflict" ? t("changes.conflict") : cause instanceof Error ? cause.message : String(cause)
+    }
     if (req !== sequence) return
-    const count = result.restored.length + result.removed.length
-    if (count > 0) toast.push({ tone: "success", title: t("timeline.filesRewound", { count }, count) })
-    if (result.failed !== undefined) notice.value = t("changes.stopped", { path: shown(result.failed.path), message: result.failed.message })
-    else if (count > 0 && !result.recorded) notice.value = t("changes.notRecorded")
-    if (notice.value === "") { close(); return }
-  } catch (cause) {
-    if (req !== sequence) return
-    notice.value = cause instanceof RpcError && cause.appError === "rewind_conflict" ? t("changes.conflict") : cause instanceof Error ? cause.message : String(cause)
+    // Stay busy through the reload so the stale list cannot be undone again.
+    await reload()
   } finally {
     busy.value = false
   }
-  if (req !== sequence) return
-  await reload()
 }
 
 function onDialogClick(event: MouseEvent): void {

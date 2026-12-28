@@ -298,6 +298,11 @@ function locate(nodes: readonly { node: Text; start: number }[], at: number, end
   const found = nodes[low]
   if (found === undefined) return undefined
   const offset = at - found.start
+  // A match ending on the synthetic newline between blocks ends where the next node begins.
+  if (end && offset === found.node.data.length + 1) {
+    const next = nodes[low + 1]
+    if (next !== undefined && next.start === at) return { node: next.node, offset: 0 }
+  }
   return offset < 0 || offset > found.node.data.length ? undefined : { node: found.node, offset }
 }
 
