@@ -265,16 +265,18 @@ export function editStats(item: WorkItem): { added: number; removed: number } | 
   if (item.kind !== "tool") return undefined
   const cached = editStatsCache.get(item)
   if (cached !== undefined) return cached ?? undefined
-  const name = item.name.trim().toLowerCase()
-  if (name !== "edit" && name !== "write") {
+  const { labelKey } = resolveToolDisplay(item.name, item.input)
+  const isEdit = labelKey === "tool.edit"
+  const isWrite = labelKey === "tool.write"
+  if (!isEdit && !isWrite) {
     editStatsCache.set(item, null)
     return undefined
   }
-  const lines = name === "edit" || item.result?.diff !== undefined ? diffLines(item.input, item.result?.diff) : []
+  const lines = isEdit || item.result?.diff !== undefined ? diffLines(item.input, item.result?.diff) : []
   let result: { added: number; removed: number } | undefined
   if (lines.length > 0) result = { added: lines.filter((line) => line.sign === "+").length, removed: lines.filter((line) => line.sign === "-").length }
   else {
-    const content = name === "write" && typeof item.input.content === "string" ? item.input.content : ""
+    const content = isWrite && typeof item.input.content === "string" ? item.input.content : ""
     result = content === "" ? undefined : { added: content.replace(/\n$/, "").split("\n").length, removed: 0 }
   }
   editStatsCache.set(item, result ?? null)

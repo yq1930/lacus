@@ -84,7 +84,9 @@ function lineClip(text: string, t?: Translate): ClippedText {
     }
   }
   displayLines.push({ text: marker, omitted: true })
-  for (const [index, line] of text.slice(tailStart).split("\n").entries()) {
+  const tailLines = text.slice(tailStart).split("\n")
+  if (tailLines.length > 0 && tailLines[tailLines.length - 1] === "") tailLines.pop()
+  for (const [index, line] of tailLines.entries()) {
     displayLines.push({ number: firstTailLine + index, text: line })
   }
   return {
@@ -181,7 +183,7 @@ export function hasToolDetails(item: ToolItem): boolean {
           || inputString(item, "patch") !== undefined
           || inputString(item, "input") !== undefined) return true
       }
-      if (isWrite && (item.result?.diff !== undefined || inputString(item, "content") !== undefined)) return true
+      if (isWrite && ((item.result?.diff !== undefined && item.result.diff !== "") || inputString(item, "content") !== undefined)) return true
       if (display.labelKey === "tool.read" && hasOutput) return true
       return isError && hasOutput
     }

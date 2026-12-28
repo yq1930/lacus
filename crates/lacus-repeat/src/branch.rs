@@ -264,6 +264,12 @@ impl Owner {
         {
             let mut state = self.state.lock().unwrap();
             state.seen = state.seen.max(through);
+            if state
+                .awaiting
+                .is_some_and(|(sequence, _)| state.seen >= sequence)
+            {
+                state.awaiting = None;
+            }
             state.live = true;
         }
         self.changed.notify_one();
