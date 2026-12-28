@@ -110,11 +110,11 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
     case "interrupted": return part(context.t(row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart"))
     case "shell": return [...part(shown(row.command)), ...part(shown(row.output))]
     case "member-result": return [
-      ...part(row.task),
+      ...part(shown(row.task)),
       ...(row.summary === undefined ? [] : part(shown(row.summary))),
     ]
     case "source-message": return part(shown(row.body))
-    case "compaction": return part(compactionLabel(row, context.t))
+    case "compaction": return part(shown(compactionLabel(row, context.t)))
     case "intelligence-audit": {
       const details: FindPart[] = row.items.length > 0
         ? row.items.flatMap((item) => {

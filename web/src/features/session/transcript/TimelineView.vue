@@ -363,7 +363,7 @@ const visibleActive = computed(() => contentFilter.value === "all" ? active.valu
 
 function clipErrorTail(raw: string, maxLines = 12, maxChars = 700): string {
   const clean = stripAnsi(shown(raw)).replace(/\r\n?/g, "\n").trim()
-  if (clean === "") return "(no output)"
+  if (clean === "") return t("shell.noOutput")
   const tail = clean.split("\n").slice(-maxLines).join("\n").trim()
   return tail.length <= maxChars ? tail : `…${tail.slice(-maxChars)}`
 }
@@ -1840,14 +1840,14 @@ onBeforeUnmount(() => {
               type="button"
               class="timeline-line-marker"
               :disabled="entry.row.failed === true"
-              :aria-label="t('lines.openLine', { name: purposeText(t, entry.row.purpose) || shortId(entry.row.branchId) })"
+              :aria-label="t('lines.openLine', { name: shown(purposeText(t, entry.row.purpose) || shortId(entry.row.branchId)) })"
               @click="entry.row.failed !== true && emit('openLine', entry.row.branchId)"
             >
               <GitBranch :size="14" aria-hidden="true" />
-              <span class="timeline-line-name">{{ purposeText(t, entry.row.purpose) || shortId(entry.row.branchId) }}</span>
+              <span class="timeline-line-name">{{ shown(purposeText(t, entry.row.purpose) || shortId(entry.row.branchId)) }}</span>
               <code>{{ shortId(entry.row.branchId) }}</code>
               <span v-if="entry.row.failed" class="timeline-line-failed">{{ t("lines.state.creationFailed") }}</span>
-              <span v-else-if="entry.row.before" class="timeline-line-cut">{{ t("timeline.beforeMessage", { message: entry.row.before }) }}</span>
+              <span v-else-if="entry.row.before" class="timeline-line-cut">{{ t("timeline.beforeMessage", { message: shown(entry.row.before) }) }}</span>
             </button>
             <button v-else-if="entry.row.kind === 'member-result'" type="button" class="timeline-member-result" :data-status="entry.row.status" @click="emit('openMember', entry.row.requestId)">
               <span class="timeline-member-head">
@@ -1857,7 +1857,7 @@ onBeforeUnmount(() => {
                   <Ban v-else :size="14" />
                 </span>
                 <span class="ui-badge timeline-member-status" data-size="sm" :data-tone="memberStatusTone(entry.row.status)">{{ t(`members.status.${entry.row.status}`) }}</span>
-                <span class="timeline-member-task" data-find>{{ entry.row.task || t("members.member") }}</span>
+                <span class="timeline-member-task" data-find>{{ shown(entry.row.task || t("members.member")) }}</span>
                 <span v-if="entry.row.worktree" class="timeline-member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')">
                   <GitBranch :size="12" aria-hidden="true" />
                 </span>
@@ -1935,26 +1935,26 @@ onBeforeUnmount(() => {
                   class="compaction-divider-label"
                   :type="compactionHasDetails(entry.row) ? 'button' : undefined"
                   :aria-expanded="compactionHasDetails(entry.row) ? expandedCompactions[entry.row.key] === true : undefined"
-                  :aria-label="compactionLabel(entry.row)"
+                  :aria-label="shown(compactionLabel(entry.row))"
                   @click="compactionHasDetails(entry.row) && toggleCompaction(entry.row.key)"
                 >
                   <LoaderCircle v-if="entry.row.state === 'running'" :size="13" class="is-spinning" aria-hidden="true" />
                   <CircleCheck v-else-if="entry.row.state === 'completed'" :size="13" class="is-compaction-ok" aria-hidden="true" />
                   <CircleX v-else-if="entry.row.state === 'failed'" :size="13" class="is-warning" aria-hidden="true" />
                   <Ban v-else :size="13" class="is-warning" aria-hidden="true" />
-                  <span :class="{ 'is-running': entry.row.state === 'running' }" data-find>{{ compactionLabel(entry.row) }}</span>
+                  <span :class="{ 'is-running': entry.row.state === 'running' }" data-find>{{ shown(compactionLabel(entry.row)) }}</span>
                   <ChevronRight v-if="compactionHasDetails(entry.row)" :size="12" :class="{ 'is-open': expandedCompactions[entry.row.key] === true }" aria-hidden="true" />
                 </component>
                 <span aria-hidden="true" />
               </div>
               <div v-if="expandedCompactions[entry.row.key] === true && compactionHasDetails(entry.row)" class="compaction-panel">
                 <p v-if="compactionTokens(entry.row)" class="compaction-panel-code">{{ compactionTokens(entry.row) }}</p>
-                <p v-if="entry.row.strategy" class="compaction-panel-note">{{ t("timeline.compaction.strategy", { strategy: entry.row.strategy }) }}</p>
-                <p v-if="entry.row.trigger" class="compaction-panel-note">{{ t("timeline.compaction.trigger", { trigger: compactionTriggerLabel(entry.row.trigger) }) }}</p>
+                <p v-if="entry.row.strategy" class="compaction-panel-note">{{ shown(t("timeline.compaction.strategy", { strategy: entry.row.strategy })) }}</p>
+                <p v-if="entry.row.trigger" class="compaction-panel-note">{{ shown(t("timeline.compaction.trigger", { trigger: compactionTriggerLabel(entry.row.trigger) })) }}</p>
                 <p v-if="entry.row.entriesReplaced !== undefined" class="compaction-panel-note">{{ t("timeline.compaction.entries", { count: entry.row.entriesReplaced }) }}</p>
                 <p v-if="entry.row.durationMs !== undefined" class="compaction-panel-note">{{ t("timeline.compaction.duration", { duration: formatElapsedSeconds(entry.row.durationMs, locale) }) }}</p>
-                <p v-if="entry.row.reason" class="compaction-panel-text">{{ entry.row.reason }}</p>
-                <p v-if="entry.row.error" class="compaction-panel-text">{{ entry.row.error }}</p>
+                <p v-if="entry.row.reason" class="compaction-panel-text">{{ shown(entry.row.reason) }}</p>
+                <p v-if="entry.row.error" class="compaction-panel-text">{{ shown(entry.row.error) }}</p>
               </div>
             </div>
             <div v-else-if="entry.row.kind === 'intelligence-audit'" class="timeline-audit" :data-stage="entry.row.stage">
@@ -1993,7 +1993,7 @@ onBeforeUnmount(() => {
                 <p v-else class="compaction-panel-text" data-find>{{ shown(entry.row.body) }}</p>
               </div>
             </div>
-            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="shown(entry.row.command)" :output="shown(entry.row.output)" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />
+            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="entry.row.command" :output="entry.row.output" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />
             <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
                 <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">
@@ -2027,8 +2027,8 @@ onBeforeUnmount(() => {
               </span>
               <TurnDeliverables :files="entry.row.deliveries ?? []" :reply="footerOf(entry.row.key).reply" />
             </div>
-            <p v-else-if="entry.row.kind === 'loop-ended'" class="timeline-notice">{{ loopEndedWords(entry.row.reason, entry.row.note, t) }}</p>
-            <p v-else-if="entry.row.kind === 'budget'" class="timeline-notice">{{ budgetNoticeWords(entry.row, t) }}</p>
+            <p v-else-if="entry.row.kind === 'loop-ended'" class="timeline-notice">{{ shown(loopEndedWords(entry.row.reason, entry.row.note, t)) }}</p>
+            <p v-else-if="entry.row.kind === 'budget'" class="timeline-notice">{{ shown(budgetNoticeWords(entry.row, t)) }}</p>
             <p v-else-if="entry.row.kind === 'files-rewound'" class="timeline-notice">{{ t("timeline.filesRewound", { count: entry.row.count }, entry.row.count) }}</p>
             <p v-else class="timeline-notice">{{ t("timeline.noticeStopped") }}</p>
           </template>
@@ -2038,8 +2038,8 @@ onBeforeUnmount(() => {
         <TimelineShellRun
           v-for="run in shellRuns"
           :key="run.runId"
-          :command="shown(run.command)"
-          :output="shown(run.output)"
+          :command="run.command"
+          :output="run.output"
           :outcome="run.result"
           :private="run.mode === 'private'"
           :stopping="run.stopping"
@@ -2051,7 +2051,7 @@ onBeforeUnmount(() => {
           @dismiss="emit('dismissShell', run.runId)"
         />
       </div>
-      <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="retryNote.message || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="liveTelemetry"> · <span class="processing-telemetry">{{ liveTelemetry }}</span></template><template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
+      <div v-if="running && (retryNote !== undefined || !thinkingVisibleAtBottom)" class="processing-row" role="status"><LoaderCircle :size="14" class="is-spinning" aria-hidden="true" /><span v-if="retryNote" class="processing-retry" v-tooltip="shown(retryNote.message) || undefined">{{ retryNote.reason }}</span><span v-else class="processing-label">{{ activeStatus }}</span><span class="processing-meta" aria-hidden="true"><template v-if="retryNote">{{ retryNote.wait }} · </template>{{ elapsed }}<template v-if="liveTelemetry"> · <span class="processing-telemetry">{{ liveTelemetry }}</span></template><template v-if="interruptible"> · {{ t("work.interruptHint") }}</template></span></div>
       <div v-else-if="!running && criticActive" class="processing-row processing-critic" role="status"><Sparkles :size="14" class="is-critic-pulse" aria-hidden="true" /><span class="processing-label">{{ criticActive.phase === "escalation" ? t("timeline.escalationRunning") : criticActive.filesCount && criticActive.filesCount > 0 ? t("timeline.criticRunningFiles", { count: criticActive.filesCount }, criticActive.filesCount) : t("timeline.criticRunning") }}<template v-if="criticActive.model"> · {{ criticActive.model }}</template></span><span v-if="criticElapsed" class="processing-meta" aria-hidden="true">{{ criticElapsed }}</span></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">

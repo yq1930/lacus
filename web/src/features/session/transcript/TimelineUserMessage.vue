@@ -148,7 +148,7 @@ async function sendEdit(): Promise<void> {
     const message = cause instanceof Error ? cause.message : String(cause)
     if (unmounted) {
       edit.parked.set(key, { draft: draft.value, mentions, images: kept.value, restoreCode: restoreCode.value, restoreCount: restoreCount.value })
-      toast.push({ tone: "danger", title: t("message.editFailed"), description: message })
+      toast.push({ tone: "danger", title: t("message.editFailed"), description: shown.value(message) })
     } else {
       failure.value = message
     }
@@ -166,7 +166,7 @@ function onEditKey(event: KeyboardEvent): void {
     if (!sending.value) cancelEdit()
     return
   }
-  if (event.key === "Enter" && !event.altKey && !(event.shiftKey && !event.metaKey && !event.ctrlKey)) {
+  if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
     event.preventDefault()
     void sendEdit()
   }
@@ -216,7 +216,7 @@ defineExpose({ startEdit })
       <textarea ref="field" v-model="draft" class="user-edit-field" rows="1" :aria-label="t('message.editLabel')" :readonly="sending" @keydown="onEditKey" />
       <label v-if="restoreCount > 0" class="ui-choice user-edit-code"><input v-model="restoreCode" class="ui-check" type="checkbox" :disabled="sending">{{ t("message.editRestore", { count: restoreCount }, restoreCount) }}</label>
       <p class="user-edit-note" :data-blocked="editBlocked === undefined ? undefined : ''">{{ editBlocked ?? t("message.editNote") }}</p>
-      <p v-if="failure" class="user-edit-error" role="alert">{{ failure }}</p>
+      <p v-if="failure" class="user-edit-error" role="alert">{{ shown(failure) }}</p>
       <div class="user-edit-actions">
         <span v-if="draftDelta" class="ui-badge user-edit-delta" data-tone="primary" data-size="sm" data-mono :aria-label="t('message.editDelta', { added: draftDelta.added, removed: draftDelta.removed })">{{ draftDelta.text }}</span>
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="sending" @click="cancelEdit">{{ t("common.cancel") }}</button>

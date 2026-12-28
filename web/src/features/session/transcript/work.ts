@@ -319,7 +319,7 @@ export function thinkingTime(items: readonly WorkItem[], now: number): { count: 
 }
 
 function toolCategory(name: string, input: Record<string, unknown>): ToolCategory {
-  if (name === "agent") return "delegate"
+  if (name.trim().toLowerCase() === "agent") return "delegate"
   const { renderer, labelKey } = resolveToolDisplay(name, input)
   switch (renderer) {
     case "command": return "command"

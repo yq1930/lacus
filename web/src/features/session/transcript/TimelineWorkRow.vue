@@ -289,21 +289,22 @@ const changedFiles = computed<ChangedFile[]>(() => {
     const declared = item.result?.filesWritten?.[0]
     const raw = typeof declared === "string" && declared !== "" ? declared : typeof item.input.path === "string" ? item.input.path : ""
     if (raw === "") continue
+    const relativePath = workspacePath(raw, props.cwd).replace(/^(?:\.\/)+/, "")
     const stats = editStats(item)
     const added = stats?.added ?? 0
     const removed = stats?.removed ?? 0
-    const existing = found.get(raw)
+    const existing = found.get(relativePath)
     if (existing !== undefined) {
       existing.added += added
       existing.removed += removed
     } else {
-      found.set(raw, { path: raw, added, removed })
+      found.set(relativePath, { path: raw, added, removed })
     }
   }
   return [...found.values()].map((file) => {
-    const relativePath = workspacePath(file.path, props.cwd).replace(/^\.\//, "")
+    const relativePath = workspacePath(file.path, props.cwd).replace(/^(?:\.\/)+/, "")
     const base = props.cwd?.replace(/\/+$/, "")
-    const openPath = file.path.startsWith("/") || file.path.startsWith("~/") || base === undefined || base === "" ? file.path : `${base}/${file.path.replace(/^\.\//, "")}`
+    const openPath = file.path.startsWith("/") || file.path.startsWith("~/") || base === undefined || base === "" ? file.path : `${base}/${file.path.replace(/^(?:\.\/)+/, "")}`
     return { ...file, openPath, relativePath, name: relativePath.split("/").at(-1) ?? relativePath }
   })
 })
