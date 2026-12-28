@@ -228,7 +228,7 @@ function scanMarkdown(lines: readonly string[], startLine: number): FileSymbol[]
       if (new RegExp(`^${fence.char}{${fence.length},}\\s*$`).test(trimmed)) fence = undefined
       continue
     }
-    const match = /^\s{0,3}(#{1,3})\s+(.+?)\s*#*\s*$/.exec(raw)
+    const match = /^\s{0,3}(#{1,3})\s+(.+?)(?:\s+#+)?\s*$/.exec(raw)
     if (match === null) continue
     const name = match[2]!.trim()
     if (name === "") continue

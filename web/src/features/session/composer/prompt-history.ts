@@ -29,11 +29,12 @@ function readStored(): GlobalPromptEntry[] {
     const list: GlobalPromptEntry[] = []
     for (const item of parsed) {
       if (!isEntry(item)) continue
-      const normalized = item.text.trim()
-      if (seen.has(normalized)) continue
+      const text = item.text.slice(0, MAX_ENTRY_CHARS)
+      const normalized = text.trim()
+      if (normalized === "" || seen.has(normalized)) continue
       seen.add(normalized)
       list.push({
-        text: item.text.slice(0, MAX_ENTRY_CHARS),
+        text,
         ...(item.workspace ? { workspace: item.workspace } : {}),
         ...(item.sessionId ? { sessionId: item.sessionId } : {}),
         at: item.at,
@@ -65,16 +66,16 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
 
 /** Records a sent prompt into the cross-session history ring buffer (newest first, deduped). */
 export function recordPromptHistory(rawText: string, meta?: { workspace?: string; sessionId?: string }): void {
-  const trimmed = rawText.trim()
-  if (trimmed === "") return
   const clipped = rawText.slice(0, MAX_ENTRY_CHARS)
+  const normalized = clipped.trim()
+  if (normalized === "") return
   const entry: GlobalPromptEntry = {
     text: clipped,
     ...(meta?.workspace ? { workspace: meta.workspace } : {}),
     ...(meta?.sessionId ? { sessionId: meta.sessionId } : {}),
     at: Date.now(),
   }
-  const rest = globalPromptHistory.value.filter((item) => item.text.trim() !== trimmed)
+  const rest = globalPromptHistory.value.filter((item) => item.text.trim() !== normalized)
   const next = [entry, ...rest].slice(0, MAX_ENTRIES)
   globalPromptHistory.value = next
   writeStored(next)
