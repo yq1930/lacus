@@ -88,7 +88,8 @@ export function parseFindings(code: string): Finding[] | undefined {
     const entry = item as Record<string, unknown>
     const title = words(entry.title) ?? words(entry.summary) ?? words(entry.what)
     if (title === undefined) return undefined
-    const severity = typeof entry.severity === "string" ? SEVERITIES[entry.severity.trim().toLowerCase()] : undefined
+    const severityKey = typeof entry.severity === "string" ? entry.severity.trim().toLowerCase() : ""
+    const severity = Object.hasOwn(SEVERITIES, severityKey) ? SEVERITIES[severityKey] : undefined
     const path = words(entry.file) ?? words(entry.path)
     const where = path === undefined ? undefined : located(path)
     const at = lines(entry.line) ?? where?.at
@@ -114,10 +115,13 @@ export function findingWhere(finding: Finding): string | undefined {
   return `${finding.file}:${finding.line}${finding.endLine === undefined ? "" : `-${finding.endLine}`}`
 }
 
+/** `C:/…` and `C:\…` are Windows paths, not a one-letter URL scheme. */
+const WINDOWS_DRIVE = /^[a-z]:[\\/]/i
+
 /** The link that opens a finding's file at its lines, as a reply's `path#L12-L20` link does; none for an address. */
 export function findingHref(finding: Finding): string | undefined {
   const file = finding.file
-  if (file === undefined || /^[a-z][a-z\d+.-]*:/i.test(file)) return undefined
+  if (file === undefined || (!WINDOWS_DRIVE.test(file) && /^[a-z][a-z\d+.-]*:/i.test(file))) return undefined
   const path = file.split("/").map((part) => encodeURIComponent(part)).join("/")
   if (finding.line === undefined) return path
   return `${path}#L${finding.line}${finding.endLine === undefined ? "" : `-L${finding.endLine}`}`
