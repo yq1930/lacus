@@ -6,6 +6,8 @@
  * the chat URL and a click would leave the session for a not-found page.
  */
 const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
+/** `C:/…` and `C:\…` are Windows paths, not a one-letter URL scheme. */
+const WINDOWS_DRIVE = /^[a-z]:[\\/]/i
 
 function decodePath(value: string): string {
   try {
@@ -14,13 +16,19 @@ function decodePath(value: string): string {
     return value
   }
 }
+/** `file:` URLs give a Windows drive a leading slash (`/C:/…`); the path starts at the drive. */
+function localPath(value: string): string {
+  return /^\/[a-z]:[\\/]/i.test(value) ? value.slice(1) : value
+}
 
 export function markdownLinkPath(href: string): string | undefined {
   if (href === "" || href.startsWith("#")) return undefined
   if (href.startsWith("file:")) {
     const raw = href.replace(/^file:(?:\/\/(?:localhost)?)?/i, "").split(/[?#]/)[0] ?? ""
-    return raw === "" ? undefined : decodePath(raw)
+    const path = localPath(raw)
+    return path === "" ? undefined : decodePath(path)
   }
+  if (WINDOWS_DRIVE.test(href)) return decodePath(href.split(/[?#]/)[0] ?? href)
   if (URL_SCHEME.test(href)) return undefined
   return decodePath(href.split(/[?#]/)[0] ?? href)
 }

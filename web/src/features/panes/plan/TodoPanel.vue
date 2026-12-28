@@ -36,8 +36,8 @@ const filterOptions = computed<{ value: TodoFilter; label: string; count: number
     .map((value) => ({ value, label: t(labels[value]), count: counts.value[value] }))
 })
 const shownTodos = computed(() => filter.value === "all" ? props.todos : props.todos.filter((todo) => todo.status === filter.value))
-watch(() => props.todos, () => {
-  if (filter.value !== "all" && counts.value[filter.value] === 0) filter.value = "all"
+watch([() => props.todos, showFilter], () => {
+  if (filter.value !== "all" && (!showFilter.value || counts.value[filter.value] === 0)) filter.value = "all"
 })
 watch(() => props.sessionId, () => {
   chosen.value = undefined

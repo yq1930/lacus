@@ -123,7 +123,7 @@ function onDialogClick(event: MouseEvent): void {
 }
 
 async function copyError(run: ScheduleRun): Promise<void> {
-  const text = runDetail(run, t) || run.detail || t(`schedules.states.${run.state}`)
+  const text = runDetail(run, t) || t(`schedules.states.${run.state}`)
   try {
     await copyText(text)
     toast.push({ tone: "success", title: t("schedules.errorCopied") })

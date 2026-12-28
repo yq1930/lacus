@@ -29,16 +29,19 @@ export function imageSource(src: string): ImageSource {
   return path === undefined || path === "" ? { kind: "none" } : { kind: "file", path }
 }
 
+/** A Windows drive (`C:\…`, `C:/…`) or UNC (`\\server\share`) path, absolute on its own. */
+const WINDOWS_ABSOLUTE = /^(?:[a-z]:[\\/]|\\\\)/i
+
 /** The path a file image names, a relative one against `base`; none without a base to resolve it against. */
 export function imagePath(path: string, base: string | undefined): string | undefined {
-  if (/^[/~]/.test(path)) return path
+  if (/^[/~]/.test(path) || WINDOWS_ABSOLUTE.test(path)) return path
   if (base === undefined) return undefined
   return `${base.replace(/\/+$/, "")}/${path.replace(/^(?:\.\/)+/, "")}`
 }
 
 /** The last segment of a path, which names the file. */
 export function fileName(path: string): string {
-  return path.replace(/\/+$/, "").split("/").at(-1) || path
+  return path.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || path
 }
 
 /** Why a file image does not show: not found, outside the Session's workspace, not a picture, too large to send, or another failure. */
