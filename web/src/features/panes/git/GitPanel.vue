@@ -55,7 +55,6 @@ type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; line
 type CommitDiffState = { status: "loading" | "loaded" | "failed"; show?: GitCommitShow; files?: GitCommitFileDiff[]; error?: string }
 type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
 type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
-type ChangeEntry = { staged: boolean; path: string; signature: string }
 const workingTree = ref<GitChanges>()
 const workingTreeError = ref("")
 const treeFilter = ref("")
@@ -242,8 +241,6 @@ let generation = 0
 let timer: ReturnType<typeof setInterval> | undefined
 let seenChangesDirectory: string | undefined
 let seenChangesRevision: number | undefined
-/** The changes revision the shown working tree was read at; cached diffs belong to it. */
-let appliedRevision: number | undefined
 
 function normalizeDirectory(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+$/, "")
@@ -465,44 +462,29 @@ async function copyBranch(branch: string): Promise<void> {
   }
 }
 
-function changeEntries(changes: GitChanges, revision: number | undefined): Map<string, ChangeEntry> {
-  const entries = new Map<string, ChangeEntry>()
+function applyChanges(found: GitChanges): void {
+  const entries = new Map<string, { staged: boolean; path: string }>()
   const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
-    for (const file of files) {
-      entries.set(diffKey(staged, file.path), {
-        staged,
-        path: file.path,
-        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary, revision ?? null]),
-      })
-    }
+    for (const file of files) entries.set(diffKey(staged, file.path), { staged, path: file.path })
   }
-  add(true, changes.staged)
-  add(false, changes.unstaged)
-  add(false, changes.untracked)
-  return entries
-}
-
-function applyChanges(found: GitChanges, revision: number | undefined): void {
-  const oldEntries = workingTree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(workingTree.value, appliedRevision)
-  const entries = changeEntries(found, revision)
+  add(true, found.staged)
+  add(false, found.unstaged)
+  add(false, found.untracked)
   workingTree.value = found
-  appliedRevision = revision
   workingTreeError.value = ""
   ++diffGeneration
   const nextExpanded: Record<string, boolean> = {}
-  const nextDiffs: Record<string, DiffState> = {}
-  const reload: ChangeEntry[] = []
+  const reload: Array<{ staged: boolean; path: string }> = []
   for (const [key, open] of Object.entries(expanded.value)) {
     if (open !== true) continue
     const entry = entries.get(key)
     if (entry === undefined) continue
     nextExpanded[key] = true
-    const cached = diffs.value[key]
-    if (oldEntries.get(key)?.signature === entry.signature && cached !== undefined && cached.status === "loaded") nextDiffs[key] = cached
-    else reload.push(entry)
+    // A refreshed tree can describe edited content with the same line counts, so cached diffs are reloaded.
+    reload.push(entry)
   }
   expanded.value = nextExpanded
-  diffs.value = nextDiffs
+  diffs.value = {}
   for (const entry of reload) void loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)
 }
 
@@ -516,7 +498,6 @@ async function refresh(): Promise<void> {
   loading.value = true
   rememberChangesRevision(directory)
   const wantChanges = treeMode.value
-  const revision = changesRevisionOf(directory)
   const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
   const [found, pr, changed] = await Promise.allSettled([git.status(directory), git.pullRequest(directory), changesPromise])
   if (request !== generation) return
@@ -527,7 +508,7 @@ async function refresh(): Promise<void> {
     if (pr.value.available) notePullRequest(directory, pr.value.pullRequest)
   }
   if (wantChanges) {
-    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value, revision)
+    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value)
     else if (changed.status === "rejected") workingTreeError.value = message(changed.reason)
   }
   if (historyOpen.value && git.logAvailable) await loadCommits()
@@ -543,14 +524,13 @@ async function reloadAfterChange(): Promise<void> {
   loading.value = true
   rememberChangesRevision(directory)
   const wantChanges = treeMode.value
-  const revision = changesRevisionOf(directory)
   const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
   const [found, changed] = await Promise.allSettled([git.status(directory), changesPromise])
   if (request !== generation) return
   loading.value = false
   if (found.status === "fulfilled") { status.value = found.value; error.value = "" } else error.value = message(found.reason)
   if (wantChanges) {
-    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value, revision)
+    if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value)
     else if (changed.status === "rejected") workingTreeError.value = message(changed.reason)
   }
   if (historyOpen.value && git.logAvailable) await loadCommits()
@@ -978,7 +958,6 @@ watch(cwd, () => {
   status.value = undefined
   pullRequest.value = undefined
   workingTree.value = undefined
-  appliedRevision = undefined
   workingTreeError.value = ""
   pending.value = undefined
   committing.value = false
@@ -1014,7 +993,6 @@ watch(() => connection.phase, (phase) => {
 watch(treeMode, (available) => {
   if (!available) {
     workingTree.value = undefined
-    appliedRevision = undefined
     workingTreeError.value = ""
     expanded.value = {}
     diffs.value = {}

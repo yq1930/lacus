@@ -124,12 +124,72 @@ function scanBraced(lines: readonly string[], startLine: number, baseDepth: numb
   return symbols
 }
 
+type PythonStringState = { triple?: string }
+
+function findPythonTripleClose(raw: string, from: number, quote: string): number {
+  let index = from
+  while (index < raw.length) {
+    if (raw[index] === "\\") {
+      index += 2
+      continue
+    }
+    if (raw.startsWith(quote, index)) return index
+    index++
+  }
+  return -1
+}
+
+/** A Python line without comments or string literals; triple-quoted strings stay open across lines. */
+function pythonCodeLine(raw: string, state: PythonStringState): string {
+  let out = ""
+  let index = 0
+  while (index < raw.length) {
+    if (state.triple !== undefined) {
+      const close = findPythonTripleClose(raw, index, state.triple)
+      if (close === -1) return out
+      state.triple = undefined
+      index = close + 3
+      continue
+    }
+    const char = raw[index]!
+    if (char === "#") break
+    if (char === "'" || char === "\"") {
+      const triple = char.repeat(3)
+      if (raw.startsWith(triple, index)) {
+        const close = findPythonTripleClose(raw, index + 3, triple)
+        if (close === -1) {
+          state.triple = triple
+          return out
+        }
+        index = close + 3
+        continue
+      }
+      let end = index + 1
+      while (end < raw.length) {
+        if (raw[end] === "\\") {
+          end += 2
+          continue
+        }
+        if (raw[end] === char) break
+        end++
+      }
+      if (end >= raw.length) return out
+      index = end + 1
+      continue
+    }
+    out += char
+    index++
+  }
+  return out
+}
+
 function scanPython(lines: readonly string[], startLine: number): FileSymbol[] {
   const symbols: FileSymbol[] = []
   const indents = [0]
+  const stringState: PythonStringState = {}
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index]!
-    const code = raw.replace(/#.*$/, "")
+    const code = pythonCodeLine(raw, stringState)
     const trimmed = code.trim()
     if (trimmed === "") continue
     let indent = 0
@@ -154,17 +214,20 @@ function scanPython(lines: readonly string[], startLine: number): FileSymbol[] {
 
 function scanMarkdown(lines: readonly string[], startLine: number): FileSymbol[] {
   const symbols: FileSymbol[] = []
-  let fence: string | undefined
+  let fence: { char: string; length: number } | undefined
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index]!
-    const trimmed = raw.trimStart()
-    const marker = /^(`{3,}|~{3,})/.exec(trimmed)?.[1]
-    if (marker !== undefined) {
-      if (fence === undefined) fence = marker[0]
-      else if (fence === marker[0]) fence = undefined
+    const trimmed = raw.replace(/^ {0,3}/, "")
+    if (fence === undefined) {
+      const marker = /^(`{3,}|~{3,})/.exec(trimmed)?.[1]
+      if (marker !== undefined) {
+        fence = { char: marker[0]!, length: marker.length }
+        continue
+      }
+    } else {
+      if (new RegExp(`^${fence.char}{${fence.length},}\\s*$`).test(trimmed)) fence = undefined
       continue
     }
-    if (fence !== undefined) continue
     const match = /^\s{0,3}(#{1,3})\s+(.+?)\s*#*\s*$/.exec(raw)
     if (match === null) continue
     const name = match[2]!.trim()

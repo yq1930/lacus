@@ -108,7 +108,6 @@ const treeCount = computed(() => tree.value === undefined ? 0 : tree.value.stage
 type DiffState = { status: "loading" | "loaded" | "failed"; diff?: GitDiff; lines?: DiffLine[]; error?: string }
 type TreeRow = { file: GitChangedFile; key: string; open: boolean; diff?: DiffState }
 type TreeGroup = { key: "staged" | "unstaged" | "untracked"; title: string; staged: boolean; action: "stage" | "unstage"; files: TreeRow[] }
-type ChangeEntry = { staged: boolean; path: string; signature: string }
 const expanded = ref<Record<string, boolean>>({})
 const diffs = ref<Record<string, DiffState>>({})
 const pending = ref<string>()
@@ -116,8 +115,6 @@ let treeGeneration = 0
 let diffGeneration = 0
 let treeDirectory: string | undefined
 let loadedTreeRevision: number | undefined
-/** The changes revision the shown tree was read at; cached diffs belong to it. */
-let appliedTreeRevision: number | undefined
 let panelActive = true
 let treeStale = false
 let unmounted = false
@@ -299,7 +296,6 @@ watch(() => props.sessionId, () => {
   pending.value = undefined
   treeDirectory = undefined
   loadedTreeRevision = undefined
-  appliedTreeRevision = undefined
   treeStale = false
   ++treeGeneration
   ++diffGeneration
@@ -522,44 +518,29 @@ async function openInFiles(path: string, base?: string, line?: number): Promise<
   }
 }
 
-function changeEntries(changes: GitChanges, revision: number | undefined): Map<string, ChangeEntry> {
-  const entries = new Map<string, ChangeEntry>()
+function applyTree(found: GitChanges): void {
+  const entries = new Map<string, { staged: boolean; path: string }>()
   const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
-    for (const file of files) {
-      entries.set(diffKey(staged, file.path), {
-        staged,
-        path: file.path,
-        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary, revision ?? null]),
-      })
-    }
+    for (const file of files) entries.set(diffKey(staged, file.path), { staged, path: file.path })
   }
-  add(true, changes.staged)
-  add(false, changes.unstaged)
-  add(false, changes.untracked)
-  return entries
-}
-
-function applyTree(found: GitChanges, revision: number | undefined): void {
-  const oldEntries = tree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(tree.value, appliedTreeRevision)
-  const entries = changeEntries(found, revision)
+  add(true, found.staged)
+  add(false, found.unstaged)
+  add(false, found.untracked)
   tree.value = found
-  appliedTreeRevision = revision
   treeError.value = ""
   ++diffGeneration
   const nextExpanded: Record<string, boolean> = {}
-  const nextDiffs: Record<string, DiffState> = {}
-  const reload: ChangeEntry[] = []
+  const reload: Array<{ staged: boolean; path: string }> = []
   for (const [key, open] of Object.entries(expanded.value)) {
     if (open !== true) continue
     const entry = entries.get(key)
     if (entry === undefined) continue
     nextExpanded[key] = true
-    const cached = diffs.value[key]
-    if (oldEntries.get(key)?.signature === entry.signature && cached !== undefined && cached.status === "loaded") nextDiffs[key] = cached
-    else reload.push(entry)
+    // A refreshed tree can describe edited content with the same line counts, so cached diffs are reloaded.
+    reload.push(entry)
   }
   expanded.value = nextExpanded
-  diffs.value = nextDiffs
+  diffs.value = {}
   if (reload.length > 0) void loadDiffsLimited(reload.map((entry) => () => loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)))
 }
 
@@ -581,7 +562,7 @@ async function loadTree(): Promise<void> {
     treeDirectory = directory
     loadedTreeRevision = revision
     treeStale = (git.changesRevision[key] ?? 0) !== revision
-    applyTree(found, revision)
+    applyTree(found)
   } catch (cause) {
     if (request !== treeGeneration) return
     treeError.value = errorMessage(cause)

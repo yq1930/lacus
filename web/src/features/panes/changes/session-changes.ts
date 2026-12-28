@@ -45,7 +45,8 @@ function editOf(row: ToolRow): FileEdit {
   let hidden = 0
   if (row.name.trim().toLowerCase() === "edit" || diff !== undefined) lines = diffLines(row.input, diff)
   else {
-    const written = typeof row.input.content === "string" ? row.input.content.replace(/\n$/, "").split("\n") : []
+    const content = typeof row.input.content === "string" ? row.input.content : undefined
+    const written = content === undefined || content === "" ? [] : content.replace(/\n$/, "").split("\n")
     hidden = Math.max(0, written.length - MAX_WRITTEN_LINES)
     lines = written.slice(0, MAX_WRITTEN_LINES).map((text, index) => ({ sign: "+", text, line: index + 1 }))
   }
