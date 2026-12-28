@@ -15,15 +15,14 @@ export const TIMELINE_NOW: InjectionKey<Readonly<Ref<number>>> = Symbol("timelin
  */
 const DAY_MS = 24 * 60 * 60 * 1000
 
-function startOfLocalDay(date: Date): number {
-  const copy = new Date(date)
-  copy.setHours(0, 0, 0, 0)
-  return copy.getTime()
+/** The local calendar day as a day number, which daylight saving does not stretch or shorten. */
+function localDayNumber(date: Date): number {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY_MS
 }
 
 export function formatTimelineTimestamp(at: Date, locale: string, now = new Date()): string {
   const timePart = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false }).format(at)
-  if (startOfLocalDay(now) - startOfLocalDay(at) < 7 * DAY_MS) {
+  if (localDayNumber(now) - localDayNumber(at) < 7) {
     return `${new Intl.DateTimeFormat(locale, { weekday: "long" }).format(at)} ${timePart}`
   }
   const datePart = new Intl.DateTimeFormat(locale, {

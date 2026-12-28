@@ -2054,6 +2054,7 @@ const zhCN: Messages = {
   "taskCard.state.running": "运行中",
   "taskCard.state.waiting": "等待中",
   "taskCard.state.done": "已完成",
+  "taskCard.state.failed": "失败",
   "common.undo": "撤销",
   "composer.clearAll": "全部清除",
   "composer.attachmentsCleared": "已清除 {count} 个附件",

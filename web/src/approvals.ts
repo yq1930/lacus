@@ -91,7 +91,7 @@ type RiskRule = { reason: TranslationKey; pattern: RegExp }
 const DANGER_COMMANDS: readonly RiskRule[] = [
   {
     reason: "prompt.risk.rm",
-    pattern: /(?:^|[\s;&|(])rm\s+(?:-[A-Za-z]*(?:r[A-Za-z]*f|f[A-Za-z]*r)[A-Za-z]*|-[A-Za-z]*r\s+-[A-Za-z]*f|-[A-Za-z]*f\s+-[A-Za-z]*r|--recursive\s+--force|--force\s+--recursive)(?=\s|$|[;&|)])/,
+    pattern: /(?:^|[\s;&|(])rm\s+(?:-[A-Za-z]*(?:[Rr][A-Za-z]*[Ff]|[Ff][A-Za-z]*[Rr])[A-Za-z]*|-[A-Za-z]*[Rr]\s+(?:-[A-Za-z]*[Ff]|--force)|-[A-Za-z]*[Ff]\s+(?:-[A-Za-z]*[Rr]|--recursive)|--recursive\s+(?:-[A-Za-z]*[Ff]|--force)|--force\s+(?:-[A-Za-z]*[Rr]|--recursive))(?=\s|$|[;&|)])/,
   },
   {
     reason: "prompt.risk.forcePush",
