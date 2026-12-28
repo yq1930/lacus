@@ -7,6 +7,7 @@ import { outputWrap, sendCommandToTerminal, toggleOutputWrap } from "../../../co
 import { LINK_CONTEXT } from "../../../components/link-context"
 import type { ShellOutcome } from "../../../rpc/shell"
 import { usePanesStore } from "../../../stores/panes"
+import { useSecretMask } from "../../../secret-mask"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -31,6 +32,7 @@ const panes = usePanesStore()
 const terminals = useTerminalsStore()
 const toast = useToastStore()
 const ui = useUiStore()
+const shown = useSecretMask()
 const link = inject(LINK_CONTEXT, undefined)
 const pre = ref<HTMLElement>()
 const COLLAPSED_OUTPUT_LINES = 12
@@ -41,12 +43,13 @@ const rerunning = ref(false)
 const following = ref(true)
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
-const outputLines = computed(() => props.output === "" ? [] : props.output.replace(/\r\n?/g, "\n").split("\n"))
+const displayOutput = computed(() => shown.value(props.output))
+const outputLines = computed(() => displayOutput.value === "" ? [] : displayOutput.value.replace(/\r\n?/g, "\n").split("\n"))
 const outputLineCount = computed(() => outputLines.value.length)
 const collapsibleOutput = computed(() => outputLineCount.value > COLLAPSED_OUTPUT_LINES)
 const shownOutput = computed(() => collapsibleOutput.value && outputCollapsed.value
   ? outputLines.value.slice(-COLLAPSED_OUTPUT_LINES).join("\n")
-  : props.output)
+  : displayOutput.value)
 const outputSpans = computed<AnsiSpan[] | undefined>(() => shownOutput.value.includes("\x1b") ? parseAnsi(shownOutput.value) : undefined)
 
 const running = computed(() => props.outcome === undefined && props.error === undefined)
@@ -54,7 +57,7 @@ const status = computed(() => {
   const outcome = props.outcome
   if (outcome === undefined) return undefined
   if (outcome.status === "stopped") return { tone: "muted", text: t("shell.stopped") }
-  if (outcome.status === "failed") return { tone: "danger", text: t("shell.failed", { reason: outcome.reason ?? outcome.exit ?? "" }) }
+  if (outcome.status === "failed") return { tone: "danger", text: t("shell.failed", { reason: shown.value(outcome.reason ?? outcome.exit ?? "") }) }
   if (outcome.exit === undefined || outcome.exit === "0") return undefined
   return { tone: "danger", text: /^-?\d+$/.test(outcome.exit) ? t("shell.exit", { code: outcome.exit }) : t("shell.signal", { signal: outcome.exit }) }
 })
@@ -64,10 +67,10 @@ const failed = computed(() => props.outcome === undefined
     || (props.outcome.exit !== undefined && props.outcome.exit !== "" && props.outcome.exit !== "0"))
 const failureDetail = computed(() => {
   const outcome = props.outcome
-  if (outcome === undefined) return props.error ?? ""
+  if (outcome === undefined) return props.error === undefined ? "" : shown.value(props.error)
   const exit = outcome.exit
   const exitLabel = exit === undefined || exit === "" || exit === "0" ? "" : /^-?\d+$/.test(exit) ? t("shell.exit", { code: exit }) : t("shell.signal", { signal: exit })
-  const reason = outcome.status === "failed" && outcome.reason !== undefined && outcome.reason !== "" ? outcome.reason : ""
+  const reason = outcome.status === "failed" && outcome.reason !== undefined && outcome.reason !== "" ? shown.value(outcome.reason) : ""
   return [reason, exitLabel].filter((part) => part !== "").join(" · ")
 })
 const sessionId = computed(() => props.sessionId ?? link?.value?.sessionId)
@@ -120,9 +123,9 @@ function askAiToFix(): void {
   const target = sessionId.value
   if (target === undefined || !failed.value) return
   const detail = failureDetail.value
-  const output = stripAnsi(props.output).replace(/\r\n?/g, "\n").split("\n").slice(-ASK_AI_OUTPUT_LINES).join("\n") || t("shell.noOutput")
+  const output = stripAnsi(shown.value(props.output)).replace(/\r\n?/g, "\n").split("\n").slice(-ASK_AI_OUTPUT_LINES).join("\n") || t("shell.noOutput")
   const exitPart = detail === "" ? "" : ` (${detail})`
-  ui.requestComposerInsert(target, t("shell.askAiFixPrompt", { command: props.command, detail: exitPart, output }))
+  ui.requestComposerInsert(target, t("shell.askAiFixPrompt", { command: shown.value(props.command), detail: exitPart, output }))
 }
 
 watch(() => props.output, async () => {
@@ -143,10 +146,10 @@ onDeactivated(clearTimers)
 </script>
 
 <template>
-  <div class="shell-run" :data-running="running || undefined" :data-failed="status?.tone === 'danger' || undefined">
+  <div class="shell-run" :data-running="running || undefined" :data-failed="failed || undefined">
     <div class="shell-run-head">
       <span class="shell-run-sigil" aria-hidden="true">!</span>
-      <code class="shell-run-command" data-find>{{ command }}</code>
+      <code class="shell-run-command" data-find>{{ shown(command) }}</code>
       <span v-if="private" class="shell-run-private" :aria-label="t('shell.private')" v-tooltip="t('shell.private')"><EyeOff :size="13" aria-hidden="true" /></span>
       <span v-if="running" class="shell-run-status" role="status"><LoaderCircle :size="13" class="is-spinning" aria-hidden="true" /><span class="sr-only">{{ t("shell.running") }}</span></span>
       <span v-else-if="status" class="shell-run-status" :data-tone="status.tone">{{ status.text }}</span>
@@ -187,7 +190,7 @@ onDeactivated(clearTimers)
       </button>
     </div>
     <p v-if="outcome?.truncated" class="shell-run-note">{{ t("shell.truncated") }}</p>
-    <p v-if="error" class="shell-run-note" data-tone="danger" role="alert">{{ error }}</p>
+    <p v-if="error" class="shell-run-note" data-tone="danger" role="alert">{{ shown(error) }}</p>
   </div>
 </template>
 

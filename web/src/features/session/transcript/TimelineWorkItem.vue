@@ -245,8 +245,21 @@ const delegateMember = computed(() => {
   const prompt = (inputString("prompt") ?? inputString("task") ?? inputString("description") ?? "").trim()
   const firstPromptLine = prompt.split("\n")[0]?.trim() ?? ""
   if (firstPromptLine !== "") {
-    const byPrompt = members.find((member) => member.prompt.trim().startsWith(firstPromptLine))
-    if (byPrompt !== undefined) return byPrompt
+    const matching = members.filter((member) => member.prompt.trim().startsWith(firstPromptLine))
+    if (matching.length > 0) {
+      const startedAt = call.startedAt
+      if (startedAt === undefined || matching.length === 1) return matching[0]
+      let best = matching[0]!
+      let bestDelta = Math.abs(best.startedAt - startedAt)
+      for (const member of matching.slice(1)) {
+        const delta = Math.abs(member.startedAt - startedAt)
+        if (delta < bestDelta) {
+          best = member
+          bestDelta = delta
+        }
+      }
+      return best
+    }
   }
   const startedAt = call.startedAt
   if (startedAt !== undefined) {
@@ -297,7 +310,7 @@ function askAiToFix(): void {
   const outputSection = currentSections.find((section) => section.id === "output" || section.id === "live")
   const rawOutput = outputSection?.rawCopy ?? outputSection?.copy ?? ""
   const tailLines = tailForAi(shown.value(rawOutput))
-  ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || "(no output)" }))
+  ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || t("shell.noOutput") }))
 }
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
@@ -566,9 +579,9 @@ async function copy(section: PanelSection): Promise<void> {
           <span v-if="durationLabel" class="timeline-work-duration">{{ durationLabel }}</span>
           <ChevronRight v-if="interactive" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': !live && expanded }" aria-hidden="true" />
         </button>
-        <button v-if="delegateLive && !live" type="button" class="ui-button timeline-work-delegate-open" data-variant="ghost" data-size="xs" :title="delegateLive.activity || t('members.openTranscript')" @click.stop="openDelegateMember">
+        <button v-if="delegateLive && !live" type="button" class="ui-button timeline-work-delegate-open" data-variant="ghost" data-size="xs" :title="shown(delegateLive.activity || t('members.openTranscript'))" @click.stop="openDelegateMember">
           <span v-if="delegateLive.running" class="status-dot" data-state="running" aria-hidden="true" />
-          <span v-if="delegateLive.activity" class="timeline-work-delegate-activity">{{ delegateLive.activity }}</span>
+          <span v-if="delegateLive.activity" class="timeline-work-delegate-activity">{{ shown(delegateLive.activity) }}</span>
           <span v-else>{{ t("members.openTranscript") }}</span>
           <span v-if="delegateLive.steps > 0" class="timeline-work-delegate-steps">{{ delegateLive.steps }}</span>
           <ChevronRight :size="12" aria-hidden="true" />
@@ -596,7 +609,7 @@ async function copy(section: PanelSection): Promise<void> {
       <p v-if="errorSummary" class="timeline-work-error-summary" :title="errorSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ errorSummary }}</span></p>
       <p v-else-if="resultSummary" class="timeline-work-result-summary" :title="resultSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ resultSummary }}</span></p>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
-      <p v-if="tool?.review && !live" class="timeline-work-review" :title="reviewReason">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: reviewReason }) }}</p>
+      <p v-if="tool?.review && !live" class="timeline-work-review" :title="shown(reviewReason)">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: shown(reviewReason) }) }}</p>
       <div v-if="images.length" class="timeline-work-images">
         <template v-for="image in images" :key="image.key">
           <button v-if="image.url" type="button" class="timeline-work-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', image.url)">
@@ -610,7 +623,7 @@ async function copy(section: PanelSection): Promise<void> {
         <div ref="panelBox" class="tool-panel" :class="{ 'is-full-height': panelFullHeight, 'is-nowrap': !outputWrap, 'is-diff-only': isDiffOnly }" @scroll.passive="panelScrolled">
           <template v-for="(section, index) in sections" :key="section.id">
             <div class="tool-panel-label">
-              <span :title="section.label">{{ section.label }}</span>
+              <span :title="shown(section.label)">{{ shown(section.label) }}</span>
               <span class="tool-panel-label-actions">
                 <button v-if="index === 0" type="button" class="ui-icon-button tool-panel-wrap-toggle" data-variant="ghost" data-size="xs" :aria-pressed="outputWrap" :aria-label="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" v-tooltip="t(outputWrap ? 'work.unwrapLines' : 'work.wrapLines')" @click="toggleOutputWrap">
                   <WrapText :size="12" aria-hidden="true" />
@@ -651,11 +664,11 @@ async function copy(section: PanelSection): Promise<void> {
             </div>
             <div v-if="section.body === 'command'" class="tool-panel-code">
               <div class="is-strong" data-find><span class="is-muted" aria-hidden="true">$</span> {{ shown(section.copy) }}</div>
-              <div v-if="inputString('cwd')" class="is-faint">  cwd: {{ inputString("cwd") }}</div>
+              <div v-if="inputString('cwd')" class="is-faint">  cwd: {{ shown(inputString("cwd") ?? "") }}</div>
             </div>
             <div v-else-if="section.body === 'search'" class="tool-panel-code">
               <div class="is-strong" data-find>{{ shown(displaySection(section)) }}</div>
-              <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ inputString("path") }}</div>
+              <div v-if="inputString('pattern') && inputString('path')" class="is-faint">  path: {{ shown(inputString("path") ?? "") }}</div>
             </div>
             <DiffLines v-else-if="section.body === 'diff'" :lines="shownDiff" :lang="diffLanguage" numbered data-find view-switch :jumpable="fileTarget !== undefined" @jump="jumpToFileLine" />
             <div v-else-if="section.body === 'lines'" class="tool-panel-lines" data-find>
