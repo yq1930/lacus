@@ -260,11 +260,12 @@ export const useFilesStore = defineStore("files", () => {
   /**
    * Writes the draft over the revision the edit started from, or over whatever
    * is there with `force`. A file changed on disk meanwhile is marked stale and
-   * the error is thrown; the draft stays.
+   * the error is thrown; the draft stays. True when this call wrote the file,
+   * false when there was nothing to write or a newer action superseded it.
    */
-  async function save(sessionId: string, path: string, force = false): Promise<void> {
+  async function save(sessionId: string, path: string, force = false): Promise<boolean> {
     const file = find(sessionId, path)
-    if (file?.draft === undefined || file.view?.kind !== "text" || file.saving) return
+    if (file?.draft === undefined || file.view?.kind !== "text" || file.saving) return false
     const key = fileKey(sessionId, path)
     const saveId = bumpSaveSeq(sessionId, path)
     bumpFileVersion(sessionId, path)
@@ -274,7 +275,7 @@ export const useFilesStore = defineStore("files", () => {
     update(sessionId, path, (current) => ({ ...current, saving: true }))
     try {
       const saved = await useConnectionStore().client.call("session.files.save", { sessionId, path, text, ...(revision === undefined ? {} : { revision }) }, readSavedFile)
-      if (saveSeq.get(key) !== saveId) return
+      if (saveSeq.get(key) !== saveId) return false
       bumpFileVersion(sessionId, path)
       update(sessionId, path, (current) => {
         if (current.view?.kind !== "text") return current
@@ -292,6 +293,7 @@ export const useFilesStore = defineStore("files", () => {
           view: { ...current.view, text, size: saved.size, revision: saved.revision, ...(saved.modified === undefined ? {} : { modified: saved.modified }) },
         }
       })
+      return true
     } catch (cause) {
       const changed = cause instanceof RpcError && cause.appError === "file_changed"
       if (saveSeq.get(key) === saveId) update(sessionId, path, (current) => ({ ...current, saving: false, stale: current.stale === true || changed }))

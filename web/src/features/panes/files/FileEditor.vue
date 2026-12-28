@@ -15,8 +15,10 @@ const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; 
 const { t } = useI18n()
 const layer = ref<HTMLElement>()
 const field = ref<HTMLTextAreaElement>()
-/** Each line's highlighted HTML from the last highlighting, by the line's text. */
-const highlighted = shallowRef(new Map<string, string>())
+/** The last highlighting: each line's HTML by its index, and by its text where the text is unique. */
+type Highlighted = { lines: readonly string[]; html: readonly string[]; unique: ReadonlyMap<string, string> }
+const EMPTY_HIGHLIGHT: Highlighted = { lines: [], html: [], unique: new Map() }
+const highlighted = shallowRef<Highlighted>(EMPTY_HIGHLIGHT)
 const HIGHLIGHT_MAX_CHARS = 256 * 1024
 const HIGHLIGHT_DELAY_MS = 250
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -35,7 +37,8 @@ const html = computed(() => {
     const classes = n === current
       ? (matched?.has(n) ? "file-line is-find-match is-find-current" : "file-line is-find-current")
       : (matched?.has(n) ? "file-line is-find-match" : "file-line")
-    return `<div class="${classes}" data-n="${n}"><span class="file-text">${known.get(line) ?? escapeHtml(line)}</span></div>`
+    const colored = known.lines[index] === line ? known.html[index] : known.unique.get(line)
+    return `<div class="${classes}" data-n="${n}"><span class="file-text">${colored ?? escapeHtml(line)}</span></div>`
   }).join("")
 })
 /** One indent: a tab where the file indents with tabs, else its narrowest indent of spaces. */
@@ -84,21 +87,23 @@ async function highlight(): Promise<void> {
   const lang = props.lang
   const key = highlightKey()
   if (props.lang === undefined || value.length > HIGHLIGHT_MAX_CHARS) {
-    highlighted.value = new Map()
+    highlighted.value = EMPTY_HIGHLIGHT
     highlightedKey = lang === undefined ? undefined : key
     return
   }
   try {
     const { tokens } = await codeToTokens(value, { lang, themes: { light: "vitesse-light", dark: "vitesse-dark" }, defaultColor: false })
     if (request !== job) return
-    const known = new Map<string, string>()
-    value.split("\n").forEach((line, index) => {
-      known.set(line, (tokens[index] ?? []).map((token) => {
-        const style = Object.entries(token.htmlStyle ?? {}).map(([key, color]) => `${key}:${color}`).join(";")
-        return `<span style="${escapeHtml(style)}">${escapeHtml(token.content)}</span>`
-      }).join(""))
-    })
-    highlighted.value = known
+    const source = value.split("\n")
+    const rendered = source.map((_, index) => (tokens[index] ?? []).map((token) => {
+      const style = Object.entries(token.htmlStyle ?? {}).map(([key, color]) => `${key}:${color}`).join(";")
+      return `<span style="${escapeHtml(style)}">${escapeHtml(token.content)}</span>`
+    }).join(""))
+    const seen = new Map<string, number>()
+    for (const line of source) seen.set(line, (seen.get(line) ?? 0) + 1)
+    const unique = new Map<string, string>()
+    source.forEach((line, index) => { if (seen.get(line) === 1) unique.set(line, rendered[index]!) })
+    highlighted.value = { lines: source, html: rendered, unique }
     highlightedKey = key
   } catch {
     // An unbundled grammar leaves the text plain.
@@ -173,7 +178,7 @@ function onKey(event: KeyboardEvent): void {
   if (event.key === "Tab") {
     event.preventDefault()
     if (event.shiftKey) outdent()
-    else if (element.selectionStart !== element.selectionEnd && element.value.slice(element.selectionStart, element.selectionEnd).includes("\n")) indentSelection()
+    else if (element.selectionStart !== element.selectionEnd) indentSelection()
     else insert(indent.value)
   } else if (event.key === "Enter" && !event.shiftKey) {
     // A new line keeps the indent of the one it breaks.
