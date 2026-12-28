@@ -322,6 +322,7 @@ export function useTimelineFind(options: Options) {
     opened.items.clear()
     opened.audits.clear()
     revealedWorkItem.value = undefined
+    revealedUser.value = undefined
     current = undefined
     searched = undefined
     clearMatches(owner)

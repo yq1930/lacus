@@ -498,7 +498,16 @@ async fn resume(
                 .get(CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(content_range);
-            if parsed.map(|(start, _)| start) != Some(bytes.len() as u64) {
+            let consistent = parsed.is_some_and(|(start, parsed_total)| {
+                start == bytes.len() as u64
+                    && parsed_total.is_none_or(|parsed_total| {
+                        total.is_none_or(|total| parsed_total == total)
+                    })
+                    && response_etag
+                        .as_deref()
+                        .is_none_or(|response_etag| etag.as_deref().is_none_or(|etag| response_etag == etag))
+            });
+            if !consistent {
                 bytes.clear();
                 *total = None;
                 *etag = None;
