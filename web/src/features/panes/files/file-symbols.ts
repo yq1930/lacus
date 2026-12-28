@@ -1,7 +1,7 @@
 export type FileSymbolKind = "function" | "class" | "interface" | "type" | "struct" | "enum" | "trait" | "impl" | "section" | "heading"
 export type FileSymbol = { name: string; kind: FileSymbolKind; line: number; depth: number }
 
-type CodeState = { blockComment: boolean }
+type CodeState = { blockComment: boolean; quote?: string }
 type ScanRule = { kind: FileSymbolKind; pattern: RegExp }
 
 const TS_RULES: readonly ScanRule[] = [
@@ -28,10 +28,20 @@ const GO_RULES: readonly ScanRule[] = [
 /** A Rust char or byte char literal (not a lifetime such as `'a` or `'static`). */
 const RUST_CHAR_LITERAL = /^'(?:\\(?:[nrt0\\'"abfv]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\})|[^'\\\r\n])'/u
 
+/**
+ * Whether a quote left open at the end of a line carries into the next: a
+ * template literal or a Rust string may span lines, a short quote only with a
+ * backslash continuation. Any other unclosed quote ends with its line.
+ */
+function quoteSpansNextLine(raw: string, quote: string, rust: boolean): boolean {
+  if (raw.endsWith("\\")) return true
+  if (quote === "`") return !rust
+  return quote === "\"" && rust
+}
+
 /** Code with comments and quoted text blanked out, so braces and keywords count once. */
 function cleanCodeLine(raw: string, state: CodeState, rust = false): string {
   let out = ""
-  let quote: string | undefined
   let index = 0
   while (index < raw.length) {
     const char = raw[index]!
@@ -45,13 +55,13 @@ function cleanCodeLine(raw: string, state: CodeState, rust = false): string {
       }
       continue
     }
-    if (quote !== undefined) {
+    if (state.quote !== undefined) {
       if (char === "\\") {
         index += 2
         continue
       }
-      if (char === quote) {
-        quote = undefined
+      if (char === state.quote) {
+        state.quote = undefined
         out += " "
       }
       index++
@@ -64,7 +74,7 @@ function cleanCodeLine(raw: string, state: CodeState, rust = false): string {
       continue
     }
     if (char === "\"" || char === "`" || (char === "'" && !rust)) {
-      quote = char
+      state.quote = char
       out += " "
       index++
       continue
@@ -80,6 +90,7 @@ function cleanCodeLine(raw: string, state: CodeState, rust = false): string {
     out += char
     index++
   }
+  if (state.quote !== undefined && !quoteSpansNextLine(raw, state.quote, rust)) state.quote = undefined
   return out
 }
 

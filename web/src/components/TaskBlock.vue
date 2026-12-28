@@ -45,6 +45,7 @@ const startedState = computed(() => {
   const current = stateOf(session)
   if (current === "running") return { label: t("taskCard.state.running"), tone: "primary", dot: "running" }
   if (current === "waiting") return { label: t("taskCard.state.waiting"), tone: "warning", dot: "waiting" }
+  if (current === "failed") return { label: t("taskCard.state.failed"), tone: "danger", dot: "failed" }
   return { label: t("taskCard.state.done"), tone: "success", dot: "idle" }
 })
 

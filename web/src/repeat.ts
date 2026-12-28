@@ -106,7 +106,12 @@ export class RepeatFold {
         for (const raw of content.blocks) this.add(event, raw)
         break
       case "input-deleted":
-        if (this.current?.runs === 1 && this.lastRunId === content.inputId) this.current = undefined
+        // A withdrawn set never started its loop; a withdrawn later run is skipped, and a timed
+        // loop's next one comes a full interval after the withdrawal (Repeat §4).
+        if (this.current !== undefined && this.lastRunId === content.inputId) {
+          if (this.current.runs === 1) this.current = undefined
+          else this.current = { ...this.current, lastRunAt: event.createAt }
+        }
         break
     }
   }

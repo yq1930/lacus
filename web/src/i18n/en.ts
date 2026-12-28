@@ -2052,6 +2052,7 @@ const en = {
   "taskCard.state.running": "Running",
   "taskCard.state.waiting": "Waiting",
   "taskCard.state.done": "Done",
+  "taskCard.state.failed": "Failed",
   "common.undo": "Undo",
   "composer.clearAll": "Clear all",
   "composer.attachmentsCleared": "Cleared {count} attachments",
