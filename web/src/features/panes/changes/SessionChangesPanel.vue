@@ -116,6 +116,8 @@ let treeGeneration = 0
 let diffGeneration = 0
 let treeDirectory: string | undefined
 let loadedTreeRevision: number | undefined
+/** The changes revision the shown tree was read at; cached diffs belong to it. */
+let appliedTreeRevision: number | undefined
 let panelActive = true
 let treeStale = false
 let unmounted = false
@@ -297,6 +299,7 @@ watch(() => props.sessionId, () => {
   pending.value = undefined
   treeDirectory = undefined
   loadedTreeRevision = undefined
+  appliedTreeRevision = undefined
   treeStale = false
   ++treeGeneration
   ++diffGeneration
@@ -310,11 +313,11 @@ watch(visibleChangeSelections, (list) => {
 })
 function ensureTurnHistoryLoaded(): void {
   if (!panelActive || mode.value !== "turn") return
-  if (view.value?.status === "ready" && view.value.hasOlder && !view.value.loadingOlder && !view.value.olderError) {
+  if (view.value?.status === "ready" && !view.value.syncing && view.value.hasOlder && !view.value.loadingOlder && !view.value.olderError) {
     void chat.loadOlder(props.sessionId, 1)
   }
 }
-watch(() => [props.sessionId, view.value?.status, view.value?.hasOlder, view.value?.loadingOlder, mode.value] as const, () => {
+watch(() => [props.sessionId, view.value?.status, view.value?.syncing, view.value?.hasOlder, view.value?.loadingOlder, mode.value] as const, () => {
   ensureTurnHistoryLoaded()
 }, { immediate: true })
 // The file asked for is taken once its changes have loaded: unfolded and scrolled to.
@@ -519,14 +522,14 @@ async function openInFiles(path: string, base?: string, line?: number): Promise<
   }
 }
 
-function changeEntries(changes: GitChanges): Map<string, ChangeEntry> {
+function changeEntries(changes: GitChanges, revision: number | undefined): Map<string, ChangeEntry> {
   const entries = new Map<string, ChangeEntry>()
   const add = (staged: boolean, files: readonly GitChangedFile[]): void => {
     for (const file of files) {
       entries.set(diffKey(staged, file.path), {
         staged,
         path: file.path,
-        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary]),
+        signature: JSON.stringify([file.oldPath ?? "", file.status, file.added ?? null, file.removed ?? null, file.binary, revision ?? null]),
       })
     }
   }
@@ -536,10 +539,11 @@ function changeEntries(changes: GitChanges): Map<string, ChangeEntry> {
   return entries
 }
 
-function applyTree(found: GitChanges): void {
-  const oldEntries = tree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(tree.value)
-  const entries = changeEntries(found)
+function applyTree(found: GitChanges, revision: number | undefined): void {
+  const oldEntries = tree.value === undefined ? new Map<string, ChangeEntry>() : changeEntries(tree.value, appliedTreeRevision)
+  const entries = changeEntries(found, revision)
   tree.value = found
+  appliedTreeRevision = revision
   treeError.value = ""
   ++diffGeneration
   const nextExpanded: Record<string, boolean> = {}
@@ -577,7 +581,7 @@ async function loadTree(): Promise<void> {
     treeDirectory = directory
     loadedTreeRevision = revision
     treeStale = (git.changesRevision[key] ?? 0) !== revision
-    applyTree(found)
+    applyTree(found, revision)
   } catch (cause) {
     if (request !== treeGeneration) return
     treeError.value = errorMessage(cause)

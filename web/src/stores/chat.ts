@@ -55,6 +55,8 @@ export type SessionView = {
   hasOlder: boolean
   loadingOlder: boolean
   olderError: string
+  /** Whether the Session is attaching or catching up on its history; loads asked meanwhile are turned away. */
+  syncing: boolean
   /** Whether main runs, and whether it is stopping. */
   running: boolean
   stopping: boolean
@@ -252,6 +254,7 @@ export const useChatStore = defineStore("chat", () => {
       hasOlder: false,
       loadingOlder: false,
       olderError: "",
+      syncing: false,
       running: stored?.running ?? false,
       stopping: false,
       sessionRunning: stored?.running ?? false,
@@ -329,6 +332,7 @@ export const useChatStore = defineStore("chat", () => {
     const wasLive = channel.live
     channel.syncing = true
     const { view } = channel
+    view.syncing = true
     const current = () => seq === channel.syncSeq && channels.get(view.sessionId) === channel
     if (view.status === "failed") {
       view.status = "loading"
@@ -404,6 +408,7 @@ export const useChatStore = defineStore("chat", () => {
         const pending = channel.queued
         channel.queued = []
         channel.syncing = false
+        view.syncing = false
         if (channels.get(view.sessionId) === channel) {
           const isClosed = (): boolean => view.status === "closed"
           if (mainSyncedRef.value && !isClosed()) {
@@ -445,6 +450,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.publishTimer = undefined
     channel.syncSeq++
     channel.syncing = false
+    view.syncing = false
     channel.resyncPending = false
     channel.queued = []
     channel.historyQueue = []
