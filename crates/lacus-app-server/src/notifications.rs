@@ -407,7 +407,7 @@ fn request_id(event: &AgentEvent) -> Option<&str> {
 
 fn has_reply_text(event: &AgentEvent) -> bool {
     match &event.kind {
-        EventKind::Text(_) => true,
+        EventKind::Text(delta) => !delta.delta.is_empty(),
         EventKind::ModelContent(content) => content
             .content
             .iter()
@@ -465,7 +465,7 @@ async fn newest_reply(sessions: &dyn HostDispatch, session_id: &str) -> Result<O
         }
         first_page = false;
         if events.is_empty() {
-            return Ok(None);
+            return Ok(target.map(|_| finish_reply(&collected)).unwrap_or(None));
         }
         let oldest = events.last().map(|event| event.sequence).ok_or(())?;
         let mut finished = false;

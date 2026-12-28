@@ -318,6 +318,9 @@ impl Watcher {
                 .and_then(|metadata| metadata.title)
                 .map(|title| title.text)
                 .or(job);
+            if watcher.stop.is_cancelled() {
+                return;
+            }
             watcher
                 .notifier
                 .submit(format!("{}:{key}", watcher.id), notice);
