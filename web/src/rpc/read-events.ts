@@ -382,8 +382,9 @@ function askQuestion(value: unknown, defaultId: string): AskQuestion | undefined
   const source = value as Json
   const id = source.id ?? defaultId
   if (typeof id !== "string" || id === "") return undefined
-  if (source.header !== undefined && typeof source.header !== "string") return undefined
-  if (typeof source.header === "string" && [...source.header].length > 40) return undefined
+  const header = source.header ?? undefined
+  if (header !== undefined && typeof header !== "string") return undefined
+  if (typeof header === "string" && [...header].length > 40) return undefined
   if (typeof source.question !== "string" || source.question.trim() === "") return undefined
   if (!Array.isArray(source.options) || source.options.length < 2 || source.options.length > 6) return undefined
   const labels = new Set<string>()
@@ -392,21 +393,23 @@ function askQuestion(value: unknown, defaultId: string): AskQuestion | undefined
     if (item === null || typeof item !== "object" || Array.isArray(item)) return undefined
     const option = item as Json
     if (typeof option.label !== "string" || option.label.trim() === "" || labels.has(option.label)) return undefined
-    if (option.description !== undefined && typeof option.description !== "string") return undefined
+    const description = option.description ?? undefined
+    const preview = option.preview ?? undefined
+    if (description !== undefined && typeof description !== "string") return undefined
     if (option.recommended !== undefined && typeof option.recommended !== "boolean") return undefined
-    if (option.preview !== undefined && (typeof option.preview !== "string" || [...option.preview].length > 4000)) return undefined
+    if (preview !== undefined && (typeof preview !== "string" || [...preview].length > 4000)) return undefined
     labels.add(option.label)
     options.push({
       label: option.label,
-      ...(typeof option.description === "string" ? { description: option.description } : {}),
+      ...(typeof description === "string" ? { description } : {}),
       recommended: option.recommended === true,
-      ...(typeof option.preview === "string" ? { preview: option.preview } : {}),
+      ...(typeof preview === "string" ? { preview } : {}),
     })
   }
   if ((source.multiSelect !== undefined && typeof source.multiSelect !== "boolean") || (source.allowCustom !== undefined && typeof source.allowCustom !== "boolean")) return undefined
   return {
     id,
-    ...(typeof source.header === "string" ? { header: source.header } : {}),
+    ...(typeof header === "string" ? { header } : {}),
     question: source.question,
     options,
     multiSelect: source.multiSelect === true,
