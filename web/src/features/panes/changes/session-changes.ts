@@ -1,5 +1,5 @@
 import type { TimelineRow } from "../../../projection"
-import { diffLines, type DiffLine } from "../../session/transcript/tool-display"
+import { diffLines, fileChangeKind, fileChangePath, type DiffLine } from "../../session/transcript/tool-display"
 
 /** A write's whole content shows up to this many lines. */
 const MAX_WRITTEN_LINES = 400
@@ -24,15 +24,17 @@ const edits = new WeakMap<ToolRow, FileEdit>()
 
 function changing(row: TimelineRow): row is ToolRow {
   if (row.kind !== "tool" || row.pending || row.result === undefined || row.result.isError) return false
-  const name = row.name.trim().toLowerCase()
-  return name === "write" || name === "edit"
+  const kind = fileChangeKind(row.name)
+  if (kind === undefined) return false
+  // A patch-only edit has no oldText/newText pair to diff; without a reported diff it has no lines to show here.
+  return kind === "write" || row.result.diff !== undefined || typeof row.input.oldText === "string" || Array.isArray(row.input.edits)
 }
 
 /** The resolved path the call declared writing, else its input path against `cwd`. */
 function pathOf(row: ToolRow, cwd: string | undefined): string | undefined {
   const declared = row.result?.filesWritten?.[0]
   if (declared !== undefined) return declared
-  const path = typeof row.input.path === "string" ? row.input.path : undefined
+  const path = fileChangePath(row.input)
   if (path === undefined || path.startsWith("/") || cwd === undefined) return path
   return `${cwd.replace(/\/+$/, "")}/${path.replace(/^\.\//, "")}`
 }
@@ -43,7 +45,7 @@ function editOf(row: ToolRow): FileEdit {
   const diff = row.result?.diff
   let lines: DiffLine[]
   let hidden = 0
-  if (row.name.trim().toLowerCase() === "edit" || diff !== undefined) lines = diffLines(row.input, diff)
+  if (fileChangeKind(row.name) === "edit" || diff !== undefined) lines = diffLines(row.input, diff)
   else {
     const content = typeof row.input.content === "string" ? row.input.content : undefined
     const written = content === undefined || content === "" ? [] : content.replace(/\n$/, "").split("\n")

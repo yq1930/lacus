@@ -8,6 +8,7 @@
  */
 import type { SessionChapter, SessionPrompt, UsageTotals } from "./rpc/protocol"
 import type { DisplayRow } from "./features/session/transcript/work"
+import { fileChangeKind } from "./features/session/transcript/tool-display"
 import { replyWords, type FindingsTranslate } from "./reply-words"
 import { messageWords } from "./skill-references"
 
@@ -65,8 +66,7 @@ export function timelineMarkers(
         if (item.kind !== "tool") continue
         if (item.status === "error") { message.hasError = true; continue }
         if (item.status !== "complete") continue
-        const name = item.name.trim().toLowerCase()
-        if (name !== "edit" && name !== "write" && name !== "edit_file" && name !== "write_file" && name !== "apply_patch") continue
+        if (fileChangeKind(item.name) === undefined) continue
         for (const path of editedPaths(item.input)) edited.add(path)
       }
       if (edited.size > 0) message.editedFiles = edited.size
@@ -108,17 +108,20 @@ export function timelineMarkers(
 /** The paths an edit or write call names, including a patch's file headers. */
 function editedPaths(input: Record<string, unknown>): string[] {
   const paths: string[] = []
-  for (const key of ["path", "file_path"]) {
+  for (const key of ["path", "file_path", "filePath"]) {
     const value = input[key]
     if (typeof value === "string" && value.trim() !== "") paths.push(value)
   }
   if (Array.isArray(input.paths)) {
     for (const value of input.paths) if (typeof value === "string" && value.trim() !== "") paths.push(value)
   }
-  if (paths.length === 0 && typeof input.patch === "string") {
-    for (const match of input.patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)) {
-      const path = match[1]?.trim()
-      if (path !== undefined && path !== "") paths.push(path)
+  if (paths.length === 0) {
+    const patch = typeof input.patch === "string" ? input.patch : typeof input.input === "string" ? input.input : undefined
+    if (patch !== undefined) {
+      for (const match of patch.matchAll(/^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$/gm)) {
+        const path = match[1]?.trim()
+        if (path !== undefined && path !== "") paths.push(path)
+      }
     }
   }
   return paths

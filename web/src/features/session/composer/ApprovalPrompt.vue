@@ -23,7 +23,7 @@ import type { TerminalSummary } from "../../../rpc/terminal"
 import { alwaysRules, approvalRisk, dirGrant, dirGrantLabel, fileGrant, namesRules } from "../../../approvals"
 import { approvalKeyDecision } from "../../panes/lines/line-state"
 import { memberTask } from "../../panes/members/member-state"
-import { diffLines, resolveToolDisplay } from "../transcript/tool-display"
+import { diffLines, fileChangeKind, fileChangePath, resolveToolDisplay } from "../transcript/tool-display"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
 import { approvalReason } from "../backend-text"
@@ -157,9 +157,11 @@ const terminalTarget = computed(() => {
   const listed = state?.bySession?.[props.sessionId]?.find((terminal) => terminal.terminalId === named || terminal.title === named)
   return listed === undefined ? { title: named } : { title: listed.title, cwd: listed.cwd }
 })
-const edit = computed(() => name.value === "edit" ? diffLines(input.value, undefined) : [])
-const content = computed(() => name.value === "write" ? text("content") : undefined)
-const writePath = computed(() => name.value === "write" ? text("path") : undefined)
+const fileKind = computed(() => fileChangeKind(action.value.name))
+const filePath = computed(() => fileChangePath(input.value))
+const edit = computed(() => fileKind.value === "edit" ? diffLines(input.value, undefined) : [])
+const content = computed(() => fileKind.value === "write" ? text("content") : undefined)
+const writePath = computed(() => fileKind.value === "write" ? filePath.value : undefined)
 const existingWriteContent = ref<string>()
 const writeView = ref<"diff" | "full">("diff")
 let writeReadSeq = 0
@@ -264,10 +266,10 @@ watch(() => [props.sessionId, props.request.requestId, writePath.value, content.
   void loadExistingWriteFile()
 }, { immediate: true })
 /** The code or path the file panel's copy button puts on the clipboard. */
-const fileCopy = computed(() => content.value ?? text("newText") ?? text("patch") ?? text("path"))
+const fileCopy = computed(() => content.value ?? text("newText") ?? text("patch") ?? text("input") ?? filePath.value)
 /** Input fields other than the ones a panel already shows; a `terminal_run` call's action is its title's, and its wait no one decides on. */
 const extra = computed(() => Object.entries(input.value)
-  .filter(([key]) => !["command", "cwd", "path", "pattern", "oldText", "newText", "content", "query", "url"].includes(key))
+  .filter(([key]) => !["command", "cwd", "path", "file_path", "filePath", "pattern", "oldText", "newText", "content", "query", "url"].includes(key))
   .filter(([key]) => name.value !== "terminal_run" || !["action", "waitMs"].includes(key))
   .map(([key, value]) => ({ key, value: typeof value === "string" ? value : JSON.stringify(value) })))
 
@@ -534,7 +536,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     </div>
     <div v-else-if="display.renderer === 'file'" class="approval-panel" :class="{ 'is-long-write': longWrite, 'is-expanded': longWrite && writeExpanded }">
       <div class="approval-panel-header approval-file-header">
-        <span class="approval-file-title">{{ text("path") ?? action.name }}</span>
+        <span class="approval-file-title">{{ filePath ?? action.name }}</span>
         <span v-if="writeDiff.length > 0" class="approval-diff-counts" aria-hidden="true">
           <span v-if="writeDiffStats.added > 0" class="is-added">+{{ writeDiffStats.added }}</span>
           <span v-if="writeDiffStats.removed > 0" class="is-removed">−{{ writeDiffStats.removed }}</span>
@@ -552,8 +554,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           <Copy aria-hidden="true" />
         </button>
       </div>
-      <DiffLines v-if="edit.length" :lines="edit" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered view-switch />
-      <DiffLines v-else-if="showingWriteDiff" :lines="writeDiff" :lang="text('path') ? fileLanguage(text('path')!) : undefined" numbered view-switch />
+      <DiffLines v-if="edit.length" :lines="edit" :lang="filePath ? fileLanguage(filePath) : undefined" numbered view-switch />
+      <DiffLines v-else-if="showingWriteDiff" :lines="writeDiff" :lang="filePath ? fileLanguage(filePath) : undefined" numbered view-switch />
       <div v-else-if="content !== undefined" class="approval-panel-body">
         <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>

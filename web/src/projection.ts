@@ -17,6 +17,7 @@ import { PlanningFold } from "./planning"
 import { loopEnded, loopRun, RepeatFold, type Loop, type LoopEnd } from "./repeat"
 import type { AskQuestion, DeliveredFile, EventContent, ExecStatus, ImageBlock, MemberOutcome, ModelId, ModelProgress, QueuedInput, SessionEvent, TokenCounts, ToolResult, UsageTotals } from "./rpc/protocol"
 import { parseShellRecord, type ShellRecord } from "./rpc/shell"
+import { fileChangeKind } from "./features/session/transcript/tool-display"
 
 /** Why Lacus, not the operator, cut a turn off: its service stopped when Lacus quit, or found the turn unfinished when it started again. */
 export type InterruptCause = "quit" | "restart"
@@ -665,7 +666,7 @@ export class Projection {
     if (index === undefined) return
     this.tools.delete(callId)
     const row = this.rows[index]!
-    if (row.kind === "tool" && (row.name === "write" || row.name === "edit")) {
+    if (row.kind === "tool" && fileChangeKind(row.name) !== undefined) {
       for (const path of result.filesWritten ?? []) this.turnWrites.add(path)
     }
     this.update(index, { pending: false, result, ...(row.kind === "tool" && row.startedAt !== undefined ? { durationMs: Math.max(0, completedAt - row.startedAt) } : {}) })

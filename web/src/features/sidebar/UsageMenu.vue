@@ -94,6 +94,7 @@ async function loadPlan(): Promise<void> {
     return
   }
   planLoading.value = true
+  plan.value = undefined
   try {
     const value = await connection.client.call("account.usage", { providerId }, readUsage)
     if (request !== generation) return

@@ -5,7 +5,7 @@ import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
 import { useFilesStore } from "../../../stores/files"
 import { formatElapsedSeconds, formatToolDuration, TIMELINE_NOW } from "./timeline-time"
-import { resolveToolDisplay } from "./tool-display"
+import { fileChangeKind, fileChangePath, resolveToolDisplay } from "./tool-display"
 import { editStats, editTotals, readPaths, thinkingTime, type ToolCategory, type WorkItem } from "./work"
 import TimelineWorkItemView from "./TimelineWorkItem.vue"
 import { workspacePath } from "../../panes/changes/session-changes"
@@ -284,13 +284,13 @@ const changedFiles = computed<ChangedFile[]>(() => {
   const found = new Map<string, { path: string; added: number; removed: number }>()
   for (const item of props.items) {
     if (item.kind !== "tool" || item.status !== "complete") continue
-    const name = item.name.trim().toLowerCase()
-    if (name !== "edit" && name !== "write") continue
+    if (fileChangeKind(item.name) === undefined) continue
     const declared = item.result?.filesWritten?.[0]
-    const raw = typeof declared === "string" && declared !== "" ? declared : typeof item.input.path === "string" ? item.input.path : ""
+    const raw = typeof declared === "string" && declared !== "" ? declared : fileChangePath(item.input) ?? ""
     if (raw === "") continue
     const relativePath = workspacePath(raw, props.cwd).replace(/^(?:\.\/)+/, "")
     const stats = editStats(item)
+    if (stats === undefined && typeof item.input.content !== "string" && item.result?.diff === undefined) continue
     const added = stats?.added ?? 0
     const removed = stats?.removed ?? 0
     const existing = found.get(relativePath)

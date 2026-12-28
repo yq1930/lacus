@@ -105,6 +105,21 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
   return { renderer: "generic", labelKey: "prompt.useTool" }
 }
 
+/** Whether a tool call edits or writes a file, under its Lacus name or an alias the display names as one. */
+export function fileChangeKind(toolName: string): "edit" | "write" | undefined {
+  const { labelKey } = resolveToolDisplay(toolName, {})
+  return labelKey === "tool.edit" ? "edit" : labelKey === "tool.write" ? "write" : undefined
+}
+
+/** The path a file tool call names, under whichever argument name its tool uses. */
+export function fileChangePath(input: Record<string, unknown>): string | undefined {
+  for (const key of ["path", "file_path", "filePath"]) {
+    const value = input[key]
+    if (typeof value === "string" && value.trim() !== "") return value
+  }
+  return undefined
+}
+
 /**
  * One line of a display diff: removed, added or unchanged context. `line` is its number in
  * the file — the old file for a removed line, the new one otherwise — when the diff says.
