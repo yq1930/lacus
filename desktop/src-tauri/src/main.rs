@@ -182,7 +182,9 @@ fn main() {
             if !commands::in_local_workspace(app, &win).unwrap_or(false) {
                 return;
             }
-            let factor = 1.0 / win.scale_factor().unwrap_or(1.0);
+            // WebKit reports AppKit points; page zoom scales them into the CSS pixels
+            // the page measures with, while the display scale does not.
+            let factor = 1.0 / window::zoom_factor(app);
             let detail = match event {
                 tauri::DragDropEvent::Enter { paths, position } => Some(serde_json::json!({
                     "type": "enter",

@@ -520,6 +520,16 @@ pub fn schedule_remember(app: &AppHandle) {
     });
 }
 
+/// The zoom factor workspace pages are shown at, so window coordinates can be
+/// mapped to the CSS pixels their DOM measures in.
+pub(crate) fn zoom_factor(app: &AppHandle) -> f64 {
+    app.state::<Arc<Desktop>>()
+        .window_state
+        .lock()
+        .unwrap()
+        .zoom_factor()
+}
+
 /// Applies a zoom command to the page and keeps the level for later launches.
 pub fn zoom(app: &AppHandle, zoom: Zoom) {
     let desktop = app.state::<Arc<Desktop>>();
