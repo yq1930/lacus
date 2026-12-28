@@ -176,6 +176,11 @@ const UNITS: Record<string, number> = {
   d: 86_400, day: 86_400, days: 86_400, 天: 86_400,
 }
 
+/** Unicode scalar values, the unit the App Server's prompt limit counts. */
+function charCount(text: string): number {
+  return [...text].length
+}
+
 /**
  * Reads `/loop`'s words: nothing shows the loop; `stop` (or `off`, `clear`,
  * 停止) ends it; an interval such as `5m`, `2h` or `10分钟` first runs the rest
@@ -193,10 +198,10 @@ export function parseLoopRequest(words: string): LoopRequest | undefined {
     if (unit !== undefined) {
       const prompt = timed[3]!.trim()
       const every = Math.max(LOOP_EVERY_MIN, Number(timed[1]) * unit)
-      if (prompt === "" || every > LOOP_EVERY_MAX || prompt.length > LOOP_PROMPT_LIMIT) return undefined
+      if (prompt === "" || every > LOOP_EVERY_MAX || charCount(prompt) > LOOP_PROMPT_LIMIT) return undefined
       return { form: "set", prompt, every }
     }
   }
-  if (trimmed.length > LOOP_PROMPT_LIMIT) return undefined
+  if (charCount(trimmed) > LOOP_PROMPT_LIMIT) return undefined
   return { form: "set", prompt: trimmed }
 }
