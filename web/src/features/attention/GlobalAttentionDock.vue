@@ -98,10 +98,10 @@ async function approveAllSafe(): Promise<void> {
   batchProgress.value = { done: 0, total: snapshot.length }
   let succeeded = 0
   let failed = 0
+  // Every approval of the batch is busy from the start, so a single action cannot answer one beside it.
+  for (const item of snapshot) setBusy(item.id, true)
   try {
     for (const item of snapshot) {
-      if (isBusy(item.id)) continue
-      setBusy(item.id, true)
       try {
         await chat.respond(item.sessionId, item.approval, "allow")
         succeeded++
@@ -318,12 +318,12 @@ function onDialogKeydown(event: KeyboardEvent): void {
     }
   }
   if (current === undefined) return
-  if (event.key === "Enter" && !(target instanceof HTMLButtonElement)) {
+  if (event.key === "Enter" && !event.repeat && !(target instanceof HTMLButtonElement)) {
     event.preventDefault()
     void jumpTo(current)
     return
   }
-  if (current.kind === "approval" && !current.isMember && !isBusy(current.id)) {
+  if (current.kind === "approval" && !current.isMember && !isBusy(current.id) && !event.repeat) {
     const key = event.key.toLowerCase()
     if (key === "y") {
       event.preventDefault()

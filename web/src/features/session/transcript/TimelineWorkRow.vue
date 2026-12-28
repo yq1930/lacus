@@ -311,7 +311,7 @@ const canOpenFiles = computed(() => props.sessionId !== undefined && props.fileP
 const filesExpanded = ref(false)
 const shownFiles = computed(() => filesExpanded.value ? changedFiles.value : changedFiles.value.slice(0, 4))
 const hiddenFiles = computed(() => Math.max(0, changedFiles.value.length - shownFiles.value.length))
-watch(() => [isExpandedAll.value, changedFiles.value.length] as const, () => { filesExpanded.value = false })
+watch([() => isExpandedAll.value, () => changedFiles.value.length], () => { filesExpanded.value = false })
 function openChangedFile(file: ChangedFile): void {
   if (!canOpenFiles.value) return
   emit("openFile", file.openPath)
