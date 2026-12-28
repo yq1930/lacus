@@ -17,6 +17,7 @@ import { useUiStore } from "../../../stores/ui"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import DiffLines from "../../../components/DiffLines.vue"
 import { parseGitDiff } from "../../../rpc/git"
+import { RpcError } from "../../../rpc/client"
 import { diffLines as buildDiffLines, type DiffLine } from "../../session/transcript/tool-display"
 import ImageContextMenu from "../../../components/ImageContextMenu.vue"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -909,7 +910,9 @@ async function save(force = false): Promise<void> {
   try {
     await files.save(props.sessionId, props.file.path, force)
   } catch (cause) {
-    if (!props.file.stale) toast.push({ tone: "danger", title: t("files.saveFailed"), description: failure(cause) })
+    // The conflict banner already answers a turned-away save over a changed file; every other failure needs its notice.
+    const conflict = !force && cause instanceof RpcError && cause.appError === "file_changed"
+    if (!conflict) toast.push({ tone: "danger", title: t("files.saveFailed"), description: failure(cause) })
   }
 }
 
