@@ -87,8 +87,10 @@ function resetAt(iso: string): string | undefined {
 async function loadPlan(): Promise<void> {
   const providerId = account.providerId
   const request = ++generation
+  planError.value = ""
   if (providerId === undefined || !signedIn.value) {
     plan.value = undefined
+    planLoading.value = false
     return
   }
   planLoading.value = true
@@ -143,8 +145,7 @@ function onJumped(): void {
   const sessionId = props.sessionId
   close()
   if (sessionId === undefined) return
-  if (route.name === "chat-session" && route.params.sessionId === sessionId) return
-  void router.push({ name: "chat-session", params: { sessionId } })
+  if (route.name !== "chat-session" || route.params.sessionId !== sessionId) void router.push({ name: "chat-session", params: { sessionId } })
   emit("navigate")
 }
 
