@@ -178,7 +178,7 @@ fn parse_paths(input: &JsonObject, paths: &Value) -> Result<Vec<Input>, ToolResu
 }
 
 type ResolvedRead = (PathBuf, Option<FileStat>);
-type PreparedRead = (Input, Option<ResolvedRead>, Option<String>);
+type PreparedRead = (Input, Option<ResolvedRead>, Option<(usize, String)>);
 
 pub(super) async fn run(
     tools: &FileTools,
@@ -224,7 +224,7 @@ pub(super) async fn run(
         (inputs, resolved, stats, regular)
     })
     .await?;
-    let mut duplicates: Vec<Option<String>> = vec![None; inputs.len()];
+    let mut duplicates: Vec<Option<(usize, String)>> = vec![None; inputs.len()];
     for index in 0..inputs.len() {
         if !regular_files[index] {
             continue;
@@ -234,7 +234,7 @@ pub(super) async fn run(
         };
         let input = &inputs[index];
         if let Some(earlier) = (0..index).find(|&earlier| {
-            if !regular_files[earlier] {
+            if duplicates[earlier].is_some() || !regular_files[earlier] {
                 return false;
             }
             let Ok(earlier_path) = &resolved_paths[earlier] else {
@@ -247,7 +247,7 @@ pub(super) async fn run(
                 && other.encoding == input.encoding
                 && other.force == input.force
         }) {
-            duplicates[index] = Some(inputs[earlier].path.clone());
+            duplicates[index] = Some((earlier, inputs[earlier].path.clone()));
         }
     }
     let prepared: Vec<PreparedRead> = inputs
@@ -259,24 +259,61 @@ pub(super) async fn run(
             (input, resolved.ok().map(|path| (path, stat)), duplicate)
         })
         .collect();
-    let settled = futures_util::stream::iter(prepared.into_iter().enumerate().map(
-        |(index, (input, resolved, duplicate_of))| {
-            let part = format!("{call_id}-{}", index + 1);
-            let cancel = cancel.clone();
-            async move {
-                let path = input.path.clone();
-                if let Some(first) = duplicate_of {
-                    return Ok((path, duplicate_result(&first), None));
-                }
-                let (result, pending) =
-                    run_one(tools, &part, call_id, input, reads, cancel, resolved).await?;
-                Ok((path, result, pending))
+    let mut jobs = Vec::new();
+    let mut deferred = Vec::new();
+    let mut total = 0usize;
+    for (index, (input, resolved, duplicate)) in prepared.into_iter().enumerate() {
+        total += 1;
+        match duplicate {
+            Some((earlier, first_path)) => {
+                deferred.push((index, earlier, first_path, input, resolved));
             }
-        },
-    ))
+            None => jobs.push((index, input, resolved)),
+        }
+    }
+    type PendingRead = (PathBuf, [u8; 32], ReadWindow);
+    let mut settled: Vec<Option<(String, ToolResult, Option<PendingRead>)>> =
+        (0..total).map(|_| None).collect();
+    let results = futures_util::stream::iter(jobs.into_iter().map(|(index, input, resolved)| {
+        let part = format!("{call_id}-{}", index + 1);
+        let cancel = cancel.clone();
+        async move {
+            let path = input.path.clone();
+            let (result, pending) =
+                run_one(tools, &part, call_id, input, reads, cancel, resolved).await?;
+            Ok::<_, HostError>((index, path, result, pending))
+        }
+    }))
     .buffered(8)
     .collect::<Vec<_>>()
     .await;
+    for result in results {
+        let (index, path, result, pending) = result?;
+        settled[index] = Some((path, result, pending));
+    }
+    for (index, earlier, first_path, input, resolved) in deferred {
+        let first_failed = settled[earlier]
+            .as_ref()
+            .is_some_and(|(_, result, _)| result.is_error == Some(true));
+        let path = input.path.clone();
+        let outcome = if first_failed {
+            let part = format!("{call_id}-{}", index + 1);
+            let (result, pending) = run_one(
+                tools,
+                &part,
+                call_id,
+                input,
+                reads,
+                cancel.clone(),
+                resolved,
+            )
+            .await?;
+            (path, result, pending)
+        } else {
+            (path, duplicate_result(&first_path), None)
+        };
+        settled[index] = Some(outcome);
+    }
     let mut blocks = Vec::new();
     let mut files = Vec::new();
     let mut per_file_text: Vec<(Option<String>, Option<(PathBuf, [u8; 32], ReadWindow)>)> =
@@ -284,7 +321,7 @@ pub(super) async fn run(
     let mut pending_windows: Vec<(PathBuf, [u8; 32], ReadWindow)> = Vec::new();
     let mut failed = 0;
     for result in settled {
-        let (path, result, pending) = result?;
+        let (path, result, pending) = result.expect("every read entry has an outcome");
         let error = result.is_error == Some(true);
         failed += usize::from(error);
         let mut file = result.structured_content.unwrap_or_default();
