@@ -189,13 +189,13 @@ function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknow
 
 /** Shows a `#terminal/ID` link's terminal in the Terminal tab; a closed one leaves the tab as it was, with a note. */
 async function showTerminal(sessionId: string, terminalId: string): Promise<void> {
-  panes.show(sessionId, "terminal")
   try {
     await terminals.load(sessionId)
     if (!(terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) await terminals.reload(sessionId)
   } catch {
     return
   }
+  panes.show(sessionId, "terminal")
   if ((terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) terminals.activate(sessionId, terminalId)
   else toast.push({ tone: "info", title: t("terminal.linkClosed") })
 }

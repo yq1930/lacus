@@ -43,9 +43,12 @@ export function useToolPanes(): void {
   async function showTerminal(sessionId: string, name: string | undefined, started = false): Promise<void> {
     // A terminal the model just started is listed first: a Terminal tab that shows no terminal opens a shell of its own.
     if (started && terminals.available) await terminals.reload(sessionId).catch(() => undefined)
-    panes.reveal(sessionId, "terminal")
-    if (name === undefined || !terminals.available) return
+    if (name === undefined || !terminals.available) {
+      panes.reveal(sessionId, "terminal")
+      return
+    }
     await terminals.load(sessionId)
+    panes.reveal(sessionId, "terminal")
     const open = terminals.bySession[sessionId] ?? []
     // As the tool names one: by its id, else by its title, else by its title in any case.
     const found = open.find((terminal) => terminal.terminalId === name)
