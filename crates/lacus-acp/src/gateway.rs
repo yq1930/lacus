@@ -220,6 +220,7 @@ struct Session {
     title_revision: Option<u64>,
     subagents: crate::lody::Subagents,
     stopping: bool,
+    pending_cancel: bool,
     removing: bool,
     pending_remove: Option<(&'static str, Responder)>,
     recovery: Option<Vec<(String, Value)>>,
@@ -976,6 +977,9 @@ impl Gateway {
             }
         }
         if self.recovering || !self.rpc.ready() {
+            if session.prompt.is_none() {
+                session.pending_cancel = true;
+            }
             return Ok(());
         }
         self.cancel_input(id);
@@ -1147,6 +1151,7 @@ impl Gateway {
                             usage_pending: false,
                             title_revision: None,
                             stopping: false,
+                            pending_cancel: false,
                             removing: false,
                             pending_remove: None,
                             recovery: None,
@@ -1608,9 +1613,10 @@ impl Gateway {
                         .iter()
                         .filter_map(|(id, slot)| match slot {
                             Slot::Ready(session)
-                                if session.prompt.as_ref().is_some_and(|prompt| {
-                                    prompt.cancelled && !prompt.cancel_uncertain
-                                }) =>
+                                if (session.pending_cancel && session.prompt.is_none())
+                                    || session.prompt.as_ref().is_some_and(|prompt| {
+                                        prompt.cancelled && !prompt.cancel_uncertain
+                                    }) =>
                             {
                                 Some(id.clone())
                             }
@@ -1618,6 +1624,9 @@ impl Gateway {
                         })
                         .collect();
                     for id in cancelled {
+                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                            session.pending_cancel = false;
+                        }
                         self.cancel_input(id);
                     }
                 }
