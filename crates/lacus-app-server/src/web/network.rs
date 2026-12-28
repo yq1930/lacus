@@ -1064,7 +1064,9 @@ async fn send_once(
                 Ok(ips) => {
                     let all_benchmark = !ips.is_empty()
                         && ips.iter().all(|ip| BENCHMARK_V4.matches(effective_ip(*ip)));
-                    if all_benchmark {
+                    let all_public = !ips.is_empty()
+                        && ips.iter().all(|ip| is_public_ip(*ip));
+                    if all_benchmark || all_public {
                         true
                     } else {
                         policy.check(ips)?;

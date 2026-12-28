@@ -83,7 +83,7 @@ sequenceDiagram
   A-->>X: allow (or ask, deny)
   X->>W: execute(ToolCall)
   W->>W: validate URL, resolve host, check every address
-  W->>N: GET pinned to the validated IP (direct, or CONNECT IP:port / host:port through proxy)
+  W->>N: GET to a validated address (direct, or CONNECT IP:port / host:port through proxy)
   N-->>W: body up to 5 MiB
   W-->>X: ToolResult header plus text slice
   X->>TL: step/tool-completed, then one step/tool-result for the batch
@@ -231,11 +231,11 @@ The initial source is the user file `web.json`, read at user scope, with no proj
 ## 7. Security
 
 - Admission: both tools declare `network`; every call passes Approval and Permission (read-only denies, workspace-write asks, FullAccess allows).
-- SSRF: Web resolves names itself and checks every address against the blocked ranges before connecting to a checked address; `proxy` remote resolution is limited to configured search endpoints and Fake-IP/`dns_failed` hosts (A.4); cross-host redirects need a new call and a new admission (A.4, A10).
+- SSRF: Web resolves names itself and checks every address against the blocked ranges before connecting; with `proxy` it still resolves locally for that check, then connects public hostnames by name so domain-routed proxies resolve the target while non-public answers stay blocked unless allowed and pinned to the checked IP; configured search endpoints and Fake-IP/`dns_failed` hosts also use remote resolution (A.4); cross-host redirects need a new call and a new admission (A.4, A10).
 - No ambient authority: `GET` only; no cookies, stored site credentials or client certificates; nothing from the Session except the URL the model wrote (A8).
 - API key: read with the document per call; never in definitions, results, `structuredContent`, diagnostics or errors.
 - Exfiltration through URLs is the inherent risk of the `network` category and is controlled by admission.
-- With `proxy`, Web asks the proxy for an HTTP `CONNECT` to the validated IP and port, so the proxy does not resolve the target name; when the proxy resolves remote by configuration (search endpoints) or local DNS yields a Fake-IP benchmark answer or `dns_failed`, Web sends `CONNECT <host>:<port>` instead (A.4). TLS SNI and the `Host` header always carry the original hostname.
+- With `proxy`, Web validates locally and sends `CONNECT <host>:<port>` for public hostnames (and for configured search endpoints, Fake-IP benchmark answers or `dns_failed`), letting domain-routed proxies resolve the target name; literal IPs and non-public allowed targets keep `CONNECT <validated IP>:<port>` (A.4). TLS SNI and the `Host` header always carry the original hostname.
 - Proxy inheritance: an explicit `proxy` setting wins and is strictly validated; otherwise HTTP(S)_PROXY / ALL_PROXY from the environment apply only to public hosts, respect `NO_PROXY`, and never apply to literal loopback/private addresses, `.test`/`.local`/`.invalid`/`.localhost` names, or hosts in `allowPrivateHosts`. Invalid or unsupported environment schemes are ignored.
 
 ## 8. Rule check
@@ -340,16 +340,16 @@ The title is independently limited to 500 Unicode scalar values in both result f
 
 | Rule | Content |
 | --- | --- |
-| Resolution | Web resolves the hostname, validates every resolved address and tries only validated addresses in DNS order until connected or the shared connect deadline expires (pinned), directly or through `proxy`, so DNS rebinding between check and connect is impossible |
-| Remote resolution | With an active `proxy` and a valid domain target (not an IP literal or `localhost`/`*.localhost`), Web connects by name (`CONNECT <host>:<port>`) when `proxy_resolve_remote` is enabled for configured search endpoints, or when local DNS returns a synthetic benchmark answer (`198.18.0.0/15`) or `dns_failed`; TLS SNI and certificate validation remain bound to the hostname. Literal benchmark IP targets remain blocked |
+| Resolution | Web resolves the hostname and validates every resolved address before connecting; direct connections and non-public allowed targets behind `proxy` try only validated addresses in DNS order until connected or the shared connect deadline expires (pinned), so DNS rebinding between check and connect is impossible there; public hostnames behind a proxy connect by name after validation (Remote resolution) |
+| Remote resolution | With an active `proxy` and a valid domain target (not an IP literal or `localhost`/`*.localhost`), Web still resolves and validates locally, then connects by name (`CONNECT <host>:<port>`) when local DNS returns only public addresses, a synthetic benchmark answer (`198.18.0.0/15`) or `dns_failed`, or when `proxy_resolve_remote` is enabled for configured search endpoints; non-public allowed answers stay pinned to the validated IP. TLS SNI and certificate validation remain bound to the hostname. Literal benchmark IP targets remain blocked |
 | Blocked by default | Loopback (`127.0.0.0/8`, `::1`), unspecified, RFC 1918, link-local (`169.254.0.0/16`, `fe80::/10`, including cloud metadata), CGNAT `100.64.0.0/10`, unique local `fc00::/7`, multicast, broadcast, reserved ranges, IPv4-mapped and IPv4-compatible IPv6 forms of these; hostnames `localhost` and `*.localhost` |
 | Literal IPs | Allowed only when public by the same rules |
 | Ports | Any port on a public address (A12) |
 | Exceptions | `allowPrivateHosts`: exact hostnames or CIDRs; empty by default. A user-only field: written through the client method `settings.update`, never by a Web write (S8b). Settings checks only that it is an array of strings; Web parses each entry at use, ignores one that is neither a hostname nor a CIDR and reports it as a diagnostic |
-| Proxy | With `proxy`, Web resolves and validates as above, then sends an HTTP `CONNECT <validated IP>:<port>` to the proxy for both `http` and `https` (or `CONNECT <host>:<port>` under Remote resolution); TLS SNI and the `Host` header use the original hostname. A proxy that refuses the `CONNECT` fails the call with `connect_failed` (A15) |
+| Proxy | With `proxy`, Web resolves and validates as above, then sends `CONNECT <host>:<port>` for remote-resolution targets and `CONNECT <validated IP>:<port>` for literal IPs and non-public allowed targets to the proxy for both `http` and `https`; TLS SNI and the `Host` header use the original hostname. A proxy that refuses the `CONNECT` fails the call with `connect_failed` (A15) |
 | Proxy inheritance | When `proxy` is absent, Web uses HTTPS_PROXY/`https_proxy` for https targets and HTTP_PROXY/`http_proxy` for http targets, falling back to ALL_PROXY/`all_proxy` only for `http`/`https` URLs. Invalid or unsupported environment values are ignored. `NO_PROXY`/`no_proxy` entries (comma-separated suffixes and `*`) bypass it; literal loopback/private IPs, `localhost`/`*.localhost`, `.test`/`.local`/`.invalid`/`.localhost` names, hosts in `allowPrivateHosts`, and processes with `LACUS_WEB_IGNORE_ENV_PROXY=1` never use an ambient proxy |
 
-Fake-IP DNS answers remain subject to this policy for literal targets. For a hostname behind an active proxy, a synthetic benchmark answer is resolved remotely by the proxy as described under Remote resolution; configured search endpoints use remote resolution so domain-based proxy routing works. Neither an arbitrary target nor a configured proxy bypasses address checks.
+Fake-IP DNS answers remain subject to this policy for literal targets. For a hostname behind an active proxy, public, synthetic benchmark and `dns_failed` answers are resolved remotely by the proxy as described under Remote resolution so domain-based proxy routing works; non-public allowed answers stay pinned to the validated IP. Neither an arbitrary private target nor a configured proxy bypasses address checks.
 
 ### A.5 Business configuration (Settings source `web`)
 
@@ -425,7 +425,7 @@ Flow tests through public interfaces: tool calls in a test Session, a local HTTP
 3. `web_fetch` HTML header and Markdown; `start_char` pagination to the end; `max_chars`; download limit notice.
 4. Plain text, JSON, unsupported type, 404, empty page.
 5. Same-host redirects up to 5; sixth fails; cross-host redirect returns the notice.
-6. Loopback, private, link-local, IPv4-mapped IPv6, `localhost` and a private-resolving hostname blocked; DNS rebinding test not connected, both directly and with `proxy` (the test proxy receives only `CONNECT <validated IP>:<port>`, with SNI and `Host` set to the hostname).
+6. Loopback, private, link-local, IPv4-mapped IPv6, `localhost` and a private-resolving hostname blocked; DNS rebinding test not connected, both directly and with `proxy` (for a non-public allowed target the test proxy receives only `CONNECT <validated IP>:<port>`, with SNI and `Host` set to the hostname; public targets behind a proxy connect by hostname).
 7. Permission: read-only denies, workspace-write asks, FullAccess allows.
 8. Interrupt before dispatch, during approval and during a slow response (socket closed, one result).
 9. Restart settlement repeats no request.
@@ -450,7 +450,7 @@ Flow tests through public interfaces: tool calls in a test Session, a local HTTP
 | A12 | Any port on public addresses | Judgment | Restrict to 80/443 |
 | A13 | Built-in adapter list is an implementation choice | Overview names no service | A service is fixed by the overview |
 | A14 | No framing text around fetched content | Judgment | Model-visible framing to define |
-| A15 | A configured proxy supports HTTP `CONNECT` to an IP address for pinned targets, and to a hostname for remote-resolution search endpoints and Fake-IP/`dns_failed` hosts | Maintainer decision: pinning stays for arbitrary targets while Clash/Mihomo domain rules work for search providers | Public search through domain-routed proxies breaks; Fake-IP networks stay blocked |
+| A15 | A configured proxy resolves public hostnames remotely with HTTP `CONNECT <host>:<port>` after local address validation; literal IPs and non-public allowed targets stay pinned to `CONNECT <validated IP>:<port>` | Maintainer decision: local validation keeps the SSRF check while Clash/Mihomo domain rules work for all public fetches, not only search endpoints | Public fetches through domain-routed proxies with polluted local DNS fail; rebinding protection for public names relies on the proxy resolving the validated name |
 | A16 | Initial source is user file `web.json`, read at user scope; no implicit project merge | Maintainer decision | Define project source/merge semantics before using existing projectFile |
 
 ## Appendix F. Implementation boundaries

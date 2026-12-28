@@ -8,6 +8,7 @@ import { useSettingsText } from "../../i18n/settings-general"
 import { readUsage, type AccountUsage } from "../../rpc/management"
 import { useAccountStore } from "../../stores/account"
 import { useConnectionStore } from "../../stores/connection"
+import { formatTokens } from "../session/composer/usage-format"
 import { messageFrom } from "../settings/context"
 import { planPrice, planStatus, usageMeters } from "../settings/plan"
 import UsageCard from "./UsageCard.vue"
@@ -38,6 +39,9 @@ function formatDate(value: string | undefined): string | undefined {
 function formatDateTime(value: string | undefined): string | undefined {
   const date = validDate(value)
   return date === undefined ? undefined : date.toLocaleString(locale.value)
+}
+function amount(value: number, unit: string | undefined): string {
+  return unit === "tokens" ? formatTokens(value) : value.toLocaleString(locale.value)
 }
 const facts = computed(() => {
   const plan = usage.value?.plan
@@ -106,7 +110,7 @@ watch([() => connection.phase, () => account.providerId, () => account.name], ()
           <div class="settings-meter-label">
             <span>{{ meter.label }}</span>
             <span v-if="meter.unlimited">{{ settingsText("unlimited") }}</span>
-            <span v-else><template v-if="meter.used !== undefined">{{ meter.used.toLocaleString(locale) }}</template><template v-if="meter.total !== undefined"> / {{ meter.total.toLocaleString(locale) }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ settingsText("remaining") }} {{ meter.remaining.toLocaleString(locale) }}</template></span>
+            <span v-else><template v-if="meter.used !== undefined">{{ amount(meter.used, meter.unit) }}</template><template v-if="meter.total !== undefined"> / {{ amount(meter.total, meter.unit) }}</template><template v-if="meter.unit">&nbsp;{{ meter.unit }}</template><template v-if="meter.remaining !== undefined"> · {{ settingsText("remaining") }} {{ amount(meter.remaining, meter.unit) }}</template></span>
           </div>
           <div
             v-if="!meter.unlimited && meter.total !== undefined && meter.total > 0 && meter.used !== undefined"

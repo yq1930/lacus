@@ -83,7 +83,7 @@ sequenceDiagram
   A-->>X: 允许（或询问、拒绝）
   X->>W: execute(ToolCall)
   W->>W: 校验 URL，解析主机，检查每个地址
-  W->>N: GET，固定到已校验 IP（直连，或经 proxy CONNECT IP:port / host:port）
+  W->>N: GET，连接已校验地址（直连，或经 proxy CONNECT IP:port / host:port）
   N-->>W: 正文，至多 5 MiB
   W-->>X: ToolResult 头部加文本切片
   X->>TL: step/tool-completed，然后整个批次一个 step/tool-result
@@ -231,11 +231,11 @@ Settings 将 `format: "uri"` 作为注解。Web 在构造 HTTP 请求时解析 `
 ## 7. 安全
 
 - 准入：两个工具都声明 `network`；每次调用都经过 Approval 与 Permission（read-only 拒绝，workspace-write 询问，FullAccess 允许）。
-- SSRF：Web 自行解析名称，按封禁范围检查每个地址后再连接已检查地址；`proxy` 远端解析仅限已配置的搜索端点与 Fake-IP/`dns_failed` 主机（A.4）；跨主机重定向需要一次新调用与新的准入（A.4、A10）。
+- SSRF：Web 自行解析名称，按封禁范围检查每个地址后再连接；使用 `proxy` 时仍先本地解析校验，再对公网主机名按名称连接，让按域名路由的代理解析目标，非公网答案除非在允许范围否则仍被封禁，允许时固定到已校验 IP；已配置的搜索端点与 Fake-IP/`dns_failed` 主机也走远端解析（A.4）；跨主机重定向需要一次新调用与新的准入（A.4、A10）。
 - 无环境权限：仅 `GET`；不带 cookie、已存站点凭据或客户端证书；除模型写出的 URL 外不携带 Session 中的任何内容（A8）。
 - API 密钥：每次调用随文档读取；从不出现在声明、结果、`structuredContent`、诊断或错误中。
 - 经 URL 外泄是 `network` 类别的固有风险，由准入控制。
-- 使用 `proxy` 时，Web 请代理对已校验的 IP 和端口做 HTTP `CONNECT`，代理因此不解析目标名称；当配置为远端解析（搜索端点）或本地 DNS 返回 Fake-IP 基准测试地址或 `dns_failed` 时，Web 改发 `CONNECT <host>:<port>`（A.4）。TLS SNI 和 `Host` 头始终用原主机名。
+- 使用 `proxy` 时，Web 先本地校验，对公网主机名（以及已配置的搜索端点、Fake-IP 基准测试地址或 `dns_failed`）发送 `CONNECT <host>:<port>`，交由按域名路由的代理解析目标名称；字面 IP 与非公网允许目标仍发 `CONNECT <已校验 IP>:<端口>`（A.4）。TLS SNI 和 `Host` 头始终用原主机名。
 - 代理继承：显式 `proxy` 优先并严格校验；否则环境中的 HTTP(S)_PROXY / ALL_PROXY 只作用于公网主机，遵守 `NO_PROXY`，且绝不用于字面回环/私有地址、`.test`/`.local`/`.invalid`/`.localhost` 名称或 `allowPrivateHosts` 中的主机。无效或不支持的环境 scheme 会被忽略。
 
 ## 8. 规则检查
@@ -340,16 +340,16 @@ Characters: <start>-<end> of <total>
 
 | 规则 | 内容 |
 | --- | --- |
-| 解析 | Web 解析主机名，校验每个解析出的地址，按 DNS 顺序尝试已校验地址，直到连接成功或达到共享连接时限（固定），直连或经 `proxy` 都一样，因此检查与连接之间不可能发生 DNS 重绑定 |
-| 远端解析 | 代理启用且目标是合法域名（非 IP 字面量、非 `localhost`/`*.localhost`）时，已配置的搜索端点启用 `proxy_resolve_remote`，或本地 DNS 返回合成基准测试地址（`198.18.0.0/15`）或 `dns_failed`，Web 以主机名连接（`CONNECT <host>:<port>`）；TLS SNI 与证书校验仍绑定主机名。字面基准测试 IP 目标仍然封禁 |
+| 解析 | Web 解析主机名并在连接前校验每个解析出的地址；直连以及经 `proxy` 连接非公网允许目标时，按 DNS 顺序只尝试已校验地址，直到连接成功或达到共享连接时限（固定），因此这些路径在检查与连接之间不可能发生 DNS 重绑定；经代理连接的公网主机名在校验后按名称连接（远端解析） |
+| 远端解析 | 代理启用且目标是合法域名（非 IP 字面量、非 `localhost`/`*.localhost`）时，Web 仍先本地解析并校验，当本地 DNS 只返回公网地址、合成基准测试地址（`198.18.0.0/15`）或 `dns_failed`，或已配置的搜索端点启用 `proxy_resolve_remote` 时，以主机名连接（`CONNECT <host>:<port>`）；非公网的允许答案仍固定到已校验 IP。TLS SNI 与证书校验仍绑定主机名。字面基准测试 IP 目标仍然封禁 |
 | 默认封禁 | 回环（`127.0.0.0/8`、`::1`）、未指定地址、RFC 1918、链路本地（`169.254.0.0/16`、`fe80::/10`，含云元数据）、CGNAT `100.64.0.0/10`、唯一本地 `fc00::/7`、组播、广播、保留范围，以及这些地址的 IPv4 映射与 IPv4 兼容 IPv6 形式；主机名 `localhost` 与 `*.localhost` |
 | 字面 IP | 仅当按相同规则为公网地址时允许 |
 | 端口 | 公网地址上的任意端口（A12） |
 | 例外 | `allowPrivateHosts`：精确主机名或 CIDR；默认为空。这是仅限用户的字段：经客户端方法 `settings.update` 写入，从不由 Web 写入（S8b）。Settings 只检查它是字符串数组；Web 在使用时解析每一项，忽略既不是主机名也不是 CIDR 的项并作为诊断报告 |
-| 代理 | 使用 `proxy` 时，Web 照上面解析并校验，再向代理发 HTTP `CONNECT <已校验 IP>:<端口>`，`http` 和 `https` 都如此（远端解析时改为 `CONNECT <host>:<端口>`）；TLS SNI 和 `Host` 头用原主机名。代理拒绝 `CONNECT` 时调用以 `connect_failed` 失败（A15） |
+| 代理 | 使用 `proxy` 时，Web 照上面解析并校验，再对远端解析目标向代理发 `CONNECT <host>:<端口>`，对字面 IP 与非公网允许目标发 `CONNECT <已校验 IP>:<端口>`，`http` 和 `https` 都如此；TLS SNI 和 `Host` 头用原主机名。代理拒绝 `CONNECT` 时调用以 `connect_failed` 失败（A15） |
 | 代理继承 | 缺省 `proxy` 时，https 目标使用 HTTPS_PROXY/`https_proxy`，http 目标使用 HTTP_PROXY/`http_proxy`，它们缺失时回退到仅支持 `http`/`https` URL 的 ALL_PROXY/`all_proxy`。无效或不支持的环境值被忽略。`NO_PROXY`/`no_proxy` 条目（逗号分隔后缀与 `*`）绕过代理；字面回环/私有 IP、`localhost`/`*.localhost`、`.test`/`.local`/`.invalid`/`.localhost` 名称、`allowPrivateHosts` 中的主机，以及设置 `LACUS_WEB_IGNORE_ENV_PROXY=1` 的进程都不使用环境代理 |
 
-Fake-IP DNS 答案对字面目标仍受此策略约束。对位于已启用代理之后的主机名，合成基准测试地址按远端解析交由代理解析；已配置的搜索端点启用远端解析以支持基于域名的代理路由。任意目标或已配置代理都不会隐式绕过地址校验。
+Fake-IP DNS 答案对字面目标仍受此策略约束。对位于已启用代理之后的主机名，公网、合成基准测试地址与 `dns_failed` 答案按远端解析交由代理解析，以支持基于域名的代理路由；非公网的允许答案仍固定到已校验 IP。任意私有目标或已配置代理都不会隐式绕过地址校验。
 
 ### A.5 业务配置（Settings 来源 `web`）
 
@@ -425,7 +425,7 @@ Fake-IP DNS 答案对字面目标仍受此策略约束。对位于已启用代�
 3. `web_fetch` 的 HTML 头部与 Markdown；`start_char` 分页至结尾；`max_chars`；下载上限提示。
 4. 纯文本、JSON、不支持的类型、404、空页面。
 5. 同主机重定向至多 5 次；第六次失败；跨主机重定向返回提示。
-6. 回环、私有、链路本地、IPv4 映射 IPv6、`localhost` 以及解析到私有地址的主机名均被封禁；DNS 重绑定测试未建立连接，直连和使用 `proxy` 都要测（固定目标的测试代理只收到 `CONNECT <已校验 IP>:<端口>`，SNI 和 `Host` 为主机名；已配置搜索端点或 Fake-IP/`dns_failed` 主机会按主机名连接）。
+6. 回环、私有、链路本地、IPv4 映射 IPv6、`localhost` 以及解析到私有地址的主机名均被封禁；DNS 重绑定测试未建立连接，直连和使用 `proxy` 都要测（非公网允许目标的测试代理只收到 `CONNECT <已校验 IP>:<端口>`，SNI 和 `Host` 为主机名；经代理的公网目标按主机名连接）。
 7. Permission：read-only 拒绝，workspace-write 询问，FullAccess 允许。
 8. 派发前、审批期间与慢响应期间中断（socket 关闭，一个结果）。
 9. 重启结算不重复任何请求。
@@ -450,7 +450,7 @@ Fake-IP DNS 答案对字面目标仍受此策略约束。对位于已启用代�
 | A12 | 公网地址上任意端口 | 判断 | 限制为 80/443 |
 | A13 | 内置适配器列表是实现选择 | overview 未指定服务 | 由 overview 固定某个服务 |
 | A14 | 抓取内容周围不加框定文本 | 判断 | 需要定义模型可见的框定 |
-| A15 | 配置的代理支持固定目标对 IP 地址做 HTTP `CONNECT`，并对远端解析的搜索端点与 Fake-IP/`dns_failed` 主机按主机名 `CONNECT` | 维护者决定：任意目标保持固定连接，同时让 Clash/Mihomo 域名规则作用于搜索服务 | 经域名路由代理的公网搜索不可用；Fake-IP 网络继续被封禁 |
+| A15 | 配置的代理在本地地址校验后，对公网主机名按主机名 HTTP `CONNECT <host>:<port>` 远端解析；字面 IP 与非公网允许目标保持 `CONNECT <已校验 IP>:<port>` 固定连接 | 维护者决定：本地校验保留 SSRF 防护，同时让 Clash/Mihomo 域名规则作用于所有公网抓取，而不只是搜索端点 | 本地 DNS 被污染时经域名路由代理的公网抓取会失败；公网名称的重绑定防护依赖代理解析已校验名称 |
 | A16 | 初始来源只声明用户文件 `web.json`，按 user scope 读取；无隐式项目合并 | 维护者决定 | 先定义项目来源与合并业务语义，再配置既有 projectFile |
 
 ## 附录 F. 实施边界

@@ -17,7 +17,7 @@ import UsageTrend from "./UsageTrend.vue"
 const props = defineProps<{ stats: SessionStats; weekStart: number }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
-const range = ref<Range>("week")
+const range = ref<Range>("today")
 const TREND_METRICS: readonly TrendMetric[] = ["tokens", "cost", "hitRate"]
 const trendMetric = ref<TrendMetric>("tokens")
 /** "", `p:<provider id>` or `m:<model key>`. */
