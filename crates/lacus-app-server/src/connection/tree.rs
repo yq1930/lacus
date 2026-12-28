@@ -547,6 +547,7 @@ async fn state_history(
                         "branch/create-failed",
                         "branch/ended",
                         "context/configured",
+                        "model/usage",
                         "turn/start",
                         "turn/end",
                         "exec/started",
