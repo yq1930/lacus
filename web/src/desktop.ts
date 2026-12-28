@@ -163,15 +163,16 @@ function dropExtension(item: DesktopDropItem): string {
 export function classifyDroppedItems(items: readonly DesktopDropItem[], cwd?: string): { mentions: Array<{ label: string; path: string }>; attachPaths: string[] } {
   const mentions: Array<{ label: string; path: string }> = []
   const attachPaths: string[] = []
-  const base = cwd === undefined || cwd === "" ? undefined : cwd.replace(/\/+$/, "")
+  const base = cwd === undefined || cwd === "" ? undefined : cwd.replace(/\\/g, "/").replace(/\/+$/, "")
   for (const item of items) {
+    const path = item.path.replace(/\\/g, "/").replace(/\/+$/, "")
     const extension = dropExtension(item)
     if (!item.isDir && IMAGE_EXTENSIONS.includes(extension)) {
       attachPaths.push(item.path)
       continue
     }
-    if (base !== undefined && (item.path === base || item.path.startsWith(`${base}/`))) {
-      const relative = item.path === base ? item.name : item.path.slice(base.length + 1)
+    if (base !== undefined && (path === base || path.startsWith(`${base}/`))) {
+      const relative = path === base ? item.name : path.slice(base.length + 1)
       mentions.push({ label: `@${relative}${item.isDir ? "/" : ""}`, path: item.path })
       continue
     }
