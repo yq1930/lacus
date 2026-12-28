@@ -247,7 +247,8 @@ async function onOpened(): Promise<void> {
   if (phase.value === "done") phase.value = "idle"
   failure.value = ""
   remembered.value = newSessionPreset()
-  if (!modes.value.includes(mode.value)) mode.value = remembered.value
+  // Each opening starts from the remembered default; a plan or other mode left from the last task does not stick.
+  mode.value = remembered.value
   if (draft.value.trim() === "") {
     modelOverride = false
     effort.value = undefined
