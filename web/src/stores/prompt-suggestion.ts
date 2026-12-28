@@ -1,7 +1,13 @@
 import { ref } from "vue"
 import { defineStore } from "pinia"
+import { RpcError } from "../rpc/client"
 import { readPromptSuggestionSetting, type PromptSuggestionSetting } from "../rpc/general-settings"
 import { useConnectionStore } from "./connection"
+
+/** A server that does not know this Settings source keeps showing no row instead of an error. */
+function sourceMissing(cause: unknown): boolean {
+  return cause instanceof RpcError && (cause.appError === "settings_unknown_source" || cause.appError === "unknown_method")
+}
 
 /** The daemon's `prompt-suggestion` switch (PromptSuggestion §10), as the general settings show it. */
 export const usePromptSuggestionStore = defineStore("prompt-suggestion", () => {
@@ -14,14 +20,27 @@ export const usePromptSuggestionStore = defineStore("prompt-suggestion", () => {
   /** Reads the switch; a daemon that cannot read or write the source shows no row. */
   async function load(): Promise<void> {
     const connection = useConnectionStore()
-    if (!connection.supports("settings.read") || !connection.supports("settings.update")) return
+    if (!connection.supports("settings.read") || !connection.supports("settings.update")) {
+      if (!saving.value) {
+        ++seq
+        setting.value = undefined
+        error.value = ""
+      }
+      return
+    }
     if (saving.value) return
     const ticket = ++seq
+    error.value = ""
     try {
       const next = await connection.client.call("settings.read", { source: "prompt-suggestion", scope: "user" }, readPromptSuggestionSetting)
-      if (ticket === seq) setting.value = next
-    } catch {
-      if (ticket === seq) setting.value = undefined
+      if (ticket === seq) {
+        setting.value = next
+        error.value = ""
+      }
+    } catch (cause) {
+      if (ticket !== seq) return
+      setting.value = undefined
+      error.value = sourceMissing(cause) ? "" : cause instanceof Error ? cause.message : String(cause)
     }
   }
 

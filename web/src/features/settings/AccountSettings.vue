@@ -29,6 +29,7 @@ const resetError = ref("")
 const pendingReset = ref<{ providerId: string; subscriptionId: number; resetType: "window" | "monthly_full"; idempotencyKey: string }>()
 const batchesOpen = ref(false)
 const copied = ref(false)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 const loading = ref(true)
 const saving = ref(false)
 const error = ref("")
@@ -61,6 +62,7 @@ watch([() => provider.value?.providerId, () => identity.value?.issuer, () => ide
   pendingReset.value = undefined
   usage.value = undefined
   referral.value = undefined
+  resetCopied()
 }, { flush: "sync" })
 watch(() => usage.value?.subscriptionId, (subscriptionId) => {
   if (subscriptionId !== undefined && pendingReset.value !== undefined && pendingReset.value.subscriptionId !== subscriptionId) {
@@ -157,10 +159,23 @@ async function onAuthFinished(): Promise<void> {
   if (unmounted) return
   syncAccount()
 }
+function resetCopied(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = false
+}
 async function copyInvite(): Promise<void> {
   if (!referral.value?.inviteUrl) return
-  try { await copyText(referral.value.inviteUrl); copied.value = true }
-  catch (cause) { referralError.value = messageFrom(cause) }
+  try {
+    await copyText(referral.value.inviteUrl)
+    if (unmounted) return
+    copied.value = true
+    clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      copiedTimer = undefined
+      if (!unmounted) copied.value = false
+    }, 1500)
+  } catch (cause) { referralError.value = messageFrom(cause) }
 }
 async function loadBatches(): Promise<void> {
   if (unmounted || !provider.value || connection.phase !== "connected") return
@@ -218,6 +233,8 @@ watch(() => connection.phase, (phase, before) => { if (!unmounted && phase === "
 onMounted(load)
 onBeforeUnmount(() => {
   unmounted = true
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
   ++loadSeq
   ++batchesSeq
 })

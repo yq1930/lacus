@@ -172,6 +172,7 @@ export async function applyEfficiencyPreset(
   }
   if (controller !== undefined) {
     if (controller.setting === undefined) await controller.load()
+    if (controller.setting === undefined && controller.error !== "") throw new Error(controller.error)
     if (controller.setting !== undefined && controller.setting.enabled !== target.suggestion) {
       await controller.setEnabled(target.suggestion)
       if (controller.error !== "") throw new Error(controller.error)
