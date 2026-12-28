@@ -31,7 +31,8 @@ export function useMemberStop(sessionId: () => string) {
   }
 
   async function stopAll(): Promise<void> {
-    const targets = stoppable.value
+    // A member already being stopped on its own is not stopped a second time.
+    const targets = stoppable.value.filter((target) => !stoppingIds.value.has(target))
     if (stopping.value || targets.length === 0) return
     stopping.value = true
     try {

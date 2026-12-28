@@ -106,30 +106,32 @@ const boostRow = ref<HTMLButtonElement>()
 const savingBoost = ref(false)
 const BOOST_LEVELS: readonly BoostLevelSetting[] = ["off", "balanced", "max"]
 const boostAvailable = computed(() => supportsIntelligenceBoost() && connection.phase === "connected")
-const boostLevel = computed<BoostLevelSetting>(() => currentIntelligenceBoost.value?.level ?? "balanced")
+const boostLevel = computed<BoostLevelSetting | undefined>(() => currentIntelligenceBoost.value?.level)
 function boostLabel(level: BoostLevelSetting): string {
   if (level === "off") return t("composer.boostOff")
   if (level === "max") return t("composer.boostMax")
   return t("composer.boostBalanced")
 }
-const boostValueLabel = computed(() => boostLabel(boostLevel.value))
+const boostValueLabel = computed(() => boostLevel.value === undefined ? "—" : boostLabel(boostLevel.value))
 const boostTriggerLabel = computed(() => {
+  if (boostLevel.value === undefined) return "—"
   if (boostLevel.value === "off") return t("composer.boostOffBadge")
   if (boostLevel.value === "max") return t("composer.boostMax")
   return t("composer.boostBalanced")
 })
 const boostPillTooltip = computed(() => {
-  if (boostLevel.value === "off") return t("composer.cycleBoostOffHint")
   const settings = currentIntelligenceBoost.value
+  if (settings === undefined) return t("composer.intelligenceBoost")
+  if (settings.level === "off") return t("composer.cycleBoostOffHint")
   const enabled: string[] = []
-  if (settings?.preCompletionGate !== false) enabled.push(t("details.boostFlagGate"))
-  if (settings?.criticReview !== false) {
-    enabled.push(settings?.toolEnabledCritic !== false ? t("details.boostFlagToolCritic") : t("details.boostFlagCritic"))
+  if (settings.preCompletionGate !== false) enabled.push(t("details.boostFlagGate"))
+  if (settings.criticReview !== false) {
+    enabled.push(settings.toolEnabledCritic !== false ? t("details.boostFlagToolCritic") : t("details.boostFlagCritic"))
   }
-  if (settings?.autoEscalation !== false) enabled.push(t("details.boostFlagEscalation"))
-  if (settings !== undefined && settings.bestOfN >= 2) enabled.push(`Best-of-${settings.bestOfN}`)
-  if (settings?.smartContextCeiling !== false) enabled.push(t("details.boostFlagCeiling"))
-  if (settings?.modelAwareGuidance !== false) enabled.push(t("details.boostFlagGuidance"))
+  if (settings.autoEscalation !== false) enabled.push(t("details.boostFlagEscalation"))
+  if (settings.bestOfN >= 2) enabled.push(`Best-of-${settings.bestOfN}`)
+  if (settings.smartContextCeiling !== false) enabled.push(t("details.boostFlagCeiling"))
+  if (settings.modelAwareGuidance !== false) enabled.push(t("details.boostFlagGuidance"))
   return t("composer.cycleBoostHint", { current: boostValueLabel.value, features: enabled.join(" · ") })
 })
 watch(boostAvailable, (available) => {
@@ -178,7 +180,7 @@ function onBoostKey(event: KeyboardEvent): void {
 async function chooseBoostLevel(level: BoostLevelSetting, origin: "model" | "boost" = "model"): Promise<void> {
   if (origin === "boost") closeBoost(true)
   else closeToTrigger()
-  if (savingBoost.value || (currentIntelligenceBoost.value !== undefined && level === boostLevel.value)) return
+  if (savingBoost.value || level === boostLevel.value) return
   savingBoost.value = true
   try {
     await editIntelligenceBoost({ level })

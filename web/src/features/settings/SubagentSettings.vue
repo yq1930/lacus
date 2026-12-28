@@ -363,7 +363,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="settings-item-actions subagent-row-actions">
             <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" v-tooltip="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" @click="copyInvocation(agent.name)"><AtSign aria-hidden="true" /></button>
-            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.description)"><ClipboardCopy aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.instructions)"><ClipboardCopy aria-hidden="true" /></button>
           </div>
         </section>
       </div>
@@ -384,7 +384,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="settings-item-actions subagent-row-actions">
             <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" v-tooltip="s(`Copy @${agent.name}`, `复制 @${agent.name}`)" @click="copyInvocation(agent.name)"><AtSign aria-hidden="true" /></button>
-            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.description)"><ClipboardCopy aria-hidden="true" /></button>
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" v-tooltip="s(`Copy prompt for ${agent.name}`, `复制 ${agent.name} 的提示词`)" @click="copyPrompt(agent.name, agent.instructions)"><ClipboardCopy aria-hidden="true" /></button>
           </div>
         </section>
       </div>
