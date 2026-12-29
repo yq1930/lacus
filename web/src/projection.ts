@@ -52,7 +52,7 @@ export type MemberTask = {
   startedAt: number
   /** The member works in a Git worktree of its own: made with `isolation: "worktree"`, it keeps it for later work. */
   worktree?: true
-  finish?: { at: number; status: MemberOutcome; text: string }
+  finish?: { at: number; status: MemberOutcome; text: string; activity?: import("./rpc/protocol").MemberActivity }
 }
 
 /** Why the auto preset's review admitted or blocked a call. */
@@ -92,7 +92,7 @@ export type TimelineRow =
   /** A token target (`+500k`) started, continued the line, or ended (budget.ts). */
   | ({ kind: "budget"; key: string } & BudgetNotice)
   /** A member's result came back: the request it answers, by the task's first line, with its result summary, duration and worktree mark. */
-  | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome; summary?: string; durationMs?: number; worktree?: true }
+  | { kind: "member-result"; key: string; requestId: string; task: string; status: MemberOutcome; summary?: string; durationMs?: number; worktree?: true; activity?: import("./rpc/protocol").MemberActivity }
 
 type UserRow = Extract<TimelineRow, { kind: "user" }>
 
@@ -260,7 +260,18 @@ export class Projection {
       case "member-result": {
         const task = this.members.get(content.requestEventId)
         const text = content.reason === undefined ? content.text : `${content.reason}\n${content.text}`.trim()
-        if (task !== undefined) this.members.set(content.requestEventId, { ...task, sessionId: content.sessionId, finish: { at: event.createAt, status: content.status, text } })
+        if (task !== undefined) {
+          this.members.set(content.requestEventId, {
+            ...task,
+            sessionId: content.sessionId,
+            finish: {
+              at: event.createAt,
+              status: content.status,
+              text,
+              ...(content.activity === undefined ? {} : { activity: content.activity }),
+            },
+          })
+        }
         if (visible) {
           const summary = resultSummary(text)
           const durationMs = task === undefined ? undefined : Math.max(0, event.createAt - task.startedAt)
@@ -273,6 +284,7 @@ export class Projection {
             ...(summary === undefined ? {} : { summary }),
             ...(durationMs === undefined ? {} : { durationMs }),
             ...(task?.worktree === true ? { worktree: true as const } : {}),
+            ...(content.activity === undefined ? {} : { activity: content.activity }),
           })
         }
         break

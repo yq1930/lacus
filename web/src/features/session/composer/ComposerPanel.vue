@@ -89,6 +89,7 @@ type SessionCommands = {
  */
 const props = withDefaults(defineProps<{
   running: boolean
+  criticActive?: boolean
   stopping?: boolean
   model: ModelId | undefined
   draftKey?: string
@@ -1750,7 +1751,7 @@ function onKeydown(event: KeyboardEvent): void {
   }
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey
   // As Claude Code's Esc Esc: a second Escape soon after the first, in an empty draft at rest, goes back to an earlier message.
-  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && draftEmpty.value && props.sessionCommands?.rewind !== undefined && !popoverOpen()) {
+  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && !props.criticActive && draftEmpty.value && props.sessionCommands?.rewind !== undefined && !popoverOpen()) {
     const previous = lastEscape
     lastEscape = event.timeStamp
     if (event.timeStamp - previous < DOUBLE_ESCAPE_MS) {
@@ -1765,7 +1766,7 @@ function onKeydown(event: KeyboardEvent): void {
     void acceptSuggestion()
     return
   }
-  if (offer.value !== undefined && plain && event.key === "Escape" && !props.running && !popoverOpen()) {
+  if (offer.value !== undefined && plain && event.key === "Escape" && !props.running && !props.criticActive && !popoverOpen()) {
     event.preventDefault()
     offer.value.dismiss()
     return
@@ -1775,8 +1776,8 @@ function onKeydown(event: KeyboardEvent): void {
     if (!changingMode.value) void cycleMode()
     return
   }
-  // Escape closes an open menu first (AppShell); otherwise it stops the run, as the CLI's Esc interrupts.
-  if (event.key === "Escape" && plain && props.running && props.stop !== undefined && !props.stopping && !popoverOpen()) {
+  // Escape closes an open menu first (AppShell); otherwise it stops the run (or skips an active Critic review), as the CLI's Esc interrupts.
+  if (event.key === "Escape" && plain && (props.running || props.criticActive) && props.stop !== undefined && !props.stopping && !popoverOpen()) {
     event.preventDefault()
     void stop()
     return

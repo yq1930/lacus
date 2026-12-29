@@ -67,11 +67,14 @@ function askAbout(todo: TodoItem): void {
         <button v-for="option in filterOptions" :key="option.value" type="button" :aria-pressed="filter === option.value" @click="filter = option.value">{{ option.label }}<span class="ui-badge" data-size="sm">{{ option.count }}</span></button>
       </div>
       <ol class="todo-list">
-        <li v-for="(todo, index) in shownTodos" :key="`${index}:${todo.content}`" class="todo-item" :data-status="todo.status">
+        <li v-for="(todo, index) in shownTodos" :key="`${todo.id ?? index}:${todo.content}`" class="todo-item" :data-status="todo.status">
           <CircleCheck v-if="todo.status === 'completed'" :size="14" aria-hidden="true" />
           <LoaderCircle v-else-if="todo.status === 'in_progress'" :size="14" class="is-spinning" aria-hidden="true" />
           <Circle v-else :size="14" aria-hidden="true" />
-          <span>{{ todo.content }}</span>
+          <span class="todo-item-body">
+            <span>{{ todo.content }}</span>
+            <span v-if="todo.verify" class="ui-badge todo-verify" data-size="sm" data-mono>{{ todo.verify }}</span>
+          </span>
           <button v-if="sessionId !== undefined" type="button" class="ui-icon-button todo-ask" data-variant="ghost" data-size="xs" :aria-label="t('todo.askAi')" v-tooltip="t('todo.askAi')" @click.stop="askAbout(todo)">
             <MessageSquarePlus aria-hidden="true" />
           </button>
@@ -100,10 +103,11 @@ function askAbout(todo: TodoItem): void {
 .todo-list { display: grid; gap: var(--space-1); max-height: 30vh; margin: 0; padding: 0 var(--space-3) var(--space-3); overflow-y: auto; list-style: none; }
 .todo-item { display: flex; align-items: flex-start; gap: var(--space-2); min-width: 0; line-height: 1.4; }
 .todo-item > svg { flex: none; margin-top: 2px; color: var(--muted-foreground); }
-.todo-item > span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.todo-item-body { display: flex; min-width: 0; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; overflow-wrap: anywhere; }
+.todo-verify { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .todo-item[data-status="in_progress"] { font-weight: var(--weight-medium); }
 .todo-item[data-status="in_progress"] > svg { color: var(--accent-strong); }
-.todo-item[data-status="completed"] > span { color: var(--muted-foreground); text-decoration: line-through; }
+.todo-item[data-status="completed"] .todo-item-body > span:first-child { color: var(--muted-foreground); text-decoration: line-through; }
 .todo-ask { flex: none; margin: -2px 0 -2px auto; opacity: 0; pointer-events: none; transition: opacity var(--duration-hover) ease; }
 .todo-item:is(:hover, :focus-within) .todo-ask, .todo-ask:focus-visible { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .todo-ask { opacity: 1; pointer-events: auto; } }

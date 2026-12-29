@@ -126,6 +126,7 @@ pub(super) async fn run(
                     limit: total_lines,
                     encoding,
                     established,
+                    exact_line_numbers: false,
                     source_calls: vec![call_id.to_owned()],
                 },
             );

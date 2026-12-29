@@ -202,6 +202,7 @@ impl Collaboration {
         adopted: Option<ModelSelection>,
         permission: PermissionPolicy,
         isolation: Option<CollaborationIsolation>,
+        hints: Option<RequestHints>,
     ) -> Result<Peer, Failure> {
         let (leader_host, leader) = self.index.session(leader_id).ok_or(Refusal::Closed)?;
         let startup = adopted
@@ -221,7 +222,7 @@ impl Collaboration {
             None => ModelPolicy::Agent {},
         };
         let inherited = match policy {
-            ModelPolicy::Inherit {} => Some(adopted.ok_or_else(|| {
+            ModelPolicy::Inherit {} => Some(adopted.clone().ok_or_else(|| {
                 member_create_failed("the requesting branch has no adopted model".into())
             })?),
             _ => None,
@@ -260,6 +261,15 @@ impl Collaboration {
         config.collaboration_role = CollaborationRole::Member;
         if let Some(model) = inherited {
             config.model = model;
+        } else if matches!(policy, ModelPolicy::Agent {})
+            && host.profile.model.is_none()
+            && let Some(leader_model) = adopted
+        {
+            // When `ModelPolicy::Agent` is active and the target profile does
+            // not pin a specific model, inherit the leader's currently adopted
+            // model rather than falling back to a potentially weaker/different
+            // global default.
+            config.model = leader_model;
         } else if self.index.selects_models() {
             let explicit = match policy {
                 ModelPolicy::Fixed { model } => Some(model),
@@ -324,28 +334,50 @@ impl Collaboration {
             );
         }
         // Preserve full reasoning effort for high-cognition review/planning/
-        // verification subagents, and in Max Intelligence Boost mode also for
-        // writer/executor subagents (anything not strictly read-only).
+        // verification subagents, isolated worktree implementers, and writer
+        // subagents when Intelligence Boost is active (unless explicitly marked
+        // as research or overridden via `reasoningEffort`).
+        let explicit_role = hints
+            .as_ref()
+            .and_then(|h| h.role.as_deref())
+            .map(str::to_ascii_lowercase);
+        let explicit_effort = hints
+            .as_ref()
+            .and_then(|h| h.reasoning_effort.as_deref())
+            .map(str::to_ascii_lowercase);
         let preserve_high_reasoning = {
             let role_name = host.profile.name.to_ascii_lowercase();
             let high_cognition_role = [
                 "verif", "review", "plan", "architect", "audit", "critic", "debug", "security",
+                "审查", "规划", "验证", "架构", "调试", "安全",
             ]
             .iter()
-            .any(|needle| role_name.contains(needle));
-            let max_boost_writer = boost.level == crate::intelligence_boost::BoostLevel::Max
+            .any(|needle| role_name.contains(needle))
+                || matches!(
+                    explicit_role.as_deref(),
+                    Some("review" | "verify" | "implement")
+                );
+            let is_worktree = isolation == Some(CollaborationIsolation::Worktree);
+            let boost_writer = boost.is_active()
+                && explicit_role.as_deref() != Some("research")
                 && config.tools.as_ref().is_none_or(|tools| {
                     tools
                         .iter()
                         .any(|tool| matches!(tool.as_str(), "edit" | "write" | "exec"))
                 });
-            high_cognition_role || max_boost_writer
+            high_cognition_role || is_worktree || boost_writer
         };
-        if !startup && !preserve_high_reasoning {
-            crate::model_efficiency_settings::apply_subagent_effort(
-                &mut config.model,
-                subagent_effort,
-            );
+        if !startup {
+            if let Some(effort) = explicit_effort.as_deref()
+                && matches!(effort, "low" | "medium" | "high" | "max")
+            {
+                crate::model_efficiency_settings::apply_explicit_effort(&mut config.model, effort);
+            } else if !preserve_high_reasoning {
+                crate::model_efficiency_settings::apply_subagent_effort(
+                    &mut config.model,
+                    subagent_effort,
+                );
+            }
         }
         // Short-lived subagent members should use 5m default cache retention
         // (avoiding Anthropic's 2.0x 1h write tax), and parallel members of the
@@ -937,6 +969,12 @@ impl ActivitySummary {
     }
 }
 
+#[derive(Clone, Default)]
+struct RequestHints {
+    role: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
 struct BranchRecord {
     ctx: Ctx,
     dispatcher: Arc<Dispatcher>,
@@ -962,6 +1000,8 @@ struct BranchRecord {
     /// Files edited by each member in shared cwd on this branch, used to surface
     /// cross-member edit overlap warnings.
     member_edited_files: BTreeMap<String, BTreeSet<String>>,
+    /// Optional per-request role / reasoningEffort hints keyed by `call_id`.
+    pending_request_hints: BTreeMap<String, RequestHints>,
 }
 /// A delivered or delivering request, until its `result` is written.
 struct Request {
@@ -1168,12 +1208,53 @@ impl CollaborationSession {
                 session_id,
                 profile,
                 isolation,
+                role,
+                reasoning_effort,
             } => {
                 if isolation.is_some() && session_id.is_some() {
                     return Ok(refusal(
                         Refusal::InvalidInput,
                         "isolation is for a new member; an existing member keeps its directory",
                     ));
+                }
+                if let Some(ref role_val) = role
+                    && !matches!(
+                        role_val.to_ascii_lowercase().as_str(),
+                        "research" | "implement" | "review" | "verify"
+                    )
+                {
+                    return Ok(refusal(
+                        Refusal::InvalidInput,
+                        "role must be one of research, implement, review, or verify",
+                    ));
+                }
+                if let Some(ref effort_val) = reasoning_effort
+                    && !matches!(
+                        effort_val.to_ascii_lowercase().as_str(),
+                        "low" | "medium" | "high" | "max"
+                    )
+                {
+                    return Ok(refusal(
+                        Refusal::InvalidInput,
+                        "reasoningEffort must be one of low, medium, high, or max",
+                    ));
+                }
+                if role.is_some() || reasoning_effort.is_some() {
+                    if let Some(branch) = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .branches
+                        .get_mut(&context.branch_id)
+                    {
+                        branch.pending_request_hints.insert(
+                            call_id.clone(),
+                            RequestHints {
+                                role,
+                                reasoning_effort,
+                            },
+                        );
+                    }
                 }
                 let target = match (agent_id, session_id, profile) {
                     (Some(agent_id), None, None) => match defined::name(&agent_id) {
@@ -2111,6 +2192,13 @@ impl CollaborationSession {
         permission: Option<PermissionPolicy>,
     ) -> Result<CollaborationDelivery, Failure> {
         let sender = self.sender()?;
+        let hints = self
+            .state
+            .lock()
+            .unwrap()
+            .branches
+            .get_mut(branch_id)
+            .and_then(|branch| branch.pending_request_hints.remove(&data.call_id));
         let (mut peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
                 self.collaboration
@@ -2122,6 +2210,7 @@ impl CollaborationSession {
                             .clone()
                             .expect("new member policy is sampled before dispatch"),
                         data.isolation,
+                        hints,
                     )
                     .await?,
                 true,
@@ -2136,6 +2225,7 @@ impl CollaborationSession {
                             .clone()
                             .expect("new member policy is sampled before dispatch"),
                         data.isolation,
+                        hints,
                     )
                     .await?,
                 true,
@@ -2351,73 +2441,144 @@ impl CollaborationSession {
         let branch_id = branch_id.to_owned();
         branch.tasks.spawn(async move {
             const IDLE_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8 * 60);
+            const TOOL_IN_FLIGHT_STALL_TIMEOUT: std::time::Duration =
+                std::time::Duration::from_secs(14 * 60);
             const WALL_CLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
             const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+            const MAX_TRANSIENT_MEMBER_RETRIES: u8 = 2;
 
             let started = std::time::Instant::now();
             let mut last_progress = started;
             let mut last_tick = started;
             let mut paused_for_human = std::time::Duration::ZERO;
             let mut last_seq = session.sequence("main").unwrap_or(0);
-            let idle_fut = session.idle("main");
-            tokio::pin!(idle_fut);
-            let mut ticker = tokio::time::interval(POLL_INTERVAL);
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    result = &mut idle_fut => {
-                        this.settle(&branch_id, &member, Some(result)).await;
-                        return;
-                    }
-                    _ = abort.cancelled() => return,
-                    _ = ticker.tick() => {
-                        let now = std::time::Instant::now();
-                        let tick_elapsed = now.saturating_duration_since(last_tick);
-                        last_tick = now;
-                        let seq = session.sequence("main").unwrap_or(last_seq);
-                        let awaiting_human = {
-                            let state = this.state.lock().unwrap();
-                            state.branches.get(&branch_id).is_some_and(|branch| {
-                                branch
-                                    .approvals
-                                    .values()
-                                    .any(|route| route.descriptor.delegation_id == op_id)
-                            })
-                        };
-                        if awaiting_human {
-                            paused_for_human += tick_elapsed;
-                            last_seq = seq;
-                            last_progress = now;
-                            continue;
-                        }
-                        if seq != last_seq {
-                            last_seq = seq;
-                            last_progress = now;
-                        }
-                        let active_elapsed =
-                            started.elapsed().saturating_sub(paused_for_human);
-                        let timed_out_reason = if active_elapsed >= WALL_CLOCK_TIMEOUT {
-                            Some("member exceeded 20-minute wall-clock timeout".to_owned())
-                        } else if last_progress.elapsed() >= IDLE_STALL_TIMEOUT {
-                            Some(
-                                "member made no timeline progress for 8 minutes (watchdog timeout)"
-                                    .to_owned(),
-                            )
-                        } else {
-                            None
-                        };
-                        if let Some(reason) = timed_out_reason {
+            let mut member_retries: u8 = 0;
+            'watch_member: loop {
+                let idle_fut = session.idle("main");
+                tokio::pin!(idle_fut);
+                let mut ticker = tokio::time::interval(POLL_INTERVAL);
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        result = &mut idle_fut => {
+                            if let Ok(cutoff) = result
+                                && member_retries < MAX_TRANSIENT_MEMBER_RETRIES
+                                && !abort.is_cancelled()
+                                && !session.is_closing()
+                                && this
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .requests
+                                    .get(&member)
+                                    .is_some_and(|req| req.settle.is_none())
+                                && let Some(err) = member_last_transient_error(&session, cutoff).await
                             {
-                                let mut state = this.state.lock().unwrap();
-                                if let Some(req) = state.requests.get_mut(&member) {
-                                    req.settle = Some(CollaborationOutcome::Failed {
-                                        reason: reason.clone(),
-                                    });
+                                member_retries += 1;
+                                let delay = if member_retries == 1 {
+                                    std::time::Duration::from_secs(3)
+                                } else {
+                                    std::time::Duration::from_secs(8)
+                                };
+                                tracing::warn!(
+                                    member = %member,
+                                    attempt = member_retries,
+                                    error = %err,
+                                    "Subagent turn hit transient error; auto-retrying"
+                                );
+                                tokio::select! {
+                                    _ = abort.cancelled() => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                                // Re-verify cancellation/settlement after backoff sleep so a
+                                // cancelled member is never restarted by a late retry input.
+                                if abort.is_cancelled()
+                                    || session.is_closing()
+                                    || !this
+                                        .state
+                                        .lock()
+                                        .unwrap()
+                                        .requests
+                                        .get(&member)
+                                        .is_some_and(|req| req.settle.is_none())
+                                {
+                                    return;
+                                }
+                                let resume = InputMessageData {
+                                    blocks: vec![context_block::raw(
+                                        "<lacus-retry>\nPrevious step encountered a transient API or network error. Continue directly from where you left off without repeating completed work, and finish your assigned task.\n</lacus-retry>".to_owned(),
+                                        None,
+                                    )],
+                                    mode: Some(InputMode::Queue),
+                                    ..Default::default()
+                                };
+                                if session.input(resume, "main").await.is_ok() {
+                                    last_seq = session.sequence("main").unwrap_or(last_seq);
+                                    last_progress = std::time::Instant::now();
+                                    continue 'watch_member;
                                 }
                             }
-                            let _ = session.stop("main", reason).await;
-                            this.settle(&branch_id, &member, None).await;
+                            this.settle(&branch_id, &member, Some(result)).await;
                             return;
+                        }
+                        _ = abort.cancelled() => return,
+                        _ = ticker.tick() => {
+                            let now = std::time::Instant::now();
+                            let tick_elapsed = now.saturating_duration_since(last_tick);
+                            last_tick = now;
+                            let seq = session.sequence("main").unwrap_or(last_seq);
+                            let awaiting_human = {
+                                let state = this.state.lock().unwrap();
+                                state.branches.get(&branch_id).is_some_and(|branch| {
+                                    branch
+                                        .approvals
+                                        .values()
+                                        .any(|route| route.descriptor.delegation_id == op_id)
+                                })
+                            };
+                            if awaiting_human {
+                                paused_for_human += tick_elapsed;
+                                last_seq = seq;
+                                last_progress = now;
+                                continue;
+                            }
+                            if seq != last_seq {
+                                last_seq = seq;
+                                last_progress = now;
+                            }
+                            let active_elapsed =
+                                started.elapsed().saturating_sub(paused_for_human);
+                            let idle_elapsed = last_progress.elapsed();
+                            let effective_idle_limit = if idle_elapsed >= IDLE_STALL_TIMEOUT
+                                && member_has_in_flight_tool(&session).await
+                            {
+                                TOOL_IN_FLIGHT_STALL_TIMEOUT
+                            } else {
+                                IDLE_STALL_TIMEOUT
+                            };
+                            let timed_out_reason = if active_elapsed >= WALL_CLOCK_TIMEOUT {
+                                Some("member exceeded 20-minute wall-clock timeout".to_owned())
+                            } else if idle_elapsed >= effective_idle_limit {
+                                Some(format!(
+                                    "member made no timeline progress for {} minutes (watchdog timeout)",
+                                    effective_idle_limit.as_secs() / 60
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = timed_out_reason {
+                                {
+                                    let mut state = this.state.lock().unwrap();
+                                    if let Some(req) = state.requests.get_mut(&member) {
+                                        req.settle = Some(CollaborationOutcome::Failed {
+                                            reason: reason.clone(),
+                                        });
+                                    }
+                                }
+                                let _ = session.stop("main", reason).await;
+                                this.settle(&branch_id, &member, None).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -2468,6 +2629,28 @@ impl CollaborationSession {
         summary.shared_cwd = self
             .cwd()
             .is_some_and(|leader_cwd| leader_cwd == Path::new(&session.config().cwd));
+        let worktree_summary = match (&self.collaboration.worktrees, self.cwd()) {
+            (Some(worktrees), Some(leader_cwd)) => {
+                worktrees
+                    .inspect_summary(Path::new(&session.config().cwd), &leader_cwd)
+                    .await
+            }
+            _ => None,
+        };
+        let activity = if !summary.is_empty() || worktree_summary.is_some() {
+            Some(CollaborationActivityData {
+                edited_files: summary.edited_files.clone(),
+                exec_runs: summary.exec_runs.clone(),
+                unresolved_diagnostics: summary.unresolved_diagnostics.clone(),
+                verified_after_last_edit: summary.verified_after_last_edit,
+                shared_cwd: summary.shared_cwd,
+                worktree_branch: worktree_summary.as_ref().map(|(b, _, _)| b.clone()),
+                worktree_commits: worktree_summary.as_ref().map(|(_, c, _)| *c),
+                worktree_uncommitted: worktree_summary.as_ref().map(|(_, _, u)| *u),
+            })
+        } else {
+            None
+        };
         let settle = {
             let mut state = self.state.lock().unwrap();
             if let Some(branch) = state.branches.get_mut(branch_id) {
@@ -2505,6 +2688,7 @@ impl CollaborationSession {
                     last_turn_id,
                     text,
                     outcome,
+                    activity,
                 })
                 .into(),
             );
@@ -2522,7 +2706,7 @@ impl CollaborationSession {
         result_id: &str,
         data: &CollaborationResultData,
     ) -> lacus_agent_runtime::Result<()> {
-        let (suppressed, summary, overlapping_files) = {
+        let (suppressed, summary, overlapping_files, active_siblings) = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
                 return Ok(());
@@ -2548,7 +2732,13 @@ impl CollaborationSession {
                     }
                 }
             }
-            (suppressed, summary, overlapping)
+            let active_siblings: Vec<String> = branch
+                .open
+                .keys()
+                .filter(|id| id.as_str() != data.session_id.as_str())
+                .cloned()
+                .collect();
+            (suppressed, summary, overlapping, active_siblings)
         };
         if suppressed {
             return Ok(());
@@ -2579,11 +2769,21 @@ impl CollaborationSession {
             .filter(|s| !s.is_empty())
             .map(|s| format_activity_header(s, &overlapping_files))
             .unwrap_or_default();
+        let siblings_line = if active_siblings.is_empty() {
+            String::new()
+        } else {
+            let shown: Vec<&str> = active_siblings.iter().take(6).map(String::as_str).collect();
+            format!(
+                "Active sibling members still running: {} [{}]\n",
+                active_siblings.len(),
+                context_block::text(&shown.join(", "))
+            )
+        };
         let text = context_block::element(
             "lacus-agent-report",
             &[("agent", &data.agent_id), ("session", &data.session_id)],
             &format!(
-                "Status: {status}.\n{worktree}{activity_header}Result preview:\n{preview}\nFull result: agent tool, action \"result\", resultId \"{}\".",
+                "Status: {status}.\n{worktree}{activity_header}{siblings_line}Result preview:\n{preview}\nFull result: agent tool, action \"result\", resultId \"{}\".",
                 context_block::text(result_id)
             ),
         );
@@ -2813,6 +3013,7 @@ impl CollaborationSession {
                         outcome: CollaborationOutcome::Failed {
                             reason: RELOADING.into(),
                         },
+                        activity: None,
                     })
                     .into(),
                 );
@@ -2827,6 +3028,96 @@ fn close_request(open: &mut BTreeMap<String, BTreeSet<String>>, request: &str) {
         requests.remove(request);
         !requests.is_empty()
     });
+}
+
+fn is_transient_member_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("529")
+        || lower.contains("overloaded")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("error decoding response body")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("stream closed")
+        || lower.contains("upstream_error")
+        || lower.contains("bad_gateway")
+        || lower.contains("gateway_timeout")
+}
+
+async fn member_last_transient_error(session: &Session, cutoff: u64) -> Option<String> {
+    let reply = session
+        .query(
+            "main",
+            TimelineQuery {
+                omit_request_bodies: true,
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from_event: None,
+                from_sequence: (cutoff > 0).then_some(cutoff),
+                order_by: TimelineQueryOrderBy::Sequence,
+                direction: TimelineQueryDirection::Descending,
+                kinds: vec!["turn/end".into()],
+                flags: Vec::new(),
+                event_id: None,
+                predicate: None,
+                limit: NonZeroU64::MIN,
+                offset: 0,
+            },
+        )
+        .await
+        .ok()?;
+    match &reply.events.first()?.kind {
+        EventKind::TurnEnd(data) => match &data.outcome {
+            TurnOutcome::Failed { error } if is_transient_member_error(error) => {
+                Some(error.clone())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn member_has_in_flight_tool(session: &Session) -> bool {
+    let Ok(reply) = session
+        .query(
+            "main",
+            TimelineQuery {
+                omit_request_bodies: true,
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from_event: None,
+                from_sequence: None,
+                order_by: TimelineQueryOrderBy::Sequence,
+                direction: TimelineQueryDirection::Descending,
+                kinds: vec![
+                    "step/tool-call".into(),
+                    "step/tool-start".into(),
+                    "step/tool-result".into(),
+                    "exec/started".into(),
+                    "exec/ended".into(),
+                    "turn/end".into(),
+                ],
+                flags: Vec::new(),
+                event_id: None,
+                predicate: None,
+                limit: NonZeroU64::MIN,
+                offset: 0,
+            },
+        )
+        .await
+    else {
+        return false;
+    };
+    matches!(
+        reply.events.first().map(|event| &event.kind),
+        Some(EventKind::ToolCall(_) | EventKind::ToolStart(_) | EventKind::ExecStarted(_))
+    )
 }
 
 async fn read_page(
@@ -3516,6 +3807,10 @@ enum Input {
         session_id: Option<String>,
         profile: Option<AgentProfile>,
         isolation: Option<CollaborationIsolation>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
     Cancel {
         agent_id: String,
@@ -3628,6 +3923,16 @@ fn agent_definition(
                 },
             });
             properties["isolation"] = json!({"type": "string", "enum": ["worktree"]});
+            properties["role"] = json!({
+                "type": "string",
+                "enum": ["research", "implement", "review", "verify"],
+                "description": "Optional task role hint (`research` steps down effort; `implement`, `review`, and `verify` preserve high reasoning effort)."
+            });
+            properties["reasoningEffort"] = json!({
+                "type": "string",
+                "enum": ["low", "medium", "high", "max"],
+                "description": "Optional explicit reasoning effort override for the new member."
+            });
             let mut actions = vec![
                 "request", "cancel", "close", "message", "read", "list", "inspect", "result",
             ];
@@ -4057,6 +4362,7 @@ async fn restore(
             chains: BTreeMap::new(),
             activity_summaries: BTreeMap::new(),
             member_edited_files: BTreeMap::new(),
+            pending_request_hints: BTreeMap::new(),
         },
     );
     if !stale_inputs.is_empty() {

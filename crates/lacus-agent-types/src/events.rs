@@ -938,6 +938,41 @@ pub enum CollaborationOutcome {
     Cancelled { reason: String },
 }
 
+/// Structured factual activity observed from a collaboration member's tool
+/// calls and worktree before its result settled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollaborationActivityData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edited_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_diagnostics: Vec<String>,
+    #[serde(default)]
+    pub verified_after_last_edit: bool,
+    #[serde(default)]
+    pub shared_cwd: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub worktree_branch: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::optional_safe_integer"
+    )]
+    pub worktree_commits: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::optional_safe_integer"
+    )]
+    pub worktree_uncommitted: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaborationResultData {
     pub request_event_id: String,
@@ -952,6 +987,12 @@ pub struct CollaborationResultData {
     pub text: String,
     #[serde(flatten)]
     pub outcome: CollaborationOutcome,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub activity: Option<CollaborationActivityData>,
 }
 
 /// Producer-owned data before the timeline assigns identity and ordering.

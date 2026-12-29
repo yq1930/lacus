@@ -2211,7 +2211,7 @@ fn contains_failure_signal(text: &str) -> bool {
 
 /// Extracts up to 5 concise, unique high-signal error lines from long failing
 /// command output so the root error is surfaced immediately without scrolling.
-fn extract_failure_highlights(text: &str) -> Vec<String> {
+pub(crate) fn extract_failure_highlights(text: &str) -> Vec<String> {
     const MAX_HIGHLIGHTS: usize = 5;
     const MAX_LINE_CHARS: usize = 160;
     let mut highlights = Vec::new();
@@ -2317,6 +2317,51 @@ fn is_passing_test_line(line: &str) -> bool {
         || (trimmed.contains(" PASSED")
             && !trimmed.contains("FAILED")
             && !trimmed.contains("ERROR"))
+}
+
+/// Conservatively detects when the tail of a command's output ends on an
+/// interactive confirmation or credential prompt that will never be answered
+/// when stdin is non-interactive (`/dev/null`) or unattended.
+pub(crate) fn looks_like_interactive_prompt(tail: &str) -> Option<&'static str> {
+    let cleaned = sanitize(tail);
+    let last_line = cleaned
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if last_line.len() > 160 {
+        return None;
+    }
+    let lower = last_line.to_ascii_lowercase();
+    let ends_prompt_char = lower.ends_with('?')
+        || lower.ends_with(':')
+        || lower.ends_with(']')
+        || lower.ends_with(')');
+    if lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("(yes/no)")
+        || lower.contains("[yes/no]")
+    {
+        return Some("confirmation prompt ([y/n])");
+    }
+    if lower.contains("press any key") || lower.contains("press enter to continue") {
+        return Some("press-any-key prompt");
+    }
+    if lower.contains("(use arrow keys)") || lower.contains("select an option") {
+        return Some("interactive TUI menu");
+    }
+    if !ends_prompt_char {
+        return None;
+    }
+    if lower.contains("passphrase") || lower.ends_with("password:") || lower.contains("enter password") {
+        return Some("password/passphrase prompt");
+    }
+    if (lower.starts_with("overwrite ") || lower.contains("do you want to continue") || lower.contains("are you sure you want to continue") || lower.contains("proceed?"))
+        && (lower.ends_with('?') || lower.ends_with(']'))
+    {
+        return Some("confirmation prompt");
+    }
+    None
 }
 
 const MAX_INLINE_LINE_BYTES: usize = 4_000;
@@ -3336,7 +3381,28 @@ async fn run_process(
             () = moved => HandOff::Moved,
         }
     };
+    let stall_output = process.output.clone();
+    let interactive_stall = async move {
+        const PROMPT_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
+        const POLL_INTERVAL: Duration = Duration::from_secs(2);
+        tokio::time::sleep(PROMPT_IDLE_THRESHOLD).await;
+        loop {
+            let prompt_match = {
+                let capture = stall_output.capture.lock().await;
+                if capture.last_output_at.elapsed() >= PROMPT_IDLE_THRESHOLD {
+                    looks_like_interactive_prompt(&capture.preview)
+                } else {
+                    None
+                }
+            };
+            if let Some(kind) = prompt_match {
+                return kind;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    };
     let mut why = HandOff::Waited;
+    let mut stalled_prompt: Option<&'static str> = None;
     let observed = tokio::select! {
         biased;
         observed = process.next() => Some(observed),
@@ -3354,12 +3420,48 @@ async fn run_process(
                 None,
             ));
         }
+        kind = interactive_stall => {
+            stalled_prompt = Some(kind);
+            None
+        }
         handed = handoff => {
             why = handed;
             None
         }
     };
     let wall = process.wall_time_ms();
+    if let Some(prompt_kind) = stalled_prompt {
+        if let Err(error) = process.terminate().await {
+            let settled = process.close().await;
+            return Ok((terminate_failed(&error, &settled), None));
+        }
+        let settled = process.close().await;
+        if let Some(failure) = &settled.failure {
+            return Ok((offload_failed(failure), None));
+        }
+        let note = format!(
+            "Command stopped early after waiting 15s+ on an interactive {prompt_kind} with non-interactive stdin (/dev/null). Re-run with non-interactive flags (e.g. -y, --yes, --force, or CI=1)."
+        );
+        let mut fields = json!({
+            "type": "finished",
+            "status": "failed",
+            "code": "exec_interactive_stall",
+            "outputBytes": settled.output_bytes,
+            "outputTruncated": settled.truncated,
+            "wallTimeMs": wall,
+            "timeoutMs": request.timeout_ms,
+        });
+        if let Some(path) = &settled.output_path {
+            fields["outputPath"] = path.clone().into();
+        }
+        return Ok((
+            ToolResult {
+                structured_content: Some(request.structured(fields)),
+                ..ToolResult::error(settled_content(&settled, Some(&note)))
+            },
+            None,
+        ));
+    }
     let observed = match observed {
         Some(observed) => Some(observed),
         None => futures_util::FutureExt::now_or_never(process.next()),
@@ -3533,6 +3635,14 @@ async fn hand_off(
         }
     };
     let preview = process.output.offload_preview().await;
+    let idle_secs = process
+        .output
+        .capture
+        .lock()
+        .await
+        .last_output_at
+        .elapsed()
+        .as_secs();
     let wall = match why {
         HandOff::Requested => 0,
         HandOff::Waited | HandOff::Moved => process.wall_time_ms(),
@@ -3584,10 +3694,18 @@ async fn hand_off(
             structured.insert("runInBackground".into(), true.into());
             "Command started in background.".to_owned()
         }
-        HandOff::Waited => format!(
-            "Command still running after {}ms.",
-            DEFAULT_WAIT_TIME.as_millis()
-        ),
+        HandOff::Waited => {
+            let mut msg = format!(
+                "Command still running after {}ms.",
+                DEFAULT_WAIT_TIME.as_millis()
+            );
+            if idle_secs >= 15 {
+                msg.push_str(&format!(
+                    " [Notice: no output for {idle_secs}s — if waiting on input or a long-lived server, stop with exec_stop.]"
+                ));
+            }
+            msg
+        }
         HandOff::Moved => {
             format!("The operator moved the command to the background after {wall}ms.")
         }

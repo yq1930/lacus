@@ -118,6 +118,10 @@ pub(super) fn tool_contribution(
                     "cleanupLosers": {
                         "type": "boolean",
                         "description": "Remove losing `lacus/*` worktrees and branches after merge (default true)."
+                    },
+                    "cleanupWinner": {
+                        "type": "boolean",
+                        "description": "Remove the merged `lacus/*` winner worktree and branch after a clean merge (default true)."
                     }
                 }
             }))
@@ -171,6 +175,7 @@ struct EvaluateInput {
     #[serde(default)]
     loser_branches: Vec<String>,
     cleanup_losers: Option<bool>,
+    cleanup_winner: Option<bool>,
 }
 
 struct CandidateReport {
@@ -346,7 +351,14 @@ impl EvaluateCandidatesHandler {
                 };
                 let verify = match (&verify_cmd, &wt_path) {
                     (Some(cmd), Some(path)) => {
-                        Some(run_verify_command(path, cmd, timeout, &cancel).await)
+                        let mut outcome = run_verify_command(path, cmd, timeout, &cancel).await;
+                        // Candidates with uncommitted changes or zero committed
+                        // changes cannot pass objective verification: merging
+                        // their branch would lose uncommitted edits or be a no-op.
+                        if uncommitted || (commits == 0 && files_changed.is_empty()) {
+                            outcome.passed = false;
+                        }
+                        Some(outcome)
                     }
                     _ => None,
                 };
@@ -383,9 +395,11 @@ impl EvaluateCandidatesHandler {
             .iter()
             .filter(|r| r.verify.as_ref().is_some_and(|v| v.passed))
             .count();
-        let should_judge = input.use_judge.unwrap_or(true)
-            && self.auxiliary.is_some()
-            && (!run_verify || passing_count >= 2 || passing_count == 0);
+        // Keep the comparative/anti-cheat Judge active even when only 1
+        // candidate passed verification (unless caller explicitly sets
+        // `useJudge: false`) so hacky shortcuts or missing acceptance criteria
+        // are caught before merging.
+        let should_judge = input.use_judge.unwrap_or(true) && self.auxiliary.is_some();
 
         let judge_summary = if should_judge {
             self.run_comparative_judge(
@@ -430,6 +444,12 @@ impl EvaluateCandidatesHandler {
             let report = &reports[idx];
             let status = match &report.verify {
                 Some(v) if v.passed => format!("PASS ({} ms)", v.duration_ms),
+                Some(v) if report.uncommitted => {
+                    format!("REJECTED: UNCOMMITTED FILES ({} ms)", v.duration_ms)
+                }
+                Some(v) if report.commits == 0 && report.files_changed.is_empty() => {
+                    format!("REJECTED: NO COMMITTED CHANGES ({} ms)", v.duration_ms)
+                }
                 Some(v) if v.timed_out => format!("TIMEOUT ({} ms)", v.duration_ms),
                 Some(v) if v.zero_test_false_pass => {
                     format!("FALSE-PASS (0 tests, {} ms)", v.duration_ms)
@@ -503,12 +523,22 @@ impl EvaluateCandidatesHandler {
                 })
             })
             .collect();
-        let top_branch = ranked_indices
-            .first()
-            .map(|&i| reports[i].branch.as_str())
-            .unwrap_or("");
+        let all_candidates_failed = run_verify && passing_count == 0;
+        if all_candidates_failed {
+            lines.push(String::new());
+            lines.push(
+                "WARNING: All candidates failed verification (no branch is recommended for merge; fix or regenerate before calling `apply`)."
+                    .to_owned(),
+            );
+        }
+        let top_branch = if all_candidates_failed {
+            None
+        } else {
+            ranked_indices.first().map(|&i| reports[i].branch.as_str())
+        };
         let mut structured = serde_json::Map::new();
         structured.insert("recommendedBranch".into(), json!(top_branch));
+        structured.insert("allCandidatesFailed".into(), json!(all_candidates_failed));
         structured.insert("candidates".into(), json!(structured_candidates));
         if let Some((judge_model, verdict)) = judge_summary {
             structured.insert("judgeModel".into(), json!(judge_model));
@@ -650,6 +680,7 @@ impl EvaluateCandidatesHandler {
                 .trim()
                 .to_owned()
         };
+        let merged_files = git_changed_files(&repo_root, "HEAD", &winner).await;
         let mut merge_cmd = git_workspace::git(&repo_root);
         merge_cmd.args(["merge", "--no-edit", "--", &winner]);
         let merge_output = git_workspace::run_cancelled(merge_cmd, GIT_TIMEOUT, cancel).await;
@@ -669,48 +700,59 @@ impl EvaluateCandidatesHandler {
         }
 
         let mut cleaned = Vec::new();
+        let canonical_repo = tokio::fs::canonicalize(&repo_root).await.ok();
+        let canonical_managed = match self.managed_worktrees.as_deref() {
+            Some(root) => tokio::fs::canonicalize(root).await.ok(),
+            None => None,
+        };
+        let mut cleanup_targets: Vec<String> = Vec::new();
         if input.cleanup_losers.unwrap_or(true) {
-            let canonical_repo = tokio::fs::canonicalize(&repo_root).await.ok();
-            let canonical_managed = match self.managed_worktrees.as_deref() {
-                Some(root) => tokio::fs::canonicalize(root).await.ok(),
-                None => None,
-            };
             for loser in input.loser_branches {
                 let loser = loser.trim();
-                // Safety invariant: only ever delete Lacus-created `lacus/*` branches,
-                // and never force-remove worktrees outside `<product home>/worktrees`
-                // (or the main repository root itself).
-                if !loser.starts_with("lacus/")
-                    || !valid_branch_name(loser)
-                    || loser == winner
-                    || loser == current_branch
+                if loser.starts_with("lacus/")
+                    && valid_branch_name(loser)
+                    && loser != winner
+                    && loser != current_branch
                 {
+                    cleanup_targets.push(loser.to_owned());
+                }
+            }
+        }
+        if input.cleanup_winner.unwrap_or(true)
+            && winner.starts_with("lacus/")
+            && valid_branch_name(&winner)
+            && winner != current_branch
+            && !cleanup_targets.iter().any(|b| b == &winner)
+        {
+            cleanup_targets.push(winner.clone());
+        }
+        for target_branch in cleanup_targets {
+            // Safety invariant: only ever delete Lacus-created `lacus/*` branches,
+            // and never force-remove worktrees outside `<product home>/worktrees`
+            // (or the main repository root itself).
+            if let Some(wt_path) = worktrees_by_branch.get(&target_branch) {
+                let allowed = match (&canonical_managed, tokio::fs::canonicalize(wt_path).await) {
+                    (Some(managed), Ok(canonical_wt)) => {
+                        canonical_wt != *managed
+                            && canonical_wt.starts_with(managed)
+                            && canonical_repo
+                                .as_ref()
+                                .is_none_or(|repo| canonical_wt != *repo)
+                    }
+                    _ => false,
+                };
+                if !allowed {
                     continue;
                 }
-                if let Some(wt_path) = worktrees_by_branch.get(loser) {
-                    let allowed = match (&canonical_managed, tokio::fs::canonicalize(wt_path).await)
-                    {
-                        (Some(managed), Ok(canonical_wt)) => {
-                            canonical_wt != *managed
-                                && canonical_wt.starts_with(managed)
-                                && canonical_repo
-                                    .as_ref()
-                                    .is_none_or(|repo| canonical_wt != *repo)
-                        }
-                        _ => false,
-                    };
-                    if !allowed {
-                        continue;
-                    }
-                    let mut rm = git_workspace::git(&repo_root);
-                    rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
-                    let _ = git_workspace::run(rm, GIT_TIMEOUT).await;
-                }
-                let mut del = git_workspace::git(&repo_root);
-                del.args(["branch", "-D", "--", loser]);
-                if git_workspace::run(del, GIT_TIMEOUT).await.is_ok() {
-                    cleaned.push(loser.to_owned());
-                }
+                let mut rm = git_workspace::git(&repo_root);
+                rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
+                let _ = git_workspace::run(rm, GIT_TIMEOUT).await;
+            }
+            let mut del = git_workspace::git(&repo_root);
+            let flag = if target_branch == winner { "-d" } else { "-D" };
+            del.args(["branch", flag, "--", &target_branch]);
+            if git_workspace::run(del, GIT_TIMEOUT).await.is_ok() {
+                cleaned.push(target_branch);
             }
         }
 
@@ -718,12 +760,13 @@ impl EvaluateCandidatesHandler {
             format!("Merged winning candidate branch `{winner}` into `{current_branch}`.")
         } else {
             format!(
-                "Merged winning candidate branch `{winner}` into `{current_branch}` and cleaned up losing candidate(s): {}.",
+                "Merged winning candidate branch `{winner}` into `{current_branch}` and cleaned up candidate branch(es): {}.",
                 cleaned.join(", ")
             )
         };
         let mut structured = serde_json::Map::new();
         structured.insert("mergedBranch".into(), json!(winner));
+        structured.insert("mergedFiles".into(), json!(merged_files));
         structured.insert("cleanedBranches".into(), json!(cleaned));
         ToolResult {
             content: ToolContent::Blocks(vec![ContentBlock::Text { text: summary }]),

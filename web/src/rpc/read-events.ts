@@ -1,5 +1,5 @@
 /** Readers for Session events and notifications, the facts the timeline folds. */
-import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, ModelRetry, Notification, QueueEditResult, RawBlock, RetryCause, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
+import type { ApprovalRequest, AskCall, AutoReview, AskQuestion, PlanCall, MemberActivity, MemberApprovalDetail, BranchSource, EventContent, ImageBlock, ModelRetry, Notification, QueueEditResult, RawBlock, RetryCause, SessionEvent, ToolResult, UserInput, WithdrawResult } from "./protocol"
 import { fail, obj, arr, str, optStr, num, finite, bool, modelId, readPermissionPolicy, tokenCounts, type Json } from "./read-core"
 import { keepToolImage } from "../tool-images"
 
@@ -250,6 +250,7 @@ function content(type: string, name: string, data: Json, at: string): EventConte
     case "collaboration/result": {
       const status = str(data, "status", at)
       if (status !== "completed" && status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a member outcome")
+      const activity = readMemberActivity(data.activity)
       return {
         kind: "member-result",
         requestEventId: str(data, "request_event_id", at),
@@ -257,6 +258,7 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         text: str(data, "text", at),
         status,
         ...(status === "completed" ? {} : { reason: str(data, "reason", at) }),
+        ...(activity === undefined ? {} : { activity }),
       }
     }
     case "turn/end": {
@@ -589,6 +591,20 @@ export function readNotification(method: string, value: unknown): Notification |
         return params.kind === "offer" ? { method: "suggestionOffered", sessionId, turnId, text: str(data, "text", method) } : { method: "suggestionCleared", sessionId, turnId }
       }
       if (params.source === "IntelligenceBoost") {
+        if (params.kind === "gate_triggered") {
+          const data = obj(params.data, method)
+          const sessionId = str(params, "sessionId", method)
+          const branchId = str(data, "branchId", method)
+          const turnStartSeq = data.turnStartSeq === undefined ? undefined : num(data, "turnStartSeq", method)
+          const gapsCount = data.gapsCount === undefined ? undefined : num(data, "gapsCount", method)
+          return {
+            method: "intelligenceBoostGate",
+            sessionId,
+            branchId,
+            ...(turnStartSeq === undefined ? {} : { turnStartSeq }),
+            ...(gapsCount === undefined ? {} : { gapsCount }),
+          }
+        }
         const isCritic = params.kind === "critic_started" || params.kind === "critic_finished"
         const isEscalation = params.kind === "escalation_started" || params.kind === "escalation_finished"
         if (!isCritic && !isEscalation) return undefined
@@ -628,5 +644,25 @@ export function readNotification(method: string, value: unknown): Notification |
     }
     default:
       return undefined
+  }
+}
+
+function readMemberActivity(raw: unknown): MemberActivity | undefined {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const source = raw as Record<string, unknown>
+  const strList = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
+  const optNum = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined
+  const worktreeBranch = typeof source.worktreeBranch === "string" && source.worktreeBranch !== "" ? source.worktreeBranch : undefined
+  const worktreeCommits = optNum(source.worktreeCommits)
+  const worktreeUncommitted = optNum(source.worktreeUncommitted)
+  return {
+    editedFiles: strList(source.editedFiles),
+    execRuns: strList(source.execRuns),
+    unresolvedDiagnostics: strList(source.unresolvedDiagnostics),
+    verifiedAfterLastEdit: source.verifiedAfterLastEdit === true,
+    sharedCwd: source.sharedCwd === true,
+    ...(worktreeBranch === undefined ? {} : { worktreeBranch }),
+    ...(worktreeCommits === undefined ? {} : { worktreeCommits }),
+    ...(worktreeUncommitted === undefined ? {} : { worktreeUncommitted }),
   }
 }

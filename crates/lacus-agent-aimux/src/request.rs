@@ -763,12 +763,32 @@ pub(crate) fn convert(
         kind,
         ProviderKind::OpenaiChat | ProviderKind::OpenaiCompatible
     ) {
+        let normalized_id = crate::driver::normalize_model_id_tail(&request.model_id);
         let capabilities =
             aimux_providers::openai::language_model_capabilities::get_model_capabilities(
-                &request.model_id,
+                &normalized_id,
             );
         if capabilities.is_reasoning_model {
             reasoning_model_rules(&mut options, kind, preset, &capabilities);
+        }
+    }
+    if *kind == ProviderKind::OpenaiResponses {
+        let normalized_id = crate::driver::normalize_model_id_tail(&request.model_id);
+        let capabilities =
+            aimux_providers::openai::language_model_capabilities::get_model_capabilities(
+                &normalized_id,
+            );
+        let effort = options
+            .provider_options
+            .as_ref()
+            .and_then(|p| p.get("openai"))
+            .and_then(|p| p.get("reasoningEffort"))
+            .and_then(Value::as_str);
+        if capabilities.is_reasoning_model
+            && !(capabilities.supports_non_reasoning_parameters && effort == Some("none"))
+        {
+            options.temperature = None;
+            options.top_p = None;
         }
     }
     // Same forwarding for the xAI Chat protocol's `max_completion_tokens`.
@@ -785,22 +805,27 @@ pub(crate) fn convert(
     // Anthropic can only continue stored thinking when this request asks for
     // thinking; with it off every stored thinking part is left out, exactly
     // as a part without continuation data for this protocol would be.
-    if *kind == ProviderKind::Anthropic
-        && !options
+    if *kind == ProviderKind::Anthropic {
+        let thinking_enabled = options
             .provider_options
             .as_ref()
             .and_then(|p| p.get("anthropic"))
             .and_then(|p| p.get("thinking"))
             .and_then(|p| p.get("type"))
             .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"))
-    {
-        strip_reasoning(
-            &mut options.prompt,
-            &mut cache_prefix_end,
-            &mut last_real_user_prompt_idx,
-            kind,
-        );
+            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"));
+        if thinking_enabled {
+            options.temperature = None;
+            options.top_p = None;
+            options.top_k = None;
+        } else {
+            strip_reasoning(
+                &mut options.prompt,
+                &mut cache_prefix_end,
+                &mut last_real_user_prompt_idx,
+                kind,
+            );
+        }
     }
     if *kind == ProviderKind::Bedrock
         && options

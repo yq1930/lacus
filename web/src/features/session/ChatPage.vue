@@ -767,7 +767,9 @@ async function stop(): Promise<void> {
 
 function stopRun(): void {
   if (stoppingLocal.value) return
-  if (view.value?.running === true && !view.value.stopping) stop().catch(failure)
+  if (!view.value?.stopping && (view.value?.running === true || view.value?.criticActive !== undefined)) {
+    stop().catch(failure)
+  }
 }
 
 // ⌘F, which AppShell hands to the pane the operator is in: the transcript's find bar.
@@ -1048,6 +1050,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @review="commands?.review('')"
       @commit="commit"
       @branch="branch"
+      @skip-critic="stopRun"
       @open-line="openLine"
       @open-member="(requestId) => panes.openMember(sessionId, requestId)"
       @quote="composer?.quote($event)"
@@ -1103,6 +1106,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       ref="composer"
       :draft-key="`session:${sessionId}:main`"
       :running="view.running"
+      :critic-active="view.criticActive !== undefined"
       :stopping="view.stopping || stoppingLocal"
       :model="view.model"
       :send="send"

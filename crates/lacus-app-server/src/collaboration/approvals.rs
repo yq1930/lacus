@@ -63,6 +63,7 @@ pub(super) struct Route {
     input_id: String,
     applied_seq: Option<u64>,
     turn_id: Option<String>,
+    carried_from_failed_turn: bool,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
@@ -369,6 +370,7 @@ impl CollaborationSession {
             input_id: event.id.clone(),
             applied_seq: None,
             turn_id: None,
+            carried_from_failed_turn: false,
         })
     }
 
@@ -582,21 +584,46 @@ impl CollaborationSession {
                         })
                         .map(|(id, _)| (id.clone(), undecided())),
                 ),
+                EventKind::TurnStart(data) => {
+                    for route in branch.approvals.values_mut() {
+                        if route.carried_from_failed_turn && route.turn_id.is_none() {
+                            route.turn_id = Some(data.turn_id.clone());
+                            route.carried_from_failed_turn = false;
+                        }
+                    }
+                }
                 EventKind::InputConsumed(data) => {
                     let turn = branch.current_turn.clone();
                     for route in branch.approvals.values_mut() {
                         if route.input_id == data.input_id {
                             route.turn_id = turn.clone();
+                            route.carried_from_failed_turn = false;
                         }
                     }
                 }
-                EventKind::TurnEnd(data) => removed.extend(
-                    branch
-                        .approvals
-                        .iter()
-                        .filter(|(_, route)| route.turn_id.as_ref() == Some(&data.turn_id))
-                        .map(|(id, _)| (id.clone(), undecided())),
-                ),
+                EventKind::TurnEnd(data) => {
+                    // When the leader's turn failed transiently (e.g. stream/API
+                    // error), keep pending approval routes alive across the retry
+                    // turn, but clear `turn_id` and mark them carried so either a
+                    // `StopInterrupt` or the next non-failed `TurnEnd` retires
+                    // them cleanly without leaking or freezing member watchdogs.
+                    if matches!(data.outcome, TurnOutcome::Failed { .. }) {
+                        for route in branch.approvals.values_mut() {
+                            if route.turn_id.as_ref() == Some(&data.turn_id) {
+                                route.turn_id = None;
+                                route.carried_from_failed_turn = true;
+                            }
+                        }
+                    } else {
+                        removed.extend(
+                            branch
+                                .approvals
+                                .iter()
+                                .filter(|(_, route)| route.turn_id.as_ref() == Some(&data.turn_id))
+                                .map(|(id, _)| (id.clone(), undecided())),
+                        );
+                    }
+                }
                 EventKind::InputDeleted(data) => removed.extend(
                     branch
                         .approvals

@@ -228,6 +228,11 @@ pub struct Fold {
     pub failed: HashSet<String>,
     /// Turn ends in this branch's local events.
     pub turn_ends: usize,
+    /// Error text of the latest failed turn, if any.
+    last_turn_error: Option<String>,
+    /// Number of automatic transient-failure recovery continuations issued
+    /// since the last completed turn or operator input.
+    transient_retries: u8,
     interrupts: Vec<u64>,
     continuations: Vec<u64>,
     decided: BTreeSet<String>,
@@ -274,6 +279,7 @@ enum FoldEntry {
     TurnEnd {
         sequence: u64,
         status: TurnStatus,
+        error: Option<String>,
     },
     TurnInterrupt {
         sequence: u64,
@@ -398,6 +404,10 @@ impl FoldEntry {
             EventKind::TurnEnd(data) => Some(Self::TurnEnd {
                 sequence,
                 status: TurnStatus::of(&data.outcome),
+                error: match &data.outcome {
+                    TurnOutcome::Failed { error } => Some(error.clone()),
+                    _ => None,
+                },
             }),
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Turn => {
                 Some(Self::TurnInterrupt { sequence })
@@ -473,12 +483,19 @@ impl Fold {
                 }
                 if *is_operator {
                     self.last_operator = *sequence;
+                    self.transient_retries = 0;
                 }
                 if let Some(after) = after {
                     self.decided.insert(after.clone());
                 }
                 if *is_continuation {
                     self.continuations.push(*sequence);
+                    if self
+                        .turn_end
+                        .is_some_and(|end| end.status == TurnStatus::Failed)
+                    {
+                        self.transient_retries = self.transient_retries.saturating_add(1);
+                    }
                 }
                 if let Some(evaluation) = evaluated_continuation {
                     self.evaluated_continuations.insert(*evaluation);
@@ -556,11 +573,19 @@ impl Fold {
                 self.driving.remove(input_id);
             }
             FoldEntry::TurnStart { sequence } => self.turn_start = *sequence,
-            FoldEntry::TurnEnd { sequence, status } => {
+            FoldEntry::TurnEnd {
+                sequence,
+                status,
+                error,
+            } => {
                 self.turn_end = Some(TurnEnd {
                     sequence: *sequence,
                     status: *status,
                 });
+                self.last_turn_error = error.clone();
+                if *status == TurnStatus::Completed {
+                    self.transient_retries = 0;
+                }
                 self.turn_ends += 1;
             }
             FoldEntry::TurnInterrupt { sequence } => {
@@ -639,6 +664,22 @@ pub fn decide_turn_end(fold: &Fold, limit: u64) -> Option<Decision> {
         });
     }
     if end.status == TurnStatus::Failed {
+        // Allow 1 automatic recovery continuation when a Goal turn failed due
+        // to an explicit transient network/HTTP/decoding error (never for
+        // non-transient model or tool failures).
+        if fold.transient_retries == 0
+            && !fold.turn_open()
+            && !fold.pending_driving()
+            && (fold.count() as u64) < limit
+            && fold
+                .last_turn_error
+                .as_deref()
+                .is_some_and(is_transient_goal_error)
+        {
+            return Some(Decision::Continuation {
+                count: fold.count() + 1,
+            });
+        }
         return Some(Decision::Pause {
             reason: "turn_failed",
         });
@@ -652,6 +693,25 @@ pub fn decide_turn_end(fold: &Fold, limit: u64) -> Option<Decision> {
     Some(Decision::Continuation {
         count: fold.count() + 1,
     })
+}
+
+fn is_transient_goal_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("529")
+        || lower.contains("overloaded")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("error decoding response body")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+        || lower.contains("stream closed")
+        || lower.contains("upstream_error")
+        || lower.contains("bad_gateway")
+        || lower.contains("gateway_timeout")
 }
 
 /// The decision for a `stop/interrupt {scope: turn}` at `sequence`.

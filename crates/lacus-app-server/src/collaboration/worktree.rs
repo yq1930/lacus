@@ -148,6 +148,27 @@ impl MemberWorktrees {
         Some((branch, root))
     }
 
+    /// Read-only inspection of `(branch, commits_ahead, uncommitted_files)`
+    /// without mutating or removing the worktree, used to record structured
+    /// activity on `collaboration/result`.
+    pub async fn inspect_summary(&self, member: &Path, leader: &Path) -> Option<(String, u64, u64)> {
+        let (branch, _, root) = self.checkout(member, leader).await?;
+        let leader_head = head(leader).await.ok()?;
+        let mut status = git(&root);
+        status.args(["status", "--porcelain"]);
+        let status_text = run(status, GIT_TIMEOUT).await.ok()?;
+        let uncommitted = status_text.lines().filter(|line| !line.is_empty()).count() as u64;
+        let mut count = git(&root);
+        count.args(["rev-list", "--count"]);
+        count.arg(format!("{leader_head}..HEAD"));
+        let commits = run(count, GIT_TIMEOUT)
+            .await
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        Some((branch, commits, uncommitted))
+    }
+
     /// The branch or short detached commit, whether HEAD is detached, and
     /// the root of the member worktree `member` works in, while it exists.
     async fn checkout(&self, member: &Path, leader: &Path) -> Option<(String, bool, PathBuf)> {

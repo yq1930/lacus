@@ -42,12 +42,38 @@ function readStoredCustomMode(): boolean {
 }
 /** Tracks whether the user explicitly selected the Custom efficiency tab before modifying individual controls. */
 export const efficiencyCustomMode = ref<boolean>(readStoredCustomMode())
+const SYNC_CHANNEL = "lacus:settings-sync"
+let syncChannel: BroadcastChannel | undefined
+function settingsSyncChannel(): BroadcastChannel | undefined {
+  if (syncChannel !== undefined) return syncChannel
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") return undefined
+  try {
+    syncChannel = new BroadcastChannel(SYNC_CHANNEL)
+    ;(syncChannel as unknown as { unref?: () => void }).unref?.()
+    syncChannel.onmessage = (event: MessageEvent) => {
+      const msg = event.data as { kind?: string; value?: ModelEfficiencySettings; enabled?: boolean } | undefined
+      if (msg?.kind === "model-efficiency" && msg.value !== undefined) {
+        currentEfficiency.value = msg.value
+        try { usePreferencesStore().autoCompactWindow = msg.value.autoCompactWindow ?? 0 } catch { /* Pinia may be inactive */ }
+      } else if (msg?.kind === "efficiency-custom-mode" && typeof msg.enabled === "boolean") {
+        efficiencyCustomMode.value = msg.enabled
+      }
+    }
+  } catch {
+    syncChannel = undefined
+  }
+  return syncChannel
+}
+settingsSyncChannel()
+
 export function setEfficiencyCustomMode(enabled: boolean): void {
   efficiencyCustomMode.value = enabled
   try {
-    if (typeof localStorage === "undefined") return
-    if (enabled) localStorage.setItem(CUSTOM_MODE_KEY, "1")
-    else localStorage.removeItem(CUSTOM_MODE_KEY)
+    if (typeof localStorage !== "undefined") {
+      if (enabled) localStorage.setItem(CUSTOM_MODE_KEY, "1")
+      else localStorage.removeItem(CUSTOM_MODE_KEY)
+    }
+    settingsSyncChannel()?.postMessage({ kind: "efficiency-custom-mode", enabled })
   } catch {
     // Ignore storage quota or privacy-mode failures.
   }
@@ -123,7 +149,11 @@ export function editModelEfficiency(patch: ModelEfficiencyPatch, current?: Model
       },
       clear: [],
     }, readModelEfficiencySettings)
-    return rememberEfficiency(updated)
+    const saved = rememberEfficiency(updated)
+    try {
+      settingsSyncChannel()?.postMessage({ kind: "model-efficiency", value: saved })
+    } catch { /* ignore cross-window broadcast errors */ }
+    return saved
   }
   const run = writeQueue.then(async () => {
     const base = currentEfficiency.value ?? current ?? await readModelEfficiency()

@@ -45,7 +45,7 @@ const MAX_PLAN_CHARS: usize = 40_000;
 /// Inputs read per page while looking for the branch's latest plan block.
 const PLAN_PAGE: u64 = 200;
 
-const TODO_DESCRIPTION: &str = "Create or replace the task list for the current work; each call sends the whole list. The user sees the list while you work. Use it when the work has three or more steps or the user gives several tasks, not for a single quick step. Keep one task in_progress at a time, mark each completed as soon as it is done, and add tasks you discover.";
+const TODO_DESCRIPTION: &str = "Create, replace, or incrementally patch the task list for the current work. The user sees the list while you work. Use it when the work has three or more steps or the user gives several tasks, not for a single quick step. Keep one task in_progress at a time, mark each completed as soon as it is done, and add tasks you discover. Use mode=\"patch\" with item ids to update individual items safely without rewriting a long list.";
 const EXIT_DESCRIPTION: &str = "Submit the plan for the user's review and leave plan mode. Call it only while plan mode is on and the plan is complete: markdown that starts with a # heading and names the changes, the files and how they will be checked. The user either approves it, which turns plan mode off so you carry it out, or asks for changes, which keeps plan mode on.";
 const PLAN_ON: &str = "Plan mode is on. Investigate and design without changing anything: read and search, but make no edits and run no commands that change files or state; the session stays read-only until the user approves a plan. Ask the user when a decision is theirs. When the plan is complete, call exit_plan_mode with it.";
 const PLAN_OFF: &str =
@@ -72,17 +72,33 @@ enum TodoStatus {
     Completed,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TodoWriteMode {
+    #[default]
+    Replace,
+    Patch,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct TodoItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     content: String,
     status: TodoStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_session_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TodoInput {
     todos: Vec<TodoItem>,
+    #[serde(default)]
+    mode: TodoWriteMode,
 }
 
 /// `&`, `<`, `>` and `"` as entities, so a block's text cannot close or
@@ -107,14 +123,35 @@ fn block_input(text: String, key: &str, retire: bool) -> InputMessageData {
     }
 }
 
-/// The checked list, or the reason the model reads.
-fn parse_todos(call: &ToolCall) -> Result<Vec<TodoItem>, String> {
+fn unescape(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+fn clean_optional_field(raw: Option<String>, max_chars: usize, name: &str) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let cleaned = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if cleaned.chars().count() > max_chars {
+        return Err(format!("task {name} must be at most {max_chars} characters"));
+    }
+    Ok(Some(cleaned))
+}
+
+/// The checked list and write mode, or the reason the model reads.
+fn parse_todos(call: &ToolCall) -> Result<(Vec<TodoItem>, TodoWriteMode), String> {
     let input: TodoInput = serde_json::from_value(Value::Object(call.input.clone()))
         .map_err(|error| format!("Invalid todo_write input: {error}"))?;
     if input.todos.len() > MAX_TODOS {
         return Err(format!("todos holds at most {MAX_TODOS} tasks"));
     }
-    input
+    let items: Result<Vec<TodoItem>, String> = input
         .todos
         .into_iter()
         .map(|item| {
@@ -128,16 +165,23 @@ fn parse_todos(call: &ToolCall) -> Result<Vec<TodoItem>, String> {
                     "each task's content must be 1 to {MAX_TODO_CHARS} characters"
                 ));
             }
+            let id = clean_optional_field(item.id, 64, "id")?;
+            let verify = clean_optional_field(item.verify, 160, "verify")?;
+            let owner_session_id = clean_optional_field(item.owner_session_id, 128, "ownerSessionId")?;
             Ok(TodoItem {
+                id,
                 content,
                 status: item.status,
+                verify,
+                owner_session_id,
             })
         })
-        .collect()
+        .collect();
+    Ok((items?, input.mode))
 }
 
 /// The task list's block: one line per task, `[x]` done, `[>]` in progress,
-/// `[ ]` pending.
+/// `[ ]` pending, with optional inline metadata tags when provided.
 fn todo_block(todos: &[TodoItem]) -> String {
     let completed = todos
         .iter()
@@ -151,7 +195,18 @@ fn todo_block(todos: &[TodoItem]) -> String {
                 TodoStatus::InProgress => "[>]",
                 TodoStatus::Pending => "[ ]",
             };
-            format!("{mark} {}", escape(&item.content))
+            let mut line = format!("{mark} ");
+            if let Some(id) = &item.id {
+                line.push_str(&format!("[id:{}] ", escape(id)));
+            }
+            line.push_str(&escape(&item.content));
+            if let Some(verify) = &item.verify {
+                line.push_str(&format!(" {{verify: {}}}", escape(verify)));
+            }
+            if let Some(owner) = &item.owner_session_id {
+                line.push_str(&format!(" {{owner: {}}}", escape(owner)));
+            }
+            line
         })
         .collect();
     format!(
@@ -159,6 +214,64 @@ fn todo_block(todos: &[TodoItem]) -> String {
         todos.len(),
         lines.join("\n")
     )
+}
+
+fn parse_todo_block(block: &str) -> Vec<TodoItem> {
+    let lines: Vec<&str> = block.lines().collect();
+    if lines.len() < 2 {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for raw in &lines[1..lines.len().saturating_sub(1)] {
+        let status = match raw.get(..3) {
+            Some("[x]") => TodoStatus::Completed,
+            Some("[>]") => TodoStatus::InProgress,
+            Some("[ ]") => TodoStatus::Pending,
+            _ => continue,
+        };
+        let mut rest = raw.get(4..).unwrap_or("").trim();
+        let mut id = None;
+        if let Some(after) = rest.strip_prefix("[id:")
+            && let Some(end) = after.find(']')
+        {
+            let parsed = unescape(&after[..end]);
+            if !parsed.is_empty() {
+                id = Some(parsed);
+            }
+            rest = after[end + 1..].trim_start();
+        }
+        let mut owner_session_id = None;
+        if let Some((before, after)) = rest.rsplit_once(" {owner: ")
+            && let Some(val) = after.strip_suffix('}')
+        {
+            let parsed = unescape(val);
+            if !parsed.is_empty() {
+                owner_session_id = Some(parsed);
+            }
+            rest = before.trim_end();
+        }
+        let mut verify = None;
+        if let Some((before, after)) = rest.rsplit_once(" {verify: ")
+            && let Some(val) = after.strip_suffix('}')
+        {
+            let parsed = unescape(val);
+            if !parsed.is_empty() {
+                verify = Some(parsed);
+            }
+            rest = before.trim_end();
+        }
+        let content = unescape(rest.trim());
+        if !content.is_empty() {
+            items.push(TodoItem {
+                id,
+                content,
+                status,
+                verify,
+                owner_session_id,
+            });
+        }
+    }
+    items
 }
 
 fn todo_summary(todos: &[TodoItem]) -> String {
@@ -475,10 +588,112 @@ impl Planning {
         Ok(true)
     }
 
+    async fn current_todos(&self, branch: &str) -> Result<Vec<TodoItem>, AgentError> {
+        let mut cursor: Option<String> = None;
+        loop {
+            let page_size = if cursor.is_some() {
+                PLAN_PAGE + 1
+            } else {
+                PLAN_PAGE
+            };
+            let reply = self
+                .tree
+                .query(
+                    branch.to_owned(),
+                    TimelineQuery {
+                        omit_request_bodies: false,
+                        scope: TimelineQueryScope::Chain,
+                        from_event: cursor.clone(),
+                        from_sequence: None,
+                        order_by: TimelineQueryOrderBy::Sequence,
+                        direction: TimelineQueryDirection::Descending,
+                        include_publishing: true,
+                        kinds: vec!["input/message".to_owned()],
+                        flags: Vec::new(),
+                        event_id: None,
+                        predicate: None,
+                        limit: NonZeroU64::new(page_size).expect("nonzero page"),
+                        offset: 0,
+                    },
+                )
+                .await?;
+            let boundary = cursor.as_deref().is_some_and(|boundary| {
+                reply
+                    .events
+                    .first()
+                    .is_some_and(|event| event.id == boundary)
+            });
+            let events = reply.events.as_slice();
+            let events = if boundary { &events[1..] } else { events };
+            for event in events {
+                let EventKind::InputMessage(data) = &event.kind else {
+                    continue;
+                };
+                for block in &data.blocks {
+                    let InputBlock::Raw { text, key, retire } = block;
+                    if key.as_deref() == Some(TODO_KEY) {
+                        return Ok(if *retire {
+                            Vec::new()
+                        } else {
+                            parse_todo_block(text)
+                        });
+                    }
+                }
+            }
+            if (events.len() as u64) < PLAN_PAGE {
+                return Ok(Vec::new());
+            }
+            let Some(last) = events.last() else {
+                return Ok(Vec::new());
+            };
+            cursor = Some(last.id.clone());
+        }
+    }
+
     async fn todo(&self, call: ToolCall, context: ToolExecutionContext) -> ToolResult {
-        let todos = match parse_todos(&call) {
-            Ok(todos) => todos,
+        let (incoming, mode) = match parse_todos(&call) {
+            Ok(parsed) => parsed,
             Err(reason) => return ToolResult::error(reason),
+        };
+        let todos = match mode {
+            TodoWriteMode::Replace => incoming,
+            TodoWriteMode::Patch => {
+                let mut existing = match self.current_todos(&context.branch_id).await {
+                    Ok(list) => list,
+                    Err(error) => {
+                        return ToolResult::error(format!(
+                            "Could not read existing task list for patch: {error}"
+                        ));
+                    }
+                };
+                for patch in incoming {
+                    let matched = if let Some(ref patch_id) = patch.id {
+                        existing
+                            .iter_mut()
+                            .find(|item| item.id.as_deref() == Some(patch_id.as_str()))
+                    } else {
+                        existing
+                            .iter_mut()
+                            .find(|item| item.content == patch.content)
+                    };
+                    if let Some(target) = matched {
+                        target.content = patch.content;
+                        target.status = patch.status;
+                        if patch.verify.is_some() {
+                            target.verify = patch.verify;
+                        }
+                        if patch.owner_session_id.is_some() {
+                            target.owner_session_id = patch.owner_session_id;
+                        }
+                    } else {
+                        existing.push(patch);
+                    }
+                }
+                if existing.len() > MAX_TODOS {
+                    return ToolResult::error(format!("todos holds at most {MAX_TODOS} tasks"));
+                }
+                existing
+            }
         };
         let input = block_input(todo_block(&todos), TODO_KEY, todos.is_empty());
         if let Err(error) = self.tree.input(context.branch_id, input).await {
@@ -755,17 +970,26 @@ fn todo_definition() -> ToolDefinition {
             "additionalProperties": false,
             "required": ["todos"],
             "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["replace", "patch"],
+                    "default": "replace",
+                    "description": "\"replace\" (default) replaces the entire list; \"patch\" updates matching items by id (or content) and appends new ones without dropping untouched items."
+                },
                 "todos": {
                     "type": "array",
                     "maxItems": MAX_TODOS,
-                    "description": "The whole list, in order; an empty list clears it.",
+                    "description": "The task list (or patch subset when mode=\"patch\"); an empty list with mode=\"replace\" clears it.",
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
                         "required": ["content", "status"],
                         "properties": {
+                            "id": {"type": "string", "maxLength": 64, "description": "Optional stable task id for incremental patch updates."},
                             "content": {"type": "string", "maxLength": MAX_TODO_CHARS, "description": "The task as a short imperative line."},
-                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                            "verify": {"type": "string", "maxLength": 160, "description": "Optional concrete verification command or acceptance check for this step."},
+                            "ownerSessionId": {"type": "string", "maxLength": 128, "description": "Optional Collaboration member sessionId assigned to this step."}
                         }
                     }
                 }

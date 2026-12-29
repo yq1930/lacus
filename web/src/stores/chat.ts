@@ -1,4 +1,4 @@
-import { shallowReactive } from "vue"
+import { onScopeDispose, shallowReactive } from "vue"
 import { defineStore } from "pinia"
 import { Projection, type BackgroundTask, type MemberTask, type TimelineRow, type TranscriptRows } from "../projection"
 import { Lines, type LineView } from "../lines"
@@ -8,7 +8,7 @@ import type { Loop } from "../repeat"
 import type { TokenTarget } from "../budget"
 import { canChooseWorkspace as inDesktopShell, notifyDesktop, soloWindow } from "../desktop"
 import { translate, type TranslationKey } from "../i18n"
-import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type CriticProgress, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport, type UsageTotals } from "../rpc/protocol"
+import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, type CriticProgress, type LastAuditOutcome, type ModelId, type ModelProgress, type ModelRetry, type Notification, type PendingPlan, type PendingQuestion, type PermissionPolicy, type QueuedInput, type SessionEvent, type SuggestionOffer, type TodoItem, type UsageReport, type UsageTotals } from "../rpc/protocol"
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
@@ -70,6 +70,8 @@ export type SessionView = {
   reviews: PendingPlan[]
   /** Whether plan mode is on for the main line. */
   planning: boolean
+  /** The main line's persisted approved plan markdown, when available. */
+  approvedPlan?: string
   /** The main line's task list. */
   todos: TodoItem[]
   backgroundTasks: SessionTask[]
@@ -111,6 +113,8 @@ export type SessionView = {
   suggestion: SuggestionOffer | undefined
   /** In-flight Intelligence Boost Critic review after a turn finishes, while active. */
   criticActive?: CriticProgress
+  /** Most recent Intelligence Boost Gate/Critic/Escalation audit outcome observed on main. */
+  lastAuditOutcome?: LastAuditOutcome
   /** The main line's context reading, shared by the details panel; read by the chat page. */
   contextUsage?: ContextUsage
   /** The Session's model usage report, shared by the details panel; read by the chat page. */
@@ -158,6 +162,9 @@ type Channel = {
   historyQueue: string[]
   historyRunning: boolean
   publishTimer: ReturnType<typeof setTimeout> | undefined
+  runFinishedTimer: ReturnType<typeof setTimeout> | undefined
+  /** Whether main's latest run ended live and still owes a debounced desktop completion alert. */
+  pendingRunFinished: boolean
   history?: HistoryWindow
   olderRequest?: Promise<boolean>
   /** The main line's latest turn that completed live, published with the rest of the view. */
@@ -262,6 +269,7 @@ export const useChatStore = defineStore("chat", () => {
       questions: [],
       reviews: [],
       planning: false,
+      approvedPlan: undefined,
       todos: [],
       backgroundTasks: [],
       members: [],
@@ -283,6 +291,7 @@ export const useChatStore = defineStore("chat", () => {
       failedTurn: undefined,
       suggestion: undefined,
       criticActive: undefined,
+      lastAuditOutcome: undefined,
       contextUsage: undefined,
       usageReport: undefined,
     })
@@ -303,6 +312,8 @@ export const useChatStore = defineStore("chat", () => {
       historyQueue: [],
       historyRunning: false,
       publishTimer: undefined,
+      runFinishedTimer: undefined,
+      pendingRunFinished: false,
       throttleNoted: false,
     }
     channels.set(sessionId, channel)
@@ -342,6 +353,7 @@ export const useChatStore = defineStore("chat", () => {
     view.approvals = []
     view.suggestion = undefined
     view.criticActive = undefined
+    clearRunFinishedTimer(channel)
     channel.main.syncing = true
     channel.main.done = false
     channel.main.error = ""
@@ -473,11 +485,44 @@ export const useChatStore = defineStore("chat", () => {
     view.queued = []
     view.suggestion = undefined
     view.criticActive = undefined
+    view.lastAuditOutcome = undefined
     view.retry = undefined
+    clearRunFinishedTimer(channel)
     view.loadingOlder = false
     useSessionsStore().forget(view.sessionId)
     useUiStore().resetSessionTabs(view.sessionId)
   }
+
+  function clearRunFinishedTimer(channel: Channel, resetPending = true): void {
+    clearTimeout(channel.runFinishedTimer)
+    channel.runFinishedTimer = undefined
+    if (resetPending) channel.pendingRunFinished = false
+  }
+
+  function scheduleRunFinished(channel: Channel): void {
+    clearTimeout(channel.runFinishedTimer)
+    channel.runFinishedTimer = setTimeout(() => {
+      channel.runFinishedTimer = undefined
+      if (
+        !channel.pendingRunFinished
+        || channel.syncing
+        || channel.view.status === "closed"
+        || channel.view.running
+        || channel.view.criticActive !== undefined
+      ) return
+      channel.pendingRunFinished = false
+      alertUser(channel, "desktop.runFinished")
+      useUiStore().markUnread(channel.view.sessionId)
+    }, 450)
+  }
+
+  onScopeDispose(() => {
+    for (const channel of channels.values()) {
+      clearTimeout(channel.publishTimer)
+      channel.publishTimer = undefined
+      clearRunFinishedTimer(channel)
+    }
+  })
 
   function alertUser(channel: Channel, key: TranslationKey): void {
     // The main window alerts for every Session; a Session window would alert twice.
@@ -514,6 +559,9 @@ export const useChatStore = defineStore("chat", () => {
     switch (notification.method) {
       case "session.event": {
         const branchId = notification.branchId
+        if (branchId === MAIN_BRANCH && notification.event.content.kind === "turn-start") {
+          clearRunFinishedTimer(channel)
+        }
         const stream = ensureBranch(channel, branchId)
         if (stream.syncing) {
           channel.lines.apply(branchId, notification.event)
@@ -536,10 +584,14 @@ export const useChatStore = defineStore("chat", () => {
       }
       case "session.state": {
         if (notification.branchId === MAIN_BRANCH) {
-          if (view.running && !notification.running) {
+          if (notification.running) {
+            clearRunFinishedTimer(channel)
+          } else if (view.running && !notification.running) {
             refreshDirectorySoon()
-            alertUser(channel, "desktop.runFinished")
-            useUiStore().markUnread(view.sessionId)
+            if (!channel.replayingAttach) {
+              channel.pendingRunFinished = true
+              if (view.criticActive === undefined) scheduleRunFinished(channel)
+            }
           }
         }
         channel.states.set(notification.branchId, { running: notification.running, stopping: notification.stopping })
@@ -576,9 +628,22 @@ export const useChatStore = defineStore("chat", () => {
       case "suggestionCleared":
         if (view.suggestion?.turnId === notification.turnId) view.suggestion = undefined
         break
+      case "intelligenceBoostGate":
+        if (notification.branchId === MAIN_BRANCH) {
+          clearRunFinishedTimer(channel)
+          view.lastAuditOutcome = {
+            phase: "gate",
+            verdict: "triggered",
+            ...(notification.gapsCount === undefined ? {} : { gapsCount: notification.gapsCount }),
+            at: Date.now(),
+          }
+        }
+        break
       case "intelligenceBoostCritic":
         if (notification.branchId === MAIN_BRANCH) {
           if (notification.active) {
+            // Pause the completion alert while Critic/Escalation audits, keeping pendingRunFinished so terminal PASS still notifies.
+            clearRunFinishedTimer(channel, false)
             view.criticActive = {
               startedAt: Date.now(),
               ...(notification.turnStartSeq === undefined ? {} : { turnStartSeq: notification.turnStartSeq }),
@@ -594,6 +659,20 @@ export const useChatStore = defineStore("chat", () => {
             || notification.turnStartSeq >= view.criticActive.turnStartSeq
           ) {
             view.criticActive = undefined
+            const verdict = notification.verdict ?? "done"
+            view.lastAuditOutcome = {
+              phase: notification.phase ?? "critic",
+              verdict,
+              ...(notification.model === undefined ? {} : { model: notification.model }),
+              ...(notification.toolSteps === undefined ? {} : { toolSteps: notification.toolSteps }),
+              ...(notification.durationMs === undefined ? {} : { durationMs: notification.durationMs }),
+              at: Date.now(),
+            }
+            if (verdict === "revise" || verdict === "rescue" || verdict === "cancelled") {
+              clearRunFinishedTimer(channel)
+            } else if (channel.pendingRunFinished && !view.running && !view.stopping && !channel.replayingAttach) {
+              scheduleRunFinished(channel)
+            }
           }
         }
         break
@@ -656,6 +735,8 @@ export const useChatStore = defineStore("chat", () => {
     if (visible && branchId === MAIN_BRANCH) {
       channel.history?.events.push(event)
       if (event.content.kind === "turn-start") {
+        clearTimeout(channel.runFinishedTimer)
+        channel.runFinishedTimer = undefined
         channel.view.criticActive = undefined
         if (channel.live) channel.failedTurn = undefined
       } else if (event.content.kind === "turn-end" && channel.live) {
@@ -1029,6 +1110,7 @@ export const useChatStore = defineStore("chat", () => {
       for (const review of reviewed) channel.asked.add(`plan:${review.requestId}:${review.callId}`)
       if (reviewed.length > 0) alertUser(channel, "desktop.needsPlanReview")
       view.planning = channel.main.projection.planningFold.planning
+      view.approvedPlan = channel.main.projection.planningFold.approvedPlan
       view.todos = channel.main.projection.planningFold.todos()
       view.backgroundTasks = [
         ...[...channel.main.projection.backgroundTasks.values()].map((task) => ({ ...task, branchId: MAIN_BRANCH })),
@@ -1114,9 +1196,19 @@ export const useChatStore = defineStore("chat", () => {
     if (view !== undefined && branchId === MAIN_BRANCH) {
       view.suggestion = undefined
       view.criticActive = undefined
+      const channel = channels.get(sessionId)
+      if (channel !== undefined) clearRunFinishedTimer(channel)
     }
     return calls.submit(...args)
   }
-  const { retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
+  function stop(...args: Parameters<typeof calls.stop>): ReturnType<typeof calls.stop> {
+    const [sessionId, branchId] = args
+    if (branchId === undefined || branchId === MAIN_BRANCH) {
+      const channel = channels.get(sessionId)
+      if (channel !== undefined) clearRunFinishedTimer(channel)
+    }
+    return calls.stop(...args)
+  }
+  const { retry, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
   return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, callOutput: calls.callOutput, moveCall: calls.moveCall, stopTask: calls.stopTask }
 })

@@ -34,6 +34,8 @@ const MAX_SCAN_FILE_BYTES: u64 = 1024 * 1024;
 const WALK_TIME_BUDGET: Duration = Duration::from_millis(2_500);
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_CALLS_PER_ROUND: usize = 6;
+const SYNTHESIS_RESERVE: Duration = Duration::from_secs(25);
+const MAX_UNTRACKED_DIFF_FILES: usize = 6;
 
 pub(super) struct ToolAuditParams {
     pub cwd: PathBuf,
@@ -46,6 +48,8 @@ pub(super) struct ToolAuditParams {
     pub max_tool_rounds: u8,
     pub total_timeout: Duration,
     pub enable_tools: bool,
+    pub task_base_head: Option<String>,
+    pub focus_files: Vec<String>,
 }
 
 pub(super) struct ToolAuditOutcome {
@@ -164,14 +168,28 @@ pub(super) async fn run_tool_enabled_audit(
     let tools = read_only_tool_definitions();
     let mut messages = vec![initial_user];
     let mut inspection_log: Vec<String> = Vec::new();
+    let mut analysis_notes: Vec<String> = Vec::new();
     let mut tool_steps = 0usize;
 
     for round in 0..params.max_tool_rounds {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            if tool_steps > 0 {
+                break;
+            }
             return Err(AuxiliaryError {
                 code: AuxiliaryErrorCode::Cancelled,
                 message: "Audit deadline exceeded".into(),
             });
+        };
+        if tool_steps > 0 && remaining <= SYNTHESIS_RESERVE {
+            break;
+        }
+        let step_budget = if tool_steps > 0 {
+            remaining
+                .saturating_sub(Duration::from_secs(20))
+                .max(Duration::from_secs(10))
+        } else {
+            remaining
         };
         let request = AuxiliaryRequest {
             system: Some(params.system_prompt.clone()),
@@ -182,7 +200,7 @@ pub(super) async fn run_tool_enabled_audit(
         };
         let step_cancel = cancel.child_token();
         let reply = match tokio::time::timeout(
-            remaining,
+            step_budget,
             auxiliary.0.complete_with_tools(
                 params.model.clone(),
                 request,
@@ -194,8 +212,6 @@ pub(super) async fn run_tool_enabled_audit(
         {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) if round == 0 && error.code == AuxiliaryErrorCode::InvalidRequest => {
-                // Model or host does not accept tool definitions in auxiliary
-                // mode; fall back seamlessly to a single-shot audit.
                 let fallback = run_single_shot(
                     auxiliary,
                     &params.model,
@@ -217,6 +233,9 @@ pub(super) async fn run_tool_enabled_audit(
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 step_cancel.cancel();
+                if tool_steps > 0 {
+                    break;
+                }
                 return Err(AuxiliaryError {
                     code: AuxiliaryErrorCode::Cancelled,
                     message: "Audit timed out".into(),
@@ -231,8 +250,11 @@ pub(super) async fn run_tool_enabled_audit(
                 tool_steps,
             });
         }
+        let note = reply.text.trim();
+        if !note.is_empty() {
+            analysis_notes.push(format!("Round {}: {}", round + 1, clip_chars(note, 600)));
+        }
 
-        // Preserve native assistant parts (including Thinking + ToolUse + providerMetadata).
         messages.push(Message {
             role: Role::Assistant,
             content: MessageContent::Parts(reply.parts),
@@ -253,7 +275,14 @@ pub(super) async fn run_tool_enabled_audit(
                 )
             } else {
                 tool_steps += 1;
-                execute_read_only_tool(&params.cwd, &call, &cancel).await
+                execute_read_only_tool(
+                    &params.cwd,
+                    &call,
+                    params.task_base_head.as_deref(),
+                    &params.focus_files,
+                    &cancel,
+                )
+                .await
             };
             let args_summary = serde_json::to_string(&call.input).unwrap_or_default();
             inspection_log.push(format!(
@@ -275,13 +304,19 @@ pub(super) async fn run_tool_enabled_audit(
         });
     }
 
-    // Tool budget reached: synthesize into a pure text-only prompt (no
-    // `ToolUse`/`ToolResult` blocks with `tools = None`, which Anthropic and
-    // Bedrock reject with HTTP 400) so the audit always concludes cleanly.
+    let prior_notes = if analysis_notes.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n## Prior Analysis Notes From Inspection Rounds\n{}",
+            clip_chars(&analysis_notes.join("\n"), 3_000)
+        )
+    };
     let synthesis_prompt = format!(
-        "{initial_prompt_text}\n\n## Additional Evidence Collected via Read-Only Inspection Tools\n{}\n\nInspection tool budget reached. Deliver your final response now strictly following the required format with no further tool calls.",
+        "{initial_prompt_text}{prior_notes}\n\n## Additional Evidence Collected via Read-Only Inspection Tools\n{}\n\nInspection budget reached. Deliver your final response now strictly following the required format with no further tool calls.",
         clip_chars(&inspection_log.join("\n\n"), 18_000)
     );
+    let synthesis_deadline = deadline.max(Instant::now() + Duration::from_secs(20));
     let synthesis_messages = vec![Message {
         role: Role::User,
         content: MessageContent::Parts(vec![MessagePart::Text {
@@ -299,7 +334,7 @@ pub(super) async fn run_tool_enabled_audit(
         params.max_output_tokens,
         &params.session_id,
         &params.reasoning_effort,
-        deadline,
+        synthesis_deadline,
         cancel,
     )
     .await?;
@@ -361,6 +396,8 @@ async fn run_single_shot(
 async fn execute_read_only_tool(
     cwd: &Path,
     call: &ToolCall,
+    task_base_head: Option<&str>,
+    focus_files: &[String],
     cancel: &CancellationToken,
 ) -> (String, bool) {
     match call.name.as_str() {
@@ -376,7 +413,9 @@ async fn execute_read_only_tool(
         "critic_search_code" => {
             let cwd = cwd.to_path_buf();
             let input = call.input.clone();
-            match tokio::task::spawn_blocking(move || tool_search_code(&cwd, &input)).await {
+            let focus = focus_files.to_vec();
+            match tokio::task::spawn_blocking(move || tool_search_code(&cwd, &input, &focus)).await
+            {
                 Ok(Ok(text)) => (text, false),
                 Ok(Err(err)) => (err, true),
                 Err(err) => (format!("Search task failed: {err}"), true),
@@ -385,13 +424,14 @@ async fn execute_read_only_tool(
         "critic_list_files" => {
             let cwd = cwd.to_path_buf();
             let input = call.input.clone();
-            match tokio::task::spawn_blocking(move || tool_list_files(&cwd, &input)).await {
+            let focus = focus_files.to_vec();
+            match tokio::task::spawn_blocking(move || tool_list_files(&cwd, &input, &focus)).await {
                 Ok(Ok(text)) => (text, false),
                 Ok(Err(err)) => (err, true),
                 Err(err) => (format!("List task failed: {err}"), true),
             }
         }
-        "critic_git_diff" => tool_git_diff(cwd, &call.input, cancel).await,
+        "critic_git_diff" => tool_git_diff(cwd, &call.input, task_base_head, cancel).await,
         other => (format!("Unknown read-only critic tool: {other}"), true),
     }
 }
@@ -602,24 +642,36 @@ fn tool_read_file(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<S
     Ok(out)
 }
 
-fn collect_workspace_files(root: &Path, start: &Path, deadline: Instant) -> Vec<PathBuf> {
+fn collect_workspace_files(
+    root: &Path,
+    start: &Path,
+    focus_files: &[String],
+    deadline: Instant,
+) -> Vec<PathBuf> {
+    if start.is_file() {
+        if let Ok(meta) = std::fs::symlink_metadata(start)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= MAX_SCAN_FILE_BYTES
+            && !is_sensitive_path(start)
+            && start.starts_with(root)
+        {
+            return vec![start.to_path_buf()];
+        }
+        return Vec::new();
+    }
+
+    if let Some(mut git_files) = collect_git_ls_files(root, start) {
+        prioritize_focus_files(root, &mut git_files, focus_files);
+        git_files.truncate(MAX_WALK_FILES);
+        return git_files;
+    }
+
     let mut files = Vec::new();
-    let mut stack = vec![start.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut queue = std::collections::VecDeque::from([start.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
         if files.len() >= MAX_WALK_FILES || Instant::now() >= deadline {
             break;
-        }
-        if dir.is_file() {
-            if let Ok(meta) = std::fs::symlink_metadata(&dir)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-                && meta.len() <= MAX_SCAN_FILE_BYTES
-                && !is_sensitive_path(&dir)
-                && dir.starts_with(root)
-            {
-                files.push(dir);
-            }
-            continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -641,7 +693,7 @@ fn collect_workspace_files(root: &Path, start: &Path, deadline: Instant) -> Vec<
             };
             if meta.is_dir() {
                 if !is_ignored_dir(name) {
-                    stack.push(child);
+                    queue.push_back(child);
                 }
             } else if meta.is_file()
                 && meta.len() <= MAX_SCAN_FILE_BYTES
@@ -652,10 +704,103 @@ fn collect_workspace_files(root: &Path, start: &Path, deadline: Instant) -> Vec<
             }
         }
     }
+    prioritize_focus_files(root, &mut files, focus_files);
     files
 }
 
-fn tool_search_code(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<String, String> {
+fn collect_git_ls_files(root: &Path, start: &Path) -> Option<Vec<PathBuf>> {
+    let rel = start.strip_prefix(root).ok()?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ]);
+    if !rel.as_os_str().is_empty() {
+        cmd.arg(rel);
+    } else {
+        cmd.arg(".");
+    }
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut files = Vec::new();
+    for raw in output.stdout.split(|b| *b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(rel_str) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let full = root.join(rel_str);
+        if is_sensitive_path(&full) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= MAX_SCAN_FILE_BYTES {
+            files.push(full);
+        }
+    }
+    Some(files)
+}
+
+fn prioritize_focus_files(root: &Path, files: &mut [PathBuf], focus_files: &[String]) {
+    if focus_files.is_empty() {
+        return;
+    }
+    let focus_dirs: Vec<String> = focus_files
+        .iter()
+        .filter_map(|p| {
+            let norm = p.replace('\\', "/");
+            norm.rsplit_once('/').map(|(dir, _)| format!("{dir}/"))
+        })
+        .collect();
+    let focus_roots: Vec<String> = focus_files
+        .iter()
+        .filter_map(|p| {
+            let norm = p.replace('\\', "/");
+            let mut parts = norm.split('/');
+            let first = parts.next()?;
+            let second = parts.next();
+            Some(match second {
+                Some(seg) if matches!(first, "crates" | "packages" | "apps") => {
+                    format!("{first}/{seg}/")
+                }
+                _ => format!("{first}/"),
+            })
+        })
+        .collect();
+    files.sort_by_key(|path| {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let rank = if focus_dirs.iter().any(|dir| rel.starts_with(dir)) {
+            0u8
+        } else if focus_roots.iter().any(|dir| rel.starts_with(dir)) {
+            1u8
+        } else {
+            2u8
+        };
+        (rank, rel)
+    });
+}
+
+fn tool_search_code(
+    cwd: &Path,
+    input: &lacus_agent_types::JsonObject,
+    focus_files: &[String],
+) -> Result<String, String> {
     let root = canonical_root(cwd)?;
     let pattern = input
         .get("pattern")
@@ -696,7 +841,7 @@ fn tool_search_code(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result
         .map_err(|err| format!("Invalid search pattern: {err}"))?;
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let files = collect_workspace_files(&root, &start, deadline);
+    let files = collect_workspace_files(&root, &start, focus_files, deadline);
     let mut matches = Vec::new();
     let mut total_chars = 0usize;
     'outer: for file in files {
@@ -736,7 +881,11 @@ fn tool_search_code(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result
     }
 }
 
-fn tool_list_files(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<String, String> {
+fn tool_list_files(
+    cwd: &Path,
+    input: &lacus_agent_types::JsonObject,
+    focus_files: &[String],
+) -> Result<String, String> {
     let root = canonical_root(cwd)?;
     let start = match input
         .get("path")
@@ -759,7 +908,7 @@ fn tool_list_files(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<
         .unwrap_or(50);
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let files = collect_workspace_files(&root, &start, deadline);
+    let files = collect_workspace_files(&root, &start, focus_files, deadline);
     let mut listed = Vec::new();
     for file in files {
         let rel = file
@@ -787,6 +936,7 @@ fn tool_list_files(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<
 async fn tool_git_diff(
     cwd: &Path,
     input: &lacus_agent_types::JsonObject,
+    task_base_head: Option<&str>,
     cancel: &CancellationToken,
 ) -> (String, bool) {
     let root = match canonical_root(cwd) {
@@ -827,8 +977,11 @@ async fn tool_git_diff(
         None => None,
     };
 
+    let base_ref = task_base_head
+        .filter(|sha| !sha.trim().is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("HEAD");
     let mut command = git_workspace::git(&root);
-    command.args(["diff", "HEAD", "--no-color", "--"]);
+    command.args(["diff", base_ref, "--no-color", "--"]);
     if let Some(rel) = &scoped_rel {
         command.arg(rel);
     } else {
@@ -841,7 +994,6 @@ async fn tool_git_diff(
     let diff = match output {
         Ok(text) => text,
         Err(_) => {
-            // Unborn HEAD fallback (fresh repo with no commits yet).
             let mut fallback = git_workspace::git(&root);
             fallback.args(["diff", "--no-color", "--"]);
             if let Some(rel) = &scoped_rel {
@@ -855,15 +1007,68 @@ async fn tool_git_diff(
             }
         }
     };
-    let diff = filter_sensitive_diff_hunks(&diff);
-    if diff.trim().is_empty() {
-        return ("No uncommitted diff against HEAD.".into(), false);
-    }
-    let total = diff.chars().count();
-    if total <= MAX_DIFF_CHARS {
-        (diff, false)
+    let mut combined = filter_sensitive_diff_hunks(&diff);
+
+    let mut untracked_cmd = git_workspace::git(&root);
+    untracked_cmd.args(["ls-files", "--others", "--exclude-standard", "--"]);
+    if let Some(rel) = &scoped_rel {
+        untracked_cmd.arg(rel);
     } else {
-        let clipped: String = diff.chars().take(MAX_DIFF_CHARS).collect();
+        untracked_cmd.arg(".");
+    }
+    if let Ok(untracked_list) =
+        git_workspace::run_cancelled(untracked_cmd, Duration::from_secs(3), cancel).await
+    {
+        let mut added = 0usize;
+        for rel_line in untracked_list.lines() {
+            if added >= MAX_UNTRACKED_DIFF_FILES {
+                break;
+            }
+            let rel_path = rel_line.trim();
+            if rel_path.is_empty() {
+                continue;
+            }
+            let full = root.join(rel_path);
+            if is_sensitive_path(&full) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&full) else {
+                continue;
+            };
+            if bytes[..bytes.len().min(2_048)].contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&format!("\n=== UNTRACKED NEW FILE: {rel_path} ===\n"));
+            for (idx, line) in text.lines().take(80).enumerate() {
+                combined.push_str(&format!("{:>4} | {}\n", idx + 1, clip_chars(line, 180)));
+            }
+            if text.lines().count() > 80 {
+                combined.push_str("... (use critic_read_file for remaining lines)\n");
+            }
+            added += 1;
+        }
+    }
+
+    if combined.trim().is_empty() {
+        return ("No diff or untracked changes found.".into(), false);
+    }
+    let total = combined.chars().count();
+    if total <= MAX_DIFF_CHARS {
+        (combined, false)
+    } else {
+        let clipped: String = combined.chars().take(MAX_DIFF_CHARS).collect();
         (
             format!("{clipped}\n... (diff truncated at {MAX_DIFF_CHARS} chars; pass a narrower `path` to inspect a specific file)"),
             false,

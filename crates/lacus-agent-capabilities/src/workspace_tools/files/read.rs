@@ -559,10 +559,18 @@ async fn run_one(
             Err(result) => return Ok((offload(tools, call_id, result).await?, None)),
         }
     };
+    let require_exact_lines = input.window_given;
     if !force
         && let Some(stat) = stat
         && let Some((binding, total_lines)) = reads
-            .fast_covered_hit(&path, &stat, input.encoding.as_deref(), offset, limit)
+            .fast_covered_hit(
+                &path,
+                &stat,
+                input.encoding.as_deref(),
+                offset,
+                limit,
+                require_exact_lines,
+            )
             .await?
     {
         let lines = total_lines;
@@ -626,6 +634,7 @@ async fn run_one(
                 offset,
                 limit,
                 lines,
+                require_exact_lines,
             )
             .await?
         {
@@ -661,21 +670,30 @@ async fn run_one(
         .and_then(|structured| structured.get("offloaded"))
         .and_then(Value::as_bool)
         == Some(true);
-    let pending =
-        (result.is_error != Some(true) && !offloaded && (shown_lines > 0 || total_lines == 0))
-            .then(|| {
-                (
-                    path.clone(),
-                    revision,
-                    ReadWindow {
-                        offset,
-                        limit: shown_lines,
-                        encoding,
-                        established,
-                        source_calls: vec![source_call.to_owned()],
-                    },
-                )
-            });
+    let folded_long_lines = result
+        .structured_content
+        .as_ref()
+        .and_then(|structured| structured.get("longLinesFolded"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let pending = (result.is_error != Some(true)
+        && !offloaded
+        && !folded_long_lines
+        && (shown_lines > 0 || total_lines == 0))
+        .then(|| {
+            (
+                path.clone(),
+                revision,
+                ReadWindow {
+                    offset,
+                    limit: shown_lines,
+                    encoding,
+                    established,
+                    exact_line_numbers: true,
+                    source_calls: vec![source_call.to_owned()],
+                },
+            )
+        });
     reads.set(path.clone(), binding, established);
     if let Some(stat) = stat {
         reads.record_stat(&path, &revision, stat, total_lines);
@@ -700,15 +718,25 @@ async fn offload(
     }
     let too_long_lines = minified_or_very_long_lines(content);
     if js_len(content) <= READ_INLINE_MAX_CHARS && !too_long_lines {
+        if let Some(folded) = fold_sparse_long_lines(content) {
+            let mut structured = result.structured_content.clone().unwrap_or_default();
+            structured.insert("longLinesFolded".into(), Value::Bool(true));
+            return Ok(ToolResult {
+                content: ToolContent::Text(folded),
+                structured_content: Some(structured),
+                ..result
+            });
+        }
         return Ok(result);
     }
     let path = write_offload(tools, call_id, content).await?;
     let output_path = path.to_string_lossy().into_owned();
     let preview = offload_preview(content, &output_path);
-    let outline = if too_long_lines {
-        None
-    } else {
+    let line_count = content.lines().count();
+    let outline = if !too_long_lines || line_count >= 20 {
         compact_source_outline(content)
+    } else {
+        None
     };
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
@@ -860,24 +888,57 @@ fn looks_like_symbol_declaration(trimmed: &str) -> bool {
         && (trimmed.contains(" = (") || trimmed.contains(" = async (") || trimmed.contains(" => {"))
 }
 
-/// A single minified/very long line (or only a few such lines) can blow up
-/// the model context even while the whole result stays under the normal
-/// inline limit; offload it early with a preview instead.
+/// True when a file is genuinely minified (many long lines or very high
+/// average line length). Files with just 1–3 isolated long lines (e.g. an
+/// inline SVG or snapshot string) stay inline with per-line middle folding.
 fn minified_or_very_long_lines(content: &str) -> bool {
     const MINIFIED_OFFLOAD_MIN_CHARS: usize = 8_000;
     const MINIFIED_LINE_CHARS: usize = 4_000;
+    const MINIFIED_AVG_LINE_CHARS: usize = 2_000;
     let total = js_len(content);
     if total <= MINIFIED_OFFLOAD_MIN_CHARS {
         return false;
     }
     let mut lines = 0usize;
-    let mut max_chars = 0usize;
+    let mut long_lines = 0usize;
     for line in content.split('\n') {
         lines += 1;
-        max_chars = max_chars.max(js_len(line));
+        if js_len(line) > MINIFIED_LINE_CHARS {
+            long_lines += 1;
+        }
     }
     let average = total / lines.max(1);
-    max_chars > MINIFIED_LINE_CHARS || (lines <= 3 && average > MINIFIED_LINE_CHARS)
+    long_lines > 3 || average > MINIFIED_AVG_LINE_CHARS
+}
+
+/// Folds 1–3 isolated ultra-long lines (> 4,000 UTF-16 units) inside an
+/// otherwise normal inline source file so the surrounding code stays readable.
+fn fold_sparse_long_lines(content: &str) -> Option<String> {
+    const FOLD_THRESHOLD: usize = 4_000;
+    const HEAD_CHARS: usize = 1_200;
+    const TAIL_CHARS: usize = 400;
+    let has_long = content.split('\n').any(|line| js_len(line) > FOLD_THRESHOLD);
+    if !has_long {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len().min(READ_INLINE_MAX_CHARS));
+    for (idx, line) in content.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let line_units = js_len(line);
+        if line_units <= FOLD_THRESHOLD {
+            out.push_str(line);
+        } else {
+            let head: String = line.chars().take(HEAD_CHARS).collect();
+            let tail_chars: Vec<char> = line.chars().rev().take(TAIL_CHARS).collect();
+            let tail: String = tail_chars.into_iter().rev().collect();
+            out.push_str(&format!(
+                "{head} ... [line folded: {line_units} chars total; do not copy ellipsis into edit oldText] ... {tail}"
+            ));
+        }
+    }
+    Some(out)
 }
 
 fn offload_preview(content: &str, output_path: &str) -> String {

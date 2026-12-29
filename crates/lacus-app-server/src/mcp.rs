@@ -271,7 +271,8 @@ impl McpProbe {
             server::McpServerError::Timeout { .. } => {
                 Self::failed(ProbeReason::Timeout, error, latency)
             }
-            server::McpServerError::InvalidResponse(_) => {
+            server::McpServerError::InvalidResponse(_)
+            | server::McpServerError::ProtocolError { .. } => {
                 Self::failed(ProbeReason::Response, error, latency)
             }
             server::McpServerError::Cleanup => Self::failed(ProbeReason::Cleanup, error, latency),

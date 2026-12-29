@@ -1280,9 +1280,82 @@ impl<'a> Narrative<'a> {
                 None => true,
             })
             .filter(move |index| {
-                let text = self.body(&self.things[*index]).to_lowercase();
+                let thing = &self.things[*index];
+                let mut text = self.body(thing).to_lowercase();
+                if let Kind::Call(call) = &thing.kind {
+                    text.push(' ');
+                    text.push_str(&call.name.to_lowercase());
+                }
                 words.iter().all(|word| text.contains(word))
             })
+    }
+
+    fn partial_matches(
+        &self,
+        tool: Option<&str>,
+        words: &[String],
+        before: Option<usize>,
+    ) -> Vec<usize> {
+        if words.len() < 2 {
+            return Vec::new();
+        }
+        let mut scored: Vec<(usize, usize)> = (0..self.things.len())
+            .rev()
+            .filter(|index| self.owners[*index].is_some())
+            .filter(|index| self.things[*index].anchor >= self.floor)
+            .filter(|index| before.is_none_or(|before| self.things[*index].anchor < before))
+            .filter(|index| match tool {
+                Some(tool) => match &self.things[*index].kind {
+                    Kind::Call(call) => call.name == *tool,
+                    _ => false,
+                },
+                None => true,
+            })
+            .filter_map(|index| {
+                let thing = &self.things[index];
+                let mut text = self.body(thing).to_lowercase();
+                if let Kind::Call(call) = &thing.kind {
+                    text.push(' ');
+                    text.push_str(&call.name.to_lowercase());
+                }
+                let hits = words.iter().filter(|w| text.contains(w.as_str())).count();
+                (hits > 0).then_some((hits, index))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        scored.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    fn match_snippet(&self, thing: &Thing<'a>, summary: &str, words: &[String]) -> Option<String> {
+        if words.is_empty() {
+            return None;
+        }
+        let summary_lower = summary.to_lowercase();
+        if words.iter().all(|w| summary_lower.contains(w.as_str())) {
+            return None;
+        }
+        let full = self.full(thing);
+        let full_lower = full.to_lowercase();
+        let hit_byte = words
+            .iter()
+            .filter_map(|w| full_lower.find(w.as_str()))
+            .min()?;
+        // Map byte offset in lowercased string safely to character offset in `full`.
+        let char_pos = full_lower[..hit_byte].chars().count();
+        let total_chars = full.chars().count();
+        let start_char = char_pos.saturating_sub(45);
+        let end_char = (char_pos + 115).min(total_chars);
+        let snippet: String = full
+            .chars()
+            .skip(start_char)
+            .take(end_char.saturating_sub(start_char))
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let jump_offset = char_pos.saturating_sub(200);
+        Some(format!(
+            "  match @offset={jump_offset}: \"...{}...\"",
+            snippet.trim()
+        ))
     }
 
     /// The turn index, latest first (§3.6).
@@ -1311,9 +1384,14 @@ impl<'a> Narrative<'a> {
     /// The matching lines of every turn, latest first (§3.6).
     fn search(&self, arguments: &Arguments, before: Option<usize>) -> ToolResult {
         let words = arguments.words();
-        let matching: Vec<usize> = self
+        let mut matching: Vec<usize> = self
             .matches(arguments.tool.as_deref(), &words, before)
             .collect();
+        let mut partial_fallback = false;
+        if matching.is_empty() && words.len() >= 2 {
+            matching = self.partial_matches(arguments.tool.as_deref(), &words, before);
+            partial_fallback = !matching.is_empty();
+        }
         if matching.is_empty() {
             let last = if before.is_some() {
                 "No more.".to_owned()
@@ -1322,16 +1400,40 @@ impl<'a> Narrative<'a> {
             };
             return page("search", vec![last], &[], None);
         }
-        let more = matching.len() > PAGE_ENTRIES;
-        let lines: Vec<Line<'a>> = matching
+        let total_matches = matching.len();
+        // Partial-match fallback ranks by hit count rather than monotonic anchor
+        // order, so do not emit a `before=` cursor (which requires anchor DESC).
+        let more = !partial_fallback && total_matches > PAGE_ENTRIES;
+        let page_indices: Vec<usize> = matching.iter().take(PAGE_ENTRIES).copied().collect();
+        let lines: Vec<Line<'a>> = page_indices
             .iter()
-            .take(PAGE_ENTRIES)
             .map(|index| self.thing_line(&self.things[*index]))
             .collect();
-        let mut output = self.render(&lines);
-        match (more, lines.last()) {
-            (true, Some(last)) => output.push(format!("More: before={}.", last.id)),
-            _ => output.push("No more.".into()),
+        let mut output = Vec::new();
+        if partial_fallback {
+            output.push("No exact all-terms match; showing partial matches ranked by term hits:".into());
+        }
+        let mut day = None;
+        for (line, index) in lines.iter().zip(&page_indices) {
+            let date_str = date(line.time);
+            if day.as_deref() != Some(date_str.as_str()) {
+                output.push(format!("{date_str} (UTC)"));
+                day = Some(date_str);
+            }
+            output.push(format!("{} {} {}", clock(line.time), line.id, line.text));
+            if let Some(snippet) = self.match_snippet(&self.things[*index], &line.text, &words) {
+                output.push(snippet);
+            }
+        }
+        if partial_fallback && total_matches > PAGE_ENTRIES {
+            output.push(format!(
+                "Showing top {PAGE_ENTRIES} of {total_matches} partial matches; refine query terms to narrow results."
+            ));
+        } else {
+            match (more, lines.last()) {
+                (true, Some(last)) => output.push(format!("More: before={}.", last.id)),
+                _ => output.push("No more.".into()),
+            }
         }
         let next = more.then(|| json!({"before": lines.last().expect("a full page").id}));
         page("search", output, &ids_of(&lines), next)
@@ -1389,8 +1491,23 @@ impl<'a> Narrative<'a> {
         };
         let mut output = vec![text[start..end].to_owned()];
         let next = if stop < total {
+            let mut next_obj = json!({"open": id, "offset": stop});
+            if let Kind::Call(call) = &thing.kind
+                && let Some(input) = &call.input
+            {
+                let heading_str = heading(thing, id, self.events[thing.origin].create_at);
+                let input_str = serde_json::to_string_pretty(input)
+                    .unwrap_or_else(|_| "{}".into());
+                let result_offset = heading_str.chars().count() + 1 + input_str.chars().count() + 2;
+                if result_offset >= stop && result_offset < total {
+                    output.push(format!(
+                        "[Tool result starts at offset={result_offset}; jump directly with open={id} offset={result_offset}]"
+                    ));
+                    next_obj["resultOffset"] = json!(result_offset);
+                }
+            }
             output.push(format!("Continue: open={id} offset={stop}."));
-            Some(json!({"open": id, "offset": stop}))
+            Some(next_obj)
         } else {
             output.push("End.".into());
             None

@@ -242,12 +242,47 @@ fn anthropic_base_url(base_url: &str) -> String {
     }
 }
 
-/// Whether a model id names a DeepSeek V4-generation model, by the rule of the
-/// vendored DeepSeek package (`deepseek/chat/is_v4_model.rs`).
-fn deepseek_v4(model_id: &str) -> bool {
-    model_id.contains("deepseek-v4")
-        || model_id.starts_with("deepseek-flash")
-        || model_id.starts_with("deepseek-pro")
+/// Normalizes a catalog/gateway model id by stripping any leading `~` or
+/// `<vendor>/` prefix and lowercasing, so DeepSeek/Kimi/OpenAI rules still
+/// match through OpenRouter, Zenmux, or NewAPI gateways.
+pub(crate) fn normalize_model_id_tail(model_id: &str) -> String {
+    let trimmed = model_id.trim().trim_start_matches('~');
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    tail.to_ascii_lowercase()
+}
+
+/// Whether an OpenAI-compatible request needs `reasoning_content` populated on
+/// every assistant message so continuation after interruption/compaction does
+/// not fail with HTTP 400 on DeepSeek/Kimi reasoning endpoints.
+fn needs_empty_reasoning_replay(
+    model_id: &str,
+    provider_options: Option<&aimux_core::shared::SharedProviderOptions>,
+) -> bool {
+    let tail = normalize_model_id_tail(model_id);
+    if tail.contains("deepseek-v4")
+        || tail.starts_with("deepseek-flash")
+        || tail.starts_with("deepseek-pro")
+        || tail.starts_with("deepseek-reasoner")
+        || tail.starts_with("deepseek-r1")
+        || tail.contains("deepseek-v3.2")
+        || tail.starts_with("kimi-k2.5")
+        || tail.starts_with("kimi-k2.7")
+        || tail.starts_with("kimi-k3")
+    {
+        return true;
+    }
+    provider_options.is_some_and(|namespaces| {
+        namespaces.values().any(|map| {
+            map.get("enable_thinking")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                || map
+                    .get("thinking")
+                    .and_then(|v| v.get("type"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("enabled")
+        })
+    })
 }
 
 /// A DeepSeek V4 model wants `reasoning_content` on every assistant message,
@@ -285,6 +320,7 @@ fn build_model(
     preset: Option<&str>,
     model_id: &str,
     fetch: FetchFunction,
+    replay_reasoning: bool,
 ) -> Result<Arc<dyn LanguageModel>, AiMuxError> {
     if matches!(connection, ModelConnection::Local) {
         return Err(AiMuxError::invalid_argument(
@@ -312,8 +348,8 @@ fn build_model(
             // package instead (DeepSeek) has no registry row; the generic
             // Chat model is what Lacus's protocols need there, so that the
             // provider-option fields Lacus writes reach the body unchanged.
-            let transform_request_body = deepseek_v4(model_id)
-                .then(|| Arc::new(replay_empty_reasoning) as TransformRequestBody);
+            let transform_request_body =
+                replay_reasoning.then(|| Arc::new(replay_empty_reasoning) as TransformRequestBody);
             if let Some(preset) = preset
                 && aimux_providers::preset::lookup(preset).is_some()
             {
@@ -561,12 +597,23 @@ impl ModelDriver for AimuxDriver {
                 ModelConnection::Bedrock(connection) => split_query(&connection.base_url),
                 ModelConnection::Local => unreachable!("the connection was checked above"),
             };
-            let fetch =
-                if network.proxy.is_none() && network.timeout_ms.is_none() && query.is_empty() {
-                    self.fetch.clone()
-                } else {
-                    fetch(self.transport_for(network), network, query)
-                };
+            // For streaming invocations, map `network.timeout_ms` to the header
+            // arrival deadline + per-chunk stream idle timeout rather than a
+            // whole-body reqwest timeout that would prematurely kill healthy
+            // long-running streams.
+            let stream_idle_timeout = network
+                .timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(stream::STREAM_IDLE_TIMEOUT);
+            let fetch: FetchFunction = if network.proxy.is_none() && query.is_empty() {
+                self.fetch.clone()
+            } else {
+                Arc::new(LacusFetch {
+                    transport: self.transport_for(network),
+                    timeout: None,
+                    query,
+                })
+            };
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
                 return Err(HostError::classified(
                     HostErrorKind::InvalidRequest,
@@ -619,6 +666,8 @@ impl ModelDriver for AimuxDriver {
             options.headers = Some(headers);
             let abort = AbortSignal::new();
             options.abort_signal = Some(abort.clone());
+            let replay_reasoning = protocol == ModelProtocol::OpenaiCompatible
+                && needs_empty_reasoning_replay(&request.model_id, options.provider_options.as_ref());
             let model = match build_model(
                 &connection,
                 &base_url,
@@ -626,6 +675,7 @@ impl ModelDriver for AimuxDriver {
                 preset,
                 &request.model_id,
                 fetch,
+                replay_reasoning,
             ) {
                 Ok(model) => model,
                 Err(error) => {
@@ -648,11 +698,11 @@ impl ModelDriver for AimuxDriver {
                     if let Some(pending) = pending.as_mut() { pending.cancelled(); }
                     return Err(HostError::Cancelled("Model invocation cancelled".into()));
                 }
-                _ = tokio::time::sleep(stream::STREAM_IDLE_TIMEOUT) => {
+                _ = tokio::time::sleep(stream_idle_timeout) => {
                     abort.abort();
                     let error = stream::idle_failure(format!(
                         "the response headers did not arrive within {} seconds",
-                        stream::STREAM_IDLE_TIMEOUT.as_secs()
+                        stream_idle_timeout.as_secs()
                     ));
                     if let Some(pending) = pending.as_mut() { pending.failed(&error.to_string()); }
                     return Err(error);
@@ -696,6 +746,7 @@ impl ModelDriver for AimuxDriver {
                 abort.clone(),
                 self.generation.clone(),
                 lease,
+                stream_idle_timeout,
             );
             let mut streams = self.streams.lock().unwrap();
             if self.generation.is_cancelled() {

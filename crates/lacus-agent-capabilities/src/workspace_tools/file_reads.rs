@@ -158,6 +158,9 @@ pub(crate) struct ReadWindow {
     pub limit: u64,
     pub encoding: TextEncoding,
     pub established: u64,
+    /// Whether the model saw explicit line numbers for this window (true for
+    /// `read`, false for `write` and line-shifted post-edit suffixes).
+    pub exact_line_numbers: bool,
     /// The tool calls whose results carry this window in the model's context.
     pub(crate) source_calls: Vec<String>,
 }
@@ -599,12 +602,14 @@ impl FileReads {
         binding.total_lines = Some(total_lines);
         state.reported_external_stats.remove(path);
     }
-    /// Detects previously read files whose on-disk metadata changed externally
-    /// (for example, formatted or rewritten by an `exec` command), reporting
-    /// each distinct on-disk modification only once via `spawn_blocking`.
+    /// Detects previously read files whose on-disk content changed externally
+    /// (for example, formatted or rewritten by an `exec` command), verifying
+    /// SHA-256 on files <= 2 MiB to filter out mtime-only false positives and
+    /// marking stale read windows as superseded for microcompaction.
     pub(crate) async fn externally_modified_paths(&self, cwd: &Path) -> Vec<String> {
         const MAX_REPORTED: usize = 8;
-        let tracked: Vec<(PathBuf, FileStat, Option<FileStat>)> = {
+        const HASH_VERIFY_LIMIT: u64 = 2 * 1024 * 1024;
+        let tracked: Vec<(PathBuf, FileStat, [u8; 32], Option<FileStat>)> = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state
                 .bindings
@@ -614,6 +619,7 @@ impl FileReads {
                         (
                             path.clone(),
                             stat,
+                            binding.text.raw_revision,
                             state.reported_external_stats.get(path).copied(),
                         )
                     })
@@ -624,16 +630,30 @@ impl FileReads {
             return Vec::new();
         }
         let cwd = cwd.to_path_buf();
-        let found: Vec<(PathBuf, FileStat, String)> = tokio::task::spawn_blocking(move || {
-            let mut changed = Vec::new();
-            for (path, old_stat, last_reported) in tracked {
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                let Some(now_stat) = FileStat::from_metadata(&meta) else {
-                    continue;
-                };
-                if now_stat != old_stat && last_reported != Some(now_stat) {
+        let (found, unchanged_stats): (Vec<(PathBuf, FileStat, String)>, Vec<(PathBuf, FileStat)>) =
+            tokio::task::spawn_blocking(move || {
+                use sha2::{Digest, Sha256};
+                let mut changed = Vec::new();
+                let mut unchanged = Vec::new();
+                for (path, old_stat, old_rev, last_reported) in tracked {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    let Some(now_stat) = FileStat::from_metadata(&meta) else {
+                        continue;
+                    };
+                    if now_stat == old_stat || last_reported == Some(now_stat) {
+                        continue;
+                    }
+                    if meta.len() <= HASH_VERIFY_LIMIT
+                        && let Ok(bytes) = std::fs::read(&path)
+                    {
+                        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                        if digest == old_rev {
+                            unchanged.push((path, now_stat));
+                            continue;
+                        }
+                    }
                     let display = path
                         .strip_prefix(&cwd)
                         .unwrap_or(&path)
@@ -644,18 +664,34 @@ impl FileReads {
                         break;
                     }
                 }
-            }
-            changed
-        })
-        .await
-        .unwrap_or_default();
-        if found.is_empty() {
+                (changed, unchanged)
+            })
+            .await
+            .unwrap_or_default();
+        if found.is_empty() && unchanged_stats.is_empty() {
             return Vec::new();
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        for (path, now_stat) in unchanged_stats {
+            if let Some(binding) = state.bindings.get_mut(&path) {
+                binding.stat = Some(now_stat);
+            }
+        }
         let mut display_paths = Vec::with_capacity(found.len());
         for (path, now_stat, display) in found {
-            state.reported_external_stats.insert(path, now_stat);
+            state.reported_external_stats.insert(path.clone(), now_stat);
+            let old_calls: Vec<String> = state
+                .bindings
+                .get_mut(&path)
+                .map(|binding| {
+                    binding
+                        .windows
+                        .drain(..)
+                        .flat_map(|window| window.source_calls)
+                        .collect()
+                })
+                .unwrap_or_default();
+            state.superseded_calls.extend(old_calls);
             display_paths.push(display);
         }
         display_paths.sort();
@@ -670,6 +706,7 @@ impl FileReads {
         requested_encoding: Option<&str>,
         offset: u64,
         limit: u64,
+        require_exact_line_numbers: bool,
     ) -> Result<Option<(TextFileBinding, u64)>, HostError> {
         if !stat.is_safe_for_fast_hit() {
             return Ok(None);
@@ -706,6 +743,7 @@ impl FileReads {
                 offset,
                 limit,
                 total_lines,
+                require_exact_line_numbers,
             )
             .await?
         {
@@ -716,6 +754,7 @@ impl FileReads {
     }
     /// Whether `[offset, offset + limit)` of the text file at `raw_revision`
     /// in `encoding` was already read within the uncompacted context.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn covered(
         &self,
         path: &Path,
@@ -724,14 +763,24 @@ impl FileReads {
         offset: u64,
         limit: u64,
         total_lines: u64,
+        require_exact_line_numbers: bool,
     ) -> Result<bool, HostError> {
         Ok(self
-            .covered_sources(path, raw_revision, encoding, offset, limit, total_lines)
+            .covered_sources(
+                path,
+                raw_revision,
+                encoding,
+                offset,
+                limit,
+                total_lines,
+                require_exact_line_numbers,
+            )
             .await?
             .is_some())
     }
     /// The tool calls carrying the windows that cover `[offset, offset + limit)`
     /// of the text file at `raw_revision` within the uncompacted context.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn covered_sources(
         &self,
         path: &Path,
@@ -740,6 +789,7 @@ impl FileReads {
         offset: u64,
         limit: u64,
         total_lines: u64,
+        require_exact_line_numbers: bool,
     ) -> Result<Option<Vec<String>>, HostError> {
         let windows: Vec<ReadWindow> = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -752,7 +802,10 @@ impl FileReads {
             binding
                 .windows
                 .iter()
-                .filter(|window| same_encoding(&window.encoding, encoding))
+                .filter(|window| {
+                    same_encoding(&window.encoding, encoding)
+                        && (!require_exact_line_numbers || window.exact_line_numbers)
+                })
                 .cloned()
                 .collect()
         };
@@ -1360,6 +1413,7 @@ fn apply_hydrated_records(
                             limit: shown_lines,
                             encoding,
                             established: record.sequence,
+                            exact_line_numbers: true,
                             source_calls: vec![record.call_id],
                         },
                     );
@@ -1441,6 +1495,7 @@ fn apply_hydrated_records(
                             limit: edit.lines.unwrap_or(old_lines),
                             encoding,
                             established: min_established,
+                            exact_line_numbers: edit.lines == Some(old_lines),
                             source_calls: sources,
                         },
                     );
@@ -1498,6 +1553,7 @@ fn apply_hydrated_records(
                             limit: lines,
                             encoding,
                             established: record.sequence,
+                            exact_line_numbers: false,
                             source_calls: vec![record.call_id],
                         },
                     );

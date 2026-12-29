@@ -128,6 +128,7 @@ struct ForegroundCapture {
     started: bool,
     output: String,
     omitted_bytes: usize,
+    last_output_at: tokio::time::Instant,
 }
 
 impl ForegroundCapture {
@@ -137,6 +138,7 @@ impl ForegroundCapture {
             started: false,
             output: String::new(),
             omitted_bytes: 0,
+            last_output_at: tokio::time::Instant::now(),
         }
     }
 
@@ -151,23 +153,45 @@ impl ForegroundCapture {
     }
 }
 
-/// Bounds a foreground command's output to `OUTPUT_LIMIT`. When the capture
-/// never exceeded the ring buffer (`prior_omitted == 0`), preserves the head
-/// via `bound_output`; once the ring buffer has already dropped earlier bytes,
-/// keeps the latest tail so callers see the final error/summary rather than an
-/// arbitrary middle slice.
+/// Bounds a foreground command's output to `OUTPUT_LIMIT`, compacting
+/// repetitive build/test progress noise first and preserving head+tail plus
+/// high-signal failure lines when output exceeds the inline budget.
 fn bound_foreground_output(raw_output: &str, prior_omitted: usize) -> (String, Option<usize>) {
-    if prior_omitted == 0 {
-        return bound_output(raw_output, OUTPUT_LIMIT);
+    let compacted = crate::workspace_tools::exec::compact_build_and_test_noise(raw_output);
+    if prior_omitted == 0 && compacted.len() <= OUTPUT_LIMIT {
+        return (compacted, None);
     }
-    let tail = if raw_output.len() > OUTPUT_LIMIT {
-        tail_bytes(raw_output, OUTPUT_LIMIT)
+    if prior_omitted == 0 {
+        const HEAD_BUDGET: usize = 4_000;
+        const TAIL_BUDGET: usize = 11_000;
+        let head = bound_output(&compacted, HEAD_BUDGET).0;
+        let tail = tail_bytes(&compacted, TAIL_BUDGET);
+        let omitted = compacted.len().saturating_sub(head.len() + tail.len());
+        if omitted == 0 {
+            return (compacted, None);
+        }
+        let mut combined = String::with_capacity(head.len() + tail.len() + 64);
+        combined.push_str(head.trim_end_matches('\n'));
+        combined.push_str(&format!("\n... ({omitted} bytes omitted) ...\n"));
+        combined.push_str(tail.trim_start_matches('\n'));
+        return (combined, Some(omitted));
+    }
+    let tail = if compacted.len() > OUTPUT_LIMIT {
+        tail_bytes(&compacted, OUTPUT_LIMIT)
     } else {
-        raw_output
+        compacted.as_str()
     };
-    let local_omitted = raw_output.len().saturating_sub(tail.len());
+    let local_omitted = compacted.len().saturating_sub(tail.len());
     let total_omitted = prior_omitted.saturating_add(local_omitted);
     (tail.to_owned(), (total_omitted > 0).then_some(total_omitted))
+}
+
+fn append_failure_highlights(text: &mut String, raw_output: &str) {
+    let highlights = crate::workspace_tools::exec::extract_failure_highlights(raw_output);
+    if !highlights.is_empty() {
+        text.push_str("\nKey failure lines:\n- ");
+        text.push_str(&highlights.join("\n- "));
+    }
 }
 
 struct Inner {
@@ -671,9 +695,13 @@ impl ShellSession {
             if let Some(fg) = inner.foreground.as_mut() {
                 if fg.started {
                     fg.output.push_str(text);
+                    if !text.is_empty() {
+                        fg.last_output_at = tokio::time::Instant::now();
+                    }
                 } else if let Some(pos) = inner.retained.rfind(&fg.start_marker) {
                     fg.started = true;
                     fg.output = inner.retained[pos + fg.start_marker.len()..].to_owned();
+                    fg.last_output_at = tokio::time::Instant::now();
                 }
             }
             if let Some(occ) = inner
@@ -971,12 +999,38 @@ impl ShellSession {
                         }
                     }
                     text.push_str(&exit_line(&code));
+                    if code != "0" && (omitted.is_some() || raw_output.len() > 2_000) {
+                        append_failure_highlights(&mut text, &raw_output);
+                    }
                     if let Some(omitted) = omitted {
                         text.push_str(&format!("\n[Output truncated: {omitted} bytes omitted]"));
                     }
                     let mut result = ToolResult::text(text);
                     result.is_error = (code != "0").then_some(true);
                     return Ok(ran(result, command, code.parse().ok()));
+                }
+            }
+            if timeout_ms >= 20_000 {
+                let interactive_prompt = {
+                    let inner = self.inner.lock().await;
+                    inner.foreground.as_ref().and_then(|fg| {
+                        (fg.started && fg.last_output_at.elapsed() >= Duration::from_secs(15))
+                            .then(|| {
+                                crate::workspace_tools::exec::looks_like_interactive_prompt(
+                                    &fg.output,
+                                )
+                            })
+                            .flatten()
+                    })
+                };
+                if let Some(prompt_kind) = interactive_prompt {
+                    let mut result = self.interrupt(&start_marker, &end_marker).await?;
+                    if let ToolContent::Text(ref mut text) = result.content {
+                        text.push_str(&format!(
+                            "\n[Stopped early: detected interactive {prompt_kind} after 15s idle; re-run with non-interactive flags such as -y, --yes, --force, or CI=1]"
+                        ));
+                    }
+                    return Ok(ran(result, command, None));
                 }
             }
             if tokio::time::Instant::now() >= deadline {
@@ -991,6 +1045,12 @@ impl ShellSession {
                     .await
                     .map(|result| ran(result, command, None));
             }
+            let prompt_check_at = tokio::time::Instant::now() + Duration::from_secs(3);
+            let next_wake = if timeout_ms >= 20_000 {
+                deadline.min(prompt_check_at)
+            } else {
+                deadline
+            };
             tokio::select! {
                 _ = self.lifecycle.cancelled() => {
                     self.inner.lock().await.foreground = None;
@@ -1003,7 +1063,7 @@ impl ShellSession {
                         .map(|result| ran(result, command, None));
                 }
                 _ = &mut notified => {}
-                _ = tokio::time::sleep_until(deadline) => {}
+                _ = tokio::time::sleep_until(next_wake) => {}
             }
         }
     }

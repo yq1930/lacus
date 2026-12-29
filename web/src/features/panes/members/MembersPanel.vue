@@ -235,22 +235,30 @@ function normalizeTouched(path: string): string {
   return path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
 }
 
-/** Files each member modified (from its loaded transcript), plus cross-member conflict detection. */
+/** Files each member modified (from its loaded transcript or structured activity), plus cross-member conflict detection. */
 const memberFiles = computed(() => {
   const byMember = new Map<string, TouchedFile[]>()
   const owners = new Map<string, Set<string>>()
   for (const member of members.value) {
     const view = viewOf(member)
     const rows = view?.structuralRows ?? view?.rows
-    if (rows === undefined || rows.length === 0) continue
     const memberCwd = member.sessionId === undefined ? undefined : sessions.byId.get(member.sessionId)?.cwd
-    const changes = sessionChanges(rows, memberCwd ?? parentCwd.value)
-    if (changes.length === 0) continue
+    const transcriptPaths = rows !== undefined && rows.length > 0
+      ? sessionChanges(rows, memberCwd ?? parentCwd.value).map((item) => item.path)
+      : []
+    const activityPaths = member.finish?.activity?.editedFiles ?? []
+    const rawPaths: string[] = transcriptPaths.length > 0 && activityPaths.length > 0
+      ? [...transcriptPaths, ...activityPaths]
+      : (transcriptPaths.length > 0 ? transcriptPaths : activityPaths)
+    if (rawPaths.length === 0) continue
     const list: TouchedFile[] = []
-    for (const item of changes) {
-      const relative = normalizeTouched(workspacePath(item.path, memberCwd ?? parentCwd.value))
+    const seen = new Set<string>()
+    for (const rawPath of rawPaths) {
+      const relative = normalizeTouched(workspacePath(rawPath, memberCwd ?? parentCwd.value))
+      if (seen.has(relative)) continue
+      seen.add(relative)
       const name = relative.split("/").at(-1) ?? relative
-      list.push({ path: item.path, relative, name })
+      list.push({ path: rawPath, relative, name })
       let set = owners.get(relative)
       if (set === undefined) {
         set = new Set()
@@ -266,6 +274,19 @@ const memberFiles = computed(() => {
   }
   return { byMember, conflicts }
 })
+
+function memberVerificationBadge(member: SessionMember): { label: string; tone: "success" | "warning" } | undefined {
+  const activity = member.finish?.activity
+  if (activity === undefined) return undefined
+  if ((activity.worktreeUncommitted ?? 0) > 0) {
+    return { label: t("members.uncommittedFiles", { count: activity.worktreeUncommitted }), tone: "warning" }
+  }
+  if (member.finish?.status !== "completed" || activity.editedFiles.length === 0) return undefined
+  if (activity.verifiedAfterLastEdit && activity.unresolvedDiagnostics.length === 0) {
+    return { label: t("members.verified"), tone: "success" }
+  }
+  return { label: t("members.unverified"), tone: "warning" }
+}
 
 function filesOf(member: SessionMember): TouchedFile[] {
   return memberFiles.value.byMember.get(member.requestId) ?? []
@@ -373,6 +394,7 @@ function isAwaitingApproval(member: SessionMember): boolean {
               <span v-if="activities.get(member.requestId)" class="member-activity">{{ activities.get(member.requestId) }}</span>
             </span>
             <span v-if="isAwaitingApproval(member)" class="ui-badge member-awaiting" data-size="sm" data-tone="warning"><ShieldAlert :size="11" aria-hidden="true" />{{ t("members.awaitingApproval") }}</span>
+            <span v-if="memberVerificationBadge(member)" class="ui-badge member-verify" data-size="sm" :data-tone="memberVerificationBadge(member)!.tone">{{ memberVerificationBadge(member)!.label }}</span>
             <span v-if="memberModelName(member)" class="ui-badge member-model" data-size="sm">{{ memberModelName(member) }}</span>
             <span v-if="stepsOf(member) > 0" class="ui-badge member-steps" data-size="sm" data-mono>{{ t("members.toolSteps", { count: stepsOf(member) }, stepsOf(member)) }}</span>
             <GitBranch v-if="member.worktree" :size="13" class="member-worktree" role="img" :aria-label="t('members.worktree')" v-tooltip="t('members.worktreeHint')" />

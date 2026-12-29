@@ -27,6 +27,27 @@ export const currentIntelligenceBoost = ref<IntelligenceBoostSettings>()
 let hydratePromise: Promise<void> | undefined
 let hydrateDirty = false
 
+const SYNC_CHANNEL = "lacus:settings-sync"
+let syncChannel: BroadcastChannel | undefined
+function settingsSyncChannel(): BroadcastChannel | undefined {
+  if (syncChannel !== undefined) return syncChannel
+  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") return undefined
+  try {
+    syncChannel = new BroadcastChannel(SYNC_CHANNEL)
+    ;(syncChannel as unknown as { unref?: () => void }).unref?.()
+    syncChannel.onmessage = (event: MessageEvent) => {
+      const msg = event.data as { kind?: string; value?: IntelligenceBoostSettings } | undefined
+      if (msg?.kind === "intelligence-boost" && msg.value !== undefined) {
+        currentIntelligenceBoost.value = msg.value
+      }
+    }
+  } catch {
+    syncChannel = undefined
+  }
+  return syncChannel
+}
+settingsSyncChannel()
+
 export function supportsIntelligenceBoost(): boolean {
   const connection = useConnectionStore()
   return connection.supports("settings.view") && connection.supports("settings.edit")
@@ -97,6 +118,9 @@ export function editIntelligenceBoost(
       readIntelligenceBoostSettings,
     )
     currentIntelligenceBoost.value = updated
+    try {
+      settingsSyncChannel()?.postMessage({ kind: "intelligence-boost", value: updated })
+    } catch { /* ignore cross-window broadcast errors */ }
     return updated
   }
   const run = writeQueue.then(async () => {

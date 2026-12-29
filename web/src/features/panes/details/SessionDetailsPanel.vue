@@ -172,6 +172,19 @@ const auditStats = computed(() => {
   }
   return { gate, critic, escalation, total: gate + critic + escalation, latestKey }
 })
+const lastAuditSummary = computed(() => {
+  const last = view.value?.lastAuditOutcome
+  if (last === undefined) return undefined
+  const parts: string[] = [
+    last.phase === "gate" ? t("details.boostFlagGate") : last.phase === "escalation" ? t("details.boostFlagEscalation") : t("details.boostFlagCritic"),
+    last.verdict,
+  ]
+  if (last.gapsCount !== undefined && last.gapsCount > 0) parts.push(`${last.gapsCount}`)
+  if (last.model !== undefined && last.model !== "") parts.push(last.model)
+  if (last.toolSteps !== undefined && last.toolSteps > 0) parts.push(`${last.toolSteps} steps`)
+  if (last.durationMs !== undefined && last.durationMs > 0) parts.push(`${(last.durationMs / 1000).toFixed(1)}s`)
+  return parts.join(" · ")
+})
 function jumpToLatestAudit(): void {
   const key = auditStats.value.latestKey
   if (key === undefined) return
@@ -367,7 +380,7 @@ onBeforeUnmount(() => {
       <p v-if="model" class="details-row"><Box aria-hidden="true" /><span>{{ model.name }}</span><small v-if="model.provider">{{ model.provider }}</small></p>
     </section>
 
-    <section v-if="boostAvailable || auditStats.total > 0 || view?.criticActive" class="details-section" :aria-labelledby="boostHeadingId">
+    <section v-if="boostAvailable || auditStats.total > 0 || view?.criticActive || lastAuditSummary" class="details-section" :aria-labelledby="boostHeadingId">
       <header class="details-heading">
         <h3 :id="boostHeadingId">{{ t("details.intelligenceBoost") }}</h3>
         <RouterLink class="details-full-stats" to="/settings/agent">{{ t("details.boostConfigure") }}</RouterLink>
@@ -395,6 +408,10 @@ onBeforeUnmount(() => {
           <Sparkles :size="13" aria-hidden="true" />
           <span>{{ view.criticActive.phase === "escalation" ? t("timeline.escalationRunningShort") : t("timeline.criticRunningShort") }}</span>
         </div>
+        <p v-else-if="lastAuditSummary" class="details-row details-last-audit" :title="lastAuditSummary">
+          <Sparkles :size="13" aria-hidden="true" />
+          <span>{{ t("details.lastAudit", { summary: lastAuditSummary }) }}</span>
+        </p>
         <button v-if="auditStats.total > 0" type="button" class="details-audit-link" @click="jumpToLatestAudit">
           <ShieldAlert v-if="auditStats.critic === 0 && auditStats.escalation === 0" :size="13" class="is-gate" aria-hidden="true" />
           <Sparkles v-else :size="13" class="is-critic" aria-hidden="true" />
@@ -524,6 +541,7 @@ onBeforeUnmount(() => {
 .details-row > small { min-width: 0; flex: 1; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
 .details-row > .details-path { max-width: none; flex: 1; color: var(--muted-foreground); font-size: var(--text-sm); }
 .details-row > .details-mono { max-width: none; flex: 1; color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); }
+.details-row.details-last-audit > span { max-width: none; flex: 1; color: var(--muted-foreground); font-size: var(--text-xs); }
 .details-copy-row > .details-copy { flex: none; margin-left: auto; color: var(--muted-foreground); }
 .details-loaded-note { margin: 4px 0 0; color: var(--muted-foreground); font-size: var(--text-2xs); line-height: var(--leading-snug); }
 .details-branch-link { display: flex; min-width: 0; flex: 1; align-items: center; gap: var(--space-3); padding: 0; border: 0; background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-md); text-align: left; cursor: pointer; }

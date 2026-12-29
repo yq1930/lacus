@@ -114,9 +114,15 @@ impl DynPlugin for ToolExecutorPlugin {
                 .consume(
                     ctx,
                     "ToolExecutor".into(),
-                    ["step/tool-call", "stop/interrupt", "turn/start", "turn/end"]
-                        .map(String::from)
-                        .to_vec(),
+                    [
+                        "step/tool-call",
+                        "stop/interrupt",
+                        "input/message",
+                        "turn/start",
+                        "turn/end",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                     Arc::new(move || {
                         let read = read.clone();
                         let timeline = read_timeline.clone();
@@ -127,6 +133,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     "step/tool-call",
                                     "step/tool-result",
                                     "stop/interrupt",
+                                    "input/message",
                                     "turn/start",
                                     "turn/end",
                                 ],
@@ -159,12 +166,21 @@ impl DynPlugin for ToolExecutorPlugin {
                                     }
                                     return Ok(());
                                 }
+                                if let EventKind::InputMessage(data) = &event.kind {
+                                    if data.user.is_some() {
+                                        state.guard.clear();
+                                    }
+                                    return Ok(());
+                                }
                                 if matches!(
                                     event.kind,
                                     EventKind::TurnStart(_) | EventKind::TurnEnd(_)
                                 ) {
+                                    // Keep LoopGuard's sliding window across autonomous
+                                    // follow-up turns (Gate/Critic/Goal) so cross-turn
+                                    // failure loops are caught; only a new operator input
+                                    // or StopInterrupt clears the guard.
                                     state.interrupted = None;
-                                    state.guard.clear();
                                     return Ok(());
                                 }
                                 let EventKind::ToolCall(batch) = &event.kind else {
@@ -1196,7 +1212,55 @@ async fn execute(
             cancel.clone(),
         )
         .await?;
-    tool.handler.execute(call, context, cancel).await
+    let timeout = tool
+        .handler
+        .timeout(&call)
+        .or_else(|| default_tool_timeout(&tool, &call));
+    if let Some(limit) = timeout {
+        let tool_name = call.name.clone();
+        let call_cancel = cancel.child_token();
+        match tokio::time::timeout(
+            limit,
+            tool.handler.execute(call, context, call_cancel.clone()),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                call_cancel.cancel();
+                Ok(ToolResult::error(format!(
+                    "Tool `{tool_name}` timed out after {}s and was cancelled. Scope the operation or retry.",
+                    limit.as_secs()
+                )))
+            }
+        }
+    } else {
+        tool.handler.execute(call, context, cancel).await
+    }
+}
+
+/// Default execution watchdog bound for tools that do not manage their own
+/// long-running or interactive deadlines.
+fn default_tool_timeout(
+    tool: &crate::tool_registry::ToolContribution,
+    call: &ToolCall,
+) -> Option<std::time::Duration> {
+    if tool.definition.source == ToolSource::Dynamic || call.name.starts_with("mcp__") {
+        return None;
+    }
+    if matches!(
+        call.name.as_str(),
+        "exec"
+            | "wait"
+            | "ask_user"
+            | "exit_plan_mode"
+            | "shell"
+            | "terminal_run"
+            | "evaluate_candidates"
+    ) {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(180))
 }
 
 /// A committed batch without results was left by a reload and settles as

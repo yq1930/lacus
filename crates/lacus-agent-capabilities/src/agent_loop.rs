@@ -11,8 +11,9 @@ use crate::{
 };
 use futures_util::FutureExt;
 use lacus_agent_runtime::{
-    AgentError, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, LoopState, Names,
-    Result, StateCell, Timeline, TimelineIdentity, rebuild_facts_without_request_bodies,
+    AgentError, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, LoopState,
+    ModelProgress, ModelRetry, Names, Result, RetryCause, StateCell, Timeline, TimelineIdentity,
+    rebuild_facts_without_request_bodies,
 };
 use lacus_agent_types::*;
 use rutis::Ctx;
@@ -23,7 +24,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(PartialEq)]
@@ -87,8 +88,8 @@ struct Turn {
     /// One-shot cache-safe trailing user nudge appended after `prefix_len`
     /// (not persisted to timeline) to guide recovery from empty/malformed output.
     retry_nudge: Option<String>,
-    /// One-shot cancellable backoff delay before preparing the next retry.
-    retry_delay: Option<Duration>,
+    /// One-shot cancellable backoff delay + status notice before preparing the next retry.
+    retry_delay: Option<(Duration, ModelRetry)>,
 }
 #[derive(PartialEq, Eq)]
 enum ModelPartsKey {
@@ -779,14 +780,27 @@ impl AgentLoop {
         max_tokens_override: Option<f64>,
         step_down_reasoning: bool,
         retry_nudge: Option<String>,
-        retry_delay: Option<Duration>,
+        retry_delay: Option<(Duration, ModelRetry)>,
     ) -> CancellationToken {
         let cancel = self.lifecycle.child_token();
         let result_cancel = cancel.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
             let work = AssertUnwindSafe(async {
-                if let Some(delay) = retry_delay {
+                if let Some((delay, notice)) = retry_delay {
+                    struct ClearRetry(Option<Arc<StateCell<ModelProgress>>>);
+                    impl Drop for ClearRetry {
+                        fn drop(&mut self) {
+                            if let Some(progress) = &self.0 {
+                                progress.update(|state| state.retry = None);
+                            }
+                        }
+                    }
+                    let progress = owner.ctx.get::<StateCell<ModelProgress>>();
+                    if let Some(progress) = &progress {
+                        progress.update(|state| state.retry = Some(notice));
+                    }
+                    let _clear = ClearRetry(progress);
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -942,9 +956,16 @@ impl AgentLoop {
                     step_down_request_reasoning(&mut model_request);
                 }
                 if let Some(nudge) = retry_nudge {
+                    let prefix_len = model_request.messages.len();
                     model_request
-                        .messages
-                        .push(Arc::new(Message::text(Role::User, nudge)));
+                        .metadata
+                        .get_or_insert_default()
+                        .extensions
+                        .insert("cachePrefixMessages".into(), serde_json::json!(prefix_len));
+                    model_request.messages.push(Arc::new(Message::text(
+                        Role::User,
+                        format!("<lacus-retry>{nudge}</lacus-retry>"),
+                    )));
                 }
                 let source = ContextPrepareData {
                     turn_id: turn_id.clone(),
@@ -1438,7 +1459,8 @@ impl AgentLoop {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, event.sequence)?;
                             recovered = true;
-                        } else if request.calls.is_empty()
+                        } else if turn.interrupted.is_none()
+                            && turn.failed.is_none()
                             && turn.malformed_tool_retries < MAX_MALFORMED_TOOL_RETRIES
                             && is_recoverable_malformed_tool_error(error)
                         {
@@ -1469,7 +1491,14 @@ impl AgentLoop {
                             let attempt = turn.consecutive_transient_retries;
                             turn.consecutive_transient_retries += 1;
                             turn.total_transient_retries += 1;
-                            turn.retry_delay = Some(transient_retry_delay(error, attempt));
+                            let delay = transient_retry_delay(error, attempt);
+                            let notice = mid_stream_retry_notice(
+                                error,
+                                turn.consecutive_transient_retries + 1,
+                                MAX_CONSECUTIVE_TRANSIENT_RETRIES + 1,
+                                delay,
+                            );
+                            turn.retry_delay = Some((delay, notice));
                             turn.retry_nudge = Some(
                                 "Your previous response stream was interrupted mid-output by a transient network/provider error. Any partial or unexecuted tool calls were closed cleanly. Continue directly from where you left off without repeating already completed steps.".into(),
                             );
@@ -1926,6 +1955,7 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error == "Provider left incomplete tool arguments"
         || error.contains("Model finished with incomplete blocks or tool calls")
         || error.starts_with("no_such_tool:")
+        || error.starts_with("Tool was not offered in this request:")
         || error.starts_with("json_parse:")
 }
 
@@ -2015,10 +2045,55 @@ fn is_recoverable_transient_error(error: &str) -> bool {
         "server busy",
         "server_error",
         "bad gateway",
+        "bad_gateway",
         "gateway timeout",
+        "gateway_timeout",
         "internal server error",
+        "internal_error",
+        "upstream_error",
+        "provider_error",
+        "provider code: 408",
+        "provider code: 429",
+        "provider code: 500",
+        "provider code: 502",
+        "provider code: 503",
+        "provider code: 504",
+        "provider code: 529",
     ];
     TRANSIENT.iter().any(|needle| lower.contains(needle))
+}
+
+fn mid_stream_retry_notice(error: &str, attempt: u8, attempts: u8, delay: Duration) -> ModelRetry {
+    let lower = error.to_ascii_lowercase();
+    let status = [429u16, 500, 502, 503, 504, 529, 408]
+        .into_iter()
+        .find(|code| {
+            lower.contains(&format!("http {code}"))
+                || lower.contains(&format!("provider code: {code}"))
+        });
+    let cause = if status.is_some() {
+        RetryCause::Http
+    } else if lower.contains("stream") || lower.contains("eof") || lower.contains("timeout") {
+        RetryCause::Network
+    } else {
+        RetryCause::Other
+    };
+    let until_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(delay)
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let first_line = error.lines().next().unwrap_or(error).trim();
+    let message: String = first_line.chars().take(200).collect();
+    ModelRetry {
+        attempt,
+        attempts,
+        until_ms,
+        cause,
+        status,
+        message,
+    }
 }
 
 fn transient_retry_delay(error: &str, attempt: u8) -> Duration {

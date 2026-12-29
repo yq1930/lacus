@@ -1219,6 +1219,10 @@ fn run_grep(
         request: &request,
         matcher: &matcher,
         active: &active,
+        max_per_file: match &scope {
+            Scope::File(_) => request.limit,
+            Scope::Directory(_) => GREP_MAX_MATCHES_PER_FILE,
+        },
         searcher: SearcherBuilder::new()
             .line_number(true)
             .before_context(before)
@@ -1230,12 +1234,18 @@ fn run_grep(
         Scope::File(path) => {
             let include_matches = match &request.include {
                 None => true,
-                Some(include) => globset::GlobBuilder::new(include)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|error| input_error(format!("Invalid glob: {error}")))?
-                    .compile_matcher()
-                    .is_match(file_name(path)),
+                Some(include) => {
+                    let matcher = globset::GlobBuilder::new(include)
+                        .literal_separator(true)
+                        .build()
+                        .map_err(|error| input_error(format!("Invalid glob: {error}")))?
+                        .compile_matcher();
+                    if include.contains('/') {
+                        matcher.is_match(relative(&root, path))
+                    } else {
+                        matcher.is_match(file_name(path))
+                    }
+                }
             };
             if excluded_file(path) || !include_matches {
             } else if std::fs::metadata(path)
@@ -1265,6 +1275,7 @@ fn run_grep(
                     request: &request,
                     matcher: &matcher,
                     active: &active,
+                    max_per_file: GREP_MAX_MATCHES_PER_FILE,
                     searcher: SearcherBuilder::new()
                         .line_number(true)
                         .before_context(before)
@@ -1436,20 +1447,55 @@ fn run_grep(
                         .split_once("\n\n")
                         .map_or(content.as_str(), |(heading, _)| heading);
                     let preview = grep_preview(&content, &path);
+                    let mut file_counts: Vec<(String, usize)> = Vec::new();
                     if let Some(matches) = fields.remove("matches")
                         && let Some(matches) = matches.as_array()
                     {
+                        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+                        for m in matches {
+                            if let Some(f) = m.get("file").and_then(Value::as_str) {
+                                *counts.entry(f.to_owned()).or_default() += 1;
+                            }
+                        }
+                        file_counts = counts.into_iter().collect();
                         fields.insert("matchCount".into(), Value::from(matches.len()));
                     }
                     if let Some(files) = fields.remove("files")
                         && let Some(files) = files.as_array()
                     {
+                        if file_counts.is_empty() {
+                            for entry in files {
+                                if let Some(f) = entry.get("file").and_then(Value::as_str) {
+                                    let count = entry
+                                        .get("matchCount")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(1)
+                                        as usize;
+                                    file_counts.push((f.to_owned(), count));
+                                }
+                            }
+                        }
                         fields.insert("fileCount".into(), Value::from(files.len()));
                     }
+                    let summary_section = if !file_counts.is_empty() {
+                        let shown: Vec<String> = file_counts
+                            .iter()
+                            .take(40)
+                            .map(|(f, n)| format!("- {f} ({n})"))
+                            .collect();
+                        let extra = if file_counts.len() > 40 {
+                            format!("\n- ... ({} more files)", file_counts.len() - 40)
+                        } else {
+                            String::new()
+                        };
+                        format!("\n\nMatched files ({}):\n{}{extra}", file_counts.len(), shown.join("\n"))
+                    } else {
+                        String::new()
+                    };
                     fields.insert("offloaded".into(), Value::Bool(true));
                     fields.insert("outputPath".into(), Value::String(path.clone()));
                     format!(
-                        "{heading}\n\nGrep output too large ({} bytes). Full output: {path}\n\nPreview:\n{preview}",
+                        "{heading}\n\nGrep output too large ({} bytes). Full output: {path}{summary_section}\n\nPreview:\n{preview}",
                         content.len()
                     )
                 }
@@ -1528,6 +1574,7 @@ struct FileSearch<'a> {
     request: &'a GrepRequest,
     matcher: &'a RegexMatcher,
     active: &'a Active,
+    max_per_file: usize,
     searcher: Searcher,
 }
 impl FileSearch<'_> {
@@ -1543,11 +1590,13 @@ impl FileSearch<'_> {
             root,
             path,
             file: None,
+            max_per_file: self.max_per_file,
             active_file: false,
             raw: 0,
             eligible: 0,
             current: Vec::new(),
             prefix_committed: false,
+            pending_after_until: None,
             before: VecDeque::new(),
             last: None,
             binary: false,
@@ -1672,7 +1721,7 @@ impl FileSearch<'_> {
         let haystack = text.as_bytes();
         let mut found = Vec::new();
         let mut at = 0;
-        while at <= haystack.len() && found.len() < GREP_MAX_MATCHES_PER_FILE {
+        while at <= haystack.len() && found.len() < self.max_per_file {
             self.active.check()?;
             let Ok(Some(found_match)) = self.matcher.find_at(haystack, at) else {
                 break;
@@ -1705,7 +1754,7 @@ impl FileSearch<'_> {
                 found_match.end()
             };
         }
-        if found.len() >= GREP_MAX_MATCHES_PER_FILE {
+        if found.len() >= self.max_per_file {
             results.truncated = true;
         }
         if self.request.mode == OutputMode::Files {
@@ -1776,12 +1825,16 @@ struct FileSink<'a, 'p> {
     root: &'p Path,
     path: &'p Path,
     file: Option<String>,
+    max_per_file: usize,
     /// A match or context line was reported (ripgrep's `begin`).
     active_file: bool,
     raw: usize,
     eligible: usize,
     current: Vec<ContentMatch>,
     prefix_committed: bool,
+    /// When the per-file ceiling is hit with `after > 0`, allow trailing
+    /// context lines up to this line number before stopping the file scan.
+    pending_after_until: Option<u64>,
     before: VecDeque<(u64, String)>,
     last: Option<usize>,
     binary: bool,
@@ -1857,6 +1910,11 @@ impl FileSink<'_, '_> {
         })
     }
     fn on_match(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
+        if self.pending_after_until.is_some() {
+            self.pending_after_until = None;
+            self.commit_prefix()?;
+            return Ok(true);
+        }
         self.raw += 1;
         self.eligible += 1;
         if self.request.mode == OutputMode::Content {
@@ -1900,15 +1958,19 @@ impl FileSink<'_, '_> {
                 return self.commit_current();
             }
         }
-        if self.raw >= GREP_MAX_MATCHES_PER_FILE {
+        if self.raw >= self.max_per_file {
+            if self.request.mode == OutputMode::Content && self.request.after > 0 {
+                self.pending_after_until = Some(line.saturating_add(self.request.after as u64));
+                return Ok(false);
+            }
             self.commit_prefix()?;
             return Ok(true);
         }
         Ok(false)
     }
-    fn on_context(&mut self, line: u64, bytes: &[u8]) {
+    fn on_context(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
         if self.request.mode != OutputMode::Content || self.prefix_committed {
-            return;
+            return Ok(false);
         }
         let text = truncate_context_line(Self::line_text(bytes));
         if let Some(index) = self.after_of_last(line) {
@@ -1917,12 +1979,20 @@ impl FileSink<'_, '_> {
                 .get_or_insert_with(MatchContext::default)
                 .after
                 .push(text);
-        } else {
+        } else if self.pending_after_until.is_none() {
             self.before.push_back((line, text));
             if self.before.len() > self.request.before {
                 self.before.pop_front();
             }
         }
+        if let Some(until) = self.pending_after_until
+            && line >= until
+        {
+            self.pending_after_until = None;
+            self.commit_prefix()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 impl Sink for FileSink<'_, '_> {
@@ -1942,8 +2012,8 @@ impl Sink for FileSink<'_, '_> {
             return Ok(self.fail(error));
         }
         self.active_file = true;
-        self.on_context(context.line_number().unwrap_or(0), context.bytes());
-        Ok(true)
+        let outcome = self.on_context(context.line_number().unwrap_or(0), context.bytes());
+        Ok(self.step(outcome) && !self.results.frozen)
     }
 
     fn binary_data(&mut self, _: &Searcher, _: u64) -> Result<bool, Self::Error> {

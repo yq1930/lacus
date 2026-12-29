@@ -199,6 +199,29 @@ export type QueueEditResult = { status: "edited"; inputId?: string } | { status:
 
 export type MemberOutcome = "completed" | "failed" | "cancelled"
 
+/** Structured factual activity observed from a collaboration member before it settled. */
+export type MemberActivity = {
+  editedFiles: string[]
+  execRuns: string[]
+  unresolvedDiagnostics: string[]
+  verifiedAfterLastEdit: boolean
+  sharedCwd: boolean
+  worktreeBranch?: string
+  worktreeCommits?: number
+  worktreeUncommitted?: number
+}
+
+/** Most recent Intelligence Boost Gate/Critic/Escalation audit outcome observed on a session. */
+export type LastAuditOutcome = {
+  phase: "gate" | "critic" | "escalation"
+  verdict: string
+  model?: string
+  toolSteps?: number
+  durationMs?: number
+  gapsCount?: number
+  at: number
+}
+
 /** The Timeline facts the projection folds; every other kind is `other`. */
 export type EventContent =
   | { kind: "input"; text?: string; user?: UserInput; skills?: string[]; images?: ImageBlock[]; blocks: RawBlock[] }
@@ -235,7 +258,7 @@ export type EventContent =
   | { kind: "member-request"; prompt: string; sessionId?: string; worktree?: true }
   /** The outcome of a `collaboration/*` operation, by the operation's event id: the member's Session, or why not. */
   | { kind: "member-delivered"; opEventId: string; sessionId?: string; error?: string }
-  | { kind: "member-result"; requestEventId: string; sessionId: string; text: string; status: MemberOutcome; reason?: string }
+  | { kind: "member-result"; requestEventId: string; sessionId: string; text: string; status: MemberOutcome; reason?: string; activity?: MemberActivity }
   | { kind: "other" }
 
 export type SessionEvent = {
@@ -320,7 +343,7 @@ export type PlanCall = { callId: string; plan: string }
 export type PendingPlan = { branchId: string; requestId: string; callId: string; plan: string }
 
 /** One task of a branch's list, as Planning's `todo:list` block carries it. */
-export type TodoItem = { content: string; status: "pending" | "in_progress" | "completed" }
+export type TodoItem = { id?: string; content: string; status: "pending" | "in_progress" | "completed"; verify?: string; ownerSessionId?: string }
 
 /** One answer per question; `custom` is the typed text. */
 export type QuestionAnswer = { questionId: string; selected: string[]; custom?: string }
@@ -417,4 +440,5 @@ export type Notification =
   | { method: "suggestionOffered"; sessionId: string } & SuggestionOffer
   | { method: "suggestionCleared"; sessionId: string; turnId: string }
   | { method: "intelligenceBoostCritic"; sessionId: string; branchId: string; active: boolean; turnStartSeq?: number; filesCount?: number; level?: string; verdict?: string; durationMs?: number; model?: string; toolSteps?: number; phase?: "critic" | "escalation" }
+  | { method: "intelligenceBoostGate"; sessionId: string; branchId: string; turnStartSeq?: number; gapsCount?: number }
   | { method: "session.closed"; sessionId: string; reason?: string }

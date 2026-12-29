@@ -29,6 +29,9 @@ const plans = computed<PlanVersion[]>(() => {
     const state: PlanState = row.result === undefined ? "awaiting" : row.result.approved === true ? "approved" : "revised"
     found.push({ key: row.key, text: row.input.plan, state })
   }
+  if (found.length === 0 && view.value?.approvedPlan !== undefined) {
+    found.push({ key: "approved-baseline", text: view.value.approvedPlan, state: "approved" })
+  }
   return found
 })
 const selectedKey = ref<string>()

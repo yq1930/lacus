@@ -18,7 +18,7 @@ export type AutoRecoveryState = {
 }
 
 const CLAIM_PREFIX = "lacus.autoRecover.claim:"
-const CLAIM_TTL_MS = 30_000
+const CLAIM_TTL_MS = 75_000
 const MAX_TRACKED_KEYS = 400
 
 const DELAYS_BY_REASON: Record<ErrorKind | "interrupted", readonly number[]> = {
@@ -80,6 +80,14 @@ function claimCrossWindow(key: string): boolean {
   }
 }
 
+function releaseCrossWindowClaim(tKey: string): void {
+  try {
+    localStorage.removeItem(`${CLAIM_PREFIX}${tKey}`)
+  } catch {
+    // Ignore storage removal failures.
+  }
+}
+
 function stopJob(key: string): void {
   const job = jobs.get(key)
   if (job?.timer !== undefined) clearInterval(job.timer)
@@ -90,6 +98,21 @@ function stopJob(key: string): void {
 /** Live auto-recovery countdown state for a specific session branch, if scheduled. */
 export function autoRecoveryFor(sessionId: string, branchId: string = MAIN_BRANCH): AutoRecoveryState | undefined {
   return pending[branchKey(sessionId, branchId)]
+}
+
+/** Whether auto-recovery is actively scheduled or recently claimed this turn end across windows. */
+export function hasAutoRecoveryClaim(sessionId: string, branchId: string, turnEnd: number): boolean {
+  const key = branchKey(sessionId, branchId)
+  const active = pending[key]
+  if (active !== undefined && active.turnEnd === turnEnd) return true
+  const tKey = turnKey(sessionId, branchId, turnEnd)
+  if (handledTurnEnds.has(tKey)) return true
+  try {
+    const existing = Number(localStorage.getItem(`${CLAIM_PREFIX}${tKey}`) ?? 0)
+    return existing > 0 && Date.now() - existing < CLAIM_TTL_MS
+  } catch {
+    return false
+  }
 }
 
 /** Cancels a pending auto-recovery countdown and prevents re-arming for the same failed turn. */
@@ -303,6 +326,8 @@ export function useAutoRecoverErrors(): void {
           await chat.compact(view.sessionId)
           if (unmounted || jobs.get(key) !== job || cancelledTurnEnds.has(tKey)) {
             selfTriggeredBranches.delete(key)
+            handledTurnEnds.delete(tKey)
+            releaseCrossWindowClaim(tKey)
             return
           }
           // Re-arm after compact so retry's own running edge keeps the attempt count.
@@ -311,7 +336,9 @@ export function useAutoRecoverErrors(): void {
         await chat.retry(view.sessionId, branchId)
       } catch {
         selfTriggeredBranches.delete(key)
-        // If retry itself fails (e.g. transient RPC blip), leave manual Retry available.
+        handledTurnEnds.delete(tKey)
+        releaseCrossWindowClaim(tKey)
+        // If retry itself fails (e.g. transient RPC blip), leave manual Retry and interrupted-runs recovery available.
       } finally {
         if (jobs.get(key) === job) stopJob(key)
       }

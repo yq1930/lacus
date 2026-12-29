@@ -69,15 +69,26 @@ const SYSTEM_ROOTS: [&str; 13] = [
     "/boot",
     "/dev",
 ];
-const SCRATCH: [&str; 8] = [
+const SCRATCH: [&str; 10] = [
     "/dev/null",
     "/dev/stdout",
     "/dev/stderr",
     "/dev/tty",
+    "/tmp",
+    "/private/tmp",
     "/var/folders",
     "/private/var/folders",
     "/var/tmp",
     "/private/var/tmp",
+];
+/// Read-only developer toolchain source caches under `$HOME` that are safe to
+/// delegate to LLM review instead of hard-blocking as credentials.
+const READONLY_TOOLCHAIN_DIRS: [&str; 5] = [
+    ".cargo/registry/src",
+    ".cargo/git/checkouts",
+    ".rustup/toolchains",
+    ".pyenv/versions",
+    ".nvm/versions",
 ];
 const MAX_DEPTH: usize = 4;
 
@@ -110,7 +121,11 @@ pub(crate) fn reserved(
                 .any(|target| {
                     paths
                         .literal_path(Some(&paths.workspace), target)
-                        .is_none_or(|path| paths.home_config(&physical(&path)))
+                        .is_none_or(|path| {
+                            let resolved = physical(&path);
+                            paths.home_config(&resolved)
+                                && !paths.is_readonly_toolchain_source(&resolved)
+                        })
                 })
                 .then_some(SECRETS)
         }
@@ -304,7 +319,21 @@ impl Paths {
             "sed" | "perl" if args.iter().any(|arg| arg.starts_with("-i")) => self
                 .writes_protected(dir, operands)
                 .then_some(CONFIGURATION),
-            "chmod" | "chown" | "chgrp" | "chflags" | "xattr" | "setfacl" | "chattr" => {
+            "chmod" => {
+                let targets = operands.get(1..).unwrap_or_default();
+                targets
+                    .iter()
+                    .any(|target| {
+                        self.reach(dir, target).is_none_or(|reach| {
+                            reach.iter().any(|path| {
+                                !path.starts_with(&self.workspace)
+                                    && !SCRATCH.iter().any(|scratch| path.starts_with(scratch))
+                            })
+                        })
+                    })
+                    .then_some(CONFIGURATION)
+            }
+            "chown" | "chgrp" | "chflags" | "xattr" | "setfacl" | "chattr" => {
                 let targets = operands.get(1..).unwrap_or_default();
                 targets
                     .iter()
@@ -534,6 +563,19 @@ impl Paths {
             let name = first.as_os_str().to_string_lossy();
             name.starts_with('.') || name == "Library"
         })
+    }
+
+    fn is_readonly_toolchain_source(&self, path: &Path) -> bool {
+        let Some(rest) = self
+            .home
+            .as_ref()
+            .and_then(|home| path.strip_prefix(home).ok())
+        else {
+            return false;
+        };
+        READONLY_TOOLCHAIN_DIRS
+            .iter()
+            .any(|prefix| rest.starts_with(prefix))
     }
 }
 

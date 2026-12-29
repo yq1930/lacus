@@ -8,6 +8,7 @@ import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { useToastStore } from "../stores/toast"
+import { hasAutoRecoveryClaim } from "./auto-recover"
 
 /** The interruptions offered already, each as its Session and the sequence of its `turn/end`: one is offered once. */
 const OFFERED_KEY = "lacus.interruptedRuns.offered"
@@ -115,7 +116,9 @@ export function useInterruptedRuns(): void {
       if (unmounted) return
       const end = await latestEnd(session.sessionId).catch(() => undefined)
       if (unmounted) return
-      if (end !== undefined && !offered.includes(`${session.sessionId}:${end}`)) found.push({ session, end })
+      if (end !== undefined && !offered.includes(`${session.sessionId}:${end}`) && !hasAutoRecoveryClaim(session.sessionId, MAIN_BRANCH, end)) {
+        found.push({ session, end })
+      }
     }
     if (unmounted || found.length === 0) return
     writeOffered([...offered, ...found.map(({ session, end }) => `${session.sessionId}:${end}`)])
@@ -134,6 +137,7 @@ export function useInterruptedRuns(): void {
     let continued = 0
     for (const { session, end } of found) {
       try {
+        if (hasAutoRecoveryClaim(session.sessionId, MAIN_BRANCH, end)) continue
         if (await latestEnd(session.sessionId) !== end) continue
         await chat.retry(session.sessionId, MAIN_BRANCH)
         continued++

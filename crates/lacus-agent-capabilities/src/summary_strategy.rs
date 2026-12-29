@@ -508,9 +508,15 @@ impl SummaryStrategy {
         cap_side_max_tokens(&mut request, fork_cap);
         let prefix_len = request.messages.len();
         let retain_hint = retain_boundary_hint(&input.history, retain_idx);
+        let supplement = build_pruned_compaction_supplement(&input.history, retain_idx, &request);
+        let mut instruction = self.fork_instruction(target, retain_hint.as_deref());
+        if let Some(extra) = supplement {
+            instruction.push_str("\n\n");
+            instruction.push_str(&extra);
+        }
         request.messages.push(Arc::new(Message::text(
             Role::User,
-            self.fork_instruction(target, retain_hint.as_deref()),
+            instruction,
         )));
         let mut metadata = request.metadata.clone().unwrap_or_default();
         metadata.turn_id = metadata.turn_id.map(|turn| format!("{turn}/compact"));
@@ -1179,18 +1185,64 @@ fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_idx: us
         return None;
     }
     let slice = &history[retain_idx..];
-    let first_non_empty = |entry: &crate::history::HistoryEntry| {
-        let rendered = render(&entry.message);
-        let line = rendered.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let first_non_empty = |entry: &crate::history::HistoryEntry| -> Option<String> {
+        let candidate = match &entry.message.content {
+            MessageContent::Text(text) => text.as_str(),
+            MessageContent::Parts(parts) => parts.iter().find_map(|part| match part {
+                MessagePart::Text { text, .. } => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("<lacus-state")
+                        || trimmed.starts_with("<lacus-rule")
+                    {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                }
+                _ => None,
+            })?,
+        };
+        let line = candidate
+            .lines()
+            .map(str::trim)
+            .find(|l| {
+                !l.is_empty()
+                    && !l.starts_with("<lacus-state")
+                    && !l.starts_with("<lacus-rule")
+            })?;
         let short: String = line.chars().take(100).collect();
         (!short.is_empty()).then_some(short)
+    };
+    let tool_anchor = |entry: &crate::history::HistoryEntry| -> Option<String> {
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            return None;
+        };
+        parts.iter().find_map(|part| match part {
+            MessagePart::ToolUse { name, input, .. } => {
+                let target = input
+                    .get("path")
+                    .or_else(|| input.get("command"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.chars().take(60).collect::<String>());
+                Some(match target {
+                    Some(t) => format!("tool call `{name}` ({t})"),
+                    None => format!("tool call `{name}`"),
+                })
+            }
+            _ => None,
+        })
     };
     // Prefer a semantic User/Assistant boundary over a raw ToolResult code line.
     let anchor_snippet = slice
         .iter()
         .find(|entry| matches!(entry.message.role, Role::User | Role::Assistant))
-        .and_then(first_non_empty)
-        .or_else(|| slice.iter().find_map(first_non_empty));
+        .and_then(|entry| first_non_empty(entry).or_else(|| tool_anchor(entry)))
+        .or_else(|| {
+            slice
+                .iter()
+                .find_map(|entry| first_non_empty(entry).or_else(|| tool_anchor(entry)))
+        });
     match anchor_snippet {
         Some(snippet) => Some(format!(
             "Specifically, the last {retained_count} message(s) starting at \"{snippet}\" will stay verbatim; stop summarizing before that point."
@@ -1199,6 +1251,196 @@ fn retain_boundary_hint(history: &[crate::history::HistoryEntry], retain_idx: us
             "Specifically, the last {retained_count} message(s) will stay verbatim; stop summarizing before that point."
         )),
     }
+}
+
+fn value_has_omitted_placeholder(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => {
+            s.starts_with("[Omitted (") || s.starts_with("[Content omitted (")
+        }
+        serde_json::Value::Array(items) => items.iter().any(value_has_omitted_placeholder),
+        serde_json::Value::Object(map) => map.values().any(value_has_omitted_placeholder),
+        _ => false,
+    }
+}
+
+fn tool_content_text(content: &ToolContent) -> &str {
+    match content {
+        ToolContent::Text(t) => t.as_str(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or(""),
+    }
+}
+
+/// Re-injects compact factual details (edited diff hunk headers & failing command
+/// highlights) for history entries before `retain_idx` whose bodies were hollowed
+/// out by microcompaction in `request`, appended after `cachePrefixMessages` so
+/// KV cache reuse stays 100% intact while eliminating double-compression amnesia.
+fn build_pruned_compaction_supplement(
+    history: &[crate::history::HistoryEntry],
+    retain_idx: usize,
+    request: &ModelRequest,
+) -> Option<String> {
+    const MAX_SUPPLEMENT_CHARS: usize = 4_000;
+    let mut pruned_tool_ids = std::collections::HashSet::<&str>::new();
+    for msg in &request.messages {
+        let MessageContent::Parts(parts) = &msg.content else {
+            continue;
+        };
+        for part in parts {
+            match part {
+                MessagePart::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => {
+                    let text = tool_content_text(content);
+                    if text.starts_with("[Pruned ")
+                        || text.starts_with("[Superseded")
+                        || text.contains("Use recall with open=\"")
+                    {
+                        pruned_tool_ids.insert(tool_use_id.as_str());
+                    }
+                }
+                MessagePart::ToolUse { id, input, .. } => {
+                    if input.values().any(value_has_omitted_placeholder) {
+                        pruned_tool_ids.insert(id.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if pruned_tool_ids.is_empty() {
+        return None;
+    }
+    let slice = &history[..retain_idx.min(history.len())];
+    // Map ToolUse id -> (name, input) from the unpruned history because
+    // `HistoryRenderer` strips `structured_content` from rendered ToolResults.
+    let mut tool_calls = std::collections::HashMap::<&str, (&str, &JsonObject)>::new();
+    for entry in slice {
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        for part in parts {
+            if let MessagePart::ToolUse {
+                id, name, input, ..
+            } = part
+            {
+                tool_calls.insert(id.as_str(), (name.as_str(), input));
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    let mut used = 0usize;
+    for entry in slice {
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        for part in parts {
+            if used >= MAX_SUPPLEMENT_CHARS {
+                break;
+            }
+            if let MessagePart::ToolResult {
+                tool_use_id,
+                content,
+                structured_content,
+                is_error,
+            } = part
+                && pruned_tool_ids.contains(tool_use_id.as_str())
+            {
+                let raw = tool_content_text(content);
+                let paired = tool_calls.get(tool_use_id.as_str()).copied();
+                let is_file_mutation = paired
+                    .is_some_and(|(name, _)| matches!(name, "edit" | "write"));
+                if *is_error != Some(true) && (is_file_mutation || structured_content.is_some()) {
+                    let path = structured_content
+                        .as_ref()
+                        .and_then(|map| map.get("path").and_then(serde_json::Value::as_str))
+                        .or_else(|| {
+                            paired.and_then(|(_, input)| {
+                                input
+                                    .get("path")
+                                    .or_else(|| input.get("file_path"))
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                        });
+                    let diff_source = structured_content
+                        .as_ref()
+                        .and_then(|map| map.get("diff").and_then(serde_json::Value::as_str))
+                        .unwrap_or(raw);
+                    if let Some(path) = path {
+                        let hunks: Vec<&str> = diff_source
+                            .lines()
+                            .filter(|l| {
+                                l.starts_with("@@ ") || l.starts_with('+') || l.starts_with('-')
+                            })
+                            .filter(|l| !l.starts_with("+++ ") && !l.starts_with("--- "))
+                            .take(8)
+                            .collect();
+                        let line = if !hunks.is_empty() {
+                            let snippet: String = hunks.join(" | ").chars().take(360).collect();
+                            format!("- Edited `{path}`: {snippet}")
+                        } else if let Some((name, _)) = paired.filter(|(n, _)| matches!(*n, "edit" | "write")) {
+                            let first_line: String = raw
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(200)
+                                .collect();
+                            if first_line.is_empty() {
+                                format!("- {name} `{path}`")
+                            } else {
+                                format!("- {name} `{path}`: {first_line}")
+                            }
+                        } else {
+                            continue;
+                        };
+                        used += line.len() + 1;
+                        lines.push(line);
+                        continue;
+                    }
+                }
+                if *is_error == Some(true) {
+                    let excerpt: String = if let Some(pos) = raw.find("Key failure lines:") {
+                        raw[pos..].chars().take(320).collect()
+                    } else {
+                        raw.lines()
+                            .rev()
+                            .take(4)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                            .chars()
+                            .take(320)
+                            .collect()
+                    };
+                    if !excerpt.trim().is_empty() {
+                        let label = paired.map(|(n, _)| n).unwrap_or(tool_use_id.as_str());
+                        let line = format!("- Earlier tool error ({label}): {}", excerpt.trim());
+                        used += line.len() + 1;
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<compaction-supplement>\nKey facts restored from earlier micro-pruned edits and errors (preserve in your summary):\n{}\n</compaction-supplement>",
+        lines.join("\n")
+    ))
 }
 
 /// Role-labelled text: tool calls as name and input, tool results as text,

@@ -574,10 +574,16 @@ impl Reviewer {
         query.kinds = ["input/message", "input/applied"]
             .map(String::from)
             .to_vec();
-        let mut request = None;
+        const MAX_USER_CONTEXT_TURNS: usize = 4;
+        const MAX_GOAL_SCAN_PAGES: usize = 2;
+        let mut recent_requests: Vec<String> = Vec::new();
+        let mut goal_objective: Option<String> = None;
+        let mut goal_seen = false;
+        let mut pages_scanned = 0usize;
         let mut applied = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
+            pages_scanned += 1;
             query.from_event = cursor.clone();
             let Ok(reply) = self.timeline.query(query.clone()).await else {
                 break;
@@ -594,10 +600,25 @@ impl Reviewer {
                     EventKind::InputApplied(data) => {
                         applied.insert(data.input_id.clone());
                     }
-                    EventKind::InputMessage(message)
-                        if request.is_none() && applied.contains(&event.id) =>
-                    {
-                        if let Some(user) = &message.user {
+                    EventKind::InputMessage(message) => {
+                        if !goal_seen {
+                            for block in &message.blocks {
+                                let InputBlock::Raw { text, key, retire } = block;
+                                if key.as_deref() == Some("goal:objective") {
+                                    goal_seen = true;
+                                    if !*retire {
+                                        if let Some(body) = extract_goal_objective(text) {
+                                            goal_objective = Some(body);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if recent_requests.len() < MAX_USER_CONTEXT_TURNS
+                            && applied.contains(&event.id)
+                            && let Some(user) = &message.user
+                        {
                             let text = user
                                 .content
                                 .iter()
@@ -607,16 +628,22 @@ impl Reviewer {
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            request = Some(truncate(&text, REQUEST_CHARS));
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                recent_requests.push(trimmed.to_owned());
+                            }
                         }
                     }
                     _ => {}
                 }
-                if request.is_some() {
+                if recent_requests.len() >= MAX_USER_CONTEXT_TURNS && goal_seen {
                     break;
                 }
             }
-            if request.is_some() || !has_more {
+            if (recent_requests.len() >= MAX_USER_CONTEXT_TURNS
+                && (goal_seen || pages_scanned >= MAX_GOAL_SCAN_PAGES))
+                || !has_more
+            {
                 break;
             }
             let Some(last) = events.get(CONTEXT_PAGE as usize - 1) else {
@@ -624,6 +651,34 @@ impl Reviewer {
             };
             cursor = Some(last.id.clone());
         }
+        recent_requests.reverse();
+        let mut combined = String::new();
+        if let Some(goal) = goal_objective {
+            combined.push_str("Active Goal: ");
+            combined.push_str(&truncate(&goal, 1_000));
+        }
+        if !recent_requests.is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            if recent_requests.len() == 1 {
+                combined.push_str(&recent_requests[0]);
+            } else {
+                let last_idx = recent_requests.len() - 1;
+                for (idx, item) in recent_requests.iter().enumerate() {
+                    if idx > 0 {
+                        combined.push_str("\n---\n");
+                    }
+                    if idx == last_idx {
+                        combined.push_str("Latest message: ");
+                        combined.push_str(item);
+                    } else {
+                        combined.push_str(&truncate(item, 900));
+                    }
+                }
+            }
+        }
+        let request = (!combined.is_empty()).then(|| truncate(&combined, REQUEST_CHARS));
         (request, model)
     }
 
@@ -771,6 +826,24 @@ fn truncate(text: &str, limit: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+fn extract_goal_objective(text: &str) -> Option<String> {
+    let body = text
+        .split_once("Objective:\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or(text);
+    let end = body
+        .find("\n\n")
+        .or_else(|| body.find("\n</lacus-goal>"))
+        .unwrap_or(body.len());
+    let cleaned = body[..end]
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&");
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// The review's answer: whether it allows, and its reason on one line. A

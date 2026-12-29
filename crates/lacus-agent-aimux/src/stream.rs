@@ -38,6 +38,7 @@ pub(crate) fn convert(
     abort: AbortSignal,
     generation: CancellationToken,
     lease: tokio_util::task::task_tracker::TaskTrackerToken,
+    idle_timeout: Duration,
 ) -> ModelStream {
     let StreamResult { mut stream, .. } = result;
     Box::pin(async_stream::stream! {
@@ -52,7 +53,7 @@ pub(crate) fn convert(
         let mut ended_inputs = HashSet::new();
         let mut completed_calls = HashSet::new();
         let mut thinking = HashMap::<String, String>::new();
-        let idle = tokio::time::sleep(STREAM_IDLE_TIMEOUT);
+        let idle = tokio::time::sleep(idle_timeout);
         tokio::pin!(idle);
         let terminal = loop {
             let next = tokio::select! {
@@ -66,7 +67,7 @@ pub(crate) fn convert(
                 _ = idle.as_mut() => {
                     break Some(Err(idle_failure(format!(
                         "the stream delivered nothing for {} seconds",
-                        STREAM_IDLE_TIMEOUT.as_secs()
+                        idle_timeout.as_secs()
                     ))));
                 }
                 next = stream.next() => next,
@@ -77,13 +78,21 @@ pub(crate) fn convert(
                 Err(failure) => break Some(Err(error(failure, &cancel))),
             };
             idle.as_mut()
-                .reset(tokio::time::Instant::now() + STREAM_IDLE_TIMEOUT);
+                .reset(tokio::time::Instant::now() + idle_timeout);
             match part {
                 StreamPart::StreamStart { warnings } => {
                     let mut unsupported = None;
                     for warning in warnings {
                         match warning {
-                            Warning::Unsupported { feature, .. } => {
+                            Warning::Unsupported { feature, details } => {
+                                if details.is_some() && is_downgraded_param_warning(&feature) {
+                                    tracing::warn!(
+                                        feature = %feature,
+                                        details = details.as_deref().unwrap_or_default(),
+                                        "aimux downgraded unsupported sampling/thinking parameter; continuing stream"
+                                    );
+                                    continue;
+                                }
                                 unsupported = Some(HostError::classified(HostErrorKind::Unsupported, format!(
                                     "Unsupported model parameter: {feature}"
                                 )));
@@ -202,8 +211,15 @@ pub(crate) fn convert(
                     };
                     let input = match parse_json_input(&raw) {
                         Ok(Value::Object(input)) => input,
+                        Ok(Value::String(inner)) => match repair_tool_json_input(&raw, Some(&inner)) {
+                            Some(input) => input,
+                            None => break Some(Err(HostError::failed("Tool arguments must be a JSON object"))),
+                        },
                         Ok(_) => break Some(Err(HostError::failed("Tool arguments must be a JSON object"))),
-                        Err(failure) => break Some(Err(error(failure, &cancel))),
+                        Err(failure) => match repair_tool_json_input(&raw, None) {
+                            Some(input) => input,
+                            None => break Some(Err(error(failure, &cancel))),
+                        },
                     };
                     let name = tool_names.original(&raw.tool_name).to_owned();
                     let started = calls.remove(&raw.tool_call_id).is_some();
@@ -410,16 +426,20 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
                     .or_else(|| data.get("error"))
                     .unwrap_or(data)
             });
-            let field = |name: &str| {
+            let field_str = |name: &str| {
                 view.and_then(|value| value.get(name))
-                    .and_then(Value::as_str)
+                    .and_then(|value| match value {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
             };
             let normalize = |value: &str| {
                 let value = value.trim();
                 (!value.is_empty()).then(|| value.to_ascii_lowercase())
             };
-            let code = field("code").and_then(normalize);
-            let error_type = field("type").and_then(normalize);
+            let code = field_str("code").and_then(|value| normalize(&value));
+            let error_type = field_str("type").and_then(|value| normalize(&value));
             let provider_code = detail.provider_code.as_deref().and_then(normalize);
             let origin = match detail.origin {
                 aimux_core::ApiCallErrorOrigin::Transport => Some(ModelFailureOrigin::Transport),
@@ -460,9 +480,15 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
                         *code,
                         "rate_limit_exceeded"
                             | "rate_limit_error"
+                            | "too_many_requests"
                             | "request_timeout"
                             | "timeout"
                             | "server_error"
+                            | "internal_error"
+                            | "bad_gateway"
+                            | "gateway_timeout"
+                            | "upstream_error"
+                            | "provider_error"
                             | "api_error"
                             | "service_unavailable"
                             | "engine_overloaded"
@@ -477,13 +503,15 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
                             | "serviceunavailableexception"
                             | "internalserverexception"
                             | "modeltimeoutexception"
-                    )
+                    ) || code.parse::<u16>().ok().is_some_and(|status| {
+                        matches!(status, 408 | 429 | 500 | 502..=504 | 520..=527 | 529)
+                    })
                 });
                 let transient = if origin == ModelFailureOrigin::StreamEvent {
                     // A stream-event failure carries the response's HTTP status,
-                    // not the event's. The tag synthesizes a status from the
-                    // event code, so only the codes may decide.
-                    !permanent && transient_code
+                    // not the event's. Use the normalized event codes or an
+                    // explicit provider retryability signal.
+                    !permanent && (transient_code || detail.is_retryable)
                 } else {
                     !permanent
                         && !matches!(detail.status_code, Some(409 | 501 | 505))
@@ -503,7 +531,9 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
                 model = Some(Box::new(ModelFailureFacts {
                     origin,
                     error_type,
-                    message: field("message")
+                    message: view
+                        .and_then(|value| value.get("message"))
+                        .and_then(Value::as_str)
                         .filter(|value| !value.trim().is_empty())
                         .map(|_| detail.message.clone()),
                     request_id,
@@ -632,10 +662,18 @@ fn error_message(failure: AiMuxError) -> (&'static str, String) {
             }
             ("api_call", message)
         }
-        AiMuxError::InvalidToolInput { tool_name, .. } => (
-            "invalid_tool_input",
-            format!("InvalidToolInput: invalid arguments for tool '{tool_name}'"),
-        ),
+        AiMuxError::InvalidToolInput {
+            tool_name, cause, ..
+        } => {
+            let hint = safe_json_parse_hint(&cause);
+            let message = match hint {
+                Some(hint) => {
+                    format!("InvalidToolInput: invalid arguments for tool '{tool_name}' ({hint})")
+                }
+                None => format!("InvalidToolInput: invalid arguments for tool '{tool_name}'"),
+            };
+            ("invalid_tool_input", message)
+        }
         AiMuxError::ToolCallRepair { cause, .. } => (
             "tool_call_repair",
             format!("ToolCallRepair: {}", error_message(*cause).1),
@@ -670,3 +708,195 @@ fn error_message(failure: AiMuxError) -> (&'static str, String) {
 
 #[cfg(test)]
 mod tests;
+
+/// Returns true when a `Warning::Unsupported` feature is a sampling/thinking
+/// parameter that the upstream provider already stripped or degraded before
+/// sending the HTTP request.
+fn is_downgraded_param_warning(feature: &str) -> bool {
+    matches!(
+        feature,
+        "temperature"
+            | "topP"
+            | "topK"
+            | "top_p"
+            | "top_k"
+            | "frequencyPenalty"
+            | "presencePenalty"
+            | "reasoningEffort"
+            | "providerOptions.anthropic.thinking"
+            | "providerOptions.anthropic.effort"
+            | "providerOptions.openai.reasoningEffort"
+    )
+}
+
+/// Purely deterministic, no-guesswork repair for common LLM JSON argument
+/// glitches (markdown fences, double-stringified JSON objects, trailing commas,
+/// or a single stray trailing `}`). Always re-validates via `parse_json_input`
+/// so prototype-pollution and JS integer rules still apply.
+fn repair_tool_json_input(
+    raw: &RawToolCall,
+    double_stringified: Option<&str>,
+) -> Option<serde_json::Map<String, Value>> {
+    let try_parse = |candidate: &str| -> Option<serde_json::Map<String, Value>> {
+        let probe = RawToolCall {
+            tool_call_id: raw.tool_call_id.clone(),
+            tool_name: raw.tool_name.clone(),
+            input: candidate.to_owned(),
+            provider_executed: raw.provider_executed,
+            dynamic: raw.dynamic,
+            provider_metadata: None,
+        };
+        match parse_json_input(&probe) {
+            Ok(Value::Object(map)) => Some(map),
+            _ => None,
+        }
+    };
+
+    if let Some(inner) = double_stringified {
+        let trimmed = inner.trim();
+        if trimmed.starts_with('{')
+            && let Some(map) = try_parse(trimmed)
+        {
+            return Some(map);
+        }
+        let stripped = strip_trailing_json_commas(trimmed);
+        if stripped != trimmed
+            && stripped.trim().starts_with('{')
+            && let Some(map) = try_parse(&stripped)
+        {
+            return Some(map);
+        }
+        return None;
+    }
+
+    let trimmed = raw.input.trim();
+    let unfenced = strip_markdown_json_fence(trimmed);
+    if unfenced != trimmed
+        && let Some(map) = try_parse(unfenced)
+    {
+        return Some(map);
+    }
+
+    let no_trailing_commas = strip_trailing_json_commas(unfenced);
+    if no_trailing_commas != unfenced
+        && let Some(map) = try_parse(&no_trailing_commas)
+    {
+        return Some(map);
+    }
+
+    let candidate = no_trailing_commas.trim();
+    if candidate.starts_with('{')
+        && candidate.ends_with("}}")
+        && let Some(trimmed_brace) = candidate.strip_suffix('}')
+        && let Some(map) = try_parse(trimmed_brace)
+    {
+        return Some(map);
+    }
+
+    None
+}
+
+fn strip_markdown_json_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let Some(nl) = rest.find('\n') else {
+        return text;
+    };
+    let lang = rest[..nl].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return text;
+    }
+    let body = &rest[nl + 1..];
+    body.trim_end().strip_suffix("```").map(str::trim).unwrap_or(text)
+}
+
+fn strip_trailing_json_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += len;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += len;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + len;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'}' | b']') {
+                i += len;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += len;
+    }
+    out
+}
+
+/// Extracts only safe, content-free JSON parser diagnostics (category + line/col)
+/// from `InvalidToolInput`'s cause without ever echoing raw `tool_input` bytes.
+fn safe_json_parse_hint(cause: &ErrorCause) -> Option<String> {
+    let raw_msg = match cause {
+        ErrorCause::Source(source) => source.message.as_str(),
+        ErrorCause::AiMux(inner) => match inner.as_ref() {
+            AiMuxError::JsonParse { message, .. } => message.as_str(),
+            _ => return None,
+        },
+    };
+    let first_line = raw_msg.lines().next().unwrap_or_default().trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    if first_line.contains("forbidden prototype") {
+        return Some("forbidden prototype property".into());
+    }
+    let prefix = if first_line.starts_with("EOF while parsing") {
+        "EOF while parsing JSON"
+    } else if first_line.starts_with("trailing comma") {
+        "trailing comma"
+    } else if first_line.starts_with("trailing characters") {
+        "trailing characters"
+    } else if first_line.starts_with("key must be a string") {
+        "key must be a string"
+    } else if first_line.starts_with("invalid escape") {
+        "invalid escape"
+    } else if first_line.starts_with("control character") {
+        "unescaped control character"
+    } else if first_line.starts_with("expected ") {
+        "JSON syntax error"
+    } else {
+        "malformed JSON"
+    };
+    if let Some(pos) = first_line.find("at line ") {
+        let loc: String = first_line[pos..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == ' ')
+            .collect();
+        let loc = loc.trim();
+        if !loc.is_empty() {
+            return Some(format!("{prefix} {loc}"));
+        }
+    }
+    Some(prefix.into())
+}

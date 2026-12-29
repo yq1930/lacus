@@ -166,6 +166,40 @@ pub(crate) fn apply_subagent_effort(model: &mut ModelSelection, effort: Subagent
     }
 }
 
+/// Applies an explicit reasoning effort override (e.g. from `agent` request)
+/// using the model's declared protocol and capability snapshot; unsupported
+/// efforts safely fall back to the nearest supported rung or leave unchanged.
+pub(crate) fn apply_explicit_effort(model: &mut ModelSelection, effort: &str) {
+    let Some(snapshot) = model.capability_snapshot.as_ref() else {
+        return;
+    };
+    if !snapshot.capabilities.reasoning {
+        return;
+    }
+    let Some(reasoning) = snapshot.reasoning.as_ref().filter(|value| value.supported) else {
+        return;
+    };
+    let Some(protocol) = crate::provider::provider_protocol(model.metadata.as_ref()) else {
+        return;
+    };
+    let base = model.config.clone().unwrap_or_default();
+    if let Ok(config) = reasoning_config(&base, snapshot, protocol, effort) {
+        model.config = Some(config);
+        return;
+    }
+    if let Some(target_rank) = effort_rank(effort) {
+        let offered = reasoning.effort_options.as_deref().unwrap_or(&[]);
+        if let Some((nearest, _)) = offered
+            .iter()
+            .filter_map(|opt| effort_rank(opt).map(|rank| (opt.as_str(), rank)))
+            .min_by_key(|(_, rank)| rank.abs_diff(target_rank))
+            && let Ok(config) = reasoning_config(&base, snapshot, protocol, nearest)
+        {
+            model.config = Some(config);
+        }
+    }
+}
+
 fn effort_rank(effort: &str) -> Option<u8> {
     match effort {
         "none" => Some(0),

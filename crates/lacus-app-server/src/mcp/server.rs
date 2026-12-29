@@ -79,6 +79,8 @@ pub enum McpServerError {
         "MCP connection or request failed; remote effects may already have occurred; the operation was not replayed"
     )]
     RequestFailed,
+    #[error("MCP protocol error ({code}): {message}")]
+    ProtocolError { code: i32, message: String },
     #[error("MCP server failed to start: {0}")]
     StartFailed(String),
     /// A request refused before contacting the server during start backoff.
@@ -544,7 +546,7 @@ enum TransportConfig {
 /// The limit every request except a tool call waits under.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// A tool call without an entry `timeout` waits this long.
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Starting a server, including the initial handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1147,10 +1149,10 @@ impl McpServer {
             .map_err(ViewFailure::error)
     }
 
-    /// Drop the connection a `404` used: its session is already gone, so
+    /// Drop a dead or expired connection: its session is already gone, so
     /// there is no graceful close to wait for. The generation check keeps a
     /// caller that already reconnected from retiring the new session.
-    async fn expire(&self, generation: u64) {
+    async fn expire(&self, generation: u64, reason: &str) {
         let mut connection = self.connection.lock().await;
         if self.generations.load(Ordering::SeqCst) != generation {
             return;
@@ -1159,8 +1161,25 @@ impl McpServer {
             return;
         };
         current.abandon().await;
-        self.set_failure(McpServerError::SessionExpired.to_string());
+        self.set_failure(reason);
         self.state.set(McpServerState::Disconnected);
+    }
+
+    fn is_idempotent_request(&self, request: &ClientRequest) -> bool {
+        match request {
+            ClientRequest::ListToolsRequest(_) | ClientRequest::ReadResourceRequest(_) => true,
+            ClientRequest::CallToolRequest(call) => self
+                .discovered_tools
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.name == call.params.name && tool.read_only_hint)
+                }),
+            _ => false,
+        }
     }
 
     /// The request path every call shares, reporting whether the connection
@@ -1187,17 +1206,38 @@ impl McpServer {
             if tokio::time::Instant::now() >= deadline {
                 return Err(ViewFailure::Refused(limit.timeout()));
             }
-            let mut handle = peer
+            let mut handle = match peer
                 .send_cancellable_request(request.clone(), PeerRequestOptions::no_options())
                 .await
-                .map_err(|_| ViewFailure::Refused(McpServerError::RequestFailed))?;
+            {
+                Ok(handle) => handle,
+                Err(_) => {
+                    // The transport failed before accepting the request, so
+                    // nothing ran on the remote server; drop the dead
+                    // connection and transparently reconnect once.
+                    self.expire(generation, "MCP transport closed before dispatch")
+                        .await;
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(ViewFailure::Refused(McpServerError::RequestFailed));
+                }
+            };
             let failure = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => McpServerError::Cancelled,
                 _ = tokio::time::sleep_until(deadline) => limit.timeout(),
                 response = &mut handle.rx => {
                     match response {
-                        Err(_) => McpServerError::RequestFailed,
+                        Err(_) => {
+                            if self.is_idempotent_request(&request) && !retried {
+                                self.expire(generation, "MCP transport closed during read-only request").await;
+                                retried = true;
+                                continue;
+                            }
+                            McpServerError::RequestFailed
+                        }
                         Ok(Ok(response)) => return Ok(response),
                         Ok(Err(error)) => {
                             let failure = self.request_failure(&error);
@@ -1206,11 +1246,19 @@ impl McpServer {
                                 // carried the expired session id, so one replay
                                 // on a fresh session is safe. A second 404 in a
                                 // row fails the call.
-                                self.expire(generation).await;
+                                self.expire(generation, &McpServerError::SessionExpired.to_string()).await;
                                 if !retried {
                                     retried = true;
                                     continue;
                                 }
+                            }
+                            if matches!(error, ServiceError::TransportClosed)
+                                && self.is_idempotent_request(&request)
+                                && !retried
+                            {
+                                self.expire(generation, "MCP transport closed during read-only request").await;
+                                retried = true;
+                                continue;
                             }
                             return Err(ViewFailure::Unanswered(failure));
                         }
@@ -1265,8 +1313,15 @@ impl McpServer {
         }
     }
 
-    /// Authorization outcomes of a request, from the transport's own error.
+    /// Authorization and protocol outcomes of a request, from the transport's
+    /// own error or the server's JSON-RPC error payload.
     fn request_failure(&self, error: &ServiceError) -> McpServerError {
+        if let ServiceError::McpError(err) = error {
+            return McpServerError::ProtocolError {
+                code: err.code.0,
+                message: bounded_diagnostic(err.message.to_string()),
+            };
+        }
         let ServiceError::TransportSend(error) = error else {
             return McpServerError::RequestFailed;
         };

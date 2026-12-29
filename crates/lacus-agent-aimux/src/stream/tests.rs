@@ -59,6 +59,7 @@ fn fixture(
         abort.clone(),
         CancellationToken::new(),
         tokio_util::task::TaskTracker::new().token(),
+        STREAM_IDLE_TIMEOUT,
     );
     (stream, cancel, abort, dropped)
 }

@@ -132,6 +132,8 @@ impl Wait {
             EventKind::InputMessage(data) => {
                 let arrival = if let Some(task_id) = tagged(event, WAKE_TASK_TAG) {
                     Arrival::BackgroundTask(task_id.to_owned())
+                } else if let Some(session_id) = agent_report_session(data) {
+                    Arrival::BackgroundTask(session_id)
                 } else if data.effective_mode() == InputMode::Steer {
                     Arrival::Steer
                 } else {
@@ -159,7 +161,7 @@ impl Wait {
     }
 
     /// TS `takeMatchingInput`: any steer first, then a matching task.
-    fn take(&self, task_id: Option<&str>) -> Option<Arrival> {
+    fn take_matching(&self, wanted: &[String]) -> Option<Arrival> {
         let mut state = self.state.lock().unwrap();
         let index = state
             .pending
@@ -167,7 +169,9 @@ impl Wait {
             .position(|entry| entry.arrival == Arrival::Steer)
             .or_else(|| {
                 state.pending.iter().position(|entry| match &entry.arrival {
-                    Arrival::BackgroundTask(id) => task_id.is_none_or(|task_id| task_id == id),
+                    Arrival::BackgroundTask(id) => {
+                        wanted.is_empty() || wanted.iter().any(|target| target == id)
+                    }
                     Arrival::Steer => false,
                 })
             })?;
@@ -178,6 +182,19 @@ impl Wait {
     pub async fn wait(
         &self,
         task_id: Option<&str>,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<WaitResult, AlreadyWaiting> {
+        let wanted: Vec<String> = task_id.map(str::to_owned).into_iter().collect();
+        self.wait_many(&wanted, false, timeout, cancel).await
+    }
+
+    /// Waits for one (`wait_all == false`) or all (`wait_all == true`) matching
+    /// background task / subagent completions, a user steer, timeout, or cancel.
+    pub async fn wait_many(
+        &self,
+        task_ids: &[String],
+        wait_all: bool,
         timeout: Duration,
         cancel: CancellationToken,
     ) -> Result<WaitResult, AlreadyWaiting> {
@@ -202,26 +219,63 @@ impl Wait {
                 waited_ms: waited(),
             });
         }
+        let mut remaining: Vec<String> = Vec::new();
+        for id in task_ids {
+            if !remaining.iter().any(|existing| existing == id) {
+                remaining.push(id.clone());
+            }
+        }
+        let mut arrived_ids: Vec<String> = Vec::new();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
             arrived.as_mut().enable();
-            if let Some(arrival) = self.take(task_id) {
-                return Ok(match arrival {
-                    Arrival::Steer => WaitResult::UserSteer {
-                        waited_ms: waited(),
-                    },
-                    Arrival::BackgroundTask(id) => WaitResult::Notification {
-                        task_ids: vec![id],
-                        waited_ms: waited(),
-                    },
-                });
+            let filter = if wait_all && !remaining.is_empty() {
+                remaining.as_slice()
+            } else {
+                task_ids
+            };
+            if let Some(arrival) = self.take_matching(filter) {
+                match arrival {
+                    Arrival::Steer => {
+                        return Ok(WaitResult::UserSteer {
+                            waited_ms: waited(),
+                        });
+                    }
+                    Arrival::BackgroundTask(id) => {
+                        if !arrived_ids.iter().any(|existing| existing == &id) {
+                            arrived_ids.push(id.clone());
+                        }
+                        if !wait_all || remaining.is_empty() {
+                            return Ok(WaitResult::Notification {
+                                task_ids: arrived_ids,
+                                waited_ms: waited(),
+                            });
+                        }
+                        remaining.retain(|target| target != &id);
+                        if remaining.is_empty() {
+                            return Ok(WaitResult::Notification {
+                                task_ids: arrived_ids,
+                                waited_ms: waited(),
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
             tokio::select! {
                 _ = &mut arrived => {}
-                _ = &mut deadline => return Ok(WaitResult::Timeout { waited_ms: waited() }),
+                _ = &mut deadline => {
+                    if !arrived_ids.is_empty() {
+                        return Ok(WaitResult::Notification {
+                            task_ids: arrived_ids,
+                            waited_ms: waited(),
+                        });
+                    }
+                    return Ok(WaitResult::Timeout { waited_ms: waited() });
+                }
                 _ = cancel.cancelled() => {
                     return Ok(WaitResult::Interrupted { waited_ms: waited() });
                 }
@@ -230,16 +284,55 @@ impl Wait {
     }
 }
 
+/// Extracts the member `session` attribute from a `<lacus-agent-report ...>`
+/// block so `wait` recognizes subagent completions as task notifications rather
+/// than generic user steers.
+fn agent_report_session(data: &InputMessageData) -> Option<String> {
+    if data.user.is_some() {
+        return None;
+    }
+    for block in &data.blocks {
+        let InputBlock::Raw { text, .. } = block;
+        let Some(rest) = text.strip_prefix("<lacus-agent-report ") else {
+            continue;
+        };
+        let tag_end = rest.find('>')?;
+        let attrs = &rest[..tag_end];
+        let marker = "session=\"";
+        if let Some(start) = attrs.find(marker) {
+            let value_rest = &attrs[start + marker.len()..];
+            if let Some(end) = value_rest.find('"') {
+                let id = &value_rest[..end];
+                if !id.is_empty() {
+                    return Some(id.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn wait_definition() -> ToolDefinition {
     let mut definition = definition(
         WAIT_TOOL,
-        "Wait until a background task (like exec or agent) finishes, the user or a line of this session sends you a steer, or the timeout elapses. Pass a taskId to wait for one specific task, or omit it to wake on any.",
+        "Wait until one or more background tasks (exec taskIds or Collaboration member sessionIds) finish, the user or a line of this session sends you a steer, or the timeout elapses. Pass taskId for one task, taskIds + mode (\"any\" or \"all\") for multiple tasks, or omit both to wake on any.",
         json!({
             "type": "object",
             "properties": {
                 "taskId": {
                     "type": "string",
-                    "description": "Optional background task id to wait for. Omit to wait for any background task."
+                    "description": "Optional single background task id or member sessionId to wait for. Omit to wait for any background task."
+                },
+                "taskIds": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 },
+                    "description": "Optional list of background task ids or member sessionIds to wait for."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "default": "any",
+                    "description": "When taskIds is provided: \"any\" wakes on the first completion (default); \"all\" waits until every listed task completes or timeout/steer occurs."
                 },
                 "timeoutMs": {
                     "type": "integer",
@@ -269,6 +362,35 @@ impl WaitTool {
             Some(Value::String(id)) => Some(id.clone()),
             Some(_) => return Ok(ToolResult::error("wait taskId must be a string.")),
         };
+        let mut task_ids: Vec<String> = match call.input.get("taskIds") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut ids = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(id) = item.as_str().filter(|s| !s.is_empty()) else {
+                        return Ok(ToolResult::error(
+                            "wait taskIds must be an array of non-empty strings.",
+                        ));
+                    };
+                    if !ids.iter().any(|existing| existing == id) {
+                        ids.push(id.to_owned());
+                    }
+                }
+                ids
+            }
+            Some(_) => return Ok(ToolResult::error("wait taskIds must be an array of strings.")),
+        };
+        if let Some(single) = task_id
+            && !task_ids.iter().any(|existing| existing == &single)
+        {
+            task_ids.push(single);
+        }
+        let wait_all = match call.input.get("mode") {
+            None => false,
+            Some(Value::String(mode)) if mode == "any" => false,
+            Some(Value::String(mode)) if mode == "all" => true,
+            Some(_) => return Ok(ToolResult::error("wait mode must be \"any\" or \"all\".")),
+        };
         let timeout_ms = match call.input.get("timeoutMs") {
             None => DEFAULT_TIMEOUT_MS,
             Some(value) => match value.as_f64() {
@@ -296,8 +418,9 @@ impl WaitTool {
                 error => HostError::failed(error.to_string()),
             })?;
         let Ok(result) = wait
-            .wait(
-                task_id.as_deref(),
+            .wait_many(
+                &task_ids,
+                wait_all,
                 Duration::from_millis(timeout_ms),
                 cancel,
             )
@@ -309,12 +432,34 @@ impl WaitTool {
         };
         let (content, structured) = match &result {
             WaitResult::Notification {
-                task_ids,
+                task_ids: arrived,
                 waited_ms,
-            } => (
-                format!("wait ended: notification ({})", task_ids.join(", ")),
-                json!({"reason": "notification", "taskIds": task_ids, "waitedMs": waited_ms}),
-            ),
+            } => {
+                let remaining: Vec<String> = if wait_all {
+                    task_ids
+                        .iter()
+                        .filter(|id| !arrived.iter().any(|done| done == *id))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if remaining.is_empty() {
+                    (
+                        format!("wait ended: notification ({})", arrived.join(", ")),
+                        json!({"reason": "notification", "taskIds": arrived, "waitedMs": waited_ms}),
+                    )
+                } else {
+                    (
+                        format!(
+                            "wait ended: partial notification (arrived: {}; still running: {})",
+                            arrived.join(", "),
+                            remaining.join(", ")
+                        ),
+                        json!({"reason": "timeout", "taskIds": arrived, "remainingTaskIds": remaining, "waitedMs": waited_ms}),
+                    )
+                }
+            }
             WaitResult::UserSteer { waited_ms } => (
                 "wait ended: steer".into(),
                 json!({"reason": "user_steer", "waitedMs": waited_ms}),

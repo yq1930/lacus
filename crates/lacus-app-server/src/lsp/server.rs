@@ -97,18 +97,22 @@ pub(super) struct Symbol {
     pub children: Vec<Symbol>,
 }
 
-/// One diagnostic reduced to its position, severity and message.
+/// One diagnostic reduced to its position, severity, code, related context and message.
 #[derive(Clone)]
 pub(super) struct Diagnostic {
     pub line: u64,
     pub character: u64,
     pub severity: &'static str,
+    pub code: Option<String>,
+    pub source: Option<String>,
+    pub related: Vec<(String, u64, String)>,
     pub message: String,
 }
 
 struct CachedDiagnostics {
     revision: u64,
     version: Option<u64>,
+    received_at: Instant,
     items: Vec<Diagnostic>,
 }
 
@@ -162,6 +166,9 @@ struct OpenDoc {
     hash: [u8; 32],
     last_used: u64,
     synced_at_rev: u64,
+    synced_at_time: Instant,
+    disk_len: Option<u64>,
+    disk_mtime: Option<std::time::SystemTime>,
 }
 
 struct DocGuard<'a> {
@@ -311,7 +318,7 @@ impl Server {
                 operation.name()
             )));
         }
-        let (_doc_guard, _, _, _) = self.sync_document(query, deadline, cancel).await?;
+        let (_doc_guard, _, _, _, _) = self.sync_document(query, deadline, cancel).await?;
         let document = json!({ "uri": query.uri });
         let mut params = json!({ "textDocument": document });
         if operation.needs_position() {
@@ -385,7 +392,7 @@ impl Server {
         let initialized = self.ready(deadline, cancel).await?;
         let key = diagnostics_key(query.uri);
         let mut changed = self.diagnostics_changed.subscribe();
-        let (_doc_guard, _doc_changed, doc_version, synced_at_rev) =
+        let (_doc_guard, doc_changed, doc_version, synced_at_rev, synced_at_time) =
             self.sync_document(query, deadline, cancel).await?;
         let supports_pull = !matches!(
             initialized.capabilities.get("diagnosticProvider"),
@@ -401,47 +408,70 @@ impl Server {
                     stop_on_cancel_timeout,
                 )
                 .await?;
-            let diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged") {
-                self.fresh_diagnostics(&key, synced_at_rev, doc_version)
+            let mut diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged")
+            {
+                self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
                     .unwrap_or_default()
             } else {
                 let parsed = report_diagnostics(&outcome).ok_or_else(|| {
                     LspError::failed(format!("{id} sent a malformed diagnostics result."))
                 })?;
-                // Merge pull results with pushed `publishDiagnostics` (e.g. rust-analyzer
-                // checkOnSave cargo diagnostics) so neither diagnostic channel erases the other.
-                // Merge only pushes newer than the document's last sync revision so stale
-                // pre-edit cached errors are never resurrected even when sync_document ran earlier.
                 let mut merged = parsed;
-                let pushed = self.fresh_diagnostics(&key, synced_at_rev, doc_version);
-                if let Some(pushed) = pushed {
-                    for item in pushed {
-                        let duplicate = merged.iter().any(|existing| {
-                            existing.line == item.line
-                                && existing.character == item.character
-                                && existing.severity == item.severity
-                                && existing.message == item.message
-                        });
-                        if !duplicate {
-                            merged.push(item);
-                        }
-                    }
+                if let Some(pushed) =
+                    self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
+                {
+                    merge_diagnostics(&mut merged, pushed);
                 }
                 merged
             };
+            // `rust-analyzer` advertises pull diagnostics (fast syntax/native
+            // checks) while checkOnSave (`cargo check`) arrives asynchronously
+            // via `publishDiagnostics`. When the document changed and pull
+            // found no errors, wait briefly for pushed compiler diagnostics.
+            if doc_changed
+                && self.launch.id == "rust-analyzer"
+                && !diagnostics.iter().any(|d| d.severity == "error")
+            {
+                let push_wait = (Instant::now() + Duration::from_millis(1_200)).min(deadline);
+                let mut before = *changed.borrow();
+                loop {
+                    if let Some(pushed) =
+                        self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
+                    {
+                        merge_diagnostics(&mut diagnostics, pushed);
+                        break;
+                    }
+                    if Instant::now() >= push_wait {
+                        break;
+                    }
+                    let waited = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(LspError::cancelled()),
+                        waited = changed.wait_for(|revision| *revision != before) => waited,
+                        () = sleep_until(push_wait) => break,
+                    };
+                    let Ok(revision) = waited else {
+                        break;
+                    };
+                    before = *revision;
+                }
+            }
             return Ok(Answer::Diagnostics(diagnostics));
         }
-        if let Some(diagnostics) = self.fresh_diagnostics(&key, synced_at_rev, doc_version) {
+        if let Some(diagnostics) =
+            self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
+        {
             return Ok(Answer::Diagnostics(diagnostics));
         }
         // Push-only servers publish asynchronously after didOpen/didChange.
-        // Wait for a fresh notification whose version is at least `doc_version`
-        // and whose revision is strictly newer than when this version was synced,
-        // so an in-flight stale push from a previous revision never wins.
-        let wait_until = (Instant::now() + Duration::from_millis(1_200)).min(deadline);
+        // Wait up to 2.2s for a fresh notification whose version is at least
+        // `doc_version` and whose revision is strictly newer than sync time.
+        let wait_until = (Instant::now() + Duration::from_millis(2_200)).min(deadline);
         let mut before = *changed.borrow();
         loop {
-            if let Some(diagnostics) = self.fresh_diagnostics(&key, synced_at_rev, doc_version) {
+            if let Some(diagnostics) =
+                self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
+            {
                 return Ok(Answer::Diagnostics(diagnostics));
             }
             if Instant::now() >= wait_until {
@@ -538,6 +568,7 @@ impl Server {
                 CachedDiagnostics {
                     revision,
                     version,
+                    received_at: Instant::now(),
                     items,
                 },
             );
@@ -550,6 +581,7 @@ impl Server {
         key: &str,
         after_rev: u64,
         min_doc_version: u64,
+        synced_at_time: Instant,
     ) -> Option<Vec<Diagnostic>> {
         let diagnostics = self
             .diagnostics
@@ -562,6 +594,15 @@ impl Server {
         if entry
             .version
             .is_some_and(|version| version < min_doc_version)
+        {
+            return None;
+        }
+        // Unversioned pushes from rust-analyzer flycheck that arrive within
+        // 120ms of a document edit are almost always from the previous check.
+        if entry.version.is_none()
+            && self.launch.id == "rust-analyzer"
+            && entry.received_at.saturating_duration_since(synced_at_time)
+                < Duration::from_millis(120)
         {
             return None;
         }
@@ -581,8 +622,14 @@ impl Server {
         query: &Query<'_>,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> Result<(DocGuard<'_>, bool, u64, u64), LspError> {
+    ) -> Result<(DocGuard<'_>, bool, u64, u64, Instant), LspError> {
         let hash: [u8; 32] = Sha256::digest(query.text.as_bytes()).into();
+        let (disk_len, disk_mtime) = Url::parse(query.uri)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (Some(m.len()), m.modified().ok()))
+            .unwrap_or((None, None));
         let key = diagnostics_key(query.uri);
         let mut documents = tokio::select! {
             biased;
@@ -595,6 +642,81 @@ impl Server {
             }
             documents = self.documents.lock() => documents,
         };
+        // Reconcile other open documents whose disk contents changed outside
+        // this query (e.g. via `exec`, formatter, or git) so the language
+        // server never type-checks against stale in-memory buffers.
+        let other_uris: Vec<(String, Option<u64>, Option<std::time::SystemTime>, [u8; 32], i32)> = {
+            let in_flight = self.in_flight.lock().unwrap();
+            documents
+                .iter()
+                .filter(|(uri, _)| {
+                    uri.as_str() != query.uri && in_flight.get(*uri).copied().unwrap_or(0) == 0
+                })
+                .map(|(uri, doc)| (uri.clone(), doc.disk_len, doc.disk_mtime, doc.hash, doc.version))
+                .collect()
+        };
+        for (other_uri, prev_len, prev_mtime, prev_hash, prev_version) in other_uris {
+            let Some(other_path) = Url::parse(&other_uri).ok().and_then(|u| u.to_file_path().ok())
+            else {
+                continue;
+            };
+            match std::fs::metadata(&other_path) {
+                Err(_) => {
+                    documents.remove(&other_uri);
+                    self.diagnostics
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(&diagnostics_key(&other_uri));
+                    let _ = self
+                        .notify_before(
+                            "textDocument/didClose",
+                            json!({ "textDocument": { "uri": other_uri } }),
+                            Some(deadline),
+                        )
+                        .await;
+                }
+                Ok(meta) => {
+                    let cur_len = Some(meta.len());
+                    let cur_mtime = meta.modified().ok();
+                    if cur_len != prev_len || cur_mtime != prev_mtime {
+                        if let Ok(bytes) = std::fs::read(&other_path)
+                            && let Ok(text) = String::from_utf8(bytes)
+                        {
+                            let new_hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                            if new_hash != prev_hash {
+                                let next_version = prev_version.saturating_add(1);
+                                let other_key = diagnostics_key(&other_uri);
+                                let rev = self.cached_diagnostics_rev(&other_key);
+                                let sync_time = Instant::now();
+                                if self
+                                    .notify_before(
+                                        "textDocument/didChange",
+                                        json!({
+                                            "textDocument": { "uri": other_uri, "version": next_version },
+                                            "contentChanges": [{ "text": text }],
+                                        }),
+                                        Some(deadline),
+                                    )
+                                    .await
+                                    .is_ok()
+                                    && let Some(doc) = documents.get_mut(&other_uri)
+                                {
+                                    doc.version = next_version;
+                                    doc.hash = new_hash;
+                                    doc.synced_at_rev = rev;
+                                    doc.synced_at_time = sync_time;
+                                    doc.disk_len = cur_len;
+                                    doc.disk_mtime = cur_mtime;
+                                }
+                            } else if let Some(doc) = documents.get_mut(&other_uri) {
+                                doc.disk_len = cur_len;
+                                doc.disk_mtime = cur_mtime;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let guard = {
             let mut in_flight = self.in_flight.lock().unwrap();
             *in_flight.entry(query.uri.to_owned()).or_insert(0) += 1;
@@ -606,12 +728,15 @@ impl Server {
         let last_used = self.document_clock.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(document) = documents.get_mut(query.uri) {
             document.last_used = last_used;
+            document.disk_len = disk_len;
+            document.disk_mtime = disk_mtime;
             if document.hash == hash {
                 return Ok((
                     guard,
                     false,
                     u64::try_from(document.version).unwrap_or(0),
                     document.synced_at_rev,
+                    document.synced_at_time,
                 ));
             }
             let version = document
@@ -619,6 +744,7 @@ impl Server {
                 .checked_add(1)
                 .expect("document version overflow");
             let synced_at_rev = self.cached_diagnostics_rev(&key);
+            let synced_at_time = Instant::now();
             self.notify_before(
                 "textDocument/didChange",
                 json!({
@@ -629,8 +755,8 @@ impl Server {
             )
             .await
             .map_err(|fault| self.failure(fault))?;
-            // Synced text comes straight from disk after edit/write; send didSave
-            // so servers like rust-analyzer (`checkOnSave: true`) run real checks.
+            // Synced text changed on disk; send didSave so servers like
+            // rust-analyzer (`checkOnSave: true`) run real checks.
             let _ = self
                 .notify_before(
                     "textDocument/didSave",
@@ -644,7 +770,14 @@ impl Server {
             document.version = version;
             document.hash = hash;
             document.synced_at_rev = synced_at_rev;
-            return Ok((guard, true, u64::try_from(version).unwrap_or(0), synced_at_rev));
+            document.synced_at_time = synced_at_time;
+            return Ok((
+                guard,
+                true,
+                u64::try_from(version).unwrap_or(0),
+                synced_at_rev,
+                synced_at_time,
+            ));
         }
         if documents.len() >= MAX_OPEN_DOCS {
             let oldest = {
@@ -671,6 +804,7 @@ impl Server {
             }
         }
         let synced_at_rev = self.cached_diagnostics_rev(&key);
+        let synced_at_time = Instant::now();
         self.notify_before(
             "textDocument/didOpen",
             json!({ "textDocument": {
@@ -683,16 +817,18 @@ impl Server {
         )
         .await
         .map_err(|fault| self.failure(fault))?;
-        let _ = self
-            .notify_before(
-                "textDocument/didSave",
-                json!({
-                    "textDocument": { "uri": query.uri },
-                    "text": query.text,
-                }),
-                Some(deadline),
-            )
-            .await;
+        if matches!(query.operation, Operation::Diagnostics) {
+            let _ = self
+                .notify_before(
+                    "textDocument/didSave",
+                    json!({
+                        "textDocument": { "uri": query.uri },
+                        "text": query.text,
+                    }),
+                    Some(deadline),
+                )
+                .await;
+        }
         documents.insert(
             query.uri.to_owned(),
             OpenDoc {
@@ -700,9 +836,12 @@ impl Server {
                 hash,
                 last_used,
                 synced_at_rev,
+                synced_at_time,
+                disk_len,
+                disk_mtime,
             },
         );
-        Ok((guard, true, 1, synced_at_rev))
+        Ok((guard, true, 1, synced_at_rev, synced_at_time))
     }
 
     /// Asks the server to shut down and exit, then stops the process if it
@@ -1305,6 +1444,20 @@ fn parse_symbol(item: &Value) -> Option<Symbol> {
     })
 }
 
+fn merge_diagnostics(merged: &mut Vec<Diagnostic>, pushed: Vec<Diagnostic>) {
+    for item in pushed {
+        let duplicate = merged.iter().any(|existing| {
+            existing.line == item.line
+                && existing.character == item.character
+                && existing.severity == item.severity
+                && existing.message == item.message
+        });
+        if !duplicate {
+            merged.push(item);
+        }
+    }
+}
+
 fn parse_diagnostic(item: &Value) -> Option<Diagnostic> {
     let range = item.get("range")?;
     let line = range.pointer("/start/line")?.as_u64()?;
@@ -1315,11 +1468,44 @@ fn parse_diagnostic(item: &Value) -> Option<Diagnostic> {
         Some(4) => "hint",
         _ => "error",
     };
+    let code = item.get("code").and_then(|v| match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let source = item
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let related = item
+        .get("relatedInformation")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|rel| {
+                    let uri = rel.pointer("/location/uri")?.as_str()?.to_owned();
+                    let rel_line = rel
+                        .pointer("/location/range/start/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let msg = rel.get("message")?.as_str()?.trim().to_owned();
+                    (!msg.is_empty()).then_some((uri, rel_line, msg))
+                })
+                .take(2)
+                .collect()
+        })
+        .unwrap_or_default();
     let message = item.get("message")?.as_str()?.to_owned();
     Some(Diagnostic {
         line,
         character,
         severity,
+        code,
+        source,
+        related,
         message,
     })
 }

@@ -157,7 +157,7 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
                 }
             };
             if old_text == *new_text {
-                return Err(with_batch_index(no_change_error(), index));
+                return Err(with_batch_index(no_change_error(), index, &[]));
             }
             ops.push(EditOp {
                 old_text,
@@ -227,7 +227,7 @@ pub(super) async fn run(
                     ),
                     json!({ "code": "input_too_large", "chars": chars, "limit": EDIT_INPUT_MAX_CHARS }),
                 );
-                return Ok(with_batch_index(result, index));
+                return Ok(with_batch_index(result, index, &[]));
             }
         }
     } else {
@@ -300,7 +300,7 @@ pub(super) async fn run(
             total_lines,
             published.prefix_lines,
             published.suffix_lines,
-            published.exact && !legacy,
+            published.exact && !legacy && !published.diff_truncated,
             call_id,
             &encoding,
         );
@@ -381,6 +381,7 @@ fn shift_windows_after_edit(
                     offset: new_start,
                     limit: new_end - new_start,
                     encoding: encoding.clone(),
+                    exact_line_numbers: window.exact_line_numbers && delta == 0,
                     ..window
                 });
             }
@@ -399,17 +400,19 @@ fn shift_windows_after_edit(
                     limit: new_end - w_start,
                     encoding: encoding.clone(),
                     established: window.established,
+                    exact_line_numbers: window.exact_line_numbers && delta == 0,
                     source_calls: sources,
                 });
             }
         } else {
-            // Partial overlap (or recovered edit): preserve only strictly untouched fragments.
+            // Partial overlap (or recovered/truncated edit): preserve only strictly untouched fragments.
             if w_start < changed_start {
                 next.push(ReadWindow {
                     offset: w_start,
                     limit: changed_start - w_start,
                     encoding: encoding.clone(),
                     established: window.established,
+                    exact_line_numbers: window.exact_line_numbers,
                     source_calls: window.source_calls.clone(),
                 });
             }
@@ -423,6 +426,7 @@ fn shift_windows_after_edit(
                     limit: new_end - new_start,
                     encoding: encoding.clone(),
                     established: window.established,
+                    exact_line_numbers: window.exact_line_numbers && delta == 0,
                     source_calls: window.source_calls,
                 });
             }
@@ -458,6 +462,7 @@ struct Published {
     prefix_lines: u64,
     suffix_lines: u64,
     exact: bool,
+    diff_truncated: bool,
     stat: Option<FileStat>,
 }
 
@@ -585,7 +590,22 @@ fn prepare(
             }
             Err(result) => {
                 let result = if input.batch {
-                    with_batch_index(result, index)
+                    let mut extra_failures: Vec<(usize, String)> = Vec::new();
+                    for (other_idx, other_op) in input.ops.iter().enumerate().skip(index + 1) {
+                        if extra_failures.len() >= 2 {
+                            break;
+                        }
+                        if let Err(other_err) = replace(&before, other_op, eol) {
+                            let brief = match &other_err.content {
+                                ToolContent::Text(msg) => {
+                                    msg.lines().next().unwrap_or(msg).chars().take(180).collect()
+                                }
+                                ToolContent::Blocks(_) => "failed precheck against disk".into(),
+                            };
+                            extra_failures.push((other_idx, brief));
+                        }
+                    }
+                    with_batch_index(result, index, &extra_failures)
                 } else {
                     result
                 };
@@ -689,7 +709,7 @@ fn publish(
     if let Some(recovery) = recovery {
         structured["recovery"] = json!(recovery.code());
     }
-    let summary = format_edit_summary(&display, recovery, total_lines, &diff);
+    let (summary, diff_truncated) = format_edit_summary(&display, recovery, total_lines, &diff);
     let result = wrote(summary, structured, &display, before);
     let stat = std::fs::metadata(path)
         .ok()
@@ -705,6 +725,7 @@ fn publish(
             prefix_lines,
             suffix_lines,
             exact,
+            diff_truncated,
             stat,
         }),
     ))
@@ -740,7 +761,7 @@ fn format_edit_summary(
     recovery: Option<Recovery>,
     total_lines: u64,
     diff: &str,
-) -> String {
+) -> (String, bool) {
     const MAX_DIFF_LINES: usize = 18;
     const MAX_DIFF_CHARS: usize = 1_200;
     let mut header = match recovery {
@@ -748,22 +769,24 @@ fn format_edit_summary(
         None => format!("Edited {display} ({total_lines} lines)"),
     };
     if diff.is_empty() {
-        return header;
+        return (header, false);
     }
     let hunk_lines: Vec<&str> = diff
         .lines()
         .filter(|line| !line.starts_with("--- ") && !line.starts_with("+++ "))
         .collect();
     if hunk_lines.is_empty() {
-        return header;
+        return (header, false);
     }
     let mut snippet = String::new();
     let mut emitted = 0usize;
+    let mut truncated = false;
     for line in &hunk_lines {
         if emitted >= MAX_DIFF_LINES || snippet.len() + line.len() + 1 > MAX_DIFF_CHARS {
             let remaining = hunk_lines.len().saturating_sub(emitted);
             if remaining > 0 {
                 snippet.push_str(&format!("\n... ({remaining} more diff lines)"));
+                truncated = true;
             }
             break;
         }
@@ -777,17 +800,32 @@ fn format_edit_summary(
         header.push('\n');
         header.push_str(&snippet);
     }
-    header
+    (header, truncated)
 }
 
-fn with_batch_index(mut result: ToolResult, index: usize) -> ToolResult {
+fn with_batch_index(
+    mut result: ToolResult,
+    index: usize,
+    extra_failures: &[(usize, String)],
+) -> ToolResult {
     if let ToolContent::Text(text) = &mut result.content {
         *text = format!(
             "edit[{index}] failed (batch rolled back; file on disk is unchanged — line hints reflect prior edits 0..{index} in memory): {text}"
         );
+        if !extra_failures.is_empty() {
+            text.push_str("\nAdditional failing edits in this batch (checked against disk):");
+            for (other_idx, brief) in extra_failures {
+                text.push_str(&format!("\n- edit[{other_idx}]: {brief}"));
+            }
+        }
     }
     if let Some(structured) = result.structured_content.as_mut() {
         structured.insert("failedEditIndex".into(), json!(index));
+        if !extra_failures.is_empty() {
+            let mut indices = vec![index];
+            indices.extend(extra_failures.iter().map(|(idx, _)| *idx));
+            structured.insert("failedEditIndices".into(), json!(indices));
+        }
     }
     result
 }
@@ -1168,14 +1206,11 @@ fn replace_line_block(
     let block = &lines[start..start + wanted.len()];
     let lf_start: usize = lines[..start].iter().map(|line| line.len() + 1).sum();
     let mut lf_end = lf_start + block.join("\n").len();
-    if lf_old.ends_with('\n') && lf_file[lf_end..].starts_with('\n') {
-        lf_end += 1;
-    }
     let reindented = reindent(lf_new, &old_lines, block);
     // Guard against silently corrupting indentation (e.g. Tab vs Space or 2 vs 4
     // spaces in Python/YAML/Makefile/Go) when leading whitespace differed and
-    // no safe indentation mapping succeeded.
-    if reindented.is_none() {
+    // no safe indentation mapping succeeded. Allow pure deletions (`lf_new.is_empty()`).
+    if reindented.is_none() && !lf_new.is_empty() {
         let old_leading_differs = old_lines.iter().zip(block).any(|(old_l, blk_l)| {
             !old_l.trim().is_empty() && leading_ws(old_l) != leading_ws(blk_l)
         });
@@ -1185,6 +1220,15 @@ fn replace_line_block(
         }
     }
     let new_text = reindented.as_deref().unwrap_or(lf_new);
+    // Only consume the trailing line-break after the matched block when the
+    // replacement is a deletion or already carries its own trailing newline,
+    // preventing accidentally concatenating the following line onto `new_text`.
+    if lf_old.ends_with('\n')
+        && lf_file[lf_end..].starts_with('\n')
+        && (new_text.is_empty() || new_text.ends_with('\n'))
+    {
+        lf_end += 1;
+    }
     let content = match eol {
         Eol::Mixed => {
             let view = LfView::new(file);
@@ -1513,8 +1557,19 @@ fn closest_lines(lf_file: &str, lf_old: &str) -> Option<String> {
     let block_end = (start + old_lines.len()).min(lines.len());
     let context_start = start.saturating_sub(CLOSEST_CONTEXT_LINES);
     let context_end = (block_end + CLOSEST_CONTEXT_LINES).min(lines.len());
-    let show_start = context_start;
-    let show_end = (context_start + CLOSEST_MAX_LINES).min(context_end);
+    let diff_offset = old_lines.iter().enumerate().find_map(|(offset, expected)| {
+        let actual = lines.get(start + offset).copied().unwrap_or("");
+        (*expected != actual).then_some(offset)
+    });
+    let (show_start, show_end) = match diff_offset {
+        Some(offset) if start + offset >= context_start + CLOSEST_MAX_LINES => {
+            let center = (start + offset).min(lines.len().saturating_sub(1));
+            let s = center.saturating_sub(CLOSEST_MAX_LINES / 2);
+            let e = (s + CLOSEST_MAX_LINES).min(lines.len());
+            (s, e)
+        }
+        _ => (context_start, (context_start + CLOSEST_MAX_LINES).min(context_end)),
+    };
     let shown = lines[show_start..show_end]
         .iter()
         .enumerate()

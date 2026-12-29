@@ -292,6 +292,49 @@ fn built_in() -> Vec<(&'static str, ServerConfig)> {
     ]
 }
 
+fn command_exists_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
+    let direct = dir.join(command);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    for ext in [".exe", ".cmd", ".bat"] {
+        let with_ext = dir.join(format!("{command}{ext}"));
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    None
+}
+
+fn find_project_local_command(command: &str, start_root: Option<&Path>) -> Option<PathBuf> {
+    let candidate = Path::new(command);
+    if candidate.components().count() > 1 {
+        return None;
+    }
+    let mut current = start_root?;
+    loop {
+        for rel in [
+            Path::new("node_modules/.bin"),
+            Path::new(".venv/bin"),
+            Path::new("venv/bin"),
+            #[cfg(windows)]
+            Path::new(".venv/Scripts"),
+            #[cfg(windows)]
+            Path::new("venv/Scripts"),
+        ] {
+            if let Some(found) = command_exists_in_dir(&current.join(rel), command) {
+                return Some(found);
+            }
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    None
+}
+
 fn command_on_path(command: &str) -> bool {
     let candidate = Path::new(command);
     if candidate.components().count() > 1 {
@@ -300,17 +343,18 @@ fn command_on_path(command: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| dir.join(command).is_file())
+    std::env::split_paths(&path_var).any(|dir| command_exists_in_dir(&dir, command).is_some())
 }
 
 /// The server for files with `extension`: the user's `lsp` server that lists
 /// it, else the first plugin server that lists it in plugin id then server id
 /// order, else the built-in server that lists it and is not replaced by a
 /// configured server of its id.
-fn select(
+fn select_in_root(
     mut document: LspDocument,
     plugins: &LspPlugins,
     extension: &str,
+    project_root: Option<&Path>,
 ) -> Result<Option<(String, ServerConfig)>, LspError> {
     let claims: Vec<String> = document
         .servers
@@ -344,6 +388,12 @@ fn select(
         })
         .map(|(id, server)| (id.to_owned(), server))
         .collect();
+    for (id, mut server) in candidates.clone() {
+        if let Some(local) = find_project_local_command(&server.command, project_root) {
+            server.command = local.to_string_lossy().into_owned();
+            return Ok(Some((id, server)));
+        }
+    }
     if let Some(installed) = candidates
         .iter()
         .find(|(_, server)| command_on_path(&server.command))
@@ -1068,14 +1118,16 @@ impl SessionState {
                     .extension()
                     .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
                     .unwrap_or_default();
-                let Some((id, config)) = select(document, &plugins.document, &extension)? else {
+                let project_root = detect_project_root(&file, &root, &extension);
+                let Some((id, config)) =
+                    select_in_root(document, &plugins.document, &extension, Some(&project_root))?
+                else {
                     return Err(LspError::unavailable(format!(
                         "No language server is configured or detected for {req_path}."
                     )));
                 };
                 let extensions: std::collections::HashSet<String> =
                     config.extension_to_language.keys().cloned().collect();
-                let project_root = detect_project_root(&file, &root, &extension);
                 self.server(
                     Launch {
                         id,
@@ -1109,7 +1161,8 @@ impl SessionState {
                     None => {
                         let detected_ext = detect_workspace_extension(&root);
                         if let Some(ext) = detected_ext
-                            && let Some((id, config)) = select(document, &plugins.document, ext)?
+                            && let Some((id, config)) =
+                                select_in_root(document, &plugins.document, ext, Some(&root))?
                         {
                             let extensions: std::collections::HashSet<String> =
                                 config.extension_to_language.keys().cloned().collect();
@@ -1152,7 +1205,10 @@ impl SessionState {
             .extension()
             .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
             .unwrap_or_default();
-        let Some((id, config)) = select(document, &plugins.document, &extension)? else {
+        let project_root = detect_project_root(&file, &root, &extension);
+        let Some((id, config)) =
+            select_in_root(document, &plugins.document, &extension, Some(&project_root))?
+        else {
             return Err(LspError::unavailable(if extension.is_empty() {
                 format!("No language server is configured or detected for {req_path}.")
             } else {
@@ -1167,7 +1223,6 @@ impl SessionState {
         };
         let extensions: std::collections::HashSet<String> =
             config.extension_to_language.keys().cloned().collect();
-        let project_root = detect_project_root(&file, &root, &extension);
         let server = self.server(
             Launch {
                 id,
@@ -1269,7 +1324,7 @@ impl SessionState {
         path: &Path,
         stop: &CancellationToken,
     ) -> Option<String> {
-        const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(1_600);
+        const POST_EDIT_TIMEOUT: Duration = Duration::from_millis(2_500);
         const MAX_POST_EDIT_ERRORS: usize = 10;
         let extension = path
             .extension()
@@ -1338,10 +1393,14 @@ impl SessionState {
         let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
             return quick_syntax_check(&file, &extension, &text).await;
         };
-        let (id, config) = match select(document, &plugins.document, &extension).ok().flatten() {
-            Some(found) => found,
-            None => return quick_syntax_check(&file, &extension, &text).await,
-        };
+        let (id, config) =
+            match select_in_root(document, &plugins.document, &extension, Some(&project_root))
+                .ok()
+                .flatten()
+            {
+                Some(found) => found,
+                None => return quick_syntax_check(&file, &extension, &text).await,
+            };
         let server = {
             let mut servers = self
                 .servers
@@ -1372,11 +1431,21 @@ impl SessionState {
             position: (0, 0),
         };
         let deadline = Instant::now() + POST_EDIT_TIMEOUT;
-        let Ok(Answer::Diagnostics(diagnostics)) = server
+        let diagnostics = match server
             .diagnostics_best_effort(&query, deadline, stop)
             .await
-        else {
-            return quick_syntax_check(&file, &extension, &text).await;
+        {
+            Ok(Answer::Diagnostics(diagnostics)) => diagnostics,
+            Ok(Answer::DiagnosticsPending) => {
+                if let Some(syntax) = quick_syntax_check(&file, &extension, &text).await {
+                    return Some(syntax);
+                }
+                return Some(
+                    "\n\n[LSP diagnostics are still updating in the background; run lsp diagnostics or a build check to confirm.]"
+                        .to_owned(),
+                );
+            }
+            _ => return quick_syntax_check(&file, &extension, &text).await,
         };
         let mut errors: Vec<&Diagnostic> = diagnostics
             .iter()
@@ -1389,14 +1458,7 @@ impl SessionState {
         let mut lines: Vec<String> = errors
             .iter()
             .take(MAX_POST_EDIT_ERRORS)
-            .map(|item| {
-                let message = format_diagnostic_message(&item.message);
-                format!(
-                    "L{}:{} [error] {message}",
-                    item.line + 1,
-                    item.character + 1
-                )
-            })
+            .map(|item| format_diagnostic_line(item, &root))
             .collect();
         let omitted = errors.len().saturating_sub(MAX_POST_EDIT_ERRORS);
         if omitted > 0 {
@@ -1430,7 +1492,7 @@ impl SessionState {
         let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
             return;
         };
-        let Ok(Some((id, config))) = select(document, &plugins.document, extension) else {
+        let Ok(Some((id, config))) = select_in_root(document, &plugins.document, extension, Some(root)) else {
             self.unavailable_warmup
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -2031,33 +2093,62 @@ fn format_diagnostic_message(raw: &str) -> String {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .take(2)
+        .take(4)
         .collect::<Vec<_>>()
         .join("; ");
-    if joined.chars().count() <= 220 {
+    if joined.chars().count() <= 400 {
         joined
     } else {
-        let mut clipped: String = joined.chars().take(217).collect();
+        let mut clipped: String = joined.chars().take(397).collect();
         clipped.push_str("...");
         clipped
     }
 }
 
+fn format_diagnostic_line(diagnostic: &Diagnostic, root: &Path) -> String {
+    let message = format_diagnostic_message(&diagnostic.message);
+    let tag = match (&diagnostic.source, &diagnostic.code) {
+        (Some(src), Some(code)) => format!("{} {src}/{code}", diagnostic.severity),
+        (None, Some(code)) => format!("{} {code}", diagnostic.severity),
+        (Some(src), None) => format!("{} {src}", diagnostic.severity),
+        (None, None) => diagnostic.severity.to_owned(),
+    };
+    let mut line = format!(
+        "L{}:{} [{tag}] {message}",
+        diagnostic.line + 1,
+        diagnostic.character + 1
+    );
+    if !diagnostic.related.is_empty() {
+        let notes: Vec<String> = diagnostic
+            .related
+            .iter()
+            .take(2)
+            .map(|(uri, rel_line, rel_msg)| {
+                let rel_path = shown(uri, root);
+                let brief: String = rel_msg
+                    .lines()
+                    .next()
+                    .unwrap_or(rel_msg)
+                    .trim()
+                    .chars()
+                    .take(100)
+                    .collect();
+                format!("{rel_path}:L{} {brief}", rel_line + 1)
+            })
+            .collect();
+        line.push_str(&format!(" (related: {})", notes.join("; ")));
+    }
+    line
+}
+
 fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
     let mut ordered: Vec<&Diagnostic> = diagnostics.iter().collect();
     ordered.sort_by_key(|d| (diagnostic_severity_rank(&d.severity), d.line, d.character));
+    let empty_root = Path::new("");
     let mut lines: Vec<String> = ordered
         .into_iter()
         .take(MAX_DIAGNOSTICS)
-        .map(|diagnostic| {
-            let message = format_diagnostic_message(&diagnostic.message);
-            format!(
-                "L{}:{} [{}] {message}",
-                diagnostic.line + 1,
-                diagnostic.character + 1,
-                diagnostic.severity
-            )
-        })
+        .map(|diagnostic| format_diagnostic_line(diagnostic, empty_root))
         .collect();
     let omitted = diagnostics.len().saturating_sub(MAX_DIAGNOSTICS);
     if omitted > 0 {
@@ -2069,12 +2160,48 @@ fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
 }
 
 /// `path:line:character` per location, 1-based, grouped by file in the
-/// order the server gave them.
+/// order the server gave them, with trimmed source line previews for the first
+/// 30 workspace locations so the model does not need follow-up `read` calls.
 fn listing(locations: &[Location], root: &Path) -> String {
+    const MAX_PREVIEW_LOCATIONS: usize = 30;
+    const MAX_PREVIEW_CHARS: usize = 120;
+    let mut file_cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
-    for location in locations.iter().take(MAX_LOCATIONS) {
+    for (idx, location) in locations.iter().take(MAX_LOCATIONS).enumerate() {
         let path = shown(&location.uri, root);
-        let entry = format!("{path}:{}:{}", location.line + 1, location.character + 1);
+        let preview = if idx < MAX_PREVIEW_LOCATIONS {
+            Url::parse(&location.uri)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .filter(|p| p.starts_with(root))
+                .and_then(|file_path| {
+                    let lines_opt = file_cache.entry(file_path.clone()).or_insert_with(|| {
+                        let meta = std::fs::metadata(&file_path).ok()?;
+                        if meta.len() > 2 * 1024 * 1024 {
+                            return None;
+                        }
+                        let text = std::fs::read_to_string(&file_path).ok()?;
+                        Some(text.lines().map(str::to_owned).collect())
+                    });
+                    let line_text = lines_opt.as_ref()?.get(location.line as usize)?;
+                    let trimmed = line_text.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let clipped: String = trimmed.chars().take(MAX_PREVIEW_CHARS).collect();
+                    Some(clipped)
+                })
+        } else {
+            None
+        };
+        let entry = match preview {
+            Some(code) => format!(
+                "{path}:{}:{}  {code}",
+                location.line + 1,
+                location.character + 1
+            ),
+            None => format!("{path}:{}:{}", location.line + 1, location.character + 1),
+        };
         match files.iter_mut().find(|(file, _)| *file == path) {
             Some((_, entries)) => entries.push(entry),
             None => files.push((path, vec![entry])),

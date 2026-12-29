@@ -1434,24 +1434,37 @@ impl ContextPolicy {
             .map(|entry| entry.tool_use_id)
             .collect();
         let threshold = model.threshold_tokens();
+        let baseline_count = initial_input.max(model.count_tokens(&view.prepared));
         let stop_at = if initial_input < threshold {
+            // Measure soft-prune reclamation on the same token-counter basis as
+            // `projected` so provider-vs-local estimator deltas never cause 2-3x
+            // over-pruning of active working context.
             let reclaim = target_reclaim.max(SOFT_PRUNE_MIN_SAVED_TOKENS);
-            (threshold * TOOL_RESULT_PRUNE_TARGET_SHARE).min((initial_input - reclaim).max(0.0))
+            (baseline_count - reclaim).max(0.0)
         } else {
             threshold * TOOL_RESULT_PRUNE_TARGET_SHARE
         };
-        let mut projected = initial_input.max(model.count_tokens(&view.prepared));
+        let mut projected = baseline_count;
         let mut working: Option<ModelRequest> = None;
         let mut newly_pruned = Vec::new();
         let mut newly_pruned_uses = Vec::new();
+        let latest_result_index = view
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, _)| tool_result_entry(view, index, first).map(|entry| entry.index));
         if !superseded.is_empty() {
+            // Tier 0: explicitly superseded reads (stale snapshots of edited or
+            // re-read files) are reclaimed first even if within the recent window,
+            // except the single newest tool result.
             let tier0: Vec<&ToolResultEntry<'_>> = candidates
                 .iter()
                 .filter(|entry| {
                     superseded.contains(entry.tool_use_id)
                         && tool_result_size(entry.content) > SUPERSEDED_READ_PRUNE_ABOVE
                         && !already_pruned.contains(entry.tool_use_id)
-                        && !recent.contains(&entry.index)
+                        && Some(entry.index) != latest_result_index
                 })
                 .collect();
             if !tier0.is_empty() {
@@ -1547,6 +1560,7 @@ impl ContextPolicy {
                         || has_image(entry.content))
                         && earlier(branches, entry.position, &start)
                         && !already_pruned.contains(entry.tool_use_id)
+                        && !recent.contains(&entry.index)
                 })
                 .collect()
         } else {
@@ -1565,6 +1579,7 @@ impl ContextPolicy {
                         earlier(branches, entry.position, &previous_start)
                             && tool_result_size(entry.content) > TOOL_RESULT_PRUNE_SECONDARY_ABOVE
                             && !already_pruned.contains(entry.tool_use_id)
+                            && !recent.contains(&entry.index)
                     })
                     .collect(),
                 None => Vec::new(),
@@ -3967,6 +3982,28 @@ fn tool_result_entry<'a>(
     })
 }
 
+fn paired_tool_call<'a>(
+    history: &'a [HistoryEntry],
+    before_index: usize,
+    tool_use_id: &str,
+) -> Option<(&'a str, &'a JsonObject)> {
+    for entry in history[..before_index.min(history.len())].iter().rev() {
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        for part in parts {
+            if let MessagePart::ToolUse {
+                id, name, input, ..
+            } = part
+                && id == tool_use_id
+            {
+                return Some((name.as_str(), input));
+            }
+        }
+    }
+    None
+}
+
 fn prune_result(
     view: &View,
     model: &dyn ContextModel,
@@ -3982,12 +4019,14 @@ fn prune_result(
     let replacement = match pruned_messages.get(entry.tool_use_id) {
         Some(message) => message.clone(),
         None => {
+            let tool_call = paired_tool_call(&view.history, entry.index, entry.tool_use_id);
             let part = pruned_part(
                 entry.tool_use_id,
                 entry.content,
                 entry.structured_content,
                 entry.is_error,
                 event_id,
+                tool_call,
             )?;
             Arc::new(Message {
                 role: Role::ToolResult,
@@ -4066,23 +4105,103 @@ fn pruned_text_body(
     text: &str,
     structured_content: &Option<JsonObject>,
     is_error: Option<bool>,
+    tool_call: Option<(&str, &JsonObject)>,
 ) -> String {
-    let read_prefix = structured_content.as_ref().and_then(|map| {
-        let path = map.get("path").and_then(Value::as_str)?;
-        let offset = map.get("offset").and_then(Value::as_u64);
-        let lines = map
-            .get("lines")
-            .or_else(|| map.get("totalLines"))
-            .and_then(Value::as_u64);
-        let detail = match (offset, lines) {
-            (Some(off), Some(total)) => format!("lines {off}.. ({total} total)"),
-            (Some(off), None) => format!("from line {off}"),
-            (None, Some(total)) => format!("{total} lines"),
-            (None, None) => return Some(format!("[Pruned read: {path}]\n")),
-        };
-        Some(format!("[Pruned read: {path}, {detail}]\n"))
-    });
-    let prefix = read_prefix.as_deref().unwrap_or("");
+    let header_prefix = structured_content
+        .as_ref()
+        .and_then(|map| {
+            if let Some(path) = map.get("path").and_then(Value::as_str) {
+                if let Some(count) = map.get("replacementCount").and_then(Value::as_u64) {
+                    return Some(format!("[Pruned edit: {path}, {count} replacement(s)]\n"));
+                }
+                if let Some(bytes) = map.get("bytesWritten").and_then(Value::as_u64) {
+                    return Some(format!("[Pruned write: {path}, {bytes} bytes]\n"));
+                }
+                let offset = map.get("offset").and_then(Value::as_u64);
+                let lines = map
+                    .get("lines")
+                    .or_else(|| map.get("totalLines"))
+                    .and_then(Value::as_u64);
+                let detail = match (offset, lines) {
+                    (Some(off), Some(total)) => format!("lines {off}.. ({total} total)"),
+                    (Some(off), None) => format!("from line {off}"),
+                    (None, Some(total)) => format!("{total} lines"),
+                    (None, None) => return Some(format!("[Pruned read: {path}]\n")),
+                };
+                return Some(format!("[Pruned read: {path}, {detail}]\n"));
+            }
+            if let Some(files) = map.get("files").and_then(Value::as_array) {
+                let names: Vec<&str> = files
+                    .iter()
+                    .filter_map(|f| {
+                        f.get("path")
+                            .or_else(|| f.get("file"))
+                            .and_then(Value::as_str)
+                    })
+                    .take(5)
+                    .collect();
+                if !names.is_empty() {
+                    let more = files.len().saturating_sub(names.len());
+                    let suffix = if more > 0 {
+                        format!(", +{more} more")
+                    } else {
+                        String::new()
+                    };
+                    return Some(format!("[Pruned batch: {}{suffix}]\n", names.join(", ")));
+                }
+            }
+            if map.contains_key("exitCode") || map.contains_key("outputPath") {
+                let exit = map
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .map(|c| format!("exit {c}"))
+                    .unwrap_or_else(|| "exec".into());
+                let out = map
+                    .get("outputPath")
+                    .and_then(Value::as_str)
+                    .map(|p| format!(", output: {p}"))
+                    .unwrap_or_default();
+                return Some(format!("[Pruned exec ({exit}){out}]\n"));
+            }
+            None
+        })
+        .or_else(|| {
+            // `HistoryRenderer` strips `structured_content` from rendered tool
+            // results, so derive the pruned summary header from the paired ToolUse.
+            let (name, input) = tool_call?;
+            if let Some(path) = input
+                .get("path")
+                .or_else(|| input.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                return match name {
+                    "read" => {
+                        let offset = input.get("offset").and_then(Value::as_u64);
+                        let limit = input.get("limit").and_then(Value::as_u64);
+                        match (offset, limit) {
+                            (Some(off), Some(lim)) => Some(format!(
+                                "[Pruned read: {path}, lines {off}..{}]\n",
+                                off.saturating_add(lim)
+                            )),
+                            (Some(off), None) => Some(format!("[Pruned read: {path}, from line {off}]\n")),
+                            _ => Some(format!("[Pruned read: {path}]\n")),
+                        }
+                    }
+                    "edit" => Some(format!("[Pruned edit: {path}]\n")),
+                    "write" => Some(format!("[Pruned write: {path}]\n")),
+                    _ => Some(format!("[Pruned {name}: {path}]\n")),
+                };
+            }
+            if matches!(name, "exec" | "shell" | "terminal_run")
+                && let Some(cmd) = input.get("command").and_then(Value::as_str)
+            {
+                let brief: String = cmd.trim().chars().take(80).collect();
+                let status = if is_error == Some(true) { "failed" } else { "ok" };
+                return Some(format!("[Pruned {name} ({status}): {brief}]\n"));
+            }
+            None
+        });
+    let prefix = header_prefix.as_deref().unwrap_or("");
     let budget = TOOL_RESULT_KEEP.saturating_sub(prefix.len());
     if is_error == Some(true)
         && let Some(pos) = text.find("Key failure lines:")
@@ -4109,6 +4228,7 @@ fn pruned_part(
     structured_content: &Option<JsonObject>,
     is_error: Option<bool>,
     event_id: &str,
+    tool_call: Option<(&str, &JsonObject)>,
 ) -> Option<MessagePart> {
     let hint = format!("Use recall with open=\"{event_id}\" to read the complete tool result.");
     let content = match content {
@@ -4116,7 +4236,7 @@ fn pruned_part(
             if text.len() <= TOOL_RESULT_KEEP {
                 return None;
             }
-            let body = pruned_text_body(text, structured_content, is_error);
+            let body = pruned_text_body(text, structured_content, is_error, tool_call);
             let candidate = format!("{body}\n{hint}");
             if candidate.len() >= text.len() {
                 return None;
@@ -4146,7 +4266,7 @@ fn pruned_part(
             } else {
                 format!(
                     "{}\n{hint}",
-                    pruned_text_body(&combined, structured_content, is_error)
+                    pruned_text_body(&combined, structured_content, is_error, tool_call)
                 )
             };
             let mut pruned = Vec::with_capacity(blocks.len());
@@ -4261,12 +4381,14 @@ fn apply_pruned_calls(
             let Some(event_id) = call_event_ids.get(tool_use_id) else {
                 continue;
             };
+            let tool_call = paired_tool_call(&view.history, index, tool_use_id);
             let Some(part) = pruned_part(
                 tool_use_id,
                 content,
                 structured_content,
                 *is_error,
                 event_id,
+                tool_call,
             ) else {
                 continue;
             };
@@ -4436,11 +4558,7 @@ fn prune_tool_use_input(name: &str, input: &JsonObject) -> Option<JsonObject> {
                 if let Some(text) = next.get(key).and_then(Value::as_str)
                     && text.len() > EDIT_FIELD_PRUNE_ABOVE
                 {
-                    let lines = text.split('\n').count();
-                    next.insert(
-                        key.into(),
-                        Value::String(format!("[Omitted ({} chars, {lines} lines)]", text.len())),
-                    );
+                    next.insert(key.into(), Value::String(format_omitted_edit_snippet(text)));
                     changed = true;
                 }
             }
@@ -4453,13 +4571,9 @@ fn prune_tool_use_input(name: &str, input: &JsonObject) -> Option<JsonObject> {
                         if let Some(text) = obj.get(key).and_then(Value::as_str)
                             && text.len() > EDIT_FIELD_PRUNE_ABOVE
                         {
-                            let lines = text.split('\n').count();
                             obj.insert(
                                 key.into(),
-                                Value::String(format!(
-                                    "[Omitted ({} chars, {lines} lines)]",
-                                    text.len()
-                                )),
+                                Value::String(format_omitted_edit_snippet(text)),
                             );
                             changed = true;
                         }
@@ -4469,6 +4583,28 @@ fn prune_tool_use_input(name: &str, input: &JsonObject) -> Option<JsonObject> {
             changed.then_some(next)
         }
         _ => None,
+    }
+}
+
+fn format_omitted_edit_snippet(text: &str) -> String {
+    let lines = text.split('\n').count();
+    let head = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(90).collect::<String>());
+    let tail = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(90).collect::<String>());
+    match (head, tail) {
+        (Some(h), Some(t)) if h != t => {
+            format!("[Omitted ({} chars, {lines} lines); head: `{h}` ... tail: `{t}`]", text.len())
+        }
+        (Some(h), _) => format!("[Omitted ({} chars, {lines} lines); head: `{h}`]", text.len()),
+        _ => format!("[Omitted ({} chars, {lines} lines)]", text.len()),
     }
 }
 

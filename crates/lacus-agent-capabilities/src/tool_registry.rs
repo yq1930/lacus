@@ -70,6 +70,11 @@ pub trait ToolHandler: Send + Sync + 'static {
     fn is_concurrent_call(&self, call: &ToolCall) -> bool {
         self.is_read_only_call(call)
     }
+    /// Optional per-call execution timeout enforced by `ToolExecutor` after
+    /// admission. `None` delegates to `ToolExecutor`'s default watchdog policy.
+    fn timeout(&self, _call: &ToolCall) -> Option<std::time::Duration> {
+        None
+    }
     fn execute(
         &self,
         call: ToolCall,

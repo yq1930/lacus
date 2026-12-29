@@ -1616,6 +1616,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         last_turn_id: None,
         text: "the report".into(),
         outcome: CollaborationOutcome::Completed,
+        activity: None,
     }));
 
     recorded.at(14, 10);
