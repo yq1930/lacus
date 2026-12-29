@@ -481,12 +481,12 @@ const findResult = computed<{ matches: number[]; invalid: boolean }>(() => {
   if (query === "" || lineJumpNumber(query) !== undefined) return { matches: [], invalid: false }
   let pattern: RegExp
   try {
-    pattern = new RegExp(findRegex.value ? query : escapeRegExp(query), findMatchCase.value ? "" : "i")
+    pattern = new RegExp(findRegex.value ? query : escapeRegExp(query), findMatchCase.value ? "g" : "gi")
   } catch {
     return { matches: [], invalid: true }
   }
   return {
-    matches: searchLines.value.flatMap((line, index) => pattern.test(line) ? [index + 1] : []),
+    matches: searchLines.value.flatMap((line, index) => findNextNonEmptyMatch(pattern, line, 0) !== null ? [index + 1] : []),
     invalid: false,
   }
 })
@@ -868,25 +868,24 @@ function replaceAll(): void {
   const source = editorText.value
   const replacement = replaceQuery.value
   let count = 0
-  let result = ""
-  let lastIndex = 0
-  for (;;) {
-    const match = regex.exec(source)
-    if (match === null) break
-    if (match[0].length === 0) {
-      regex.lastIndex += 1
-      if (regex.lastIndex > source.length) break
-      continue
+  const lines = source.split("\n")
+  const replacedLines = lines.map((line) => {
+    let out = ""
+    let lastIndex = 0
+    for (;;) {
+      const match = findNextNonEmptyMatch(regex, line, lastIndex)
+      if (match === null) break
+      count++
+      out += line.slice(lastIndex, match.index)
+      out += findRegex.value
+        ? expandRegexReplacement(replacement, match, line)
+        : replacement
+      lastIndex = match.index + match[0].length
     }
-    count++
-    result += source.slice(lastIndex, match.index)
-    result += findRegex.value
-      ? expandRegexReplacement(replacement, match, source)
-      : replacement
-    lastIndex = match.index + match[0].length
-  }
+    return lastIndex === 0 ? line : `${out}${line.slice(lastIndex)}`
+  })
   if (count === 0) return
-  result += source.slice(lastIndex)
+  const result = replacedLines.join("\n")
   replaceCursor.value = undefined
   if (editor.value?.replaceRange(0, source.length, result) !== true) {
     files.setDraft(props.sessionId, props.file.path, result)

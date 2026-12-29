@@ -916,15 +916,71 @@ export function createMarkdownMermaid(mermaidComponent: Component): Component {
           exportingPng.value = false
         }
       }
+      let lightboxSeq = 0
+      /** Rewrites SVG element ids and internal references so the lightbox clone never collides with the inline SVG in WebKit. */
+      function scopeSvgIds(markup: string, suffix: string): string {
+        if (typeof DOMParser !== "function" || typeof XMLSerializer !== "function") return markup
+        const doc = new DOMParser().parseFromString(markup, "image/svg+xml")
+        if (doc.querySelector("parsererror") !== null) return markup
+        const root = doc.documentElement
+        const rename = new Map<string, string>()
+        for (const el of [root, ...root.querySelectorAll("[id]")]) {
+          const id = el.getAttribute("id")
+          if (id === null || id === "") continue
+          const next = `${id}${suffix}`
+          rename.set(id, next)
+          el.setAttribute("id", next)
+        }
+        if (rename.size === 0) return markup
+        const rewriteUrl = (value: string): string =>
+          value.replace(/url\((['"]?)#([^)'"]+)\1\)/g, (full, quote: string, id: string) => {
+            const next = rename.get(id)
+            return next === undefined ? full : `url(${quote}#${next}${quote})`
+          })
+        for (const el of [root, ...root.querySelectorAll("*")]) {
+          for (const attr of [...el.attributes]) {
+            if ((attr.name === "href" || attr.name === "xlink:href") && attr.value.startsWith("#")) {
+              const next = rename.get(attr.value.slice(1))
+              if (next !== undefined) el.setAttribute(attr.name, `#${next}`)
+            } else if (attr.value.includes("url(")) {
+              const updated = rewriteUrl(attr.value)
+              if (updated !== attr.value) el.setAttribute(attr.name, updated)
+            }
+          }
+        }
+        const escapeCssId = (id: string): string =>
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(id)
+            : id.replace(/[^A-Za-z0-9_-]/g, "\\$&")
+        const rewriteSelectorIds = (selectorChunk: string): string =>
+          selectorChunk.replace(/#((?:\\.|[A-Za-z0-9_-])+)/g, (full, rawId: string) => {
+            const unescaped = rawId.replace(/\\(.)/g, "$1")
+            const next = rename.get(unescaped)
+            return next === undefined ? full : `#${escapeCssId(next)}`
+          })
+        for (const style of root.querySelectorAll("style")) {
+          const css = style.textContent ?? ""
+          if (css === "") continue
+          // Rewrite `url(#...)` everywhere (including declaration blocks), then rewrite `#id`
+          // selectors outside leaf declaration blocks `{ ... }` so hex colors like `#333` are untouched.
+          const withUrls = rewriteUrl(css)
+          style.textContent = withUrls.replace(/(\{[^{}]*\})|([^{}]+)/g, (match, block: string | undefined, text: string | undefined) => {
+            if (block !== undefined) return block
+            return text === undefined ? match : rewriteSelectorIds(text)
+          })
+        }
+        return new XMLSerializer().serializeToString(root)
+      }
       async function openLightbox(): Promise<void> {
         const markup = renderedSvg()
         if (markup === "") return
-        lightboxSvg.value = markup
+        lightboxSvg.value = scopeSvgIds(markup, `-lb-${++lightboxSeq}`)
         lightboxZoom.value = 1
         lightboxOpen.value = true
         await nextTick()
         const dialog = lightboxDialog.value
-        if (dialog !== undefined && !dialog.open) dialog.showModal()
+        if (!lightboxOpen.value || dialog === undefined || !dialog.isConnected || dialog.open) return
+        dialog.showModal()
       }
       function closeLightbox(): void {
         if (lightboxDialog.value?.open === true) lightboxDialog.value.close()

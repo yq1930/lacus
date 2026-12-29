@@ -58,7 +58,11 @@ pub(super) fn click(_: &Window, _: (f64, f64), _: u8) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
 
-pub(super) fn type_text(_: &AppInfo, _: &str) -> Result<(), String> {
+pub(super) fn type_text(
+    _: &AppInfo,
+    _: &str,
+    _: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
     Err(UNSUPPORTED.into())
 }
 

@@ -91,7 +91,21 @@ export class RpcClient {
     this.connectTimer = undefined
     clearInterval(this.heartbeat)
     this.heartbeat = undefined
-    this.socket?.close()
+    const socket = this.socket
+    this.socket = undefined
+    this.handshaken = false
+    if (socket !== undefined) {
+      socket.onopen = null
+      socket.onclose = null
+      socket.onmessage = null
+      socket.close()
+    }
+    const lost = new ConnectionLost("Connection closed")
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(lost)
+    }
+    this.pending.clear()
   }
 
   /** Reconnects now instead of waiting out the backoff. */

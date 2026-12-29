@@ -176,11 +176,19 @@ impl SkillsCatalog {
         }
     }
 
-    async fn same_as(cached: Option<&PathBuf>, path: &Path) -> bool {
-        match (cached, tokio::fs::canonicalize(path).await) {
-            (Some(cached), Ok(path)) => *cached == path,
-            _ => false,
+    async fn same_as(cached: Option<&PathBuf>, fallback_root: &Path, path: &Path) -> bool {
+        if path == fallback_root {
+            return true;
         }
+        let Ok(canon_path) = tokio::fs::canonicalize(path).await else {
+            return false;
+        };
+        if let Some(cached) = cached {
+            return *cached == canon_path;
+        }
+        tokio::fs::canonicalize(fallback_root)
+            .await
+            .is_ok_and(|canon_root| canon_root == canon_path)
     }
 
     /// The project root of `cwd`, unless it is the user root, its Claude Code
@@ -191,20 +199,32 @@ impl SkillsCatalog {
         cwd: &Path,
     ) -> Option<(PathBuf, Option<PathBuf>, Option<(PathBuf, Option<PathBuf>)>)> {
         let root = cwd.join(SKILLS_DIR);
-        if Self::same_as(self.canonical_user_root.as_ref(), &root).await {
+        if Self::same_as(self.canonical_user_root.as_ref(), &self.user_root, &root).await {
             return None;
         }
         let claude = cwd.join(CLAUDE_DIR);
-        let claude =
-            (!Self::same_as(self.canonical_user_claude.as_ref(), &claude).await).then_some(claude);
+        let claude = (!Self::same_as(
+            self.canonical_user_claude.as_ref(),
+            &self.user_claude,
+            &claude,
+        )
+        .await)
+            .then_some(claude);
         let fallback = if let Some(repo_dir) = find_enclosing_git_root(cwd) {
             let repo_root = repo_dir.join(SKILLS_DIR);
-            if Self::same_as(self.canonical_user_root.as_ref(), &repo_root).await {
+            if Self::same_as(
+                self.canonical_user_root.as_ref(),
+                &self.user_root,
+                &repo_root,
+            )
+            .await
+            {
                 None
             } else {
                 let repo_claude = repo_dir.join(CLAUDE_DIR);
                 let repo_claude = (!Self::same_as(
                     self.canonical_user_claude.as_ref(),
+                    &self.user_claude,
                     &repo_claude,
                 )
                 .await)

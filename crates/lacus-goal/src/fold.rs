@@ -161,32 +161,47 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)
         ConclusionKind::Blocked,
     ] {
         let bare = kind.prefix().trim_end_matches(':');
-        if let Some(after) = rest.strip_prefix(kind.prefix()) {
-            let canonical = match prefix_wrap {
-                Some(wrap) => {
-                    let cleaned = after.strip_prefix(wrap).unwrap_or(after).trim_start();
-                    if cleaned.is_empty() {
-                        kind.prefix().to_owned()
-                    } else {
-                        format!("{} {cleaned}", kind.prefix())
+        let after_bare = rest.strip_prefix(bare);
+        if let Some(after_bare) = after_bare {
+            let after_colon = after_bare
+                .strip_prefix(':')
+                .or_else(|| after_bare.strip_prefix('：'));
+            if let Some(after) = after_colon {
+                let canonical = match prefix_wrap {
+                    Some(wrap) => {
+                        let cleaned = if let Some(closed_early) = after.strip_prefix(wrap) {
+                            closed_early.trim_start()
+                        } else {
+                            after
+                                .trim_start()
+                                .strip_suffix(wrap)
+                                .unwrap_or(after.trim_start())
+                                .trim_end()
+                        };
+                        if cleaned.is_empty() {
+                            kind.prefix().to_owned()
+                        } else {
+                            format!("{} {cleaned}", kind.prefix())
+                        }
                     }
-                }
-                None => format!("{}{after}", kind.prefix()),
-            };
-            return Some((kind, canonical));
-        }
-        if let Some(wrap) = prefix_wrap
-            && let Some(after_bare) = rest.strip_prefix(bare)
-            && let Some(after_wrap) = after_bare.strip_prefix(wrap)
-            && let Some(after_colon) = after_wrap.strip_prefix(':')
-        {
-            let cleaned = after_colon.trim_start();
-            let canonical = if cleaned.is_empty() {
-                kind.prefix().to_owned()
-            } else {
-                format!("{} {cleaned}", kind.prefix())
-            };
-            return Some((kind, canonical));
+                    None => format!("{}{after}", kind.prefix()),
+                };
+                return Some((kind, canonical));
+            }
+            if let Some(wrap) = prefix_wrap
+                && let Some(after_wrap) = after_bare.strip_prefix(wrap)
+                && let Some(after_colon) = after_wrap
+                    .strip_prefix(':')
+                    .or_else(|| after_wrap.strip_prefix('：'))
+            {
+                let cleaned = after_colon.trim_start();
+                let canonical = if cleaned.is_empty() {
+                    kind.prefix().to_owned()
+                } else {
+                    format!("{} {cleaned}", kind.prefix())
+                };
+                return Some((kind, canonical));
+            }
         }
     }
     None

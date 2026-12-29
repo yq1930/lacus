@@ -470,7 +470,14 @@ impl DynPlugin for PartMounter {
                     }
                 }
             };
-            waiting.extend(self.reconcile(ctx, id, &mut seen, &snapshot)?);
+            match self.reconcile(ctx, id, &mut seen, &snapshot) {
+                Ok(mounted) => waiting.extend(mounted),
+                Err(error) => {
+                    site.registry.shared.detach(id);
+                    let _ = unmount(seen.into_values().flatten()).await;
+                    return Err(error);
+                }
+            }
             let follow = {
                 let this = PartMounter {
                     site: site.clone(),

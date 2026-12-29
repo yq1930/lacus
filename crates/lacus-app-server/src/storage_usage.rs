@@ -590,14 +590,25 @@ async fn remove_scratch(
     let path = tokio::fs::canonicalize(&request.path)
         .await
         .map_err(|_| missing(&request.path))?;
-    if path.parent() != Some(scratch.as_path()) {
+    if !path.is_dir() || path.parent() != Some(scratch.as_path()) {
         return Err(RpcError::app(
             -32000,
             "scratch_unmanaged",
             "Only folders of Sessions started without one can be removed",
         ));
     }
-    if store.directory_in_use(text(&path)).await.map_err(failed)? {
+    let in_use_exact = store.directory_in_use(text(&path)).await.map_err(failed)?;
+    let in_use_canonical = if in_use_exact {
+        true
+    } else {
+        store
+            .footprints(CancellationToken::new())
+            .await
+            .map_err(failed)?
+            .into_iter()
+            .any(|row| !row.cwd.is_empty() && canonical(Path::new(&row.cwd)).starts_with(&path))
+    };
+    if in_use_canonical {
         return Err(RpcError::app(
             -32000,
             "scratch_in_use",

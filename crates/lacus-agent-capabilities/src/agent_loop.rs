@@ -197,6 +197,7 @@ pub struct AgentLoop {
     policy: Option<Arc<ContextPolicy>>,
     ctx: Ctx,
     context_preparation: Option<Key<ContextPreparation>>,
+    model_progress: Key<StateCell<ModelProgress>>,
     tasks: TaskTracker,
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
@@ -821,7 +822,10 @@ impl AgentLoop {
                             }
                         }
                     }
-                    let progress = owner.ctx.get::<StateCell<ModelProgress>>();
+                    let progress = owner
+                        .ctx
+                        .get_at(&owner.model_progress)
+                        .or_else(|| owner.ctx.get::<StateCell<ModelProgress>>());
                     if let Some(progress) = &progress {
                         progress.update(|state| state.retry = Some(notice));
                     }
@@ -2226,12 +2230,27 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
         return false;
     };
     let mut changed = false;
-    if let Some(reasoning) = config.reasoning.as_mut()
-        && let Some(current) = reasoning.effort.as_deref()
-        && let Some(next) = step_down_effort_value(current, allowed_slice)
-    {
-        reasoning.effort = Some(next);
-        changed = true;
+    if let Some(reasoning) = config.reasoning.as_mut() {
+        if let Some(current) = reasoning.effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            reasoning.effort = Some(next);
+            changed = true;
+        }
+        if let Some(budget) = reasoning.budget_tokens
+            && budget.is_finite()
+            && budget > 2_048.0
+        {
+            let next = (budget / 2.0).floor().max(1_024.0);
+            reasoning.budget_tokens = Some(next);
+            if let Some(max) = config.max_tokens
+                && max.is_finite()
+                && max <= next
+            {
+                config.max_tokens = Some(next + 1_024.0);
+            }
+            changed = true;
+        }
     }
     if let Some(options) = config.provider_options.as_mut() {
         if let Some(openai) = options.openai.as_mut()
@@ -2248,12 +2267,28 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             compat.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(anthropic) = options.anthropic.as_mut()
-            && let Some(current) = anthropic.effort.as_deref()
-            && let Some(next) = step_down_effort_value(current, allowed_slice)
-        {
-            anthropic.effort = Some(next);
-            changed = true;
+        if let Some(anthropic) = options.anthropic.as_mut() {
+            if let Some(current) = anthropic.effort.as_deref()
+                && let Some(next) = step_down_effort_value(current, allowed_slice)
+            {
+                anthropic.effort = Some(next);
+                changed = true;
+            }
+            if let Some(thinking) = anthropic.thinking.as_mut()
+                && let Some(budget) = thinking.budget_tokens
+                && budget.is_finite()
+                && budget > 2_048.0
+            {
+                let next = (budget / 2.0).floor().max(1_024.0);
+                thinking.budget_tokens = Some(next);
+                if let Some(max) = config.max_tokens
+                    && max.is_finite()
+                    && max <= next
+                {
+                    config.max_tokens = Some(next + 1_024.0);
+                }
+                changed = true;
+            }
         }
         if let Some(xai) = options.xai.as_mut()
             && let Some(current) = xai.reasoning_effort.as_deref()
@@ -2549,6 +2584,7 @@ pub struct LoopPlugin {
     guide: Key<crate::prompt_guide::GuideEntries>,
     identity: Key<TimelineIdentity>,
     context_preparation: Option<Key<ContextPreparation>>,
+    model_progress: Key<StateCell<ModelProgress>>,
 }
 impl LoopPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -2569,6 +2605,7 @@ impl LoopPlugin {
                 .registered::<ContextPreparation>()
                 .then(|| names.key::<ContextPreparation>())
                 .transpose()?,
+            model_progress: names.state_cell()?,
         })
     }
 }
@@ -2621,6 +2658,7 @@ impl DynPlugin for LoopPlugin {
                 policy,
                 ctx: ctx.clone(),
                 context_preparation: self.context_preparation.clone(),
+                model_progress: self.model_progress.clone(),
                 tasks: TaskTracker::new(),
                 lifecycle: ctx.cancellation_token(),
                 dispatcher: dispatcher.clone(),

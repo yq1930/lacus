@@ -165,7 +165,7 @@ fn main() {
             label,
             event: WindowEvent::Focused(true),
             ..
-        } if window::shows_workspace(&label) => {
+        } if window::shows_workspace(&label) || label.starts_with(ssh::PREFIX) => {
             commands::clear_attention(app);
             if let Some(session) = label.strip_prefix(window::SESSION_PREFIX) {
                 notifications::clear_session(session.to_owned());

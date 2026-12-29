@@ -774,7 +774,7 @@ impl SessionState {
         if !platform::accessibility() {
             return Err(NO_ACCESSIBILITY.into());
         }
-        self.act(input, app).await
+        self.act(input, app, cancel).await
     }
 
     /// Adds the app the user just allowed to the source's allowed apps. The
@@ -820,7 +820,12 @@ impl SessionState {
         Err(format!("Cannot save {} as allowed; try again.", app.name))
     }
 
-    async fn act(&self, input: Input, app: AppInfo) -> Result<ToolResult, String> {
+    async fn act(
+        &self,
+        input: Input,
+        app: AppInfo,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, String> {
         let done = match input.action {
             Action::ListApps => unreachable!("handled before an app is resolved"),
             Action::Open => {
@@ -844,8 +849,14 @@ impl SessionState {
                 format!("Clicked {target}.")
             }
             Action::Type => {
+                const MAX_TYPE_CHARS: usize = 10_000;
                 let text = input.text.ok_or("type needs text.")?;
                 let typed = text.chars().count();
+                if typed > MAX_TYPE_CHARS {
+                    return Err(format!(
+                        "type text is too long ({typed} characters; maximum is {MAX_TYPE_CHARS})."
+                    ));
+                }
                 let focus = match input.element {
                     Some(number) => {
                         let (window, index, _) = self.element(&app, number)?;
@@ -854,12 +865,13 @@ impl SessionState {
                     None => None,
                 };
                 let target = app.clone();
+                let cancel_typing = cancel.clone();
                 blocking(move || {
                     if let Some((number, window, index)) = &focus {
                         platform::focus(&window.elements[*index].0)
                             .map_err(|error| format!("Element {number}: {error}"))?;
                     }
-                    platform::type_text(&target, &text)
+                    platform::type_text(&target, &text, &cancel_typing)
                 })
                 .await??;
                 format!("Typed {typed} characters.")

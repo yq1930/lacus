@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, reactive, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, watch } from "vue"
 import type { MemberApprovalDescriptor } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember, type SessionView } from "../../../stores/chat"
 
@@ -57,6 +57,7 @@ export function useMemberApprovalDescriptors(sessionId: () => string): Map<strin
   const timers = new Set<ReturnType<typeof setTimeout>>()
   let seq = 0
   let unmounted = false
+  let active = true
 
   const forwarded = computed(() =>
     (chat.views[sessionId()]?.approvals ?? []).filter((approval) => approval.call.name === "member_approval_allow"),
@@ -68,19 +69,21 @@ export function useMemberApprovalDescriptors(sessionId: () => string): Map<strin
   }
 
   function scheduleRetry(key: string, currentSeq: number): void {
+    if (!active) return
     const attempt = retries.get(key) ?? 0
     const delay = APPROVAL_RETRY_MS[attempt]
     if (delay === undefined) return
     retries.set(key, attempt + 1)
     const timer = setTimeout(() => {
       timers.delete(timer)
-      if (unmounted || currentSeq !== seq) return
+      if (unmounted || !active || currentSeq !== seq) return
       sync()
     }, delay)
     timers.add(timer)
   }
 
   function sync(): void {
+    if (!active) return
     const currentSession = sessionId()
     const list = forwarded.value
     const currentSeq = seq
@@ -125,8 +128,23 @@ export function useMemberApprovalDescriptors(sessionId: () => string): Map<strin
     sync()
   }, { immediate: true })
 
+  onActivated(() => {
+    if (active) return
+    active = true
+    retries.clear()
+    sync()
+  })
+
+  onDeactivated(() => {
+    active = false
+    ++seq
+    fetching.clear()
+    clearTimers()
+  })
+
   onBeforeUnmount(() => {
     unmounted = true
+    active = false
     ++seq
     clearTimers()
   })

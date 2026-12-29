@@ -177,6 +177,9 @@ pub(crate) struct State {
     applying: tokio::sync::Mutex<()>,
     /// Held by every marketplace change, so changes run one at a time.
     markets_lock: tokio::sync::Mutex<()>,
+    /// Held by plugin install/update/remove mutations to prevent concurrent
+    /// directory deletion races.
+    plugins_lock: tokio::sync::Mutex<()>,
 }
 
 /// The `plugins` layer startup reconciles with (§3.1).
@@ -236,6 +239,7 @@ impl State {
             catalog: OnceLock::new(),
             applying: tokio::sync::Mutex::new(()),
             markets_lock: tokio::sync::Mutex::new(()),
+            plugins_lock: tokio::sync::Mutex::new(()),
         }))
     }
 
@@ -1313,6 +1317,7 @@ impl Manager {
         params: InstallParams,
         phase: &(dyn Fn(&str) + Sync),
     ) -> Result<Value, PluginError> {
+        let _plugins = self.state.plugins_lock.lock().await;
         let enable = params.enable.unwrap_or(true);
         if let Some(id) = &params.id {
             acquire::check_id(id)?;
@@ -1612,6 +1617,7 @@ impl Manager {
 
     /// `plugin.remove` (§3.6).
     async fn remove(&self, id: &str) -> Result<Value, PluginError> {
+        let _plugins = self.state.plugins_lock.lock().await;
         if id == "builtin" || id == "default" {
             return Err(PluginError::new(
                 "not_removable",
@@ -1787,6 +1793,7 @@ impl Manager {
         params: IdParams,
         phase: &(dyn Fn(&str) + Sync),
     ) -> Result<Value, PluginError> {
+        let _plugins = self.state.plugins_lock.lock().await;
         let IdParams { id, reference } = params;
         let entry = self
             .state
@@ -2021,7 +2028,17 @@ impl Manager {
             }
             reply = outcome.into_map();
         }
-        let _ = self.state.dirs.delete_async(&entry.dir).await;
+        let still_referenced = self
+            .state
+            .record
+            .lock()
+            .unwrap()
+            .installed
+            .iter()
+            .any(|installed| installed.dir == entry.dir);
+        if !still_referenced {
+            let _ = self.state.dirs.delete_async(&entry.dir).await;
+        }
         reply.insert("commit".into(), json!(commit));
         Ok(Value::Object(reply))
     }

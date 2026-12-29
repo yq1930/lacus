@@ -396,11 +396,18 @@ impl EvaluateCandidatesHandler {
             .iter()
             .filter(|r| r.verify.as_ref().is_some_and(|v| v.passed))
             .count();
+        let candidate_is_actionable = |r: &CandidateReport| {
+            !r.uncommitted && (r.commits > 0 || !r.files_changed.is_empty())
+        };
+        let all_candidates_unactionable = !reports.iter().any(candidate_is_actionable);
         // Keep the comparative/anti-cheat Judge active even when only 1
         // candidate passed verification (unless caller explicitly sets
-        // `useJudge: false`) so hacky shortcuts or missing acceptance criteria
-        // are caught before merging.
-        let should_judge = input.use_judge.unwrap_or(true) && self.auxiliary.is_some();
+        // `useJudge: false`), but skip when no candidate is actionable or
+        // verification ran and 0 candidates passed (avoiding wasted 90s judge calls).
+        let should_judge = input.use_judge.unwrap_or(true)
+            && self.auxiliary.is_some()
+            && !all_candidates_unactionable
+            && (!run_verify || passing_count > 0);
 
         let judge_summary = if should_judge {
             self.run_comparative_judge(
@@ -418,10 +425,6 @@ impl EvaluateCandidatesHandler {
         if cancel.is_cancelled() {
             return err_result("Candidate evaluation cancelled.");
         }
-        let candidate_is_actionable = |r: &CandidateReport| {
-            !r.uncommitted && (r.commits > 0 || !r.files_changed.is_empty())
-        };
-        let all_candidates_unactionable = !reports.iter().any(candidate_is_actionable);
         // Promote the Comparative Judge's chosen WINNER to rank #1 when allowed
         // (never overriding an objectively verified passing candidate with a failed
         // one, and never recommending an empty or uncommitted candidate branch).
@@ -431,10 +434,10 @@ impl EvaluateCandidatesHandler {
         {
             if winner_label.eq_ignore_ascii_case("none") {
                 judge_rejected_all = true;
-            } else if let Some(pos) = ranked_indices
-                .iter()
-                .position(|&idx| reports[idx].label.eq_ignore_ascii_case(winner_label))
-            {
+            } else if let Some(pos) = ranked_indices.iter().position(|&idx| {
+                reports[idx].label.eq_ignore_ascii_case(winner_label)
+                    || reports[idx].branch.eq_ignore_ascii_case(winner_label)
+            }) {
                 let chosen_idx = ranked_indices[pos];
                 let eligible = candidate_is_actionable(&reports[chosen_idx])
                     && (!run_verify
@@ -1352,16 +1355,23 @@ fn kill_process_group(_pid: Option<u32>) {}
 
 fn parse_judge_winner(verdict: &str) -> Option<&str> {
     for line in verdict.lines() {
-        // Judge replies often wrap the verdict in Markdown (headings, bullets, bold,
-        // code fences), so strip leading decoration before looking for the label.
+        // Judge replies often wrap the verdict in Markdown (`**WINNER**: label`,
+        // headings, bullets, full-width `WINNER：label`), so normalize prefix cleanly.
         let trimmed = line
             .trim()
-            .trim_start_matches(['-', '*', '>', '#', '_', ' '])
+            .trim_start_matches(['-', '*', '>', '#', '_', '`', ' '])
             .trim();
-        let Some(rest) = trimmed
-            .strip_prefix("WINNER:")
-            .or_else(|| trimmed.strip_prefix("winner:"))
-            .or_else(|| trimmed.strip_prefix("Winner:"))
+        let Some(after_word) = trimmed
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("winner"))
+            .map(|_| &trimmed[6..])
+        else {
+            continue;
+        };
+        let after_deco = after_word.trim_start_matches(['*', '_', '`', ' ']);
+        let Some(rest) = after_deco
+            .strip_prefix(':')
+            .or_else(|| after_deco.strip_prefix('：'))
         else {
             continue;
         };

@@ -344,6 +344,14 @@ fn place_from_at(
         None => work,
     };
     std::fs::rename(from, target).map_err(acquire_failed)?;
+    let canonical = std::fs::canonicalize(target).map_err(|error| {
+        let _ = std::fs::remove_dir_all(target);
+        acquire_failed(error)
+    })?;
+    if let Err(error) = check_links(&canonical, &canonical) {
+        let _ = std::fs::remove_dir_all(target);
+        return Err(error);
+    }
     Ok(target.to_owned())
 }
 
@@ -431,10 +439,14 @@ pub fn check_git_url(url: &str) -> Result<(), PluginError> {
             "Use an https:// or ssh:// Git URL without whitespace",
         )
     };
-    let (scheme, rest) = url.split_once("://").ok_or_else(refused)?;
-    if !matches!(scheme, "https" | "ssh")
-        || rest.is_empty()
-        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(refused());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| refused())?;
+    let host = parsed.host_str().unwrap_or("");
+    if !matches!(parsed.scheme(), "https" | "ssh")
+        || host.is_empty()
+        || host.starts_with('-')
     {
         return Err(refused());
     }
@@ -464,9 +476,17 @@ fn git(hooks: &Path) -> Command {
         .arg(format!("core.hooksPath={}", hooks.display()))
         .args([
             "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "protocol.ssh.allow=always",
+            "-c",
             "protocol.file.allow=never",
             "-c",
             "protocol.ext.allow=never",
+            "-c",
+            "core.fsmonitor=false",
         ])
         .args(["-c", "submodule.recurse=false", "-c", "core.symlinks=true"])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -563,9 +583,14 @@ pub fn check_subdir(path: &str) -> Result<Option<String>, PluginError> {
     if trimmed.starts_with('/')
         || trimmed.contains('\\')
         || trimmed.chars().any(char::is_control)
-        || trimmed
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('-'))
+        || trimmed.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.starts_with('-')
+                || part.eq_ignore_ascii_case(".git")
+                || part.contains(['*', '?', '[', ']', '!', '#'])
+        })
     {
         return Err(refused());
     }
@@ -783,14 +808,46 @@ pub fn work_dir(staging: &Staging) -> PathBuf {
 }
 
 pub fn check_links(root: &Path, dir: &Path) -> Result<(), PluginError> {
+    let base_depth = dir
+        .strip_prefix(root)
+        .map(|rel| rel.components().count() as isize)
+        .unwrap_or(0);
     for entry in std::fs::read_dir(dir).map_err(acquire_failed)? {
         let entry = entry.map_err(acquire_failed)?;
         let path = entry.path();
         let kind = entry.file_type().map_err(acquire_failed)?;
         if kind.is_symlink() {
-            let leads_inside = std::fs::canonicalize(&path)
-                .map(|target| target.starts_with(root))
+            // Reject absolute symlinks and any relative symlink whose lexical
+            // traversal ever dips below `root` (even if it re-enters via a
+            // matching directory name before `rename`).
+            let raw_safe = std::fs::read_link(&path)
+                .map(|raw| {
+                    if raw.is_absolute() {
+                        return false;
+                    }
+                    let mut depth = base_depth;
+                    for comp in raw.components() {
+                        match comp {
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir => {
+                                depth -= 1;
+                                if depth < 0 {
+                                    return false;
+                                }
+                            }
+                            std::path::Component::Normal(_) => depth += 1,
+                            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
                 .unwrap_or(false);
+            let leads_inside = raw_safe
+                && std::fs::canonicalize(&path)
+                    .map(|target| target.starts_with(root))
+                    .unwrap_or(false);
             if !leads_inside {
                 return Err(PluginError::new(
                     "invalid_manifest",

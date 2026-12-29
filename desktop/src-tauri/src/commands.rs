@@ -108,7 +108,12 @@ pub fn notify_attention(
     if focused && active_session != Some(false) {
         return Ok(());
     }
-    if !focused {
+    let app_focused = focused
+        || app
+            .webview_windows()
+            .values()
+            .any(|w| w.label() != crate::quick::LABEL && w.is_focused().unwrap_or(false));
+    if !app_focused {
         let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
         let unread = app
             .state::<Arc<Desktop>>()

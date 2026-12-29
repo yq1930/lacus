@@ -148,11 +148,16 @@ onBeforeUnmount(() => {
 
 /** Types `text` at the caret as the browser would, so undo still works. */
 function insert(text: string): void {
-  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.execCommand("insertText", false, text)) {
-    reportCaret()
-    return
-  }
   const element = field.value
+  if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+    const command = text === "" && element !== undefined && element.selectionStart !== element.selectionEnd
+      ? document.execCommand("delete")
+      : document.execCommand("insertText", false, text)
+    if (command) {
+      reportCaret()
+      return
+    }
+  }
   if (element === undefined) return
   element.setRangeText(text, element.selectionStart, element.selectionEnd, "end")
   emit("update:text", element.value)

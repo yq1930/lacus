@@ -1604,6 +1604,7 @@ impl Gateway {
                         }
                         self.sessions.remove(&id);
                         self.release_interactions(&id);
+                        self.mcp.forget(&id);
                     }
                 }
                 for (method, params) in buffered {
@@ -2030,7 +2031,10 @@ impl Gateway {
                         }
                     }
                     let prepared = read_history(&rpc,&id,true,Some(cwd)).await?;
-                    mcp.ensure(&id).await?;
+                    if let Err(err) = mcp.ensure(&id).await {
+                        let _ = rpc.call("session.detach", json!({"sessionId": id})).await;
+                        return Err(err);
+                    }
                     Ok((prepared,input))
                 }).await.unwrap_or_else(|_|Err(rpc::unavailable()));
                 Work::Recovered { id,result: Box::new(result) }
@@ -2384,7 +2388,13 @@ async fn read_history(
         let requested = tokio::fs::canonicalize(cwd)
             .await
             .map_err(|_| Error::invalid_params())?;
-        if Path::new(&session.cwd) != requested {
+        let matches_cwd = Path::new(&session.cwd) == requested
+            || tokio::fs::canonicalize(&session.cwd)
+                .await
+                .ok()
+                .as_deref()
+                == Some(requested.as_path());
+        if !matches_cwd {
             return Err(Error::invalid_params());
         }
         Some(session)

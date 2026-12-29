@@ -1237,15 +1237,17 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                 let need_head = was_fresh_task
                                     || (matches!(&event.kind, EventKind::TurnStart(_))
                                         && state.task_base_head.is_none());
+                                let capture_base_head =
+                                    need_head.then_some(state.turn_start_seq);
                                 let mid_turn = state.mid_turn_escalation_snapshot(&event);
                                 (
                                     next_model,
-                                    need_head,
+                                    capture_base_head,
                                     mid_turn,
                                     state.on_event_decision(&event),
                                 )
                             };
-                            if capture_base_head {
+                            if let Some(captured_turn_start_seq) = capture_base_head {
                                 let head_owner = owner.clone();
                                 owner.tasks.spawn(async move {
                                     let cwd = Path::new(&head_owner.cwd);
@@ -1254,6 +1256,9 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         resolve_git_dirty_fingerprints(cwd, &head_owner.stop)
                                     );
                                     let mut state = head_owner.state.lock().unwrap();
+                                    if state.turn_start_seq != captured_turn_start_seq {
+                                        return;
+                                    }
                                     if state.task_base_head.is_none() {
                                         state.task_base_head = sha;
                                     }
@@ -1338,6 +1343,7 @@ struct BranchFold {
     plan_mode_active: bool,
     approved_plan: Option<String>,
     goal_active: bool,
+    goal_judge_is_evaluator: bool,
     goal_updated_in_turn: bool,
     active_goal_evaluators: HashSet<String>,
     budget_active: bool,
@@ -1397,6 +1403,7 @@ impl BranchFold {
             plan_mode_active: false,
             approved_plan: None,
             goal_active: false,
+            goal_judge_is_evaluator: false,
             goal_updated_in_turn: false,
             active_goal_evaluators: HashSet::new(),
             budget_active: false,
@@ -1765,12 +1772,23 @@ impl BranchFold {
                     } else if key.as_deref() == Some("goal:objective") {
                         if *retire || text.contains("op=\"clear\"") {
                             self.goal_active = false;
+                            self.goal_judge_is_evaluator = false;
                         } else if text.contains("op=\"set\"") || text.contains("op=\"start\"") {
                             self.goal_active = true;
+                            self.goal_judge_is_evaluator = text.contains("judge=\"evaluator\"");
                         }
                         // `op="edit"` updates the objective without changing paused/active status.
                     } else if key.as_deref() == Some("goal:status") {
-                        if *retire
+                        let is_worker_pursuit_claim = self.goal_judge_is_evaluator
+                            && text.contains("op=\"completed\"")
+                            && !text.contains("by=\"evaluator\"");
+                        if is_worker_pursuit_claim {
+                            // In Pursuit (`judge="evaluator"`) mode, a worker's
+                            // `goal_update(status="completed")` only requests an
+                            // Evaluator branch; the goal stays active so Boost
+                            // yields to the Evaluator instead of racing it.
+                            self.goal_active = true;
+                        } else if *retire
                             || text.contains("op=\"pause\"")
                             || text.contains("op=\"completed\"")
                             || text.contains("op=\"blocked\"")
@@ -1780,6 +1798,13 @@ impl BranchFold {
                             || text.contains("status=\"stopped\"")
                         {
                             self.goal_active = false;
+                            if *retire
+                                || text.contains("op=\"clear\"")
+                                || text.contains("op=\"completed\"")
+                                || text.contains("status=\"completed\"")
+                            {
+                                self.goal_judge_is_evaluator = false;
+                            }
                         } else if text.contains("status=\"active\"")
                             || text.contains("op=\"resume\"")
                         {
@@ -2435,7 +2460,7 @@ impl BranchFold {
         // workspace while an Evaluator is inspecting it.
         if !self.active_goal_evaluators.is_empty()
             || !self.pending_non_operator_queues.is_empty()
-            || (self.goal_active && !self.goal_updated_in_turn)
+            || (self.goal_active && (!self.goal_updated_in_turn || self.goal_judge_is_evaluator))
             || self.budget_active
         {
             return None;
@@ -2648,13 +2673,51 @@ impl BranchOwner {
         if !self.is_member && (snapshot.total_tool_calls > 0 || !snapshot.task_code_files.is_empty())
         {
             let baseline_dirty = self.state.lock().unwrap().task_baseline_dirty.clone();
-            discover_and_backfill_git_edits(
+            let discovered_files = discover_and_backfill_git_edits(
                 Path::new(&self.cwd),
                 baseline_dirty.as_ref(),
                 &mut snapshot,
                 &self.stop,
             )
             .await;
+            if !discovered_files.is_empty() {
+                let mut state = self.state.lock().unwrap();
+                if state.turn_start_seq == snapshot.turn_start_seq {
+                    for path in discovered_files {
+                        state.turn.task_code_files.insert(path);
+                    }
+                    if !snapshot.last_exec_satisfied_verify {
+                        state.turn.task_last_edit_seq =
+                            state.turn.task_last_edit_seq.max(snapshot.trigger_seq);
+                    }
+                }
+            }
+            // Re-verify tracked stubs against disk so files reverted via `git checkout`
+            // or fixed via `exec` do not linger as ghost blockers in Stage A.
+            if !snapshot.introduced_stubs.is_empty() {
+                let cwd = Path::new(&self.cwd);
+                let mut cleared_paths = Vec::new();
+                snapshot.introduced_stubs.retain(|(path, _)| {
+                    let full = cwd.join(path);
+                    let Ok(content) = std::fs::read_to_string(&full) else {
+                        cleared_paths.push(path.clone());
+                        return false;
+                    };
+                    let still_has_stub = content.lines().any(|l| detect_stub_marker(l).is_some());
+                    if !still_has_stub {
+                        cleared_paths.push(path.clone());
+                    }
+                    still_has_stub
+                });
+                if !cleared_paths.is_empty() {
+                    let mut state = self.state.lock().unwrap();
+                    if state.turn_start_seq == snapshot.turn_start_seq {
+                        for path in cleared_paths {
+                            state.turn.introduced_stubs.remove(&path);
+                        }
+                    }
+                }
+            }
             if self.stop.is_cancelled()
                 || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
             {
@@ -3894,25 +3957,59 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         return false;
     }
     let lower = output.to_ascii_lowercase();
+    let cargo_summary_counts = |line: &str| -> Option<(u64, u64, u64)> {
+        let after = line.split_once("test result: ok.")?.1;
+        let passed = after
+            .split_once(" passed;")?
+            .0
+            .split_whitespace()
+            .last()?
+            .parse::<u64>()
+            .ok()?;
+        let after_passed = after.split_once(" passed;")?.1;
+        let failed = after_passed
+            .split_once(" failed;")?
+            .0
+            .split_whitespace()
+            .last()?
+            .parse::<u64>()
+            .ok()?;
+        let after_failed = after_passed.split_once(" failed;")?.1;
+        let ignored = after_failed
+            .split_once(" ignored;")?
+            .0
+            .split_whitespace()
+            .last()?
+            .parse::<u64>()
+            .ok()?;
+        Some((passed, failed, ignored))
+    };
+    let contains_zero_phrase = |haystack: &str, phrase: &str| -> bool {
+        let bytes = haystack.as_bytes();
+        let mut start = 0;
+        while let Some(pos) = haystack[start..].find(phrase) {
+            let abs = start + pos;
+            if abs == 0 || !bytes[abs - 1].is_ascii_digit() {
+                return true;
+            }
+            start = abs + 1;
+        }
+        false
+    };
+    let cargo_has_positive_pass = lower
+        .lines()
+        .filter_map(cargo_summary_counts)
+        .any(|(passed, _, _)| passed > 0);
     if lower.contains("running 0 tests") {
         // Cargo may run multiple binaries where some run 0 tests and others pass >0.
-        let has_positive_pass = lower.lines().any(|line| {
-            line.contains("test result: ok.")
-                && !line.contains("0 passed;")
-                && line.contains(" passed;")
-        });
-        return !has_positive_pass;
+        return !cargo_has_positive_pass;
     }
     // Cargo test where every test was ignored (`0 passed; 0 failed; N ignored`).
-    let cargo_all_ignored = lower.lines().any(|line| {
-        line.contains("test result: ok.")
-            && line.contains("0 passed; 0 failed;")
-            && !line.contains("0 ignored;")
-    }) && !lower.lines().any(|line| {
-        line.contains("test result: ok.")
-            && !line.contains("0 passed;")
-            && line.contains(" passed;")
-    });
+    let cargo_all_ignored = lower
+        .lines()
+        .filter_map(cargo_summary_counts)
+        .any(|(passed, failed, ignored)| passed == 0 && failed == 0 && ignored > 0)
+        && !cargo_has_positive_pass;
     if cargo_all_ignored {
         return true;
     }
@@ -3938,9 +4035,9 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         || lower.contains("no tests ran")
         || lower.contains("no test files found")
         || lower.contains("no tests found")
-        || lower.contains("0 tests run")
+        || contains_zero_phrase(&lower, "0 tests run")
         || lower.contains("ran 0 tests")
-        || lower.contains("0 examples, 0 failures")
+        || contains_zero_phrase(&lower, "0 examples, 0 failures")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4145,7 +4242,8 @@ pub(crate) fn shell_hides_failure_with_files(
     edited_files: &BTreeSet<String>,
     assume_verify: bool,
 ) -> bool {
-    let segments = split_shell_segments_with_connectors(command);
+    let cleaned = strip_heredoc_bodies(command);
+    let segments = split_shell_segments_with_connectors(&cleaned);
     let mut has_errexit = false;
     let mut has_pipefail = false;
     // Propagate verification presence across `&&` chains because in POSIX shell
@@ -4486,7 +4584,7 @@ fn is_test_file_path(path: &str) -> bool {
         })
 }
 
-fn extract_externally_modified_paths(text: &str) -> Vec<String> {
+pub(crate) fn extract_externally_modified_paths(text: &str) -> Vec<String> {
     const PREFIX: &str = "[Files modified on disk during command (re-read before editing): ";
     let mut out = Vec::new();
     for line in text.lines() {
@@ -4527,19 +4625,59 @@ fn extract_member_edited_paths(text: &str) -> Vec<String> {
 fn strip_leading_env_assignments(segment: &str) -> &str {
     let mut rest = segment.trim();
     loop {
-        let Some((first, tail)) = rest.split_once(char::is_whitespace) else {
+        let bytes = rest.as_bytes();
+        // Scan an identifier prefix up to `=` without crossing whitespace or quotes.
+        let mut eq = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'=' {
+                if i > 0 {
+                    eq = Some(i);
+                }
+                break;
+            }
+            if !(b.is_ascii_alphanumeric() || b == b'_') {
+                break;
+            }
+        }
+        let Some(eq_idx) = eq else {
             return rest;
         };
-        if let Some((key, _)) = first.split_once('=')
-            && !key.is_empty()
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            rest = tail.trim_start();
-            continue;
+        // Consume the assignment value respecting single/double quotes and `\` escapes.
+        let mut i = eq_idx + 1;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                quote = Some(b);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
         }
-        return rest;
+        // Only strip when followed by whitespace and another command token.
+        let tail = rest[i..].trim_start();
+        if tail.is_empty() || i == bytes.len() {
+            return rest;
+        }
+        rest = tail;
     }
 }
 
@@ -4807,7 +4945,7 @@ async fn discover_and_backfill_git_edits(
     baseline_dirty: Option<&BTreeMap<String, [u8; 32]>>,
     snapshot: &mut TurnAuditSnapshot,
     cancel: &CancellationToken,
-) {
+) -> Vec<String> {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let current_status = resolve_git_dirty_fingerprints(cwd, cancel).await;
     let current_dirty = current_status.as_ref().map(|(fp, _)| fp);
@@ -4854,15 +4992,15 @@ async fn discover_and_backfill_git_edits(
     }
 
     let existing_task: BTreeSet<String> = snapshot.task_code_files.iter().cloned().collect();
-    let mut newly_found = false;
+    let mut newly_discovered: Vec<String> = Vec::new();
     for path in discovered {
         if !existing_task.contains(&path) {
             snapshot.task_code_files.push(path.clone());
-            snapshot.code_files_edited.push(path);
-            newly_found = true;
+            snapshot.code_files_edited.push(path.clone());
+            newly_discovered.push(path);
         }
     }
-    if newly_found && !snapshot.last_exec_satisfied_verify {
+    if !newly_discovered.is_empty() && !snapshot.last_exec_satisfied_verify {
         snapshot.needs_post_edit_verification = true;
     }
 
@@ -4879,7 +5017,7 @@ async fn discover_and_backfill_git_edits(
         .cloned()
         .collect();
     if missing_paths.is_empty() {
-        return;
+        return newly_discovered;
     }
     let base_ref = snapshot
         .task_base_head
@@ -4928,6 +5066,7 @@ async fn discover_and_backfill_git_edits(
                 .push((rel, clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS)));
         }
     }
+    newly_discovered
 }
 
 fn strip_leading_command_wrappers(segment: &str) -> &str {
@@ -5168,14 +5307,29 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn is_python_bin(tok: &str) -> bool {
+    if matches!(tok, "python" | "python3") {
+        return true;
+    }
+    tok.strip_prefix("python3.")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 fn is_inline_behavioral_probe(lower: &str, tokens: &[&str], edited_files: &BTreeSet<String>) -> bool {
-    let is_inline_runner = match tokens.first().copied() {
-        Some("python" | "python3") => tokens.iter().any(|t| *t == "-c"),
-        Some("node" | "bun" | "tsx" | "ts-node") => {
-            tokens.iter().any(|t| matches!(*t, "-e" | "--eval" | "-p"))
+    let first_base = tokens
+        .first()
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .unwrap_or("");
+    let is_inline_runner = if is_python_bin(first_base) {
+        tokens.iter().any(|t| *t == "-c")
+    } else {
+        match first_base {
+            "node" | "bun" | "tsx" | "ts-node" => {
+                tokens.iter().any(|t| matches!(*t, "-e" | "--eval" | "-p"))
+            }
+            "deno" => tokens.get(1).copied() == Some("eval"),
+            _ => false,
         }
-        Some("deno") => tokens.get(1).copied() == Some("eval"),
-        _ => false,
     };
     if !is_inline_runner {
         return false;
@@ -5355,7 +5509,30 @@ pub(crate) fn classify_verification_command(
             .trim_end_matches(')')
             .trim();
         let seg = strip_leading_command_wrappers(ungrouped);
-        let lower = seg.to_ascii_lowercase();
+        let raw_lower = seg.to_ascii_lowercase();
+        // Normalize leading absolute/relative binary paths (e.g. `/opt/homebrew/bin/cargo test`
+        // or `/usr/bin/python3.11 -m pytest`) to their basename for consistent matching.
+        let normalized_owned = if let Some((first_tok, rest_toks)) = raw_lower.split_once(char::is_whitespace) {
+            if first_tok.contains('/') && !first_tok.starts_with("./") {
+                let base = first_tok.rsplit('/').next().unwrap_or(first_tok);
+                let canon_base = if is_python_bin(base) { "python3" } else { base };
+                format!("{canon_base} {rest_toks}")
+            } else if is_python_bin(first_tok) && first_tok != "python3" {
+                format!("python3 {rest_toks}")
+            } else {
+                raw_lower
+            }
+        } else if raw_lower.contains('/') && !raw_lower.starts_with("./") {
+            let base = raw_lower.rsplit('/').next().unwrap_or(&raw_lower);
+            if is_python_bin(base) {
+                "python3".to_owned()
+            } else {
+                base.to_owned()
+            }
+        } else {
+            raw_lower
+        };
+        let lower = normalized_owned;
         if lower.is_empty()
             || NON_VERIFY_PREFIXES
                 .iter()

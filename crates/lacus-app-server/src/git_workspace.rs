@@ -1178,9 +1178,14 @@ impl GitWorkspace {
         let Some(worktrees) = self.worktrees.as_deref() else {
             return false;
         };
-        tokio::fs::canonicalize(worktrees)
+        let Ok(worktrees) = tokio::fs::canonicalize(worktrees).await else {
+            return false;
+        };
+        let root_canon = tokio::fs::canonicalize(root)
             .await
-            .is_ok_and(|worktrees| root.starts_with(worktrees))
+            .unwrap_or_else(|_| root.to_path_buf());
+        // Managed worktrees always live at exact depth 2: `<worktrees>/<repo>/<branch>`.
+        root_canon.parent().and_then(Path::parent) == Some(worktrees.as_path())
     }
 
     async fn status(
@@ -1224,7 +1229,13 @@ impl GitWorkspace {
         }
         // An unborn repository reports `# branch.oid (initial)`; `branch.head`
         // still names the checked-out branch.
-        let managed = root != main && self.managed(Path::new(&root)).await;
+        let root_canon = tokio::fs::canonicalize(&root)
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&root));
+        let main_canon = tokio::fs::canonicalize(&main)
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&main));
+        let managed = root_canon != main_canon && self.managed(&root_canon).await;
         reply(json!({
             "root": root,
             "main": main,
@@ -2088,7 +2099,13 @@ impl GitWorkspace {
         let canonical = tokio::fs::canonicalize(&request.path)
             .await
             .unwrap_or_else(|_| request.path.clone().into());
-        if root == main || Path::new(&root) != canonical || !self.managed(Path::new(&root)).await {
+        let root_canon = tokio::fs::canonicalize(&root)
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&root));
+        let main_canon = tokio::fs::canonicalize(&main)
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&main));
+        if root_canon == main_canon || root_canon != canonical || !self.managed(&root_canon).await {
             return Err(RpcError::app(
                 -32000,
                 "worktree_unmanaged",

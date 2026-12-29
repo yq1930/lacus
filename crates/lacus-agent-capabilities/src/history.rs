@@ -615,6 +615,11 @@ impl HistoryRenderer {
         if through > timeline.sequence() {
             read = read.tail();
         }
+        let rank = |branch_id: &str| {
+            segments
+                .iter()
+                .position(|(branch, _)| branch == branch_id)
+        };
         loop {
             let Some(page) = read.next(batch).await? else {
                 break;
@@ -623,7 +628,10 @@ impl HistoryRenderer {
                 .positions
                 .iter()
                 .position(|position| {
-                    position.branch_id == cut.branch_id && position.sequence >= cut.sequence
+                    rank(&position.branch_id).is_some_and(|index| {
+                        index > boundary
+                            || (index == boundary && position.sequence >= cut.sequence)
+                    })
                 })
                 .unwrap_or(page.events.len());
             state = Some(
@@ -651,9 +659,20 @@ impl HistoryRenderer {
                 break;
             }
         }
-        Err(AgentError::InvalidInput(
-            "Compaction cut is outside the branch chain".into(),
-        ))
+        // `cut` was already verified to reside in `segments` (up to `through`):
+        // if no Render/State event sits at or after `cut` (e.g. manual `/compact`
+        // cutting at `context/compact` or ancestor branch end), all preceding
+        // Render/State events have been folded cleanly.
+        let mut state = state.unwrap_or_default();
+        state.retain_from = retain_from.to_owned();
+        Ok(ProjectionCheckpoint {
+            resume: ResumePoint {
+                branch_id: cut.branch_id,
+                sequence: cut.sequence,
+                event_id: retain_from.to_owned(),
+            },
+            state,
+        })
     }
 
     /// The context at `through` alone, for readers that inspect events instead
@@ -915,21 +934,58 @@ impl HistoryRenderer {
         let checkpoint = timeline
             .checkpoint(through, self.checkpoint_interpreter, self.decode_checkpoint)
             .await?;
-        let segments = timeline.segments(through)?;
-        let mut state = None;
-        let mut begin = None;
-        if let Some(checkpoint) = &checkpoint {
-            if !segments
-                .iter()
-                .any(|(branch, _)| *branch == checkpoint.resume.branch_id)
+        if let Some(checkpoint) = checkpoint {
+            match self
+                .rendered_stream_from(timeline, through, batch, Some(checkpoint))
+                .await
             {
-                return Err(AgentError::fault(
-                    "History",
-                    "Checkpoint resume is outside the branch chain".to_owned(),
-                ));
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        branch = %timeline.branch_id(),
+                        through,
+                        "stream checkpoint replay failed; falling back to full replay"
+                    );
+                }
             }
-            begin = Some(checkpoint.resume.event_id.clone());
-            state = Some(checkpoint.state.clone());
+        }
+        self.rendered_stream_from(timeline, through, batch, None)
+            .await
+    }
+
+    async fn rendered_stream_from(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        batch: u64,
+        checkpoint: Option<ProjectionCheckpoint>,
+    ) -> lacus_agent_runtime::Result<(StreamedContext, ProjectionCheckpointState)> {
+        let segments = timeline.segments(through)?;
+        let include_tail = through > timeline.sequence();
+        let has_checkpoint = checkpoint.is_some();
+        let (mut read, state) = match checkpoint {
+            Some(checkpoint) => {
+                if !segments
+                    .iter()
+                    .any(|(branch, _)| *branch == checkpoint.resume.branch_id)
+                {
+                    return Err(AgentError::fault(
+                        "History",
+                        "Checkpoint resume is outside the branch chain".to_owned(),
+                    ));
+                }
+                let read = if checkpoint.resume.branch_id == timeline.branch_id() {
+                    FoldRead::from_sequence(timeline, checkpoint.resume.sequence, through)
+                } else {
+                    FoldRead::timeline(timeline, Some(checkpoint.resume.event_id), through)
+                };
+                (read, Some(checkpoint.state))
+            }
+            None => (FoldRead::timeline(timeline, None, through), None),
+        };
+        if include_tail {
+            read = read.tail();
         }
         let mut fold = StreamFold {
             history: Vec::new(),
@@ -938,21 +994,24 @@ impl HistoryRenderer {
             compaction_cut: None,
             cut_in_effect: None,
         };
-        let include_tail = through > timeline.sequence();
-        let mut read = FoldRead::timeline(timeline, begin, through);
-        if include_tail {
-            read = read.tail();
-        }
+        let mut read_any = false;
         loop {
             let Some(page) = read.next(batch).await? else {
                 break;
             };
+            read_any = true;
             let short = (page.events.len() as u64) < batch;
             fold.fold_page(timeline, &segments, &page, include_tail)
                 .await?;
             if short {
                 break;
             }
+        }
+        if has_checkpoint && !read_any {
+            return Err(AgentError::fault(
+                "History",
+                "Checkpoint resume point returned no events".to_owned(),
+            ));
         }
         let state = fold.state.unwrap_or_default();
         let streamed = StreamedContext {

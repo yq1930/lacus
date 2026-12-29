@@ -74,7 +74,11 @@ async function start(): Promise<void> {
   }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  ++generation
+  starting.value = false
+  dialog.value?.close()
+})
 defineExpose({ open })
 </script>
 

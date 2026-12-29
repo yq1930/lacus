@@ -725,8 +725,16 @@ async function compactAndRetry(): Promise<void> {
   const sessionId = props.sessionId
   clearAutoRecovery(sessionId, MAIN_BRANCH)
   try {
-    await chat.compact(sessionId)
+    const compactResult = await chat.compact(sessionId)
     if (unmounted || props.sessionId !== sessionId) return
+    if (compactResult.status !== "completed") {
+      toast.push({
+        tone: "info",
+        title: t("context.compactSkipped"),
+        ...(compactResult.reason ? { description: compactResult.reason } : {}),
+      })
+      return
+    }
     transcript.value?.jumpToLatest()
     await chat.retry(sessionId, MAIN_BRANCH)
   } catch (cause) {

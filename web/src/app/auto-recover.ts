@@ -341,11 +341,16 @@ export function useAutoRecoverErrors(): void {
       let failed = false
       try {
         if (kind === "compact-and-retry") {
-          await chat.compact(view.sessionId)
+          const compactResult = await chat.compact(view.sessionId)
           if (unmounted || jobs.get(key) !== job || cancelledTurnEnds.has(tKey)) {
             selfTriggeredBranches.delete(key)
             handledTurnEnds.delete(tKey)
             releaseCrossWindowClaim(tKey)
+            return
+          }
+          if (compactResult.status !== "completed") {
+            selfTriggeredBranches.delete(key)
+            setBounded(baselineTurnEnd, key, lastTurnEnd)
             return
           }
           // Re-arm after compact so retry's own running edge keeps the attempt count.

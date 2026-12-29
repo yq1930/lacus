@@ -1314,6 +1314,14 @@ impl Branch {
         self.registry
             .fixed(name)
             .or_else(|| self.registry.contributed(name))
+            .or_else(|| {
+                self.registry.sources().into_iter().find_map(|set| {
+                    set.tools
+                        .iter()
+                        .find(|tool| tool.definition.name == name)
+                        .cloned()
+                })
+            })
             .and_then(|tool| alias(&tool.definition))
     }
 

@@ -509,10 +509,17 @@ pub(super) fn click(window: &Window, point: (f64, f64), count: u8) -> Result<(),
 
 /// Types `text` as key events to the app's process, `\n` as Return and `\t`
 /// as Tab.
-pub(super) fn type_text(app: &AppInfo, text: &str) -> Result<(), String> {
+pub(super) fn type_text(
+    app: &AppInfo,
+    text: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
     let pid = activate(app)?;
     let source = event_source(SOURCE_PRIVATE)?;
     for character in text.chars() {
+        if cancel.is_cancelled() {
+            return Err("Typing cancelled.".into());
+        }
         match character {
             '\r' => continue,
             '\n' => press_key(&source, pid, RETURN, 0)?,
@@ -1322,6 +1329,9 @@ fn attributes(element: &CFType, names: &CFArray<CFString>) -> Option<Vec<Option<
     }
     // SAFETY: the call returned an owned array of values.
     let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
+    if values.len() != names.len() {
+        return None;
+    }
     let ax_value = AXValueGetTypeID();
     Some(
         values

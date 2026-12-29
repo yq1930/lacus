@@ -1026,6 +1026,7 @@ struct Request {
     agent_id: String,
     session: Session,
     input_event_id: Option<String>,
+    input_seq: u64,
     approvals_open: bool,
     /// Settlement decided by the leader side instead of the member's work.
     settle: Option<CollaborationOutcome>,
@@ -2306,6 +2307,7 @@ impl CollaborationSession {
                     agent_id: peer.agent_id.clone(),
                     session: peer.session.clone(),
                     input_event_id: None,
+                    input_seq: 0,
                     approvals_open: true,
                     settle: None,
                     done: watch::channel(false).0,
@@ -2361,6 +2363,7 @@ impl CollaborationSession {
             let mut state = self.state.lock().unwrap();
             if let Some(request) = state.requests.get_mut(&member) {
                 request.input_event_id = Some(input.id.clone());
+                request.input_seq = input.sequence;
             }
             state
                 .branches
@@ -2462,6 +2465,7 @@ impl CollaborationSession {
             return;
         };
         let session = request.session.clone();
+        let mut min_seq = request.input_seq;
         let member = member.clone();
         let op_id = data.op_event_id.clone();
         let abort = branch.abort.clone();
@@ -2479,7 +2483,7 @@ impl CollaborationSession {
             let mut last_progress = started;
             let mut last_tick = started;
             let mut paused_for_human = std::time::Duration::ZERO;
-            let mut last_seq = session.sequence("main").unwrap_or(0);
+            let mut last_seq = session.sequence("main").unwrap_or(min_seq);
             let mut member_retries: u8 = 0;
             'watch_member: loop {
                 let idle_fut = session.idle("main");
@@ -2500,7 +2504,8 @@ impl CollaborationSession {
                                     .requests
                                     .get(&member)
                                     .is_some_and(|req| req.settle.is_none())
-                                && let Some(err) = member_last_transient_error(&session, cutoff).await
+                                && let Some(err) =
+                                    member_last_transient_error(&session, cutoff, min_seq).await
                             {
                                 member_retries += 1;
                                 let delay = if member_retries == 1 {
@@ -2519,31 +2524,35 @@ impl CollaborationSession {
                                     _ = tokio::time::sleep(delay) => {}
                                 }
                                 // Re-verify cancellation/settlement after backoff sleep so a
-                                // cancelled member is never restarted by a late retry input.
-                                if abort.is_cancelled()
-                                    || session.is_closing()
-                                    || !this
+                                // cancelled/closed member is never restarted, while still
+                                // settling when `abort` was not cancelled (avoids leaking
+                                // `SessionHold` or deadlocking `agent(action: "close")`).
+                                if abort.is_cancelled() {
+                                    return;
+                                }
+                                let can_retry = !session.is_closing()
+                                    && this
                                         .state
                                         .lock()
                                         .unwrap()
                                         .requests
                                         .get(&member)
-                                        .is_some_and(|req| req.settle.is_none())
-                                {
-                                    return;
-                                }
-                                let resume = InputMessageData {
-                                    blocks: vec![context_block::raw(
-                                        "<lacus-retry>\nPrevious step encountered a transient API or network error. Continue directly from where you left off without repeating completed work, and finish your assigned task.\n</lacus-retry>".to_owned(),
-                                        None,
-                                    )],
-                                    mode: Some(InputMode::Queue),
-                                    ..Default::default()
-                                };
-                                if session.input(resume, "main").await.is_ok() {
-                                    last_seq = session.sequence("main").unwrap_or(last_seq);
-                                    last_progress = std::time::Instant::now();
-                                    continue 'watch_member;
+                                        .is_some_and(|req| req.settle.is_none());
+                                if can_retry {
+                                    let resume = InputMessageData {
+                                        blocks: vec![context_block::raw(
+                                            "<lacus-retry>\nPrevious step encountered a transient API or network error. Continue directly from where you left off without repeating completed work, and finish your assigned task.\n</lacus-retry>".to_owned(),
+                                            None,
+                                        )],
+                                        mode: Some(InputMode::Queue),
+                                        ..Default::default()
+                                    };
+                                    if let Ok(retried) = session.input(resume, "main").await {
+                                        min_seq = retried.sequence;
+                                        last_seq = session.sequence("main").unwrap_or(retried.sequence);
+                                        last_progress = std::time::Instant::now();
+                                        continue 'watch_member;
+                                    }
                                 }
                             }
                             this.settle(&branch_id, &member, Some(result)).await;
@@ -3094,7 +3103,11 @@ fn is_transient_member_error(error: &str) -> bool {
         || lower.contains("gateway_timeout")
 }
 
-async fn member_last_transient_error(session: &Session, cutoff: u64) -> Option<String> {
+async fn member_last_transient_error(
+    session: &Session,
+    cutoff: u64,
+    min_seq: u64,
+) -> Option<String> {
     let reply = session
         .query(
             "main",
@@ -3116,7 +3129,11 @@ async fn member_last_transient_error(session: &Session, cutoff: u64) -> Option<S
         )
         .await
         .ok()?;
-    match &reply.events.first()?.kind {
+    let event = reply.events.first()?;
+    if event.sequence <= min_seq {
+        return None;
+    }
+    match &event.kind {
         EventKind::TurnEnd(data) => match &data.outcome {
             TurnOutcome::Failed { error } if is_transient_member_error(error) => {
                 Some(error.clone())
@@ -3447,6 +3464,8 @@ async fn outcome(
     let mut exec_runs: Vec<String> = Vec::new();
     let mut last_edit_seq = 0u64;
     let mut last_pass_exec_seq = 0u64;
+    let mut last_verify_failed = false;
+    let mut needs_test_run = false;
     let mut last = None;
     for event in collected {
         match &event.kind {
@@ -3550,30 +3569,54 @@ async fn outcome(
                                     .and_then(|map| map.get("exitCode"))
                                     .and_then(serde_json::Value::as_i64);
                                 let out_text = tool_content_plain_text(&item.result.content);
+                                for ext_path in
+                                    crate::intelligence_boost::extract_externally_modified_paths(
+                                        &out_text,
+                                    )
+                                {
+                                    edited_files.insert(ext_path);
+                                    last_edit_seq = last_edit_seq.max(event.sequence);
+                                }
+                                let tier =
+                                    crate::intelligence_boost::classify_verification_command(
+                                        full_cmd,
+                                        &edited_files,
+                                    );
                                 let status = if is_background {
                                     "DETACHED".to_owned()
                                 } else if is_error || exit.is_some_and(|code| code != 0) {
+                                    if tier.is_some() {
+                                        last_verify_failed = true;
+                                        last_pass_exec_seq = 0;
+                                        if matches!(
+                                            tier,
+                                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                        ) {
+                                            needs_test_run = true;
+                                        }
+                                    }
                                     match exit {
                                         Some(code) => format!("FAIL (exit {code})"),
                                         None => "FAIL".to_owned(),
                                     }
                                 } else {
-                                    let is_real_verify =
-                                        crate::intelligence_boost::classify_verification_command(
+                                    let is_real_verify = tier.is_some()
+                                        && !crate::intelligence_boost::is_zero_test_false_pass(
+                                            full_cmd,
+                                            &out_text,
+                                        )
+                                        && !crate::intelligence_boost::shell_hides_failure_with_files(
                                             full_cmd,
                                             &edited_files,
-                                        )
-                                        .is_some()
-                                            && !crate::intelligence_boost::is_zero_test_false_pass(
-                                                full_cmd,
-                                                &out_text,
-                                            )
-                                            && !crate::intelligence_boost::shell_hides_failure_with_files(
-                                                full_cmd,
-                                                &edited_files,
-                                                false,
-                                            );
-                                    if is_real_verify {
+                                            false,
+                                        );
+                                    let satisfies_tier = !needs_test_run
+                                        || matches!(
+                                            tier,
+                                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                        );
+                                    if is_real_verify && satisfies_tier {
+                                        last_verify_failed = false;
                                         last_pass_exec_seq =
                                             last_pass_exec_seq.max(event.sequence);
                                         if event.sequence >= last_edit_seq {
@@ -3613,17 +3656,33 @@ async fn outcome(
                     || !matches!(data.status, ExecStatus::Completed)
                     || exit.is_some_and(|code| code != 0);
                 let out_text = tool_content_plain_text(&data.result.content);
+                for ext_path in
+                    crate::intelligence_boost::extract_externally_modified_paths(&out_text)
+                {
+                    edited_files.insert(ext_path);
+                    last_edit_seq = last_edit_seq.max(event.sequence);
+                }
+                let tier = crate::intelligence_boost::classify_verification_command(
+                    &full_cmd,
+                    &edited_files,
+                );
                 let status = if failed {
+                    if tier.is_some() {
+                        last_verify_failed = true;
+                        last_pass_exec_seq = 0;
+                        if matches!(
+                            tier,
+                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                        ) {
+                            needs_test_run = true;
+                        }
+                    }
                     match exit {
                         Some(code) => format!("FAIL bg (exit {code})"),
                         None => "FAIL bg".to_owned(),
                     }
                 } else {
-                    let is_real_verify = crate::intelligence_boost::classify_verification_command(
-                        &full_cmd,
-                        &edited_files,
-                    )
-                    .is_some()
+                    let is_real_verify = tier.is_some()
                         && !crate::intelligence_boost::is_zero_test_false_pass(
                             &full_cmd,
                             &out_text,
@@ -3633,9 +3692,15 @@ async fn outcome(
                             &edited_files,
                             false,
                         );
+                    let satisfies_tier = !needs_test_run
+                        || matches!(
+                            tier,
+                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                        );
                     // Use `started_seq` (not `ExecEnded` seq) so a background test
                     // launched before a later edit cannot falsely satisfy post-edit verification.
-                    if is_real_verify && started_seq > 0 {
+                    if is_real_verify && satisfies_tier && started_seq > 0 {
+                        last_verify_failed = false;
                         last_pass_exec_seq = last_pass_exec_seq.max(started_seq);
                         if started_seq >= last_edit_seq {
                             file_diagnostics.clear();
@@ -3675,8 +3740,8 @@ async fn outcome(
                     edited_files: edited_files.iter().cloned().collect(),
                     unresolved_diagnostics,
                     exec_runs: exec_runs.clone(),
-                    verified_after_last_edit: edited_files.is_empty()
-                        || last_pass_exec_seq > last_edit_seq,
+                    verified_after_last_edit: !last_verify_failed
+                        && (edited_files.is_empty() || last_pass_exec_seq > last_edit_seq),
                     shared_cwd: false,
                 };
                 last = Some((Some(data.turn_id.clone()), turn_text, outcome, summary));

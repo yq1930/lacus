@@ -1227,6 +1227,14 @@ impl SessionImageTools {
         };
 
         let normalized = normalize_lexical(&raw_target);
+        if normalized.components().any(|comp| {
+            matches!(comp, std::path::Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))
+        }) {
+            return Err(format!(
+                "Refusing to write output image inside .git metadata directory: {}",
+                normalized.display()
+            ));
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&normalized)
             && meta.file_type().is_symlink()
         {
@@ -1236,6 +1244,14 @@ impl SessionImageTools {
             ));
         }
         let resolved = canonicalize_with_tail(&normalized)?;
+        if resolved.components().any(|comp| {
+            matches!(comp, std::path::Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))
+        }) {
+            return Err(format!(
+                "Refusing to write output image inside .git metadata directory: {}",
+                resolved.display()
+            ));
+        }
         if !self.is_allowed_write_root(&resolved) {
             return Err(format!(
                 "Refusing to write output image outside the workspace, authorized directories, or lacus-images temp directory: {}",

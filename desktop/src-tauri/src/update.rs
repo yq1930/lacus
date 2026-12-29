@@ -151,12 +151,14 @@ pub async fn check(app: &AppHandle, trigger: Trigger) {
             MessageDialogKind::Info,
             "Lacus 已是最新版本",
             format!("当前：{}", build.describe(app)),
+            guard,
         ),
         Err(error) if trigger == Trigger::Menu => tell(
             app,
             MessageDialogKind::Error,
             "检查更新失败",
             error.to_string(),
+            guard,
         ),
         Err(error) => eprintln!("Lacus update check: {error}"),
         Ok(_) => {}
@@ -333,6 +335,7 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update, mut guar
                 format!(
                     "无法下载或校验新版本：{error}\n\nLacus 保持当前版本，可以稍后从“Lacus > 检查更新…”重试。"
                 ),
+                guard,
             );
             return;
         }
@@ -578,13 +581,20 @@ fn sheet(
     )
 }
 
-/// Answers something the user asked for, in front.
-fn tell(app: &AppHandle, kind: MessageDialogKind, title: &str, message: String) {
+/// Answers something the user asked for, in front, holding `guard` until
+/// the sheet is dismissed so checks cannot stack.
+fn tell(
+    app: &AppHandle,
+    kind: MessageDialogKind,
+    title: &str,
+    message: String,
+    guard: UpdatingGuard,
+) {
     window::show(app);
     if let Some(dialog) = sheet(app, kind, title, message) {
         dialog
             .buttons(MessageDialogButtons::OkCustom(OK.into()))
-            .show(|_| {});
+            .show(move |_| drop(guard));
     }
 }
 

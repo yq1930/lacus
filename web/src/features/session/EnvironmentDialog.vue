@@ -104,6 +104,35 @@ async function inspect(paths: string[]): Promise<void> {
   } catch { /* the rows go without it */ }
 }
 
+function formatEnvValue(value: string): string {
+  const needsQuote = value !== value.trim()
+    || /[\r\n\\"]/.test(value)
+    || (value.length >= 2 && (value[0] === "\"" || value[0] === "'") && value.at(-1) === value[0])
+  if (!needsQuote) return value
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, "\\\"")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+  return `"${escaped}"`
+}
+
+function unescapeDoubleQuoted(raw: string): string {
+  let out = ""
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1]!
+      if (next === "n") { out += "\n"; i++; continue }
+      if (next === "r") { out += "\r"; i++; continue }
+      if (next === "t") { out += "\t"; i++; continue }
+      if (next === "\"" || next === "\\") { out += next; i++; continue }
+    }
+    out += ch
+  }
+  return out
+}
+
 /** `NAME=value` lines; blank lines and `#` comments are skipped, `export ` and one pair of quotes dropped. */
 function parseVariables(text: string): { env: Record<string, string>; problem?: string } {
   const env: Record<string, string> = {}
@@ -117,7 +146,11 @@ function parseVariables(text: string): { env: Record<string, string>; problem?: 
     const upper = key.toUpperCase()
     if (RESERVED.has(upper) || upper.startsWith("LACUS_")) return { env, problem: t("environment.variableReserved", { name: key }) }
     let value = body.slice(at + 1).trim()
-    if (value.length >= 2 && (value[0] === "\"" || value[0] === "'") && value.at(-1) === value[0]) value = value.slice(1, -1)
+    if (value.length >= 2 && value[0] === "\"" && value.at(-1) === "\"") {
+      value = unescapeDoubleQuoted(value.slice(1, -1))
+    } else if (value.length >= 2 && value[0] === "'" && value.at(-1) === "'") {
+      value = value.slice(1, -1)
+    }
     env[key] = value
   }
   return { env }
@@ -140,7 +173,7 @@ function load(folder?: string): void {
   name.value = environment?.name ?? (folder === undefined ? "" : workspaceName(folder))
   named.value = folder !== undefined
   folders.value = folder === undefined ? [] : [folder, ...environment?.additionalDirectories ?? []]
-  variables.value = Object.entries(environment?.env ?? {}).map(([key, value]) => `${key}=${value}`).join("\n")
+  variables.value = Object.entries(environment?.env ?? {}).map(([key, value]) => `${key}=${formatEnvValue(value)}`).join("\n")
   editing.value = folder ?? ""
   stored.value = environment !== undefined
 }

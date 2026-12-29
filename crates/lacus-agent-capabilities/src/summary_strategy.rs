@@ -254,6 +254,7 @@ impl SummaryStrategy {
         };
         if self.cache_safe_fork
             && self.system_prompt.is_none()
+            && input.prior.is_none()
             && !input.request.messages.is_empty()
         {
             if let Some(summary) = self

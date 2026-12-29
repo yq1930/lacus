@@ -64,6 +64,7 @@ pub(super) struct Route {
     applied_seq: Option<u64>,
     turn_id: Option<String>,
     pub(super) carried_from_failed_turn: bool,
+    carried_gen: u64,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
@@ -371,6 +372,7 @@ impl CollaborationSession {
             applied_seq: None,
             turn_id: None,
             carried_from_failed_turn: false,
+            carried_gen: 0,
         })
     }
 
@@ -610,11 +612,48 @@ impl CollaborationSession {
                     if let TurnOutcome::Failed { error } = &data.outcome
                         && is_transient_turn_error(error)
                     {
-                        for route in branch.approvals.values_mut() {
+                        let mut carried_ids = Vec::new();
+                        for (id, route) in branch.approvals.iter_mut() {
                             if route.turn_id.as_ref() == Some(&data.turn_id) {
                                 route.turn_id = None;
                                 route.carried_from_failed_turn = true;
+                                route.carried_gen = route.carried_gen.wrapping_add(1);
+                                carried_ids.push((id.clone(), route.carried_gen));
                             }
+                        }
+                        if !carried_ids.is_empty() {
+                            let this = self.clone();
+                            let owner = branch_id.to_owned();
+                            let abort = branch.abort.clone();
+                            branch.tasks.spawn(async move {
+                                const CARRIED_APPROVAL_GRACE: std::time::Duration =
+                                    std::time::Duration::from_secs(30);
+                                tokio::select! {
+                                    _ = abort.cancelled() => return,
+                                    _ = tokio::time::sleep(CARRIED_APPROVAL_GRACE) => {}
+                                }
+                                let expired: Vec<Route> = {
+                                    let mut state = this.state.lock().unwrap();
+                                    let Some(branch) = state.branches.get_mut(&owner) else {
+                                        return;
+                                    };
+                                    let mut expired = Vec::new();
+                                    for (id, expected_gen) in carried_ids {
+                                        if branch.approvals.get(&id).is_some_and(|route| {
+                                            route.carried_from_failed_turn
+                                                && route.turn_id.is_none()
+                                                && route.carried_gen == expected_gen
+                                        }) && let Some(route) = branch.approvals.remove(&id)
+                                        {
+                                            expired.push(route);
+                                        }
+                                    }
+                                    expired
+                                };
+                                if !expired.is_empty() {
+                                    this.spawn_retire(&owner, expired, undecided());
+                                }
+                            });
                         }
                     } else {
                         removed.extend(

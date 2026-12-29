@@ -155,9 +155,45 @@ pub(super) async fn run_tool_enabled_audit(
             &params.session_id,
             &params.reasoning_effort,
             deadline,
-            cancel,
+            cancel.clone(),
         )
         .await?;
+        if reply.stop_reason == ModelStopReason::MaxTokens
+            && reply.text.trim().is_empty()
+            && !params.reasoning_effort.eq_ignore_ascii_case("low")
+            && deadline
+                .checked_duration_since(Instant::now())
+                .is_some_and(|rem| rem >= Duration::from_secs(6))
+        {
+            if let Ok(retried) = run_single_shot(
+                auxiliary,
+                &params.model,
+                &params.system_prompt,
+                vec![Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: initial_prompt_text,
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                }],
+                params.max_output_tokens,
+                &params.session_id,
+                "low",
+                deadline,
+                cancel,
+            )
+            .await
+                && !retried.text.trim().is_empty()
+            {
+                return Ok(ToolAuditOutcome {
+                    text: retried.text,
+                    stop_reason: retried.stop_reason,
+                    tool_steps: 0,
+                });
+            }
+        }
         return Ok(ToolAuditOutcome {
             text: reply.text,
             stop_reason: reply.stop_reason,
@@ -242,7 +278,10 @@ pub(super) async fn run_tool_enabled_audit(
             }
         };
 
-        if reply.tool_calls.is_empty() || reply.stop_reason != ModelStopReason::ToolUse {
+        // Some OpenAI-compatible gateways report `finish_reason: "stop"` (EndTurn)
+        // even when returning valid `tool_calls`; execute non-empty tool calls as
+        // long as the response was not truncated by `MaxTokens`.
+        if reply.tool_calls.is_empty() || reply.stop_reason == ModelStopReason::MaxTokens {
             if reply.stop_reason == ModelStopReason::MaxTokens {
                 hit_max_tokens = true;
                 let note = reply.text.trim();
