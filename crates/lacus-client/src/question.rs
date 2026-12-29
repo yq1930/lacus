@@ -44,12 +44,19 @@ pub struct Question {
     pub allow_custom: bool,
 }
 
+fn deserialize_null_default_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
     pub label: String,
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default_false")]
     pub recommended: bool,
     /// Markdown to show while the option is focused: a mockup, code or a
     /// comparison.
@@ -90,12 +97,9 @@ pub fn parse(input: &Map<String, Value>) -> Option<Vec<Question>> {
         question: String,
         options: Vec<Choice>,
         #[serde(default)]
-        multi_select: bool,
-        #[serde(default = "allowed")]
-        allow_custom: bool,
-    }
-    fn allowed() -> bool {
-        true
+        multi_select: Option<bool>,
+        #[serde(default)]
+        allow_custom: Option<bool>,
     }
     let input: Input = serde_json::from_value(Value::Object(input.clone())).ok()?;
     if !(1..=MAX_QUESTIONS).contains(&input.questions.len()) {
@@ -130,8 +134,8 @@ pub fn parse(input: &Map<String, Value>) -> Option<Vec<Question>> {
                 header: raw.header,
                 question: raw.question,
                 options: raw.options,
-                multi_select: raw.multi_select,
-                allow_custom: raw.allow_custom,
+                multi_select: raw.multi_select.unwrap_or(false),
+                allow_custom: raw.allow_custom.unwrap_or(true),
             })
         })
         .collect()

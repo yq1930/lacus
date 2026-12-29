@@ -710,6 +710,18 @@ impl Session {
             .filter(|branch| !branch.0.is_closed())
             .map(|branch| branch.0.lock_idle())
             .collect::<Option<Vec<_>>>()?;
+        // Re-check the exact branch id set after locking all known branches so
+        // a concurrent `BranchCreate` (even paired with an old branch closing)
+        // cannot slip past unload idle verification.
+        let mut current_ids: Vec<String> = self.branches().into_iter().map(|info| info.id).collect();
+        current_ids.sort();
+        let initial_ids: Vec<&str> = branches.iter().map(|info| info.id.as_str()).collect();
+        if self.0.tree.is_busy_for_unload()
+            || current_ids.len() != initial_ids.len()
+            || current_ids.iter().map(String::as_str).ne(initial_ids)
+        {
+            return None;
+        }
         if !lifecycle.refuse_holds() {
             return None;
         }

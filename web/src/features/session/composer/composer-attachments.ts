@@ -2,6 +2,7 @@ import { computed, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import type { ImageBlock } from "../../../rpc/protocol"
 import type { ComposerDraft } from "./composer-drafts"
+import { carriesFiles } from "./file-drop"
 import { fitImage } from "./image-fit"
 
 /** The files the attachment button offers. */
@@ -142,7 +143,7 @@ export function useComposerAttachments(draft: ComputedRef<ComposerDraft>, option
 
   /** Files dropped on the composer attach; dragged text drops into the field as text. */
   function onDrop(event: DragEvent): void {
-    if (![...(event.dataTransfer?.types ?? [])].includes("Files")) return
+    if (!carriesFiles(event)) return
     event.preventDefault()
     if (!options.enabled()) return
     void addFiles([...(event.dataTransfer?.files ?? [])])

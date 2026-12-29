@@ -397,11 +397,13 @@ fn state_notice(
     }
 }
 
-type StateChange = Pending<'static, Option<(String, watch::Receiver<()>)>>;
+type StateChange = Pending<'static, (String, Option<watch::Receiver<()>>)>;
 fn state_change(id: String, mut receiver: watch::Receiver<()>) -> StateChange {
     Box::pin(async move {
-        receiver.changed().await.ok()?;
-        Some((id, receiver))
+        if receiver.changed().await.is_err() {
+            return (id, None);
+        }
+        (id, Some(receiver))
     })
 }
 
@@ -675,24 +677,42 @@ impl Connection {
                     Some(Signal::Closed) | None => ended = true,
                 },
                 changed = watches.next(), if !watches.is_empty() => {
-                    if let Some(Some((branch, mut receiver))) = changed {
-                        receiver.borrow_and_update();
-                        match session.state(&branch) {
-                            Ok(next) => {
-                                if reported.get(&branch) != Some(&next) {
-                                    if !self.notify(&id, generation, state_notice(version, &id, &branch, &next)) {
-                                        return;
+                    if let Some((branch, receiver)) = changed {
+                        match receiver {
+                            Some(mut receiver) => {
+                                receiver.borrow_and_update();
+                                match session.state(&branch) {
+                                    Ok(next) => {
+                                        if reported.get(&branch) != Some(&next) {
+                                            if !self.notify(&id, generation, state_notice(version, &id, &branch, &next)) {
+                                                return;
+                                            }
+                                            reported.insert(branch.clone(), next.clone());
+                                        }
+                                        if !next.closed {
+                                            watches.push(state_change(branch, receiver));
+                                        }
                                     }
-                                    reported.insert(branch.clone(), next.clone());
-                                }
-                                if !next.closed {
-                                    watches.push(state_change(branch, receiver));
+                                    Err(lacus_agent_runtime::AgentError::Reloading(_)) => {
+                                        watches.push(state_change(branch, receiver));
+                                    }
+                                    Err(_) => {
+                                        if session.ended_head(&branch).is_some() {
+                                            let closed = BranchStatus {
+                                                closed: true,
+                                                ..Default::default()
+                                            };
+                                            if reported.get(&branch) != Some(&closed)
+                                                && !self.notify(&id, generation, state_notice(version, &id, &branch, &closed))
+                                            {
+                                                return;
+                                            }
+                                            reported.insert(branch, closed);
+                                        }
+                                    }
                                 }
                             }
-                            Err(lacus_agent_runtime::AgentError::Reloading(_)) => {
-                                watches.push(state_change(branch, receiver));
-                            }
-                            Err(_) => {
+                            None => {
                                 if session.ended_head(&branch).is_some() {
                                     let closed = BranchStatus {
                                         closed: true,

@@ -137,6 +137,19 @@ struct PrunedCandidate {
     newly_pruned: Vec<(String, Arc<Message>)>,
     newly_pruned_uses: Vec<String>,
     estimate: Estimate,
+    projected: f64,
+}
+
+/// Only Anthropic Claude and Gemini Pro models have a 200K tiered-pricing cliff
+/// where invalidating a warm KV cache at 175K–200K saves money; flat-rate 1M
+/// models (DeepSeek, GLM, Kimi, Qwen, OpenAI) should preserve their warm cache
+/// until the high-rot guard (>=240K) or full compaction threshold.
+fn has_200k_pricing_cliff(request: &ModelRequest) -> bool {
+    let provider = request.provider_id.to_ascii_lowercase();
+    let model = request.model_id.to_ascii_lowercase();
+    provider.contains("anthropic")
+        || model.contains("claude")
+        || (model.contains("gemini") && model.contains("pro"))
 }
 
 /// The caller of a compaction step and its reason; the ids and `through`
@@ -1147,6 +1160,7 @@ impl ContextPolicy {
                         newly_pruned,
                         newly_pruned_uses,
                         estimate: pruned_estimate,
+                        projected,
                     });
                 }
             }
@@ -1154,22 +1168,28 @@ impl ContextPolicy {
         if !hard_pruned && source.recovery.is_none() && estimate.input < model.threshold_tokens() {
             let threshold = model.threshold_tokens();
             let cache_cold = cache_is_cold(&view.prepared, &view.events);
+            let pricing_cliff = has_200k_pricing_cliff(&view.prepared);
             let (eligible, min_saved) = if cache_cold {
                 let cold_start = threshold * COLD_CACHE_PRUNE_START_SHARE;
                 (
                     estimate.input >= cold_start && cold_start < threshold,
                     SOFT_PRUNE_MIN_SAVED_TOKENS,
                 )
-            } else {
+            } else if pricing_cliff {
                 let hot_eligible = model.context_window() > SOFT_PRUNE_MIN_WINDOW
                     && estimate.input >= SOFT_PRUNE_MAX_INPUT
                     && SOFT_PRUNE_MAX_INPUT < threshold;
                 let hot_min_saved =
                     HOT_CLIFF_MIN_SAVED_TOKENS.max(estimate.input * HOT_CLIFF_MIN_SAVED_SHARE);
                 (hot_eligible, hot_min_saved)
+            } else {
+                let hot_eligible = model.context_window() > SOFT_PRUNE_MIN_WINDOW
+                    && estimate.input >= SOFT_PRUNE_HIGH_ROT_INPUT
+                    && SOFT_PRUNE_HIGH_ROT_INPUT < threshold;
+                (hot_eligible, HOT_ROT_MIN_SAVED_TOKENS)
             };
             if eligible
-                && let Some((pruned, newly_pruned, newly_pruned_uses, _)) = self
+                && let Some((pruned, newly_pruned, newly_pruned_uses, projected)) = self
                     .pruned_request(
                         &view,
                         &source.turn_id,
@@ -1190,15 +1210,16 @@ impl ContextPolicy {
                     && saved_tokens >= min_saved
                 {
                     let pruned_estimate = self.estimate(&pruned, model.as_ref(), &view.events)?;
-                    // In hot-cache mode, commit pruning when it drops the
-                    // request below the 200K pricing cliff OR when a huge-window
+                    let conservative_input = pruned_estimate.input.max(projected);
+                    // In hot-cache mode, commit pruning when it drops a
+                    // cliff-priced model below 200K OR when a huge-window
                     // session (>=240K) reclaims a large stale-output block
                     // (>=32K tokens) to prevent long-context attention rot.
                     let breaks_high_rot = estimate.input >= SOFT_PRUNE_HIGH_ROT_INPUT
                         && saved_tokens >= HOT_ROT_MIN_SAVED_TOKENS;
-                    if pruned_estimate.input < threshold
+                    if conservative_input < threshold
                         && (cache_cold
-                            || pruned_estimate.input < SOFT_PRUNE_MIN_WINDOW
+                            || (pricing_cliff && conservative_input < SOFT_PRUNE_MIN_WINDOW)
                             || breaks_high_rot)
                     {
                         self.commit_pruned(&view, newly_pruned, newly_pruned_uses);
@@ -1210,10 +1231,9 @@ impl ContextPolicy {
             }
         }
         let budget = input_budget(model.as_ref());
-        if pruned_candidate
-            .as_ref()
-            .is_some_and(|candidate| estimate.input > budget && candidate.estimate.input <= budget)
-        {
+        if pruned_candidate.as_ref().is_some_and(|candidate| {
+            estimate.input > budget && candidate.estimate.input.max(candidate.projected) <= budget
+        }) {
             let candidate = pruned_candidate.take().expect("checked candidate");
             self.commit_pruned(&view, candidate.newly_pruned, candidate.newly_pruned_uses);
             self.record_budget(source, &boundary, &candidate.estimate, model.as_ref())?;

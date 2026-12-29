@@ -421,13 +421,9 @@ impl HooksRuntime {
             biased;
             _ = cancel.cancelled() => End::Cancelled,
             _ = tokio::time::sleep(handler.timeout) => End::TimedOut,
-            (out, err, status) = async {
-                tokio::join!(
-                    read_capped(&mut stdout, STDOUT_LIMIT),
-                    read_capped(&mut stderr, STDERR_LIMIT),
-                    tree.wait(),
-                )
-            } => End::Done(out, err, status),
+            (out, err, status) = collect_hook_output(&mut stdout, &mut stderr, tree.wait()) => {
+                End::Done(out, err, status)
+            }
         };
         let result = match end {
             End::Cancelled => {
@@ -518,26 +514,79 @@ fn hook_env(
     env
 }
 
-/// Reads at most `limit` bytes and drains the rest, so the writer never
-/// blocks; the bool says more was written.
-async fn read_capped<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut overflow = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => return (kept, overflow),
-            Ok(read) => {
-                let room = limit.saturating_sub(kept.len());
-                if read <= room {
-                    kept.extend_from_slice(&buffer[..read]);
-                } else {
-                    kept.extend_from_slice(&buffer[..room]);
-                    overflow = true;
-                }
+/// Post-exit stdio drain grace window so a hook that spawns a detached child
+/// inheriting stdout/stderr completes promptly instead of hanging until timeout.
+const EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
+
+fn append_capped(kept: &mut Vec<u8>, overflow: &mut bool, limit: usize, chunk: &[u8]) {
+    let room = limit.saturating_sub(kept.len());
+    if chunk.len() <= room {
+        kept.extend_from_slice(chunk);
+    } else {
+        kept.extend_from_slice(&chunk[..room]);
+        *overflow = true;
+    }
+}
+
+/// Concurrently drains stdout/stderr (so the hook never blocks on a full pipe)
+/// while waiting for the hook process to exit. Once the process exits, drains
+/// any remaining buffered bytes up to [`EXIT_STDIO_GRACE`].
+async fn collect_hook_output<O, E, W>(
+    stdout: &mut O,
+    stderr: &mut E,
+    wait: W,
+) -> (
+    (Vec<u8>, bool),
+    (Vec<u8>, bool),
+    std::io::Result<std::process::ExitStatus>,
+)
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+    W: Future<Output = std::io::Result<std::process::ExitStatus>>,
+{
+    let mut out_kept = Vec::new();
+    let mut out_overflow = false;
+    let mut err_kept = Vec::new();
+    let mut err_overflow = false;
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let status = {
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                res = stdout.read(&mut out_buf), if !out_eof => match res {
+                    Ok(0) | Err(_) => out_eof = true,
+                    Ok(n) => append_capped(&mut out_kept, &mut out_overflow, STDOUT_LIMIT, &out_buf[..n]),
+                },
+                res = stderr.read(&mut err_buf), if !err_eof => match res {
+                    Ok(0) | Err(_) => err_eof = true,
+                    Ok(n) => append_capped(&mut err_kept, &mut err_overflow, STDERR_LIMIT, &err_buf[..n]),
+                },
+                status = &mut wait => break status,
             }
         }
+    };
+    if !out_eof || !err_eof {
+        let _ = tokio::time::timeout(EXIT_STDIO_GRACE, async {
+            while !out_eof || !err_eof {
+                tokio::select! {
+                    res = stdout.read(&mut out_buf), if !out_eof => match res {
+                        Ok(0) | Err(_) => out_eof = true,
+                        Ok(n) => append_capped(&mut out_kept, &mut out_overflow, STDOUT_LIMIT, &out_buf[..n]),
+                    },
+                    res = stderr.read(&mut err_buf), if !err_eof => match res {
+                        Ok(0) | Err(_) => err_eof = true,
+                        Ok(n) => append_capped(&mut err_kept, &mut err_overflow, STDERR_LIMIT, &err_buf[..n]),
+                    },
+                }
+            }
+        })
+        .await;
     }
+    ((out_kept, out_overflow), (err_kept, err_overflow), status)
 }
 
 /// A failed run: its reason and the first [`STDERR_LIMIT`] bytes of its

@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from "vue"
+import { computed, onScopeDispose, ref, shallowRef, watch } from "vue"
 import { defineStore } from "pinia"
 import { readAccountProviders, readProviderCatalog, readProviderList, readProviderSelection } from "../rpc/read"
 import type { ModelId, ProviderModel, UsagePrice } from "../rpc/protocol"
@@ -16,23 +16,37 @@ export const useModelsStore = defineStore("models", () => {
   let loading: Promise<void> | undefined
   let loadSeq = 0
 
+  const connection = useConnectionStore()
+  const channel = typeof window !== "undefined" && typeof BroadcastChannel !== "undefined"
+    ? new BroadcastChannel("lacus:models-updated")
+    : undefined
+  if (channel !== undefined) {
+    channel.addEventListener("message", () => {
+      if (connection.phase === "connected" && available.value) void load(true, false)
+    })
+    onScopeDispose(() => { channel.close() })
+  }
+  watch(() => connection.phase, (phase, previous) => {
+    if (phase === "connected" && previous !== undefined && previous !== "connected" && providers.value !== undefined && available.value) {
+      void load(true, false)
+    }
+  })
+
   const available = computed(() => {
-    const connection = useConnectionStore()
     return connection.supports("provider.list") && connection.supports("provider.catalog")
   })
 
-  function load(force = false): Promise<void> {
+  function load(force = false, broadcast = force): Promise<void> {
     if (!force && loading !== undefined) return loading
     const seq = ++loadSeq
-    const current = loadProviders(seq).finally(() => {
+    const current = loadProviders(seq, broadcast).finally(() => {
       if (loading === current) loading = undefined
     })
     loading = current
     return loading
   }
 
-  async function loadProviders(seq: number): Promise<void> {
-    const connection = useConnectionStore()
+  async function loadProviders(seq: number, broadcast: boolean): Promise<void> {
     const client = connection.client
     if (seq === loadSeq) error.value = ""
     const discovery = await Promise.allSettled([
@@ -68,6 +82,9 @@ export const useModelsStore = defineStore("models", () => {
     if (next.length === 0 && failure !== "" && providers.value !== undefined) return
     accountIds.value = new Set(managed!.map((provider) => provider.providerId))
     providers.value = next
+    if (broadcast && failure === "") {
+      try { channel?.postMessage("updated") } catch { /* ignore closed channel */ }
+    }
   }
 
   /** The defaults the entry reports for `cwd`: the workspace's (none for an empty `cwd`), then the global one. */

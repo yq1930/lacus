@@ -31,7 +31,7 @@ const view = computed(() => chat.views[props.sessionId])
 const layout = computed(() => panes.of(props.sessionId))
 const shown = (detail: DetailView) => layout.value.open && layout.value.view === detail
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
-watch(cwd, (path) => { if (path !== undefined) void git.inspect([path]) }, { immediate: true })
+watch(cwd, (path) => { if (path !== undefined && path !== "") void git.inspect([path], git.places[path]?.root === undefined) }, { immediate: true })
 
 const items = computed<PaneItem[]>(() => {
   const structural = view.value?.structuralRows ?? view.value?.rows ?? []

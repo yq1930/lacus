@@ -314,6 +314,7 @@ function onDropOver(event: DragEvent): void {
 
 function dropFiles(event: DragEvent): void {
   dropping.value = false
+  if (!carriesFiles(event)) return
   const dropped = [...(event.dataTransfer?.files ?? [])]
   if (dropped.length > 0) composer.value?.attach(dropped)
   composer.value?.focus()

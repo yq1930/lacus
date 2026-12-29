@@ -95,8 +95,10 @@ struct Turn {
     /// One-shot `max_tokens` override applied on the next fresh preparation
     /// after a partial-output `max_tokens` truncation.
     max_tokens_override: Option<f64>,
-    /// One-shot reasoning step-down flag applied on the next fresh preparation.
-    step_down_reasoning: bool,
+    /// Cumulative reasoning step-downs applied during consecutive output-starved
+    /// retries (`max_tokens` at ceiling or thinking-only empty replies); resets
+    /// to 0 on clean completion / `ToolResult`.
+    reasoning_step_downs: u8,
     /// One-shot cache-safe trailing user nudge appended after `prefix_len`
     /// (not persisted to timeline) to guide recovery from empty/malformed output.
     retry_nudge: Option<String>,
@@ -281,7 +283,7 @@ impl AgentLoop {
             consecutive_transient_retries: 0,
             total_transient_retries: 0,
             max_tokens_override: None,
-            step_down_reasoning: false,
+            reasoning_step_downs: 0,
             retry_nudge: None,
             retry_delay: None,
         });
@@ -649,7 +651,7 @@ impl AgentLoop {
                         consecutive_transient_retries: 0,
                         total_transient_retries: 0,
                         max_tokens_override: None,
-                        step_down_reasoning: false,
+                        reasoning_step_downs: 0,
                         retry_nudge: None,
                         retry_delay: None,
                     });
@@ -801,7 +803,7 @@ impl AgentLoop {
         request_id: String,
         recovery: Option<ContextPrepareData>,
         max_tokens_override: Option<f64>,
-        step_down_reasoning: bool,
+        reasoning_step_downs: u8,
         retry_nudge: Option<String>,
         retry_delay: Option<(Duration, ModelRetry)>,
     ) -> CancellationToken {
@@ -975,8 +977,10 @@ impl AgentLoop {
                         .extensions
                         .insert(MAX_TOKENS_ESCALATED_METADATA.into(), serde_json::json!(true));
                 }
-                if step_down_reasoning {
-                    step_down_request_reasoning(&mut model_request);
+                for _ in 0..reasoning_step_downs {
+                    if !step_down_request_reasoning(&mut model_request) {
+                        break;
+                    }
                 }
                 if let Some(nudge) = retry_nudge {
                     let prefix_len = model_request.messages.len();
@@ -1314,7 +1318,7 @@ impl AgentLoop {
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 if let Some(reason) = reason {
                     turn.max_tokens_override = None;
-                    turn.step_down_reasoning = false;
+                    turn.reasoning_step_downs = 0;
                     turn.retry_nudge = None;
                     turn.retry_delay = None;
                     self.timeline.append(
@@ -1333,7 +1337,7 @@ impl AgentLoop {
                     request.id.clone(),
                     request.source.clone(),
                     turn.max_tokens_override.take(),
-                    std::mem::take(&mut turn.step_down_reasoning),
+                    turn.reasoning_step_downs,
                     turn.retry_nudge.take(),
                     turn.retry_delay.take(),
                 ));
@@ -1461,7 +1465,8 @@ impl AgentLoop {
                                 // at max ceiling) and a concise continuation nudge.
                                 turn.max_tokens_override = next_max;
                                 if next_max.is_none() {
-                                    turn.step_down_reasoning = true;
+                                    turn.reasoning_step_downs =
+                                        turn.reasoning_step_downs.saturating_add(1).min(2);
                                 }
                                 turn.retry_nudge = Some(
                                     "Your previous response hit the output token limit before finishing. Continue directly from where you left off with concise output or smaller atomic tool calls.".into(),
@@ -1487,7 +1492,8 @@ impl AgentLoop {
                             turn.consecutive_empty_reply_retries += 1;
                             turn.total_empty_reply_retries += 1;
                             if turn.consecutive_empty_reply_retries >= 2 {
-                                turn.step_down_reasoning = true;
+                                turn.reasoning_step_downs =
+                                    turn.reasoning_step_downs.saturating_add(1).min(2);
                             }
                             turn.retry_nudge = Some(
                                 "Your previous attempt produced no visible text or tool calls. Emit the next concrete tool call or your concise final answer now.".into(),
@@ -1573,6 +1579,7 @@ impl AgentLoop {
                         turn.consecutive_max_tokens_retries = 0;
                         turn.consecutive_malformed_tool_retries = 0;
                         turn.consecutive_empty_reply_retries = 0;
+                        turn.reasoning_step_downs = 0;
                         request.stage = Stage::Tools;
                         if let Some(error) = turn.failed.clone() {
                             self.end(turn, TurnOutcome::Failed { error })?;
@@ -1622,6 +1629,7 @@ impl AgentLoop {
                 turn.consecutive_max_tokens_retries = 0;
                 turn.consecutive_malformed_tool_retries = 0;
                 turn.consecutive_empty_reply_retries = 0;
+                turn.reasoning_step_downs = 0;
                 if data
                     .results
                     .iter()

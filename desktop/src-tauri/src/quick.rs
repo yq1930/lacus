@@ -198,6 +198,10 @@ pub fn toggle(app: &AppHandle) {
     quick.on_window_event(move |event| {
         // Clicking elsewhere puts the box away, as Spotlight does; the draft stays.
         if let WindowEvent::Focused(false) = event {
+            let desktop = hider.app_handle().state::<Arc<Desktop>>();
+            if desktop.quick.generation.load(Ordering::Acquire) == generation {
+                desktop.quick.ready.store(true, Ordering::Release);
+            }
             let _ = hider.hide();
         }
     });
@@ -249,6 +253,10 @@ fn present(app: &AppHandle, quick: &WebviewWindow) {
 }
 
 fn show(app: &AppHandle, quick: &WebviewWindow) {
+    app.state::<Arc<Desktop>>()
+        .quick
+        .ready
+        .store(true, Ordering::Release);
     if app
         .state::<Arc<Desktop>>()
         .quick
@@ -283,6 +291,12 @@ fn show(app: &AppHandle, quick: &WebviewWindow) {
 /// Hides the box; the keyboard goes back to the app in front, which never
 /// stopped being the active one.
 fn put_away(quick: &WebviewWindow) {
+    quick
+        .app_handle()
+        .state::<Arc<Desktop>>()
+        .quick
+        .ready
+        .store(true, Ordering::Release);
     let _ = quick.hide();
 }
 
@@ -497,6 +511,10 @@ pub fn quick_entry_close(
     }
     match session {
         Some(session) if crate::commands::is_session_id(&session) => {
+            app.state::<Arc<Desktop>>()
+                .quick
+                .ready
+                .store(true, Ordering::Release);
             let _ = window.hide();
             crate::menu_bar::open_session(&app, &session);
         }

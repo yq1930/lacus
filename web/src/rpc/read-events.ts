@@ -398,7 +398,7 @@ function askQuestion(value: unknown, defaultId: string): AskQuestion | undefined
     const description = option.description ?? undefined
     const preview = option.preview ?? undefined
     if (description !== undefined && typeof description !== "string") return undefined
-    if (option.recommended !== undefined && typeof option.recommended !== "boolean") return undefined
+    if (option.recommended !== undefined && option.recommended !== null && typeof option.recommended !== "boolean") return undefined
     if (preview !== undefined && (typeof preview !== "string" || [...preview].length > 4000)) return undefined
     labels.add(option.label)
     options.push({
@@ -408,7 +408,10 @@ function askQuestion(value: unknown, defaultId: string): AskQuestion | undefined
       ...(typeof preview === "string" ? { preview } : {}),
     })
   }
-  if ((source.multiSelect !== undefined && typeof source.multiSelect !== "boolean") || (source.allowCustom !== undefined && typeof source.allowCustom !== "boolean")) return undefined
+  if (
+    (source.multiSelect !== undefined && source.multiSelect !== null && typeof source.multiSelect !== "boolean") ||
+    (source.allowCustom !== undefined && source.allowCustom !== null && typeof source.allowCustom !== "boolean")
+  ) return undefined
   return {
     id,
     ...(typeof header === "string" ? { header } : {}),

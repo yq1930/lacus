@@ -377,6 +377,7 @@ impl ProviderService {
         if edit
             .as_ref()
             .and_then(|edit| edit.reasoning.as_ref())
+            .filter(|reasoning| reasoning.supported)
             .and_then(|reasoning| reasoning.effort_options.as_ref())
             .is_some_and(|options| options.iter().any(|option| !valid_reasoning_effort(option)))
         {

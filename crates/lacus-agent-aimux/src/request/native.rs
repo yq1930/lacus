@@ -437,7 +437,7 @@ pub(super) fn apply(
 /// 4.6+ / 5.x (and future unknown `claude-*` models) accept `thinking.type =
 /// "adaptive"`. Claude 4.5 / 4.1 / 4.0 / 3.x / legacy models reject it with 400.
 fn anthropic_supports_adaptive_thinking(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
+    let lower = model_id.to_ascii_lowercase().replace('.', "-");
     if lower.contains("claude-opus-5")
         || lower.contains("claude-fable-5")
         || lower.contains("claude-sonnet-5")
@@ -454,8 +454,10 @@ fn anthropic_supports_adaptive_thinking(model_id: &str) -> bool {
         || lower.contains("claude-opus-4-1")
         || lower.contains("claude-sonnet-4-")
         || lower.contains("claude-sonnet-4@")
+        || lower.ends_with("claude-sonnet-4")
         || lower.contains("claude-opus-4-")
         || lower.contains("claude-opus-4@")
+        || lower.ends_with("claude-opus-4")
         || lower.contains("claude-3")
         || lower.contains("claude-2")
         || lower.contains("claude-v2")

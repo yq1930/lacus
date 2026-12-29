@@ -2,17 +2,17 @@
 //! permissions of the Lacus.app process, ask macOS for one from that process,
 //! and restart or reveal the local service.
 
-use crate::{Desktop, commands::in_local_workspace};
+use crate::commands::in_local_workspace;
 use serde::Serialize;
 use std::{
     ffi::c_void,
     io::Read as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_shell::{ShellExt, process::CommandEvent};
 
@@ -304,7 +304,7 @@ pub fn restart_local_service(app: AppHandle, window: WebviewWindow) -> Result<()
     if !in_local_workspace(&app, &window)? {
         return Err("Restarting the local service is only available in the local workspace".into());
     }
-    app.state::<Arc<Desktop>>().service.restart(&app);
+    crate::quit::request(&app, crate::quit::Stop::Restart);
     Ok(())
 }
 

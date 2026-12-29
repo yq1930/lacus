@@ -180,7 +180,7 @@ watch(cwd, (dir, prev) => {
     branch.value = ""
     if (dir === "") worktree.value = false
   }
-  if (dir !== "") void git.inspect([dir])
+  if (dir !== "") void git.inspect([dir], git.places[dir]?.root === undefined)
 }, { immediate: true })
 watch(inRepository, (repo) => { if (!repo) worktree.value = false })
 const listSkills = computed(() => {

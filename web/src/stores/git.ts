@@ -1,4 +1,4 @@
-import { computed, ref } from "vue"
+import { computed, ref, watch } from "vue"
 import { defineStore } from "pinia"
 import { readAck } from "../rpc/read"
 import { readCreatedWorktree, readGitChanges, readGitCommit, readGitDiff, readGitEmpty, readGitLog, readGitShow, readGitStatus, readJobLogs, readPlaces, readPullRequest, type CreatedWorktree, type GitChangedFile, type GitChanges, type GitCommitEntry, type GitCommitResult, type GitCommitShow, type GitDiff, type GitJobLog, type GitPlace, type GitPullRequestView, type GitStatus } from "../rpc/git"
@@ -104,20 +104,33 @@ export const useGitStore = defineStore("git", () => {
     }
   }
 
-  /** Looks up the directories not known yet; one request for all of them. */
-  async function inspect(paths: readonly string[]): Promise<void> {
-    const unknown = [...new Set(paths)].filter((path) => places.value[path] === undefined && !asking.has(path))
-    if (!available.value || unknown.length === 0) return
-    for (const path of unknown) asking.add(path)
+  /** Matches the App Server's `git.inspect` per-request path cap (`MAX_PATHS = 200`). */
+  const MAX_INSPECT_PATHS = 200
+
+  /** Looks up the directories not known yet (or refreshes them when `force` is true); batches by the server cap. */
+  async function inspect(paths: readonly string[], force = false): Promise<void> {
+    const targets = [...new Set(paths)].filter((path) => path !== "" && (force || places.value[path] === undefined) && !asking.has(path))
+    if (!available.value || targets.length === 0) return
+    for (const path of targets) asking.add(path)
     try {
-      const found = await connection.client.call("git.inspect", { paths: unknown }, readPlaces)
-      places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
+      for (let i = 0; i < targets.length; i += MAX_INSPECT_PATHS) {
+        const chunk = targets.slice(i, i + MAX_INSPECT_PATHS)
+        const found = await connection.client.call("git.inspect", { paths: chunk }, readPlaces)
+        places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
+      }
     } catch {
       // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
     } finally {
-      for (const path of unknown) asking.delete(path)
+      for (const path of targets) asking.delete(path)
     }
   }
+
+  watch(() => connection.phase, (phase, previous) => {
+    if (phase === "connected" && previous !== undefined && previous !== "connected") {
+      const known = Object.keys(places.value)
+      if (known.length > 0) void inspect(known, true)
+    }
+  })
 
   /** The main worktree of the linked worktree rooted at `cwd`; undefined for any other directory. */
   function linkedMain(cwd: string): string | undefined {

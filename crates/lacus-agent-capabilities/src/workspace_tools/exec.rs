@@ -2183,38 +2183,79 @@ fn focused_head_lines(text: &str, max: usize) -> (usize, &str) {
     (0, plain_head)
 }
 
+fn has_word_token(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(pos) = line[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || {
+            let b = bytes[abs - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let after = abs + nlen;
+        let after_ok = after == bytes.len() || {
+            let b = bytes[after];
+            !(b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + nlen;
+    }
+    false
+}
+
+fn line_has_failure_signal(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    line.contains("error[")
+        || line.contains("error:")
+        || line.contains("error TS")
+        || line.contains("ERROR:")
+        || line.contains("ERROR collecting")
+        || line.contains("[ERROR]")
+        || line.contains("Error:")
+        || line.contains("SyntaxError")
+        || line.contains("TypeError")
+        || line.contains("ReferenceError")
+        || line.contains("RangeError")
+        || line.contains("AssertionError")
+        || line.contains("ValueError")
+        || line.contains("KeyError")
+        || line.contains("AttributeError")
+        || line.contains("ImportError")
+        || line.contains("ModuleNotFoundError")
+        || line.contains("RuntimeError")
+        || line.contains("NameError")
+        || line.contains("IndexError")
+        || line.contains("CMake Error")
+        || line.contains("Compilation failed")
+        || line.contains("Cannot find module")
+        || line.contains("command not found")
+        || line.contains("No such file or directory")
+        || line.contains("Permission denied")
+        || line.contains("ERR!")
+        || line.contains("ERR_")
+        || line.contains("Build failed")
+        || line.contains("BUILD FAILED")
+        || line.contains("fatal:")
+        || line.contains("fatal error:")
+        || line.contains("undefined reference")
+        || line.contains("Exception in thread")
+        || has_word_token(line, "FAIL")
+        || has_word_token(line, "FAILED")
+        || line.contains("× ")
+        || line.contains("✕ ")
+        || line.contains("● ")
+        || line.contains("panicked at")
+        || line.contains("panic:")
+        || line.contains("Traceback (most recent")
+        || trimmed.starts_with("E       ")
+        || trimmed.starts_with("___ ")
+}
+
 fn contains_failure_signal(text: &str) -> bool {
-    text.contains("error[")
-        || text.contains("error:")
-        || text.contains("error TS")
-        || text.contains("Error:")
-        || text.contains("SyntaxError")
-        || text.contains("TypeError")
-        || text.contains("ReferenceError")
-        || text.contains("RangeError")
-        || text.contains("AssertionError")
-        || text.contains("Cannot find module")
-        || text.contains("command not found")
-        || text.contains("No such file or directory")
-        || text.contains("Permission denied")
-        || text.contains("ERR!")
-        || text.contains("ERR_")
-        || text.contains("Build failed")
-        || text.contains("BUILD FAILED")
-        || text.contains("fatal:")
-        || text.contains("fatal error:")
-        || text.contains("undefined reference")
-        || text.contains("Exception in thread")
-        || text.contains("FAIL")
-        || text.contains("FAILED")
-        || text.contains("× ")
-        || text.contains("✕ ")
-        || text.contains("● ")
-        || text.contains("panicked at")
-        || text.contains("panic:")
-        || text.contains("Traceback (most recent")
-        || text.starts_with("E       ")
-        || text.starts_with("___ ")
+    text.lines().any(line_has_failure_signal)
 }
 
 /// Extracts up to 5 concise, unique high-signal error lines from long failing
@@ -2530,6 +2571,13 @@ impl Capture {
             self.partial_line = keep;
         }
     }
+    fn cleaned_inline_candidate(&self) -> String {
+        let (prefix, trailing) = split_incomplete_escape(&self.inline);
+        let mut candidate =
+            compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(prefix)));
+        candidate.push_str(trailing);
+        candidate
+    }
     async fn clean_inline(&mut self) -> io::Result<()> {
         // Never mutate raw `self.inline` in place: if subsequent chunks spill
         // to the `.log` file, the file on disk must preserve intact raw bytes.
@@ -2537,10 +2585,7 @@ impl Capture {
         if self.inline.len() > MAX_RAW_INLINE_BYTES {
             return self.create_file().await;
         }
-        let (prefix, trailing) = split_incomplete_escape(&self.inline);
-        let mut candidate =
-            compact_build_and_test_noise(&collapse_repeated_lines(&sanitize(prefix)));
-        candidate.push_str(trailing);
+        let candidate = self.cleaned_inline_candidate();
         let candidate_units = candidate.encode_utf16().count();
         if candidate_units <= INLINE_OUTPUT_CHAR_LIMIT {
             Ok(())
@@ -2552,21 +2597,25 @@ impl Capture {
         if self.file.is_some() {
             return Ok(());
         }
-        if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
-            if needs_inline_cleanup(&self.inline) {
-                self.inline_cleanup_at = Some(self.output_bytes);
-                self.clean_inline().await?;
-            } else {
-                self.create_file().await?;
-                return Ok(());
-            }
+        const MAX_RAW_INLINE_BYTES: usize = 256 * 1024;
+        let exceeds_chars = self.inline_units > INLINE_OUTPUT_CHAR_LIMIT;
+        let exceeds_line = self
+            .inline
+            .split('\n')
+            .any(|line| line.len() > MAX_INLINE_LINE_BYTES);
+        if !exceeds_chars && !exceeds_line {
+            return Ok(());
         }
-        // Offload whenever any single line would be truncated inline by
-        // `truncate_inline_long_lines` so the model always gets a recoverable
-        // `outputPath` instead of permanently losing JSON/stack-trace payloads.
-        if self.file.is_none()
-            && self
-                .inline
+        if !needs_inline_cleanup(&self.inline) || self.inline.len() > MAX_RAW_INLINE_BYTES {
+            return self.create_file().await;
+        }
+        // Check cleaned width/length on a non-mutating candidate so `\r` progress
+        // bars and ANSI noise on short outputs stay inline while raw bytes remain
+        // intact if offloading is still required.
+        self.inline_cleanup_at = Some(self.output_bytes);
+        let candidate = self.cleaned_inline_candidate();
+        if candidate.encode_utf16().count() > INLINE_OUTPUT_CHAR_LIMIT
+            || candidate
                 .split('\n')
                 .any(|line| line.len() > MAX_INLINE_LINE_BYTES)
         {

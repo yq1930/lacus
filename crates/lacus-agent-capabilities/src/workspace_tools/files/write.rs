@@ -130,9 +130,9 @@ pub(super) async fn run(
                     source_calls: vec![call_id.to_owned()],
                 },
             );
-            if let Some(stat) = stat {
-                reads.record_stat(&path, &raw_revision, stat, total_lines);
-            }
+        }
+        if let Some(stat) = stat {
+            reads.record_stat(&path, &raw_revision, stat, total_lines);
         }
     }
     Ok(result)

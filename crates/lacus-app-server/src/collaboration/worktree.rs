@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A checkout of a large repository takes a while.
+/// A checkout or removal of a large repository takes a while.
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// The branch prefix the Web workspace's worktrees use too.
 const PREFIX: &str = "lacus/";
@@ -116,9 +117,11 @@ impl MemberWorktrees {
         command
             .args(["worktree", "remove", "--force", "--"])
             .arg(&made.root);
-        if let Err(error) = run(command, GIT_TIMEOUT).await {
+        if let Err(error) = run(command, REMOVE_TIMEOUT).await {
             tracing::warn!(%error, root = %made.root.display(), "Member worktree cleanup failed");
-            return;
+            let mut prune = git(leader);
+            prune.args(["worktree", "prune"]);
+            let _ = run(prune, GIT_TIMEOUT).await;
         }
         if let Some(parent) = made.root.parent() {
             let _ = tokio::fs::remove_dir(parent).await;
@@ -311,8 +314,11 @@ impl MemberWorktrees {
             });
         }
         let mut remove = git(leader);
-        remove.args(["worktree", "remove", "--"]).arg(&root);
-        if let Err(error) = run(remove, GIT_TIMEOUT).await {
+        // Cleanliness (`commits == 0 && uncommitted == 0`) was verified above;
+        // `--force` is needed for clean worktrees containing initialized git
+        // submodules (which Git refuses to remove without `--force`).
+        remove.args(["worktree", "remove", "--force", "--"]).arg(&root);
+        if let Err(error) = run(remove, REMOVE_TIMEOUT).await {
             return Some(unreadable(error.to_string()));
         }
         if let Some(parent) = root.parent() {

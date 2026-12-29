@@ -748,10 +748,23 @@ impl SessionImageTools {
             return Err("prompt must not be empty".into());
         }
         let explicit = parse_model_override(args.model.as_deref())?;
+        let n = args.n.unwrap_or(1).clamp(1, MAX_OUTPUT_IMAGES);
+        if let Some(requested_output) = args.output_path.as_deref() {
+            for index in 0..n as usize {
+                self.resolve_output_path(
+                    Some(requested_output),
+                    None,
+                    "generated",
+                    "png",
+                    index,
+                    n as usize,
+                )?;
+            }
+        }
         let request = ImageExecutionRequest {
             operation: ImageExecutionOperation::Generate,
             prompt: Some(prompt),
-            n: args.n.unwrap_or(1).clamp(1, MAX_OUTPUT_IMAGES),
+            n,
             size: args.size,
             aspect_ratio: args.aspect_ratio,
             seed: args.seed,
@@ -784,6 +797,19 @@ impl SessionImageTools {
         }
         let explicit = parse_model_override(args.model.as_deref())?;
         let primary_path = self.resolve_read_path(&args.image_path)?;
+        let n = args.n.unwrap_or(1).clamp(1, MAX_OUTPUT_IMAGES);
+        if let Some(requested_output) = args.output_path.as_deref() {
+            for index in 0..n as usize {
+                self.resolve_output_path(
+                    Some(requested_output),
+                    Some(&primary_path),
+                    "edited",
+                    "png",
+                    index,
+                    n as usize,
+                )?;
+            }
+        }
         let mut files = vec![read_input_image(&primary_path).await?];
         for extra in args.reference_image_paths.iter().take(3) {
             let path = self.resolve_read_path(extra)?;
@@ -799,7 +825,7 @@ impl SessionImageTools {
         let request = ImageExecutionRequest {
             operation: ImageExecutionOperation::Edit { files, mask },
             prompt: Some(prompt),
-            n: args.n.unwrap_or(1).clamp(1, MAX_OUTPUT_IMAGES),
+            n,
             size: args.size,
             aspect_ratio: args.aspect_ratio,
             seed: args.seed,
@@ -836,6 +862,16 @@ impl SessionImageTools {
         };
         let explicit = parse_model_override(args.model.as_deref())?;
         let source_path = self.resolve_read_path(&args.image_path)?;
+        if let Some(requested_output) = args.output_path.as_deref() {
+            self.resolve_output_path(
+                Some(requested_output),
+                Some(&source_path),
+                mode.id(),
+                "png",
+                0,
+                1,
+            )?;
+        }
         let file = read_input_image(&source_path).await?;
         let request = ImageExecutionRequest {
             operation: ImageExecutionOperation::Enhance { file, mode },
@@ -1320,20 +1356,34 @@ fn detect_supported_image_media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Canonicalizes the deepest existing ancestor of `path` and re-appends any
-/// not-yet-created suffix components so symlinked ancestors cannot escape roots.
+/// not-yet-created suffix components so symlinked or dangling-symlink ancestors
+/// cannot escape roots.
 fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, String> {
     let normalized = normalize_lexical(path);
     let mut cursor = normalized.as_path();
     let mut missing = Vec::new();
     loop {
-        if cursor.exists() {
-            let mut canonical = cursor
-                .canonicalize()
-                .map_err(|error| format!("Cannot resolve {}: {error}", cursor.display()))?;
-            for segment in missing.into_iter().rev() {
-                canonical.push(segment);
+        match std::fs::symlink_metadata(cursor) {
+            Ok(meta) => {
+                let mut canonical = cursor.canonicalize().map_err(|error| {
+                    if meta.file_type().is_symlink() {
+                        format!(
+                            "Refusing to resolve dangling symlink {}: {error}",
+                            cursor.display()
+                        )
+                    } else {
+                        format!("Cannot resolve {}: {error}", cursor.display())
+                    }
+                })?;
+                for segment in missing.into_iter().rev() {
+                    canonical.push(segment);
+                }
+                return Ok(canonical);
             }
-            return Ok(canonical);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("Cannot inspect {}: {error}", cursor.display()));
+            }
         }
         let Some(name) = cursor.file_name() else {
             return Ok(normalized);

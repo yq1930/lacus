@@ -381,7 +381,11 @@ pub(super) async fn run_tool_enabled_audit(
     )
     .await;
     match synth_result {
-        Ok(Ok(reply)) if reply.tool_calls.is_empty() || !reply.text.trim().is_empty() => {
+        Ok(Ok(reply))
+            if reply.tool_calls.is_empty()
+                && reply.stop_reason != ModelStopReason::ToolUse
+                && !reply.text.trim().is_empty() =>
+        {
             return Ok(ToolAuditOutcome {
                 text: reply.text,
                 stop_reason: reply.stop_reason,

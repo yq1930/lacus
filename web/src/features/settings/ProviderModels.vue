@@ -219,7 +219,12 @@ async function save(): Promise<void> {
     if (outputText !== (c?.maxOutputTokens?.toString() ?? "") && outputText) edit.maxOutputTokens = Number(outputText)
     if (tools.value !== c?.toolCalling) edit.toolCalling = tools.value
     if (vision.value !== c?.vision) edit.vision = vision.value
-    if (reasoning.value !== c?.reasoning || efforts.value !== (existing?.model.metadata?.reasoning?.effortOptions ?? []).join(", ")) edit.reasoning = { supported: reasoning.value, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) }
+    const existingEfforts = (existing?.model.metadata?.reasoning?.effortOptions ?? []).join(", ")
+    if (reasoning.value !== c?.reasoning || (reasoning.value && efforts.value !== existingEfforts)) {
+      edit.reasoning = reasoning.value
+        ? { supported: true, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) }
+        : { supported: false }
+    }
     if (endpoint.value !== (existing?.endpointOverride ?? "")) edit.endpoint = endpoint.value ? { action: "set", value: endpoint.value } : { action: "clear" }
     const model = { modelId: modelId.value, displayName: name.value, status: "active", capabilities: { modalities: ["text"], toolCalling: tools.value, streaming: true, structuredOutput: true, vision: vision.value, audio: false, reasoning: reasoning.value, ...(contextText ? { contextWindow: Number(contextText) } : {}), ...(outputText ? { maxOutputTokens: Number(outputText) } : {}) }, ...(reasoning.value ? { metadata: { reasoning: { supported: true, effortOptions: efforts.value.split(",").map((s) => s.trim()).filter(Boolean) } } } : {}) }
     const currentPreferences = props.provider.preferences[modelId.value]

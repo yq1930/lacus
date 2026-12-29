@@ -2033,6 +2033,10 @@ impl Manager {
     /// either (§3.1).
     async fn apply(&self) {
         let _applying = self.state.applying.lock().await;
+        self.apply_locked().await;
+    }
+
+    async fn apply_locked(&self) {
         let record = self.state.record.lock().unwrap().clone();
         let state = self.state.clone();
         let derive_record = record.clone();
@@ -2060,20 +2064,33 @@ impl Manager {
     /// content owner's name turned on gets that kind of content of every
     /// plugin.
     async fn switch(&self, name: &str, change: Change) -> Outcome {
-        self.apply().await;
+        let _applying = self.state.applying.lock().await;
+        self.apply_locked().await;
+        // Read the authoritative post-lock state so a stale `enable` racing
+        // with a newer `disable`/`uninstall` cannot resurrect withdrawn content.
+        let current_use = {
+            let record = self.state.record.lock().unwrap();
+            self.using(&record, name)
+        };
         let before = change.before.as_ref().and_then(|used| own_id(name, used));
-        let after = change.after.as_ref().and_then(|used| own_id(name, used));
+        let requested_after = change.after.as_ref().and_then(|used| own_id(name, used));
+        let active_after = current_use.as_ref().and_then(|used| own_id(name, used));
         if let Some(before) = before
-            && Some(before) != after
+            && Some(before) != active_after
         {
             self.owners.withdraw(before, &CONTENT).await;
         }
-        if change.after.is_some()
+        if let Some(requested) = requested_after
+            && Some(requested) != active_after
+        {
+            self.owners.withdraw(requested, &CONTENT).await;
+        }
+        if current_use.is_some()
             && let Some((_, kind)) = OWNERS.iter().find(|(owner, _)| *owner == name)
         {
             self.state.reconcile_content(&self.owners, &[*kind]).await;
         }
-        let used = change.after.as_ref();
+        let used = current_use.as_ref();
         let Some(used @ (Use::Default | Use::Installed(_))) = used else {
             return self.status_of(name, used);
         };
@@ -2086,8 +2103,8 @@ impl Manager {
         };
         let manifest = match read_manifest(dir.clone(), definition).await {
             Ok(manifest) => manifest,
-            // `apply` above already withdrew a plugin whose manifest it could
-            // not read.
+            // `apply_locked` above already withdrew a plugin whose manifest it
+            // could not read.
             Err(error) => {
                 return Outcome {
                     status: Some(json!({"status": "failed", "error": error.to_string()})),
@@ -2355,7 +2372,12 @@ impl DynPlugin for PluginManagerPlugin {
                 .iter()
                 .map(|entry| entry.dir.clone())
                 .collect();
-            manager.state.dirs.clean(&keep);
+            let clean_state = manager.state.clone();
+            let _ = acquire::spawn_blocking(move || {
+                clean_state.dirs.clean(&keep);
+                Ok(())
+            })
+            .await;
             let methods = ctx.require_at(&self.methods)?;
             let handler = manager.clone();
             methods.register(

@@ -363,12 +363,12 @@ struct LoadVars {
     project_dir: String,
 }
 
-/// Renders a Skill body for one load: `$ARGUMENTS`/positional/named
-/// placeholders are substituted, then `${CLAUDE_SESSION_ID}` and
-/// `${LACUS_SESSION_ID}` are replaced with the Session's id and
-/// `${CLAUDE_PROJECT_DIR}` and `${LACUS_PROJECT_DIR}` with its working
-/// directory; an unused argument string is appended when `append_unused` is
-/// set, and injected shell commands are listed before the instructions.
+/// Renders a Skill body for one load: `${CLAUDE_SESSION_ID}`,
+/// `${LACUS_SESSION_ID}`, `${CLAUDE_PROJECT_DIR}`, and `${LACUS_PROJECT_DIR}`
+/// are expanded and author-written injected shell commands are extracted from
+/// `skill.body` BEFORE untrusted `$ARGUMENTS`/positional/named arguments are
+/// substituted (so arguments cannot expand host variables or inject new shell
+/// commands); an unused argument string is appended when `append_unused` is set.
 fn render_instructions(
     skill: &SkillDefinition,
     arguments: Option<&str>,
@@ -378,23 +378,56 @@ fn render_instructions(
     let raw_arguments = arguments.unwrap_or("").trim();
     let items = split_arguments(raw_arguments);
     let accepts_arguments = skill.argument_hint.is_some() || !skill.arguments.is_empty();
-    let (rendered, received) = substitute_arguments(
-        &skill.body,
+    let body_with_vars = skill
+        .body
+        .replace("${CLAUDE_SESSION_ID}", &vars.session_id)
+        .replace("${LACUS_SESSION_ID}", &vars.session_id)
+        .replace("${CLAUDE_PROJECT_DIR}", &vars.project_dir)
+        .replace("${LACUS_PROJECT_DIR}", &vars.project_dir);
+    let (body_without_bang, raw_commands) = extract_commands(&body_with_vars);
+    let (mut with_commands, mut received) = substitute_arguments(
+        &body_without_bang,
         &skill.arguments,
         &items,
         raw_arguments,
         accepts_arguments,
     );
-    let mut rendered = rendered
-        .replace("${CLAUDE_SESSION_ID}", &vars.session_id)
-        .replace("${LACUS_SESSION_ID}", &vars.session_id)
-        .replace("${CLAUDE_PROJECT_DIR}", &vars.project_dir)
-        .replace("${LACUS_PROJECT_DIR}", &vars.project_dir);
-    if append_unused && !raw_arguments.is_empty() && !received {
-        rendered.push_str("\n\nARGUMENTS: ");
-        rendered.push_str(raw_arguments);
+    let mut commands = Vec::with_capacity(raw_commands.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for command in raw_commands {
+        match command {
+            InjectedCommand::Inline(cmd) => {
+                let (rendered_cmd, used) = substitute_arguments(
+                    &cmd,
+                    &skill.arguments,
+                    &items,
+                    raw_arguments,
+                    accepts_arguments,
+                );
+                received |= used;
+                if !rendered_cmd.trim().is_empty() && seen.insert(rendered_cmd.clone()) {
+                    commands.push(InjectedCommand::Inline(rendered_cmd));
+                }
+            }
+            InjectedCommand::Fence(content) => {
+                let (rendered_content, used) = substitute_arguments(
+                    &content,
+                    &skill.arguments,
+                    &items,
+                    raw_arguments,
+                    accepts_arguments,
+                );
+                received |= used;
+                if !rendered_content.trim().is_empty() && seen.insert(rendered_content.clone()) {
+                    commands.push(InjectedCommand::Fence(rendered_content));
+                }
+            }
+        }
     }
-    let (with_commands, commands) = extract_commands(&rendered);
+    if append_unused && !raw_arguments.is_empty() && !received {
+        with_commands.push_str("\n\nARGUMENTS: ");
+        with_commands.push_str(raw_arguments);
+    }
     if commands.is_empty() {
         return with_commands;
     }

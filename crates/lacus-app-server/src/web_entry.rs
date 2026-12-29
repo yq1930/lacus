@@ -427,30 +427,79 @@ impl Site {
     fn host_allowed(&self, host: &str) -> bool {
         host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
     }
+    /// Retains active access tokens under the `access` lock and returns any
+    /// expired keys so their WebSocket cancellation tokens can be revoked
+    /// in consistent lock order (`access` -> `ws_tokens`).
+    fn collect_expired_locked(access: &mut HashMap<[u8; 32], Instant>, now: Instant) -> Vec<[u8; 32]> {
+        let mut expired = Vec::new();
+        access.retain(|key, expires| {
+            if *expires > now {
+                true
+            } else {
+                expired.push(*key);
+                false
+            }
+        });
+        expired
+    }
+    fn cancel_ws_keys(&self, keys: &[[u8; 32]]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut to_cancel = Vec::new();
+        {
+            let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
+            for key in keys {
+                if let Some(tokens) = ws_tokens.remove(key) {
+                    to_cancel.extend(tokens);
+                }
+            }
+        }
+        for token in to_cancel {
+            token.cancel();
+        }
+    }
     fn authenticated_digest(&self, headers: &HeaderMap) -> Option<[u8; 32]> {
         let token = cookie(headers)?;
         let key = digest(token);
         let now = Instant::now();
-        let mut access = self.access.lock().expect("web access tokens");
-        access.retain(|_, expires| *expires > now);
-        access.contains_key(&key).then_some(key)
+        let (active, expired) = {
+            let mut access = self.access.lock().expect("web access tokens");
+            let expired = Self::collect_expired_locked(&mut access, now);
+            (access.contains_key(&key), expired)
+        };
+        self.cancel_ws_keys(&expired);
+        active.then_some(key)
     }
     fn authenticated(&self, headers: &HeaderMap) -> bool {
         self.authenticated_digest(headers).is_some()
     }
-    fn register_ws_if_active(&self, key: [u8; 32]) -> Option<CancellationToken> {
+    fn register_ws_if_active(&self, key: [u8; 32]) -> Option<(CancellationToken, Instant)> {
         let now = Instant::now();
-        let mut access = self.access.lock().expect("web access tokens");
-        access.retain(|_, expires| *expires > now);
-        if !access.contains_key(&key) {
-            return None;
+        let (result, expired_tokens) = {
+            let mut access = self.access.lock().expect("web access tokens");
+            let expired = Self::collect_expired_locked(&mut access, now);
+            let expires = access.get(&key).copied();
+            let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
+            let mut expired_tokens = Vec::new();
+            for stale in &expired {
+                if let Some(tokens) = ws_tokens.remove(stale) {
+                    expired_tokens.extend(tokens);
+                }
+            }
+            let result = expires.map(|expires| {
+                let cancel = CancellationToken::new();
+                let list = ws_tokens.entry(key).or_default();
+                list.retain(|token| !token.is_cancelled());
+                list.push(cancel.clone());
+                (cancel, expires)
+            });
+            (result, expired_tokens)
+        };
+        for token in expired_tokens {
+            token.cancel();
         }
-        let cancel = CancellationToken::new();
-        let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
-        let list = ws_tokens.entry(key).or_default();
-        list.retain(|token| !token.is_cancelled());
-        list.push(cancel.clone());
-        Some(cancel)
+        result
     }
     fn prune_ws(&self, key: [u8; 32]) {
         let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
@@ -463,15 +512,7 @@ impl Site {
     }
     fn revoke_token(&self, key: &[u8; 32]) {
         let _access = self.access.lock().expect("web access tokens").remove(key);
-        let tokens = self
-            .ws_tokens
-            .lock()
-            .expect("web ws tokens")
-            .remove(key)
-            .unwrap_or_default();
-        for token in tokens {
-            token.cancel();
-        }
+        self.cancel_ws_keys(&[*key]);
     }
 }
 
@@ -590,9 +631,9 @@ async fn exchange(State(site): State<Arc<Site>>, headers: HeaderMap, body: Bytes
     }
     let access = new_token();
     let now = Instant::now();
-    {
+    let evicted = {
         let mut tokens = site.access.lock().expect("web access tokens");
-        tokens.retain(|_, expires| *expires > now);
+        let mut evicted = Site::collect_expired_locked(&mut tokens, now);
         if tokens.len() >= MAX_ACCESS_TOKENS
             && let Some(oldest) = tokens
                 .iter()
@@ -600,9 +641,12 @@ async fn exchange(State(site): State<Arc<Site>>, headers: HeaderMap, body: Bytes
                 .map(|(k, _)| *k)
         {
             tokens.remove(&oldest);
+            evicted.push(oldest);
         }
         tokens.insert(digest(&access), now + ACCESS_TOKEN_TTL);
-    }
+        evicted
+    };
+    site.cancel_ws_keys(&evicted);
     let cookie = format!("{COOKIE}={access}; HttpOnly; SameSite=Strict; Path=/");
     (
         StatusCode::NO_CONTENT,
@@ -659,13 +703,23 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let Some(ws_cancel) = site_for_ws.register_ws_if_active(token_key) else {
+            let Some((ws_cancel, expires)) = site_for_ws.register_ws_if_active(token_key) else {
                 return;
             };
             let tracker = hub.tasks.clone();
             let task = tracker.spawn(async move {
+                let expiry_cancel = ws_cancel.clone();
+                let expiry_timer = tokio::spawn(async move {
+                    tokio::select! {
+                        () = expiry_cancel.cancelled() => {}
+                        () = tokio::time::sleep_until(tokio::time::Instant::from_std(expires)) => {
+                            expiry_cancel.cancel();
+                        }
+                    }
+                });
                 run_ws_with_cancel(hub, socket, Entry::Web, ws_cancel.clone()).await;
                 ws_cancel.cancel();
+                expiry_timer.abort();
                 site_for_ws.prune_ws(token_key);
             });
             let _ = task.await;

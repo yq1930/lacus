@@ -92,7 +92,27 @@ export function useInterruptedRuns(): void {
   const toast = useToastStore()
   const { t } = useI18n()
 
-  const running = computed(() => sessions.summaries.filter((session) => session.running && session.archived !== true).length)
+  const DEPTH = 16
+  function topOf(session: SessionSummary): SessionSummary | undefined {
+    let current = session
+    for (let depth = 0; current.parentSessionId !== undefined; depth++) {
+      const leader = sessions.byId.get(current.parentSessionId)
+      if (leader === undefined || depth >= DEPTH) return undefined
+      current = leader
+    }
+    return current
+  }
+
+  const running = computed(() => {
+    const active = new Set<string>()
+    for (const session of [...sessions.summaries, ...sessions.members]) {
+      const busy = session.running || chat.views[session.sessionId]?.criticActive !== undefined
+      if (!busy) continue
+      const top = topOf(session)
+      if (top !== undefined && top.archived !== true) active.add(top.sessionId)
+    }
+    return active.size
+  })
   if (canChooseWorkspace || remoteHost !== undefined) watch(running, (count) => quitGuard(count), { immediate: true })
   let unmounted = false
 

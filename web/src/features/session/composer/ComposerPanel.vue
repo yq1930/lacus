@@ -32,6 +32,7 @@ import WorkspaceFileDialog from "../../../components/WorkspaceFileDialog.vue"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
+import { carriesFiles } from "./file-drop"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, highlightParts, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
@@ -1880,7 +1881,7 @@ async function openSlashCommands(): Promise<void> {
 
 /** A file drag is a drop target here; text dragged into the field keeps the field's own handling. */
 function onDragOver(event: DragEvent): void {
-  if ([...(event.dataTransfer?.types ?? [])].includes("Files")) event.preventDefault()
+  if (carriesFiles(event)) event.preventDefault()
 }
 
 defineExpose({

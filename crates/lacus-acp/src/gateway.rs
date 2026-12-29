@@ -1471,15 +1471,15 @@ impl Gateway {
                 }
             }
             Work::Answer { key, method, args } => {
-                if let Some(interaction) = self.interactions.get(&key)
-                    && !interaction.token.is_cancelled()
-                    && let Some(args) = args
-                {
+                if let Some(interaction) = self.interactions.get(&key) {
+                    let was_active = !interaction.token.is_cancelled();
                     interaction.token.cancel();
-                    let rpc = self.rpc.clone();
-                    self.tasks.spawn(async move {
-                        let _ = rpc.call(method, args).await;
-                    });
+                    if was_active && let Some(args) = args {
+                        let rpc = self.rpc.clone();
+                        self.tasks.spawn(async move {
+                            let _ = rpc.call(method, args).await;
+                        });
+                    }
                 }
             }
             Work::Usage { id, result } => {
@@ -1519,6 +1519,9 @@ impl Gateway {
                     self.recovering = false;
                 }
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
+                    if self.recovering_sessions == 0 {
+                        self.flush_recovery_cancels();
+                    }
                     return Ok(());
                 };
                 let buffered = session.recovery.take().unwrap_or_default();
@@ -1607,28 +1610,7 @@ impl Gateway {
                     self.notice(method, params)?;
                 }
                 if self.recovering_sessions == 0 {
-                    self.recovering = false;
-                    let cancelled: Vec<_> = self
-                        .sessions
-                        .iter()
-                        .filter_map(|(id, slot)| match slot {
-                            Slot::Ready(session)
-                                if (session.pending_cancel && session.prompt.is_none())
-                                    || session.prompt.as_ref().is_some_and(|prompt| {
-                                        prompt.cancelled && !prompt.cancel_uncertain
-                                    }) =>
-                            {
-                                Some(id.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for id in cancelled {
-                        if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
-                            session.pending_cancel = false;
-                        }
-                        self.cancel_input(id);
-                    }
+                    self.flush_recovery_cancels();
                 }
             }
             Work::Listed { reply, result } => match result {
@@ -1706,21 +1688,55 @@ impl Gateway {
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(Slot::Loading(loading)) = id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
-            if loading.buffered.len() >= 256 {
-                return Err(Error::new(-32001, "Native replay buffer overflow"));
+        if let Some(session_id) = id.as_deref() {
+            if let Some(Slot::Loading(loading)) = self.sessions.get_mut(session_id) {
+                if !push_buffered_notice(&mut loading.buffered, method, params) {
+                    self.release_interactions(session_id);
+                    self.mcp.forget(session_id);
+                    if let Some(Slot::Loading(loading)) = self.sessions.remove(session_id) {
+                        for waiter in loading.waiters {
+                            waiter.reply.respond_with_error(Error::new(
+                                -32001,
+                                "Native replay buffer overflow",
+                            ))?;
+                        }
+                    }
+                    let rpc = self.rpc.clone();
+                    let detach_id = session_id.to_owned();
+                    self.tasks.spawn(async move {
+                        let _ = rpc.call("session.detach", json!({"sessionId": detach_id})).await;
+                    });
+                }
+                return Ok(());
             }
-            loading.buffered.push((method, params));
-            return Ok(());
-        }
-        if let Some(Slot::Ready(session)) = id.as_ref().and_then(|id| self.sessions.get_mut(id))
-            && let Some(buffered) = &mut session.recovery
-        {
-            if buffered.len() >= 256 {
-                return Err(Error::new(-32001, "Native recovery buffer overflow"));
+            if let Some(Slot::Ready(session)) = self.sessions.get_mut(session_id)
+                && let Some(buffered) = &mut session.recovery
+            {
+                if !push_buffered_notice(buffered, method, params) {
+                    self.release_interactions(session_id);
+                    self.mcp.forget(session_id);
+                    if let Some(Slot::Ready(mut session)) = self.sessions.remove(session_id) {
+                        if let Some(prompt) = session.prompt.take() {
+                            prompt.reply.respond_with_error(Error::new(
+                                -32001,
+                                "Native recovery buffer overflow",
+                            ))?;
+                        }
+                        if let Some((_, reply)) = session.pending_remove.take() {
+                            reply.respond_with_error(Error::new(
+                                -32001,
+                                "Native recovery buffer overflow",
+                            ))?;
+                        }
+                    }
+                    let rpc = self.rpc.clone();
+                    let detach_id = session_id.to_owned();
+                    self.tasks.spawn(async move {
+                        let _ = rpc.call("session.detach", json!({"sessionId": detach_id})).await;
+                    });
+                }
+                return Ok(());
             }
-            buffered.push((method, params));
-            return Ok(());
         }
         match method.as_str() {
             "session.event" => self.event_notice(decode_native(params)?)?,
@@ -2248,6 +2264,32 @@ impl Gateway {
         });
     }
 
+    fn flush_recovery_cancels(&mut self) {
+        self.recovering = false;
+        let cancelled: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                Slot::Ready(session)
+                    if (session.pending_cancel && session.prompt.is_none())
+                        || session
+                            .prompt
+                            .as_ref()
+                            .is_some_and(|prompt| prompt.cancelled && !prompt.cancel_uncertain) =>
+                {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for id in cancelled {
+            if let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) {
+                session.pending_cancel = false;
+            }
+            self.cancel_input(id);
+        }
+    }
+
     pub(crate) async fn run(
         mut self,
         mut incoming: mpsc::Receiver<Incoming>,
@@ -2273,6 +2315,31 @@ impl Gateway {
             }
         }
     }
+}
+
+fn push_buffered_notice(
+    buffered: &mut Vec<(String, Value)>,
+    method: String,
+    params: Value,
+) -> bool {
+    if method == "session.model.progress" {
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        let branch_id = params.get("branchId").and_then(Value::as_str);
+        if let Some(pos) = buffered.iter().position(|(existing_method, existing)| {
+            existing_method == "session.model.progress"
+                && existing.get("sessionId").and_then(Value::as_str) == session_id
+                && existing.get("branchId").and_then(Value::as_str) == branch_id
+        }) {
+            buffered.remove(pos);
+            buffered.push((method, params));
+            return true;
+        }
+    }
+    if buffered.len() >= 256 {
+        return false;
+    }
+    buffered.push((method, params));
+    true
 }
 
 fn fold_questions(

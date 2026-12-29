@@ -448,6 +448,7 @@ struct Prepared {
     edits_applied: Option<usize>,
     recovery: Option<Recovery>,
     diff: String,
+    diff_omitted: bool,
     old_total_lines: u64,
     prefix_lines: u64,
     suffix_lines: u64,
@@ -618,7 +619,8 @@ fn prepare(
     let before_lf = to_lf(&before);
     let after_lf = to_lf(&after);
     let (prefix_lines, suffix_lines) = unchanged_line_bounds(&before_lf, &after_lf);
-    let diff = if before.len().max(after.len()) <= EDIT_DIFF_SOURCE_MAX_BYTES {
+    let diff_omitted = before.len().max(after.len()) > EDIT_DIFF_SOURCE_MAX_BYTES;
+    let diff = if !diff_omitted {
         unified_diff(&before_lf, &after_lf)
     } else {
         String::new()
@@ -638,6 +640,7 @@ fn prepare(
         edits_applied: input.batch.then_some(input.ops.len()),
         recovery,
         diff,
+        diff_omitted,
         old_total_lines,
         prefix_lines,
         suffix_lines,
@@ -661,6 +664,7 @@ fn publish(
         edits_applied,
         recovery,
         diff,
+        diff_omitted,
         old_total_lines,
         prefix_lines,
         suffix_lines,
@@ -709,7 +713,9 @@ fn publish(
     if let Some(recovery) = recovery {
         structured["recovery"] = json!(recovery.code());
     }
-    let (summary, diff_truncated) = format_edit_summary(&display, recovery, total_lines, &diff);
+    let (summary, summary_diff_truncated) =
+        format_edit_summary(&display, recovery, total_lines, &diff);
+    let diff_truncated = summary_diff_truncated || diff_omitted;
     if diff_truncated {
         structured["diffTruncated"] = json!(true);
     }
@@ -1218,7 +1224,28 @@ fn replace_line_block(
             !old_l.trim().is_empty() && leading_ws(old_l) != leading_ws(blk_l)
         });
         let new_lines: Vec<&str> = lf_new.split('\n').collect();
-        if old_leading_differs && common_indent(&new_lines) != common_indent(block) {
+        let block_indent = common_indent(block);
+        let block_uses_tabs = block
+            .iter()
+            .any(|line| !line.trim().is_empty() && leading_ws(line).contains('\t'));
+        let block_uses_spaces = block
+            .iter()
+            .any(|line| !line.trim().is_empty() && leading_ws(line).contains(' '));
+        let new_matches_block = common_indent(&new_lines) == block_indent
+            && new_lines.iter().all(|line| {
+                if line.trim().is_empty() {
+                    return true;
+                }
+                let ws = leading_ws(line);
+                if block_uses_tabs && !block_uses_spaces && ws.contains(' ') {
+                    return false;
+                }
+                if block_uses_spaces && !block_uses_tabs && ws.contains('\t') {
+                    return false;
+                }
+                true
+            });
+        if old_leading_differs && !new_matches_block {
             return Ok(None);
         }
     }
@@ -1310,6 +1337,47 @@ fn indent_level(ws: &str, unit: IndentUnit) -> Option<usize> {
     }
 }
 
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Infers the space-indentation step exhibited by `new_lines` when it introduces
+/// multiple space-only depths (e.g., 4-space base + 8-space child -> `Some(4)`).
+fn inferred_new_space_step(new_lines: &[&str]) -> Option<usize> {
+    let mut min_spaces: Option<usize> = None;
+    let mut depths = Vec::new();
+    for line in new_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ws = leading_ws(line);
+        if ws.contains('\t') {
+            return None;
+        }
+        let n = ws.len();
+        min_spaces = Some(min_spaces.map_or(n, |cur| cur.min(n)));
+        depths.push(n);
+    }
+    let base = min_spaces?;
+    let mut step = 0usize;
+    for depth in depths {
+        let delta = depth - base;
+        if delta > 0 {
+            step = if step == 0 {
+                delta
+            } else {
+                gcd_usize(step, delta)
+            };
+        }
+    }
+    (step > 0).then_some(step)
+}
+
 /// Attempts proportional indentation mapping across styles (`Tab <-> 2/4/8 spaces`
 /// or `2 spaces <-> 4 spaces`), preserving both base shift and nested child levels.
 fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Option<String> {
@@ -1319,6 +1387,7 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
         IndentUnit::Spaces(4),
         IndentUnit::Spaces(8),
     ];
+    let new_space_step = inferred_new_space_step(new_lines);
     // Pass 1 prefers zero level offset (`old_lvl == blk_lvl`, e.g. 8 spaces -> 2 tabs
     // via Spaces(4) rather than Spaces(2) with offset -2) so nested child lines keep
     // exact proportional indentation even when `old` only contains a single depth.
@@ -1372,6 +1441,19 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
                 } else if level_offset == 0 || distinct_old_levels.len() < 2 {
                     continue;
                 }
+                // When `old` has only a single depth and `new_lines` introduces
+                // deeper space-indented lines, require `old_unit` to match the
+                // inferred step in `new_lines` so e.g. 4-space base + 8-space
+                // child is not misread as `Spaces(2)` (which would double child
+                // tab counts).
+                if distinct_old_levels.len() < 2
+                    && let IndentUnit::Spaces(width) = old_unit
+                    && let Some(step) = new_space_step
+                    && matches!(step, 2 | 4 | 8)
+                    && width != step
+                {
+                    continue;
+                }
                 let mut out = Vec::with_capacity(new_lines.len());
                 let mut valid = true;
                 for line in new_lines {
@@ -1418,11 +1500,8 @@ fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
     let has_deeper_new_lines = new_lines.iter().any(|line| {
         !line.trim().is_empty() && leading_ws(line).len() > old_indent.len()
     });
-    if style_differs
-        && has_deeper_new_lines
-        && let Some(proportional) = reindent_proportional(&new_lines, old, block)
-    {
-        return Some(proportional);
+    if style_differs && has_deeper_new_lines {
+        return reindent_proportional(&new_lines, old, block);
     }
     let shifted = |line: &str, indent: &str| {
         normalized_line(line.strip_prefix(indent).unwrap_or(line))
@@ -1435,6 +1514,12 @@ fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
         });
     if uniform {
         if common_indent(&new_lines) == block_indent {
+            return None;
+        }
+        if !new_lines
+            .iter()
+            .all(|line| line.trim().is_empty() || line.strip_prefix(old_indent).is_some())
+        {
             return None;
         }
         return Some(

@@ -618,9 +618,25 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
             }
             continue;
         }
+        if let Some(rest) = line.strip_prefix("index ") {
+            let mut parts = rest.trim().split_whitespace();
+            let Some(_range) = parts.next() else {
+                return Err(invalid("patch contains an unsupported index header".into()));
+            };
+            if let Some(mode) = parts.next() {
+                if !matches!(mode, "100644" | "100755") {
+                    return Err(invalid(format!(
+                        "patch contains an unsupported file mode ({mode})"
+                    )));
+                }
+            }
+            if parts.next().is_some() {
+                return Err(invalid("patch contains an unsupported index header".into()));
+            }
+            continue;
+        }
         if line.is_empty()
             || line.starts_with('\\')
-            || line.starts_with("index ")
             || line.starts_with("similarity index ")
             || line.starts_with("dissimilarity index ")
         {
@@ -633,7 +649,15 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
             .or_else(|| line.strip_prefix("copy to "))
         {
             saw_header = true;
-            if rest.trim().trim_matches('"') != target {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('"') && trimmed.contains('\\') {
+                return Err(invalid("patch contains an unsupported quoted path".into()));
+            }
+            let path = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            if path != target {
                 return Err(invalid(format!("patch may only modify {target}")));
             }
             saw_target = true;
@@ -1255,7 +1279,11 @@ impl GitWorkspace {
             run_cancelled(staged_command, GIT_TIMEOUT, cancel),
         );
         let (records, status_truncated) = status.map_err(git_failed)?;
-        let unstaged_stats = parse_numstat(&unstaged_stats.map_err(git_failed)?);
+        let unstaged_stats = match unstaged_stats {
+            Ok(output) => parse_numstat(&output),
+            Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+            Err(Failure::Failed(_)) => HashMap::new(),
+        };
         let staged_stats = match staged_stats {
             Ok(output) => parse_numstat(&output),
             Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
@@ -1580,7 +1608,7 @@ impl GitWorkspace {
         let dir = Path::new(&root);
         let mut check = git(dir);
         check.args(["diff", "--cached", "--quiet"]);
-        let checked = run_bounded(check, GIT_TIMEOUT, 1024, None)
+        let checked = run_bounded_input(check, GIT_TIMEOUT, 64 * 1024, None, None, false)
             .await
             .map_err(git_failed)?;
         match checked.code {

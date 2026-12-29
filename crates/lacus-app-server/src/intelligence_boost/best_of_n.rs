@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const TOOL_NAME: &str = "evaluate_candidates";
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+const WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_VERIFY_TIMEOUT_SECS: u64 = 300;
 const MAX_CANDIDATE_DIFF_CHARS: usize = 12_000;
@@ -675,7 +676,7 @@ impl EvaluateCandidatesHandler {
                 system_prompt: judge_system,
                 initial_prompt: clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET),
                 reasoning_effort: "high".to_owned(),
-                max_output_tokens: 2_048,
+                max_output_tokens: 3_072,
                 max_tool_rounds: if enable_tools { 3 } else { 0 },
                 total_timeout: judge_timeout,
                 enable_tools,
@@ -685,10 +686,43 @@ impl EvaluateCandidatesHandler {
             cancel.child_token(),
         )
         .await;
-        let reply = match outcome {
+        let mut reply = match outcome {
             Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_owned(),
             _ => return None,
         };
+        if parse_judge_winner(&reply).is_none() && !cancel.is_cancelled() {
+            let labels: Vec<&str> = reports.iter().map(|r| r.label.as_str()).collect();
+            let extract_prompt = format!(
+                "Valid candidate labels: {} (or NONE).\n\nRaw judge notes:\n{}\n\nExtract the exact final decision in the required format starting with `WINNER: <label or NONE>`.",
+                labels.join(", "),
+                clip_chars(&reply, 4_000)
+            );
+            if let Ok(extracted) = super::critic_tools::run_tool_enabled_audit(
+                auxiliary,
+                super::critic_tools::ToolAuditParams {
+                    cwd: repo_root.to_path_buf(),
+                    session_id: self.session_id.clone(),
+                    model: judge_model.clone(),
+                    system_prompt: JUDGE_SYSTEM_PROMPT.to_owned(),
+                    initial_prompt: extract_prompt,
+                    reasoning_effort: "low".to_owned(),
+                    max_output_tokens: 512,
+                    max_tool_rounds: 0,
+                    total_timeout: Duration::from_secs(15),
+                    enable_tools: false,
+                    task_base_head: None,
+                    focus_files: Vec::new(),
+                },
+                cancel.child_token(),
+            )
+            .await
+            {
+                let trimmed = extracted.text.trim();
+                if parse_judge_winner(trimmed).is_some() {
+                    reply = trimmed.to_owned();
+                }
+            }
+        }
         Some((
             format!("{}/{}", judge_model.provider_id, judge_model.model_id),
             clip_chars(&reply, 2_000),
@@ -802,7 +836,13 @@ impl EvaluateCandidatesHandler {
                 }
                 let mut rm = git_workspace::git(&repo_root);
                 rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
-                let _ = git_workspace::run(rm, GIT_TIMEOUT).await;
+                if git_workspace::run(rm, WORKTREE_REMOVE_TIMEOUT)
+                    .await
+                    .is_ok()
+                    && let Some(parent) = wt_path.parent()
+                {
+                    let _ = tokio::fs::remove_dir(parent).await;
+                }
             }
             let mut del = git_workspace::git(&repo_root);
             let flag = if target_branch == winner { "-d" } else { "-D" };

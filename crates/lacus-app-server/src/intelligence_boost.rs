@@ -1544,7 +1544,10 @@ impl BranchFold {
                 None => false,
             };
         let after_last_edit = verify_seq > 0 && verify_seq >= self.turn.task_last_edit_seq;
-        self.turn.last_exec_satisfied_verify = satisfies_gate;
+        let exploratory_only = tier.is_none() && is_exploratory_read_command(command);
+        if !exploratory_only {
+            self.turn.last_exec_satisfied_verify = satisfies_gate;
+        }
         if satisfies_gate && after_last_edit {
             self.turn.task_last_passing_verify_exec_seq =
                 self.turn.task_last_passing_verify_exec_seq.max(verify_seq);
@@ -5006,6 +5009,184 @@ fn strip_leading_command_wrappers(segment: &str) -> &str {
     }
 }
 
+/// Extracts the unquoted heredoc delimiter from a single shell command line
+/// (ignoring `<<<` here-strings and `<<` inside single/double quotes).
+fn find_heredoc_delimiter(line: &str) -> Option<(String, bool)> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            if bytes.get(i + 2) == Some(&b'<') {
+                // Here-string (`<<<`), not a heredoc.
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            let strip_tabs = if bytes.get(j) == Some(&b'-') {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            let mut delim = String::new();
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    } else {
+                        delim.push(c as char);
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                    j += 1;
+                    continue;
+                }
+                if c == b'\\' && j + 1 < bytes.len() {
+                    delim.push(bytes[j + 1] as char);
+                    j += 2;
+                    continue;
+                }
+                if c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b')' | b'>' | b'<')
+                {
+                    break;
+                }
+                delim.push(c as char);
+                j += 1;
+            }
+            if !delim.is_empty() {
+                return Some((delim, strip_tabs));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Removes heredoc body lines so arbitrary text inside `cat <<'EOF' ... EOF`
+/// is never misclassified as executed shell commands.
+fn strip_heredoc_bodies(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut active_delim: Option<(String, bool)> = None;
+    for line in command.lines() {
+        if let Some((delim, strip_tabs)) = &active_delim {
+            let trimmed = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if trimmed == delim {
+                active_delim = None;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        active_delim = find_heredoc_delimiter(line);
+    }
+    out
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let right_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_inline_behavioral_probe(lower: &str, tokens: &[&str], edited_files: &BTreeSet<String>) -> bool {
+    let is_inline_runner = match tokens.first().copied() {
+        Some("python" | "python3") => tokens.iter().any(|t| *t == "-c"),
+        Some("node" | "bun" | "tsx" | "ts-node") => {
+            tokens.iter().any(|t| matches!(*t, "-e" | "--eval" | "-p"))
+        }
+        Some("deno") => tokens.get(1).copied() == Some("eval"),
+        _ => false,
+    };
+    if !is_inline_runner {
+        return false;
+    }
+    const ASSERTION_SIGNALS: &[&str] = &[
+        "assert",
+        "expect(",
+        "throw ",
+        "sys.exit(",
+        "process.exit(",
+        "unittest",
+        "strictequal",
+        "deepequal",
+        "deepequal(",
+    ];
+    if !ASSERTION_SIGNALS.iter().any(|sig| lower.contains(sig)) {
+        return false;
+    }
+    const GENERIC_STEMS: &[&str] = &[
+        "index", "main", "mod", "lib", "init", "__init__", "app", "test", "utils", "types",
+    ];
+    edited_files.iter().any(|path| {
+        let lower_path = path.to_ascii_lowercase();
+        let basename = lower_path.rsplit('/').next().unwrap_or(lower_path.as_str());
+        if !basename.is_empty() && lower.contains(basename) {
+            return true;
+        }
+        let stem = basename
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(basename);
+        stem.len() >= 3
+            && !GENERIC_STEMS.contains(&stem)
+            && contains_ascii_word(lower, stem)
+    })
+}
+
 pub(crate) fn classify_verification_command(
     command: &str,
     edited_files: &BTreeSet<String>,
@@ -5131,11 +5312,16 @@ pub(crate) fn classify_verification_command(
     ];
 
     let mut best: Option<VerifyTier> = None;
-    for raw_seg in command
-        .split("&&")
-        .flat_map(|part| part.split(';'))
-        .flat_map(|part| part.split('\n'))
-    {
+    let cleaned_command = strip_heredoc_bodies(command);
+    let mut prev_conn = ShellConn::None;
+    for (raw_seg, conn) in split_shell_segments_with_connectors(&cleaned_command) {
+        let preceded_by_or = prev_conn == ShellConn::Or;
+        prev_conn = conn;
+        // Skip conditional `||` fallback segments (e.g. `true || cargo test`),
+        // which do not execute when the left-hand side succeeds.
+        if preceded_by_or {
+            continue;
+        }
         // Strip outer subshell parentheses like `(cd web && pnpm test)` cleanly.
         let ungrouped = raw_seg
             .trim()
@@ -5300,6 +5486,10 @@ pub(crate) fn classify_verification_command(
                         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
             })
         {
+            best = Some(VerifyTier::BuildOrLint);
+            continue;
+        }
+        if is_inline_behavioral_probe(&lower, &tokens, edited_files) {
             best = Some(VerifyTier::BuildOrLint);
             continue;
         }

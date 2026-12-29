@@ -465,6 +465,9 @@ impl TimelineContext {
         let mut log = self.timeline.watch();
         let mut phase = self.loop_watch().await?;
         loop {
+            if self.is_closing() {
+                return Err(AgentError::Closed(self.id().into()));
+            }
             if let Some(error) = self.dispatcher.failure().or_else(|| self.timeline.failure()) {
                 return Err(error);
             }
@@ -476,6 +479,9 @@ impl TimelineContext {
                 return Ok(dispatched);
             }
             tokio::select! {
+                _ = self.stop.cancelled() => {
+                    return Err(AgentError::Closed(self.id().into()));
+                }
                 _ = dispatch.changed() => {},
                 _ = log.changed() => {},
                 changed = phase.changed() => if changed.is_err() {

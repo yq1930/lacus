@@ -763,8 +763,10 @@ fn is_downgraded_param_warning(feature: &str) -> bool {
             | "top_k"
             | "frequencyPenalty"
             | "presencePenalty"
+            | "maxOutputTokens"
             | "reasoning"
             | "reasoningEffort"
+            | "reasoningSummary"
             | "promptCacheRetention"
             | "promptCacheOptions"
             | "providerOptions.anthropic.thinking"
@@ -776,14 +778,18 @@ fn is_downgraded_param_warning(feature: &str) -> bool {
 }
 
 /// Purely deterministic, no-guesswork repair for common LLM JSON argument
-/// glitches (markdown fences, double-stringified JSON objects, trailing commas,
-/// or a single stray trailing `}`). Always re-validates via `parse_json_input`
-/// so prototype-pollution and JS integer rules still apply.
+/// glitches (markdown fences, double-stringified JSON objects, raw control
+/// characters inside string literals, trailing commas, or a single stray
+/// trailing `}`). Always re-validates via `parse_json_input` so
+/// prototype-pollution and JS integer rules still apply.
 fn repair_tool_json_input(
     raw: &RawToolCall,
     double_stringified: Option<&str>,
 ) -> Option<serde_json::Map<String, Value>> {
     let try_parse = |candidate: &str| -> Option<serde_json::Map<String, Value>> {
+        if !candidate.trim_start().starts_with('{') {
+            return None;
+        }
         let probe = RawToolCall {
             tool_call_id: raw.tool_call_id.clone(),
             tool_name: raw.tool_name.clone(),
@@ -798,33 +804,25 @@ fn repair_tool_json_input(
         }
     };
 
-    if let Some(inner) = double_stringified {
-        let trimmed = inner.trim();
-        if trimmed.starts_with('{')
-            && let Some(map) = try_parse(trimmed)
-        {
-            return Some(map);
-        }
-        let stripped = strip_trailing_json_commas(trimmed);
-        if stripped != trimmed
-            && stripped.trim().starts_with('{')
-            && let Some(map) = try_parse(&stripped)
-        {
-            return Some(map);
-        }
-        return None;
-    }
+    let source = double_stringified.unwrap_or(raw.input.as_str());
+    let trimmed = source.trim();
+    let unfenced = strip_markdown_json_fence(trimmed).trim();
 
-    let trimmed = raw.input.trim();
-    let unfenced = strip_markdown_json_fence(trimmed);
-    if unfenced != trimmed
+    if (double_stringified.is_some() || unfenced != trimmed)
         && let Some(map) = try_parse(unfenced)
     {
         return Some(map);
     }
 
-    let no_trailing_commas = strip_trailing_json_commas(unfenced);
-    if no_trailing_commas != unfenced
+    let escaped = escape_unescaped_json_control_chars(unfenced);
+    if escaped != unfenced
+        && let Some(map) = try_parse(&escaped)
+    {
+        return Some(map);
+    }
+
+    let no_trailing_commas = strip_trailing_json_commas(&escaped);
+    if no_trailing_commas != escaped
         && let Some(map) = try_parse(&no_trailing_commas)
     {
         return Some(map);
@@ -840,6 +838,47 @@ fn repair_tool_json_input(
     }
 
     None
+}
+
+/// Escapes unescaped literal `\n`, `\r`, and `\t` bytes appearing inside JSON
+/// string literals while leaving structural whitespace and already-escaped
+/// sequences untouched.
+fn escape_unescaped_json_control_chars(text: &str) -> String {
+    if !text.trim_start().starts_with('{') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else {
+                match ch {
+                    '\\' => {
+                        out.push(ch);
+                        escaped = true;
+                    }
+                    '"' => {
+                        out.push(ch);
+                        in_string = false;
+                    }
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(ch),
+                }
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn strip_markdown_json_fence(text: &str) -> &str {
