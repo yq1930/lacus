@@ -471,6 +471,15 @@ fn canonical_target(target: &Path) -> Result<PathBuf, RpcError> {
     }
 }
 
+fn has_git_dir_component(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    })
+}
+
 /// A repository-relative path whose components stay inside `root`, including
 /// through symlinks: only `Normal` components are allowed and the resolved
 /// target (or nearest existing ancestor for a deleted file) must remain under
@@ -487,21 +496,19 @@ fn validate_repo_path_blocking(root: &str, path: &str) -> Result<PathBuf, RpcErr
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
-        || relative
-            .components()
-            .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
+        || has_git_dir_component(relative)
     {
         return Err(invalid_path(path));
     }
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?;
     let resolved = canonical_target(&Path::new(root).join(relative))?;
-    if !resolved.starts_with(&canonical_root) {
+    let Ok(resolved_rel) = resolved.strip_prefix(&canonical_root) else {
         return Err(RpcError::invalid(format!(
             "{path:?} escapes the repository"
         )));
-    }
-    if resolved.starts_with(canonical_root.join(".git")) {
+    };
+    if has_git_dir_component(resolved_rel) {
         return Err(invalid_path(path));
     }
     Ok(relative.to_path_buf())

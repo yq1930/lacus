@@ -1182,7 +1182,11 @@ fn parse_hydrated_read(fields: &JsonObject, parent_offloaded: bool) -> Option<Hy
         .get("unchanged")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let window = if offloaded || unchanged {
+    let long_lines_folded = fields
+        .get("longLinesFolded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let window = if offloaded || unchanged || long_lines_folded {
         None
     } else {
         fields
@@ -1210,7 +1214,8 @@ fn parse_hydrated_edit(fields: &JsonObject) -> Option<HydratedEdit> {
         binding: parse_hydrated_binding(fields),
         lines: fields.get("lines").and_then(Value::as_u64),
         text_chars: fields.get("textChars").and_then(Value::as_u64),
-        exact: !fields.contains_key("recovery"),
+        exact: !fields.contains_key("recovery")
+            && fields.get("diffTruncated").and_then(Value::as_bool) != Some(true),
     })
 }
 

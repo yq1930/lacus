@@ -254,54 +254,69 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Decision, HostError> {
-        let decision = self.decide(call, risk, cancel).await?;
-        let own = match decision {
-            Decision::Deny { .. } => return Ok(decision),
-            Decision::Allow => AdmissionDecision::Allow,
-            Decision::Ask { .. } => AdmissionDecision::Ask,
-        };
-        let (mut allow, mut ask, mut deny) = (false, None, None);
-        for registration in self.advisors.all() {
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
-            }
-            let request = ToolAdviceRequest {
-                source: source.clone(),
-                call: call.clone(),
-                risk: risk.map(str::to_owned),
-                decision: own,
+        for attempt in 0..4 {
+            let decision = self.decide(call, risk, cancel).await?;
+            let version_before = self.state.get().version;
+            let own = match decision {
+                Decision::Deny { .. } => return Ok(decision),
+                Decision::Allow => AdmissionDecision::Allow,
+                Decision::Ask { .. } => AdmissionDecision::Ask,
             };
-            let advised = tokio::select! {
-                biased;
-                advised = registration.value.advise(request, cancel.clone()) => Some(advised),
-                _ = withdrawn(&self.advisors, &registration) => None,
-                _ = cancel.cancelled() => {
+            let (mut allow, mut ask, mut deny) = (false, None, None);
+            for registration in self.advisors.all() {
+                if cancel.is_cancelled() {
                     return Err(HostError::Cancelled(CANCELLED.into()));
                 }
+                let request = ToolAdviceRequest {
+                    source: source.clone(),
+                    call: call.clone(),
+                    risk: risk.map(str::to_owned),
+                    decision: own,
+                };
+                let advised = tokio::select! {
+                    biased;
+                    advised = registration.value.advise(request, cancel.clone()) => Some(advised),
+                    _ = withdrawn(&self.advisors, &registration) => None,
+                    _ = cancel.cancelled() => {
+                        return Err(HostError::Cancelled(CANCELLED.into()));
+                    }
+                };
+                if cancel.is_cancelled() {
+                    return Err(HostError::Cancelled(CANCELLED.into()));
+                }
+                match advised {
+                    None | Some(Err(_)) | Some(Ok(ToolAdviceReply::None)) => {}
+                    Some(Ok(ToolAdviceReply::Deny { reason })) => {
+                        deny.get_or_insert(reason);
+                    }
+                    Some(Ok(ToolAdviceReply::Ask { reason })) => {
+                        ask.get_or_insert(reason);
+                    }
+                    Some(Ok(ToolAdviceReply::Allow)) => allow = true,
+                }
+            }
+            if self.state.get().version != version_before && attempt < 3 {
+                continue;
+            }
+            let final_decision = match (deny, ask) {
+                (Some(reason), _) => Decision::Deny { reason },
+                (None, Some(reason)) => Decision::Ask { reason },
+                (None, None) if allow => Decision::Allow,
+                (None, None) => match decision {
+                    Decision::Ask { reason } => {
+                        self.review(call, source, risk, reason, cancel).await?
+                    }
+                    decision => decision,
+                },
             };
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(CANCELLED.into()));
+            if self.state.get().version != version_before && attempt < 3 {
+                // Permission policy changed while an async advisor or reviewer was
+                // running; re-run full admission against the latest policy.
+                continue;
             }
-            match advised {
-                None | Some(Err(_)) | Some(Ok(ToolAdviceReply::None)) => {}
-                Some(Ok(ToolAdviceReply::Deny { reason })) => {
-                    deny.get_or_insert(reason);
-                }
-                Some(Ok(ToolAdviceReply::Ask { reason })) => {
-                    ask.get_or_insert(reason);
-                }
-                Some(Ok(ToolAdviceReply::Allow)) => allow = true,
-            }
+            return Ok(final_decision);
         }
-        match (deny, ask) {
-            (Some(reason), _) => Ok(Decision::Deny { reason }),
-            (None, Some(reason)) => Ok(Decision::Ask { reason }),
-            (None, None) if allow => Ok(Decision::Allow),
-            (None, None) => match decision {
-                Decision::Ask { reason } => self.review(call, source, risk, reason, cancel).await,
-                decision => Ok(decision),
-            },
-        }
+        self.decide(call, risk, cancel).await
     }
 
     /// Puts Permission's own ask, which no advisor answered, to the reviewers

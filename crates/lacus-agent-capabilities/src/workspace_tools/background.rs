@@ -18,6 +18,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
@@ -31,6 +32,8 @@ pub struct StartRequest {
     pub task_id: String,
     pub description: String,
     pub output_path: String,
+    pub file_reads: Option<(Arc<super::FileReads>, PathBuf)>,
+    pub detect_interactive_stall: bool,
 }
 
 #[derive(Debug)]
@@ -194,8 +197,12 @@ impl BackgroundExec {
         let task_id = data.task_id.clone();
         let owner = self.clone();
         let supervised = task_id.clone();
+        let file_reads = request.file_reads;
+        let detect_interactive_stall = request.detect_interactive_stall;
         self.tasks.spawn(async move {
-            let (status, result) = process.finish_background(&supervised, cancel).await;
+            let (status, result) = process
+                .finish_background(&supervised, cancel, file_reads, detect_interactive_stall)
+                .await;
             let mut ended = owner.timeline.append(
                 EventKind::ExecEnded(ExecEndedData {
                     task_id: supervised.clone(),

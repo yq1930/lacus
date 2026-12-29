@@ -3,17 +3,18 @@ use super::{
     McpConnection,
     config::{self, McpServerSettings},
     daemon_environment,
-    server::{McpServer, McpServerError, McpServerPlugin},
+    server::{McpOutputTarget, McpServer, McpServerError, McpServerPlugin, McpServerState, McpTool},
     session::contribution,
 };
-use futures_util::future::{select_all, try_join_all};
+use futures_util::future::{join_all, select_all, try_join_all};
 use lacus_agent_capabilities::{
+    host::{SessionFilesHost, ToolHost},
     methods::{self, Interruption, MethodDecl, RpcError, SessionMethods},
     tool_registry::{
         ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
-use lacus_agent_runtime::{Names, SESSION_GROUP, SessionConfig, SessionLifecycle};
+use lacus_agent_runtime::{Names, SESSION_GROUP, SessionConfig, SessionIdentity, SessionLifecycle};
 use rutis::Ctx;
 use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberView, InstanceId, Key, TypeKey,
@@ -102,18 +103,26 @@ fn missing() -> RpcError {
 
 pub(super) struct TemporaryMcp {
     session: InstanceId,
+    identity: Key<SessionIdentity>,
     methods: Key<SessionMethods>,
     config: Key<SessionConfig>,
     tools: Key<ToolRegistry>,
+    tool_host: Option<Key<ToolHost>>,
     lifecycle: Key<SessionLifecycle>,
 }
 impl TemporaryMcp {
     pub(super) fn new(names: &Names<'_>) -> rutis::Result<Self> {
+        let tool_host = names
+            .registered::<ToolHost>()
+            .then(|| names.key::<ToolHost>())
+            .transpose()?;
         Ok(Self {
             session: names.instance(SESSION_GROUP)?,
+            identity: names.key()?,
             methods: names.key()?,
             config: names.key()?,
             tools: names.key()?,
+            tool_host,
             lifecycle: names.key()?,
         })
     }
@@ -123,14 +132,20 @@ impl DynPlugin for TemporaryMcp {
         "TemporaryMcp"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
+        let mut keys = vec![
+            self.identity.erase(),
             self.methods.erase(),
             self.lifecycle.erase(),
             self.config.erase(),
-        ]
+        ];
+        if let Some(tool_host) = &self.tool_host {
+            keys.push(tool_host.erase());
+        }
+        keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            let identity = ctx.require_at(&self.identity)?;
             let methods = ctx.require_at(&self.methods)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let config = ctx.require_at(&self.config)?;
@@ -182,10 +197,15 @@ impl DynPlugin for TemporaryMcp {
                 }
             });
             let context = ctx.clone();
-            let (session, tools, lifecycle) =
-                (self.session, self.tools.clone(), self.lifecycle.clone());
+            let (session, session_id, tools, tool_host, lifecycle) = (
+                self.session,
+                identity.session_id.clone(),
+                self.tools.clone(),
+                self.tool_host.clone(),
+                self.lifecycle.clone(),
+            );
             methods.register(ctx, NAMESPACE, ["attach","renew","detach"].into_iter().map(|name| MethodDecl::new(&format!("{NAMESPACE}.{name}"), true, Interruption::Drain)).collect(), Arc::new(move |method, params, cancelled, _| {
-                let (bindings, changed, mutation, ctx, cwd, tools, lifecycle) = (bindings.clone(), changed.clone(), mutation.clone(), context.clone(), config.cwd.clone(), tools.clone(), lifecycle.clone());
+                let (bindings, changed, mutation, ctx, cwd, session_id, tools, tool_host, lifecycle) = (bindings.clone(), changed.clone(), mutation.clone(), context.clone(), config.cwd.clone(), session_id.clone(), tools.clone(), tool_host.clone(), lifecycle.clone());
                 Box::pin(async move {
                     if method.ends_with(".attach") {
                         let mut input: Attach = methods::params(params)?;
@@ -211,7 +231,17 @@ impl DynPlugin for TemporaryMcp {
                                 binding.clone()
                             } else {
                                 let (ready, received) = watch::channel(None);
-                                let plugin = BindingPlugin { id: input.binding_id, session, servers: input.servers.clone(), tools, lifecycle, ready, changed: changed.clone() };
+                                let output_target = tool_host
+                                    .as_ref()
+                                    .and_then(|key| ctx.get_at(key))
+                                    .and_then(|host| host.0.output_directory())
+                                    .zip(ctx.get::<SessionFilesHost>())
+                                    .map(|(directory, files)| McpOutputTarget {
+                                        directory,
+                                        files,
+                                        session_id: session_id.clone(),
+                                    });
+                                let plugin = BindingPlugin { id: input.binding_id, session, servers: input.servers.clone(), tools, lifecycle, output_target, ready, changed: changed.clone() };
                                 let view = ctx.plugin(Box::new(plugin) as Box<dyn DynPlugin>);
                                 let binding = Arc::new(Binding { servers: input.servers, view, ready: received, deadline: Mutex::new(Instant::now()+LEASE), waiters: AtomicUsize::new(0) });
                                 bindings.insert(input.binding_id, binding.clone());
@@ -282,6 +312,7 @@ struct BindingPlugin {
     servers: BTreeMap<String, McpServerSettings>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
+    output_target: Option<McpOutputTarget>,
     ready: watch::Sender<Option<Result<(), RpcError>>>,
     changed: Arc<Notify>,
 }
@@ -324,11 +355,12 @@ impl DynPlugin for BindingPlugin {
                 })?;
                 connections.push((id, Arc::new(McpConnection::temporary(service))));
             }
-            let (ready, changed, ctx, session) = (
+            let (ready, changed, ctx, session, output_target) = (
                 self.ready.clone(),
                 self.changed.clone(),
                 ctx.clone(),
                 self.session,
+                self.output_target.clone(),
             );
             tasks.spawn(async move {
                 let operation = async {
@@ -339,13 +371,76 @@ impl DynPlugin for BindingPlugin {
                     };
                     if !active { return Err(failed()); }
                     let mut watches: Vec<_> = connections.iter().map(|(_,connection)| (connection.subscribe(), connection.tool_changes())).collect();
-                    let mut previous = None;
+                    let mut previous: Option<Vec<Vec<McpTool>>> = None;
+                    let mut initialized = false;
                     loop {
                         for (state, tools) in &mut watches { state.borrow_and_update(); tools.borrow_and_update(); }
-                        let lists = try_join_all(connections.iter().map(|(_,connection)| connection.tools(&stop))).await.map_err(|error| failed_because(&error))?;
+                        let lists = if !initialized {
+                            let initial = try_join_all(
+                                connections.iter().map(|(_, connection)| connection.tools(&stop)),
+                            )
+                            .await
+                            .map_err(|error| failed_because(&error))?;
+                            initialized = true;
+                            initial
+                        } else {
+                            // After initial ready, refresh servers independently and skip servers
+                            // currently in Failed / AuthRequired / Closed state so a broken sibling
+                            // never triggers a zero-delay reconnect spin or tears down healthy tools.
+                            let refresh_mask: Vec<bool> = watches
+                                .iter()
+                                .map(|(state, _)| {
+                                    !matches!(
+                                        *state.borrow(),
+                                        McpServerState::Failed
+                                            | McpServerState::AuthRequired { .. }
+                                            | McpServerState::Closed
+                                    )
+                                })
+                                .collect();
+                            let results = join_all(connections.iter().enumerate().map(
+                                |(idx, (_, connection))| {
+                                    let should_refresh = refresh_mask[idx];
+                                    let stop = &stop;
+                                    async move {
+                                        if should_refresh {
+                                            Some(connection.tools(stop).await)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                },
+                            ))
+                            .await;
+                            // Consume any state/tool watch updates emitted by our own refresh calls
+                            // so `select_all` waits for genuinely new external changes.
+                            for (state, tools) in &mut watches {
+                                state.borrow_and_update();
+                                tools.borrow_and_update();
+                            }
+                            let mut merged = previous
+                                .clone()
+                                .unwrap_or_else(|| vec![Vec::new(); connections.len()]);
+                            for (idx, maybe_result) in results.into_iter().enumerate() {
+                                let Some(result) = maybe_result else {
+                                    continue;
+                                };
+                                match result {
+                                    Ok(tools) => merged[idx] = tools,
+                                    Err(error) => {
+                                        if stop.is_cancelled() {
+                                            return Ok(());
+                                        }
+                                        let id = &connections[idx].0;
+                                        tracing::warn!(%error, server = %id, "temporary MCP server refresh failed; retaining previous tools");
+                                    }
+                                }
+                            }
+                            merged
+                        };
                         if previous.as_ref() != Some(&lists) {
                         let next = connections.iter().zip(&lists).map(|((id,connection),tools)| {
-                            let mut contributions: Vec<_> = tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone(),None)).collect();
+                            let mut contributions: Vec<_> = tools.iter().map(|tool| contribution(id,tool,connection.clone(),stop.clone(),output_target.clone())).collect();
                             contributions.sort_by(|left, right| left.definition.name.cmp(&right.definition.name));
                             Arc::new(ToolSourceSet {
                                 key: format!("{prefix}:{id}"), version: uuid::Uuid::new_v4().to_string(),
@@ -360,7 +455,11 @@ impl DynPlugin for BindingPlugin {
                         tokio::select! {
                             () = stop.cancelled()=>return Ok(()),
                             () = lifecycle.closing()=>return Ok(()),
-                            _ = select_all(watches.iter_mut().map(|(state,tools)| Box::pin(async move { tokio::select! { r=state.changed()=>r,r=tools.changed()=>r } })))=>{},
+                            (watch_result, _, _) = select_all(watches.iter_mut().map(|(state,tools)| Box::pin(async move { tokio::select! { r=state.changed()=>r,r=tools.changed()=>r } })))=>{
+                                if watch_result.is_err() {
+                                    return Ok(());
+                                }
+                            },
                         }
                     }
                 };

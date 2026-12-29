@@ -567,12 +567,19 @@ impl Connection {
                 session, generation, cancel, watched, receiver, active, ended,
             )
             .await;
-            let mut attachments = this.attachments.lock().expect("attachments");
-            if attachments
-                .get(&session_id)
-                .is_some_and(|a| a.generation == generation)
-            {
-                attachments.remove(&session_id);
+            let detached = {
+                let mut attachments = this.attachments.lock().expect("attachments");
+                if attachments
+                    .get(&session_id)
+                    .is_some_and(|a| a.generation == generation)
+                {
+                    attachments.remove(&session_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if detached {
                 this.hub.ui.detach(&this.id, &session_id);
                 this.hub.notify_clients(&session_id);
             }

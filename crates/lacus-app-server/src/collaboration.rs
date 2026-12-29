@@ -293,22 +293,7 @@ impl Collaboration {
                 }
             };
         }
-        if let Some(leader_tools) = &leader.config().tools {
-            match &mut config.tools {
-                Some(member_tools) => {
-                    member_tools.retain(|tool| leader_tools.contains(tool));
-                }
-                None => {
-                    config.tools = Some(leader_tools.clone());
-                }
-            }
-        }
         if let Some(tools) = &mut config.tools
-            && leader
-                .config()
-                .tools
-                .as_ref()
-                .is_none_or(|leader_tools| leader_tools.iter().any(|tool| tool == AGENT_TOOL))
             && !tools.iter().any(|tool| tool == AGENT_TOOL)
         {
             tools.push(AGENT_TOOL.into());
@@ -397,7 +382,7 @@ impl Collaboration {
         // Short-lived subagent members should use 5m default cache retention
         // (avoiding Anthropic's 2.0x 1h write tax), and parallel members of the
         // same leader + profile share one stable OpenAI promptCacheKey shard.
-        {
+        if !startup {
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(leader_id.as_bytes());
@@ -3448,9 +3433,9 @@ async fn outcome(
                             .get("command")
                             .and_then(serde_json::Value::as_str)
                     {
-                        let cmd: String = raw_cmd.trim().chars().take(100).collect();
-                        if !cmd.is_empty() {
-                            exec_cmds_by_call.insert(call.id.clone(), cmd);
+                        let full_cmd = raw_cmd.trim().to_owned();
+                        if !full_cmd.is_empty() {
+                            exec_cmds_by_call.insert(call.id.clone(), full_cmd);
                         }
                     }
                     pending_calls.insert(call.id.clone(), call.clone());
@@ -3485,15 +3470,13 @@ async fn outcome(
                             }
                         }
                         "exec" => {
-                            let cmd: String = call
+                            let full_cmd = call
                                 .input
                                 .get("command")
                                 .and_then(serde_json::Value::as_str)
                                 .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(100)
-                                .collect();
+                                .trim();
+                            let cmd: String = full_cmd.chars().take(100).collect();
                             if !cmd.is_empty() {
                                 let structured_running = item
                                     .result
@@ -3529,6 +3512,7 @@ async fn outcome(
                                     .as_ref()
                                     .and_then(|map| map.get("exitCode"))
                                     .and_then(serde_json::Value::as_i64);
+                                let out_text = tool_content_plain_text(&item.result.content);
                                 let status = if is_background {
                                     "DETACHED".to_owned()
                                 } else if is_error || exit.is_some_and(|code| code != 0) {
@@ -3537,7 +3521,23 @@ async fn outcome(
                                         None => "FAIL".to_owned(),
                                     }
                                 } else {
-                                    last_pass_exec_seq = event.sequence;
+                                    let is_real_verify =
+                                        crate::intelligence_boost::classify_verification_command(
+                                            full_cmd,
+                                            &edited_files,
+                                        )
+                                        .is_some()
+                                            && !crate::intelligence_boost::is_zero_test_false_pass(
+                                                full_cmd,
+                                                &out_text,
+                                            )
+                                            && !crate::intelligence_boost::shell_hides_failure(
+                                                full_cmd,
+                                                &out_text,
+                                            );
+                                    if is_real_verify {
+                                        last_pass_exec_seq = event.sequence;
+                                    }
                                     "PASS".to_owned()
                                 };
                                 exec_runs.push(format!("[{status}] `{cmd}`"));
@@ -3551,15 +3551,16 @@ async fn outcome(
                 let cmd = exec_cmds_by_call
                     .get(&data.call_id)
                     .cloned()
-                    .unwrap_or_else(|| data.description.trim().chars().take(100).collect());
+                    .unwrap_or_else(|| data.description.trim().to_owned());
                 if !cmd.is_empty() {
                     bg_exec_cmds.insert(data.task_id.clone(), cmd);
                 }
             }
             EventKind::ExecEnded(data) => {
-                let cmd = bg_exec_cmds
+                let full_cmd = bg_exec_cmds
                     .remove(&data.task_id)
                     .unwrap_or_else(|| format!("task:{}", data.task_id));
+                let cmd: String = full_cmd.chars().take(100).collect();
                 let exit = data
                     .result
                     .structured_content
@@ -3569,13 +3570,26 @@ async fn outcome(
                 let failed = data.result.is_error == Some(true)
                     || !matches!(data.status, ExecStatus::Completed)
                     || exit.is_some_and(|code| code != 0);
+                let out_text = tool_content_plain_text(&data.result.content);
                 let status = if failed {
                     match exit {
                         Some(code) => format!("FAIL bg (exit {code})"),
                         None => "FAIL bg".to_owned(),
                     }
                 } else {
-                    last_pass_exec_seq = event.sequence;
+                    let is_real_verify = crate::intelligence_boost::classify_verification_command(
+                        &full_cmd,
+                        &edited_files,
+                    )
+                    .is_some()
+                        && !crate::intelligence_boost::is_zero_test_false_pass(
+                            &full_cmd,
+                            &out_text,
+                        )
+                        && !crate::intelligence_boost::shell_hides_failure(&full_cmd, &out_text);
+                    if is_real_verify {
+                        last_pass_exec_seq = event.sequence;
+                    }
                     "PASS bg".to_owned()
                 };
                 exec_runs.push(format!("[{status}] `{cmd}`"));
@@ -3688,6 +3702,20 @@ fn format_activity_header(
         String::new()
     } else {
         format!("{}\n", lines.join("\n"))
+    }
+}
+
+fn tool_content_plain_text(content: &ToolContent) -> String {
+    match content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 

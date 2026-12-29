@@ -68,9 +68,9 @@ watch([showFilter, statusCounts], ([show, counts]) => {
 watch(showSearch, (show) => { if (!show) search.value = "" })
 const { working, stoppable, stopping, stoppingIds, stopAll, stopOne } = useMemberStop(() => props.sessionId)
 const openedMembers = new Set<string>()
-function openMemberActivity(memberSessionId: string): void {
+function openMemberActivity(memberSessionId: string, force = false): void {
   const existing = chat.views[memberSessionId]
-  if (existing !== undefined && existing.status !== "failed") return
+  if (!force && existing !== undefined && existing.status !== "failed") return
   if (existing !== undefined) openedMembers.delete(memberSessionId)
   if (openedMembers.has(memberSessionId)) return
   openedMembers.add(memberSessionId)
@@ -93,9 +93,9 @@ watch(() => connection.phase, (phase) => {
   for (const member of working.value) {
     if (member.sessionId === undefined) continue
     const view = chat.views[member.sessionId]
-    if (view === undefined || view.status === "failed") {
+    if (view === undefined || view.status !== "ready") {
       openedMembers.delete(member.sessionId)
-      openMemberActivity(member.sessionId)
+      openMemberActivity(member.sessionId, true)
     }
   }
 })

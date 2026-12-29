@@ -60,7 +60,10 @@ const CONTENT_LIMIT: usize = 20_000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct MemoryChanged;
+struct MemoryChanged {
+    /// Specific memory folder that changed (`None` when user-wide or cleared).
+    dir: Option<PathBuf>,
+}
 impl Event for MemoryChanged {
     const NAME: &'static str = "memory.changed";
     type Value = ();
@@ -413,14 +416,58 @@ impl Folder {
         self.dir.join(format!("{name}.md"))
     }
 
-    /// Every memory, by name. Files whose name is not a memory name are left
-    /// out.
+    /// Every memory, by name. Reads only the frontmatter prefix (first 4 KiB)
+    /// so listing/indexing stays fast even with many large memory files.
     async fn entries(&self) -> Vec<Entry> {
-        self.entries_with_body()
-            .await
-            .into_iter()
-            .map(|(entry, _)| entry)
-            .collect()
+        use tokio::io::AsyncReadExt;
+        const FRONTMATTER_READ_BYTES: usize = 4_096;
+        let Ok(mut dir) = tokio::fs::read_dir(&self.dir).await else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        while let Ok(Some(item)) = dir.next_entry().await {
+            let file = item.file_name();
+            let Some(name) = file.to_str().and_then(|file| file.strip_suffix(".md")) else {
+                continue;
+            };
+            if check_name(name).is_err() {
+                continue;
+            }
+            let path = item.path();
+            let Ok(mut fh) = tokio::fs::File::open(&path).await else {
+                continue;
+            };
+            let meta = fh.metadata().await.ok();
+            if meta.as_ref().is_some_and(|m| !m.is_file()) {
+                continue;
+            }
+            let mut buf = vec![0u8; FRONTMATTER_READ_BYTES];
+            let mut total = 0usize;
+            let mut read_failed = false;
+            while total < buf.len() {
+                match fh.read(&mut buf[total..]).await {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(_) => {
+                        read_failed = true;
+                        break;
+                    }
+                }
+            }
+            if read_failed {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&buf[..total]);
+            let (mut entry, _) = parse_file(name, &text);
+            if entry.updated.is_none()
+                && let Some(modified) = meta.and_then(|m| m.modified().ok())
+            {
+                entry.updated = format_utc_date(modified);
+            }
+            items.push(entry);
+        }
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        items
     }
 
     async fn entries_with_body(&self) -> Vec<(Entry, String)> {
@@ -646,8 +693,8 @@ struct Store {
 }
 
 impl Store {
-    fn notify_changed(&self) {
-        if let Err(error) = self.events.emit(MemoryChanged) {
+    fn notify_changed(&self, dir: Option<PathBuf>) {
+        if let Err(error) = self.events.emit(MemoryChanged { dir }) {
             tracing::warn!(%error, "Memory change notification was not emitted");
         }
     }
@@ -667,7 +714,7 @@ impl Store {
             return None;
         }
         let root = match git_main(dir).await {
-            Some(root) => root,
+            Some(root) => tokio::fs::canonicalize(&root).await.unwrap_or(root),
             None => tokio::fs::canonicalize(dir)
                 .await
                 .unwrap_or_else(|_| dir.to_path_buf()),
@@ -787,7 +834,7 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 .map_err(RpcError::invalid)?;
             let _writing = store.writing.lock().await;
             folder.write(&draft).await.map_err(RpcError::invalid)?;
-            store.notify_changed();
+            store.notify_changed((request.scope == Scope::Project).then(|| folder.dir.clone()));
             reply(Memory {
                 entry: Entry {
                     name: draft.name,
@@ -809,7 +856,7 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                 .delete(request.scope, &request.name)
                 .await
                 .map_err(RpcError::invalid)?;
-            store.notify_changed();
+            store.notify_changed((request.scope == Scope::Project).then(|| folder.dir.clone()));
             reply(Empty {})
         }
         "memory.clear" => {
@@ -820,7 +867,7 @@ async fn manage(store: &Store, method: &str, value: Value) -> Result<Value, RpcE
                     Err(RpcError::invalid(failed(error)))
                 }
                 _ => {
-                    store.notify_changed();
+                    store.notify_changed(None);
                     reply(Empty {})
                 }
             }
@@ -893,18 +940,29 @@ impl DynPlugin for MemoryPlugin {
                     Box::pin(async move { manage(&store, &method, value).await })
                 }),
             )?;
+            let session_store = store.clone();
             PartRegistry::register(&parts, ctx, PartScope::Session, "Memory", move |mount| {
                 Ok(Some(Box::new(MemorySessionPlugin::new(
                     mount.names,
-                    store.clone(),
+                    session_store.clone(),
                 )?)))
             })?;
-            PartRegistry::register(&parts, ctx, PartScope::Branch, "MemoryBranch", |mount| {
-                if !mount.names.registered::<dyn ConfigureControl>() {
-                    return Ok(None);
-                }
-                Ok(Some(Box::new(MemoryBranchPlugin::new(mount.names)?)))
-            })?;
+            let branch_store = store.clone();
+            PartRegistry::register(
+                &parts,
+                ctx,
+                PartScope::Branch,
+                "MemoryBranch",
+                move |mount| {
+                    if !mount.names.registered::<dyn ConfigureControl>() {
+                        return Ok(None);
+                    }
+                    Ok(Some(Box::new(MemoryBranchPlugin::new(
+                        mount.names,
+                        branch_store.clone(),
+                    )?)))
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -972,7 +1030,8 @@ impl SessionMemory {
                     saved.description != draft.description || saved.content != draft.content;
                 let _writing = self.store.writing.lock().await;
                 folder.write(&saved).await?;
-                self.store.notify_changed();
+                self.store
+                    .notify_changed((scope == Scope::Project).then(|| folder.dir.clone()));
                 Ok(format!(
                     "Saved {} memory {name}.{}",
                     scope.as_str(),
@@ -986,7 +1045,8 @@ impl SessionMemory {
             Action::Delete => {
                 let _writing = self.store.writing.lock().await;
                 folder.delete(scope, name).await?;
-                self.store.notify_changed();
+                self.store
+                    .notify_changed((scope == Scope::Project).then(|| folder.dir.clone()));
                 Ok(format!("Deleted {} memory {name}.", scope.as_str()))
             }
         }
@@ -1032,6 +1092,9 @@ impl SessionMemory {
                 (name, desc, content)
             })
             .collect();
+        let today_days = format_utc_date(std::time::SystemTime::now())
+            .as_deref()
+            .and_then(parse_ymd_days);
         let mut scored: Vec<(usize, usize)> = Vec::new();
         for (idx, (name, desc, content)) in lowered_docs.iter().enumerate() {
             let mut score = 0usize;
@@ -1044,6 +1107,28 @@ impl SessionMemory {
                 score += (name_hits * 8 + desc_hits * 4 + body_hits) * idf;
             }
             if score > 0 {
+                let (entry_scope, entry, _) = &docs[idx];
+                // Boost current project memories, user feedback corrections,
+                // project constraints, and recently updated facts.
+                if *entry_scope == Scope::Project {
+                    score = (score * 130) / 100;
+                }
+                match entry.kind {
+                    Some(Kind::Feedback) => score = (score * 125) / 100,
+                    Some(Kind::Project) => score = (score * 115) / 100,
+                    _ => {}
+                }
+                if let (Some(today), Some(entry_days)) = (
+                    today_days,
+                    entry.updated.as_deref().and_then(parse_ymd_days),
+                ) {
+                    let age = today.saturating_sub(entry_days);
+                    if age <= 7 {
+                        score = (score * 120) / 100;
+                    } else if age <= 30 {
+                        score = (score * 110) / 100;
+                    }
+                }
                 scored.push((score, idx));
             }
         }
@@ -1224,6 +1309,11 @@ fn memory_query_terms(query: &str) -> Vec<String> {
                 let prev = raw[idx - 1];
                 let curr = raw[idx];
                 let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                    || (prev.is_ascii_uppercase()
+                        && curr.is_ascii_uppercase()
+                        && raw
+                            .get(idx + 1)
+                            .is_some_and(|next| next.is_ascii_lowercase()))
                     || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
                     || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
                 if boundary {
@@ -1476,19 +1566,36 @@ impl ToolHandler for MemoryTool {
     }
 }
 
+fn parse_ymd_days(ymd: &str) -> Option<u64> {
+    let mut parts = ymd.trim().split('-');
+    let y: u64 = parts.next()?.parse().ok()?;
+    let m: u64 = parts.next()?.parse().ok()?;
+    let d: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    y.checked_mul(366)?
+        .checked_add(m.checked_mul(31)?)?
+        .checked_add(d)
+}
+
 /// Branch part that refreshes `lacus/memory/index` whenever memories or memory
 /// settings change mid-session, keeping `<lacus-state source="lacus/memory/index">`
 /// live without requiring a session restart.
 struct MemoryBranchPlugin {
     phase: Key<BranchLifecycle>,
     configure: Key<dyn ConfigureControl>,
+    config: Key<SessionConfig>,
+    store: Arc<Store>,
 }
 
 impl MemoryBranchPlugin {
-    fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, store: Arc<Store>) -> rutis::Result<Self> {
         Ok(Self {
             phase: names.key()?,
             configure: names.key()?,
+            config: names.key()?,
+            store,
         })
     }
 }
@@ -1499,13 +1606,18 @@ impl DynPlugin for MemoryBranchPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.phase.erase(), self.configure.erase()]
+        vec![self.phase.erase(), self.configure.erase(), self.config.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let phase = ctx.require_at(&self.phase)?;
             let configure = ctx.require_at(&self.configure)?;
+            let cwd = ctx.get_at(&self.config).map(|cfg| cfg.cwd.clone());
+            let own_project_dir = match cwd.as_deref() {
+                Some(dir) => self.store.project(dir).await.map(|folder| folder.dir),
+                None => None,
+            };
             let lifecycle = ctx.cancellation_token();
             let (wake, mut changed) = watch::channel(());
             let refresh_instructions = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1513,8 +1625,14 @@ impl DynPlugin for MemoryBranchPlugin {
             let sub_mem = ctx
                 .listen::<MemoryChanged>()
                 .name(MEMORY_CHANGES)
-                .on(move |_, _| {
-                    wake_mem.send_replace(());
+                .on(move |event, _| {
+                    let relevant = match &event.dir {
+                        None => true,
+                        Some(changed_dir) => own_project_dir.as_ref() == Some(changed_dir),
+                    };
+                    if relevant {
+                        wake_mem.send_replace(());
+                    }
                     async { Ok(None) }
                 })?;
             let refresh_on_settings = refresh_instructions.clone();

@@ -311,7 +311,7 @@ impl SummaryStrategy {
             }
             lines.push(line);
         }
-        let limit = input.model.context_window() - input.model.output_tokens();
+        let limit = effective_summary_limit(&input);
         let empty = input
             .model
             .count_tokens(&summary_request(&input, &system, None, ""));
@@ -557,6 +557,11 @@ impl SummaryStrategy {
             .and_then(|config| config.max_tokens)
             .unwrap_or(8192.0)
             .min(input.model.output_tokens());
+        if input.provider_budget.as_ref().is_some_and(|b| {
+            b.allowed_max_tokens < fork_output || b.input_tokens >= b.context_window
+        }) {
+            return Ok(None);
+        }
         if input.model.count_tokens(&request) > input.model.context_window() - fork_output {
             return Ok(None);
         }
@@ -645,19 +650,34 @@ impl SummaryStrategy {
             stats.calls += 1;
             match self
                 .summarize(input, summary.as_deref(), &piece, stats, cancel, system)
-                .await?
+                .await
             {
-                Some(text) => summary = Some(text),
-                None if piece.len() > MIN_CHUNK_BYTES => {
+                Ok(Some(text)) => summary = Some(text),
+                Ok(None) if piece.len() > MIN_CHUNK_BYTES => {
                     let (first, second) = split_half(&piece);
                     pending.push(second.to_owned());
                     pending.push(first.to_owned());
                 }
-                None => {
+                Ok(None) => {
                     return Err(HostError::failed(
                         "The summary was cut off by the output limit",
                     ));
                 }
+                Err(HostError::Failed {
+                    ref message,
+                    ref budget,
+                    ..
+                }) if (budget.is_some() || is_context_limit_summary_error(message))
+                    && piece.len() > MIN_CHUNK_BYTES =>
+                {
+                    let (first, second) = split_half(&piece);
+                    if first.is_empty() || second.is_empty() {
+                        return Err(no_fit());
+                    }
+                    pending.push(second.to_owned());
+                    pending.push(first.to_owned());
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(summary.expect("a folded chunk yields a summary"))
@@ -988,13 +1008,40 @@ fn summary_user_text(earlier: Option<&str>, chunk: &str) -> String {
     }
 }
 
+fn effective_summary_limit(input: &CompactionInput) -> f64 {
+    let raw = (input.model.context_window() - input.model.output_tokens()).max(0.0);
+    let Some(budget) = input.provider_budget.as_ref() else {
+        return raw;
+    };
+    let local_tokens = input.model.count_tokens(&input.request);
+    if local_tokens > 0.0 && budget.input_tokens > local_tokens {
+        let scale = (budget.input_tokens / local_tokens).clamp(1.0, 2.0);
+        raw / scale
+    } else {
+        raw
+    }
+}
+
+fn is_context_limit_summary_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("context_too_long")
+        || lower.contains("context length")
+        || lower.contains("maximum context")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("http 413")
+        || lower.contains("request too large")
+}
+
 /// Whether the whole summarizer request fits the model's input budget,
 /// counted as the window facts count every request.
 fn fits(input: &CompactionInput, system_prompt: &str, earlier: Option<&str>, chunk: &str) -> bool {
     input
         .model
         .count_tokens(&summary_request(input, system_prompt, earlier, chunk))
-        <= input.model.context_window() - input.model.output_tokens()
+        <= effective_summary_limit(input)
 }
 
 fn no_fit() -> HostError {
@@ -1264,17 +1311,94 @@ fn value_has_omitted_placeholder(value: &serde_json::Value) -> bool {
     }
 }
 
-fn tool_content_text(content: &ToolContent) -> &str {
+fn tool_content_is_pruned(content: &ToolContent) -> bool {
+    let matches_marker = |text: &str| {
+        text.starts_with("[Pruned ")
+            || text.starts_with("[Superseded")
+            || text.contains("Use recall with open=\"")
+    };
     match content {
-        ToolContent::Text(t) => t.as_str(),
+        ToolContent::Text(t) => matches_marker(t),
+        ToolContent::Blocks(blocks) => blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => matches_marker(text),
+            _ => false,
+        }),
+    }
+}
+
+fn tool_content_all_text(content: &ToolContent) -> String {
+    match content {
+        ToolContent::Text(t) => t.clone(),
         ToolContent::Blocks(blocks) => blocks
             .iter()
-            .find_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
                 _ => None,
             })
-            .unwrap_or(""),
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
+}
+
+fn extract_write_declarations(content: &str) -> Vec<String> {
+    const PREFIXES: &[&str] = &[
+        "pub async fn ",
+        "pub(crate) async fn ",
+        "pub(super) async fn ",
+        "pub fn ",
+        "pub(crate) fn ",
+        "pub(super) fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "pub(crate) struct ",
+        "struct ",
+        "pub enum ",
+        "pub(crate) enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "export default function ",
+        "export async function ",
+        "export function ",
+        "export class ",
+        "export interface ",
+        "export type ",
+        "export const ",
+        "async function ",
+        "function ",
+        "class ",
+        "interface ",
+        "type ",
+        "async def ",
+        "def ",
+    ];
+    let mut decls = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if line.len() - trimmed.len() > 2 {
+            continue;
+        }
+        if PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+            let sig: String = trimmed
+                .split('{')
+                .next()
+                .unwrap_or(trimmed)
+                .trim()
+                .chars()
+                .take(80)
+                .collect();
+            if !sig.is_empty() {
+                decls.push(sig);
+                if decls.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    decls
 }
 
 /// Re-injects compact factual details (edited diff hunk headers & failing command
@@ -1299,11 +1423,7 @@ fn build_pruned_compaction_supplement(
                     content,
                     ..
                 } => {
-                    let text = tool_content_text(content);
-                    if text.starts_with("[Pruned ")
-                        || text.starts_with("[Superseded")
-                        || text.contains("Use recall with open=\"")
-                    {
+                    if tool_content_is_pruned(content) {
                         pruned_tool_ids.insert(tool_use_id.as_str());
                     }
                 }
@@ -1338,11 +1458,16 @@ fn build_pruned_compaction_supplement(
     }
     let mut lines = Vec::new();
     let mut used = 0usize;
-    for entry in slice {
+    // Prioritize newest edits and errors within the 4K supplement budget, then
+    // reverse back to chronological order before returning.
+    for entry in slice.iter().rev() {
+        if used >= MAX_SUPPLEMENT_CHARS {
+            break;
+        }
         let MessageContent::Parts(parts) = &entry.message.content else {
             continue;
         };
-        for part in parts {
+        for part in parts.iter().rev() {
             if used >= MAX_SUPPLEMENT_CHARS {
                 break;
             }
@@ -1354,7 +1479,7 @@ fn build_pruned_compaction_supplement(
             } = part
                 && pruned_tool_ids.contains(tool_use_id.as_str())
             {
-                let raw = tool_content_text(content);
+                let raw = tool_content_all_text(content);
                 let paired = tool_calls.get(tool_use_id.as_str()).copied();
                 let is_file_mutation = paired
                     .is_some_and(|(name, _)| matches!(name, "edit" | "write"));
@@ -1373,7 +1498,7 @@ fn build_pruned_compaction_supplement(
                     let diff_source = structured_content
                         .as_ref()
                         .and_then(|map| map.get("diff").and_then(serde_json::Value::as_str))
-                        .unwrap_or(raw);
+                        .unwrap_or(raw.as_str());
                     if let Some(path) = path {
                         let hunks: Vec<&str> = diff_source
                             .lines()
@@ -1386,19 +1511,36 @@ fn build_pruned_compaction_supplement(
                         let line = if !hunks.is_empty() {
                             let snippet: String = hunks.join(" | ").chars().take(360).collect();
                             format!("- Edited `{path}`: {snippet}")
-                        } else if let Some((name, _)) = paired.filter(|(n, _)| matches!(*n, "edit" | "write")) {
-                            let first_line: String = raw
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(200)
-                                .collect();
-                            if first_line.is_empty() {
-                                format!("- {name} `{path}`")
+                        } else if let Some((name, input)) =
+                            paired.filter(|(n, _)| matches!(*n, "edit" | "write"))
+                        {
+                            let decls = if name == "write" {
+                                input
+                                    .get("content")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(extract_write_declarations)
+                                    .unwrap_or_default()
                             } else {
-                                format!("- {name} `{path}`: {first_line}")
+                                Vec::new()
+                            };
+                            if !decls.is_empty() {
+                                let summary: String =
+                                    decls.join(" | ").chars().take(320).collect();
+                                format!("- write `{path}` (defs: {summary})")
+                            } else {
+                                let first_line: String = raw
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .chars()
+                                    .take(200)
+                                    .collect();
+                                if first_line.is_empty() {
+                                    format!("- {name} `{path}`")
+                                } else {
+                                    format!("- {name} `{path}`: {first_line}")
+                                }
                             }
                         } else {
                             continue;
@@ -1437,6 +1579,7 @@ fn build_pruned_compaction_supplement(
     if lines.is_empty() {
         return None;
     }
+    lines.reverse();
     Some(format!(
         "<compaction-supplement>\nKey facts restored from earlier micro-pruned edits and errors (preserve in your summary):\n{}\n</compaction-supplement>",
         lines.join("\n")

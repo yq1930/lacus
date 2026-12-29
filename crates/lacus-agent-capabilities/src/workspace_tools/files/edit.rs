@@ -710,6 +710,9 @@ fn publish(
         structured["recovery"] = json!(recovery.code());
     }
     let (summary, diff_truncated) = format_edit_summary(&display, recovery, total_lines, &diff);
+    if diff_truncated {
+        structured["diffTruncated"] = json!(true);
+    }
     let result = wrote(summary, structured, &display, before);
     let stat = std::fs::metadata(path)
         .ok()
@@ -1316,79 +1319,82 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
         IndentUnit::Spaces(4),
         IndentUnit::Spaces(8),
     ];
-    for old_unit in UNITS {
-        for block_unit in UNITS {
-            if old_unit == block_unit {
-                continue;
-            }
-            let same_space_family = matches!(
-                (old_unit, block_unit),
-                (IndentUnit::Spaces(_), IndentUnit::Spaces(_))
-            );
-            let mut offset: Option<isize> = None;
-            let mut matched = true;
-            let mut distinct_old_levels = std::collections::HashSet::new();
-            let mut any_non_zero_indent = false;
-            for (old_l, blk_l) in old.iter().zip(block) {
-                if old_l.trim().is_empty() {
+    // Pass 1 prefers zero level offset (`old_lvl == blk_lvl`, e.g. 8 spaces -> 2 tabs
+    // via Spaces(4) rather than Spaces(2) with offset -2) so nested child lines keep
+    // exact proportional indentation even when `old` only contains a single depth.
+    // Pass 2 permits non-zero base shift only when `old` exhibits >= 2 distinct depths.
+    for require_zero_offset in [true, false] {
+        for old_unit in UNITS {
+            for block_unit in UNITS {
+                if old_unit == block_unit {
                     continue;
                 }
-                let Some(old_lvl) = indent_level(leading_ws(old_l), old_unit) else {
-                    matched = false;
-                    break;
-                };
-                let Some(blk_lvl) = indent_level(leading_ws(blk_l), block_unit) else {
-                    matched = false;
-                    break;
-                };
-                distinct_old_levels.insert(old_lvl);
-                if old_lvl > 0 || blk_lvl > 0 {
-                    any_non_zero_indent = true;
-                }
-                let diff = blk_lvl as isize - old_lvl as isize;
-                match offset {
-                    None => offset = Some(diff),
-                    Some(prev) if prev != diff => {
+                let mut offset: Option<isize> = None;
+                let mut matched = true;
+                let mut distinct_old_levels = std::collections::HashSet::new();
+                let mut any_non_zero_indent = false;
+                for (old_l, blk_l) in old.iter().zip(block) {
+                    if old_l.trim().is_empty() {
+                        continue;
+                    }
+                    let Some(old_lvl) = indent_level(leading_ws(old_l), old_unit) else {
                         matched = false;
                         break;
+                    };
+                    let Some(blk_lvl) = indent_level(leading_ws(blk_l), block_unit) else {
+                        matched = false;
+                        break;
+                    };
+                    distinct_old_levels.insert(old_lvl);
+                    if old_lvl > 0 || blk_lvl > 0 {
+                        any_non_zero_indent = true;
                     }
-                    _ => {}
+                    let diff = blk_lvl as isize - old_lvl as isize;
+                    match offset {
+                        None => offset = Some(diff),
+                        Some(prev) if prev != diff => {
+                            matched = false;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            let Some(level_offset) = offset else {
-                continue;
-            };
-            // Between two space widths (e.g. 2 vs 4 spaces), a single indentation
-            // level in `old` cannot distinguish proportional scaling from a plain
-            // constant shift; require >= 2 distinct levels in `old`.
-            if !matched
-                || !any_non_zero_indent
-                || (same_space_family && distinct_old_levels.len() < 2)
-            {
-                continue;
-            }
-            let mut out = Vec::with_capacity(new_lines.len());
-            let mut valid = true;
-            for line in new_lines {
-                if line.trim().is_empty() {
-                    out.push((*line).to_owned());
+                let Some(level_offset) = offset else {
+                    continue;
+                };
+                if !matched || !any_non_zero_indent {
                     continue;
                 }
-                let ws = leading_ws(line);
-                let Some(old_lvl) = indent_level(ws, old_unit) else {
-                    valid = false;
-                    break;
-                };
-                let target_lvl = old_lvl as isize + level_offset;
-                if target_lvl < 0 {
-                    valid = false;
-                    break;
+                if require_zero_offset {
+                    if level_offset != 0 {
+                        continue;
+                    }
+                } else if level_offset == 0 || distinct_old_levels.len() < 2 {
+                    continue;
                 }
-                let rest = &line[ws.len()..];
-                out.push(format!("{}{rest}", block_unit.render(target_lvl as usize)));
-            }
-            if valid {
-                return Some(out.join("\n"));
+                let mut out = Vec::with_capacity(new_lines.len());
+                let mut valid = true;
+                for line in new_lines {
+                    if line.trim().is_empty() {
+                        out.push((*line).to_owned());
+                        continue;
+                    }
+                    let ws = leading_ws(line);
+                    let Some(old_lvl) = indent_level(ws, old_unit) else {
+                        valid = false;
+                        break;
+                    };
+                    let target_lvl = old_lvl as isize + level_offset;
+                    if target_lvl < 0 {
+                        valid = false;
+                        break;
+                    }
+                    let rest = &line[ws.len()..];
+                    out.push(format!("{}{rest}", block_unit.render(target_lvl as usize)));
+                }
+                if valid {
+                    return Some(out.join("\n"));
+                }
             }
         }
     }
@@ -1401,8 +1407,22 @@ fn reindent_proportional(new_lines: &[&str], old: &[&str], block: &[&str]) -> Op
 fn reindent(new_text: &str, old: &[&str], block: &[&str]) -> Option<String> {
     let (old_indent, block_indent) = (common_indent(old), common_indent(block));
     let new_lines: Vec<&str> = new_text.split('\n').collect();
-    if old.iter().zip(block).all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b)) {
+    if old
+        .iter()
+        .zip(block)
+        .all(|(o, b)| o.trim().is_empty() || leading_ws(o) == leading_ws(b))
+    {
         return None;
+    }
+    let style_differs = old_indent.contains('\t') != block_indent.contains('\t');
+    let has_deeper_new_lines = new_lines.iter().any(|line| {
+        !line.trim().is_empty() && leading_ws(line).len() > old_indent.len()
+    });
+    if style_differs
+        && has_deeper_new_lines
+        && let Some(proportional) = reindent_proportional(&new_lines, old, block)
+    {
+        return Some(proportional);
     }
     let shifted = |line: &str, indent: &str| {
         normalized_line(line.strip_prefix(indent).unwrap_or(line))

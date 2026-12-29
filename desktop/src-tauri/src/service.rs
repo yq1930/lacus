@@ -323,17 +323,20 @@ impl Service {
                         continue;
                     };
                     connected = true;
-                    self.settle(run);
-                    if self.current.load(Ordering::Acquire) != run {
+                    if self.current.load(Ordering::Acquire) != run
+                        || self.quitting.load(Ordering::Acquire)
+                    {
+                        self.settle(run);
                         continue;
                     }
-                    if let Err(error) = self.open(app, url) {
+                    if let Err(error) = self.open(app, run, url) {
                         if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
                         self.stop_orphaned_daemon(app).await;
                         return Err(Failure::new(Stage::WebInitialization, error.to_string()));
                     }
+                    self.settle(run);
                 }
                 Some(CommandEvent::Stderr(bytes)) => {
                     stderr.extend(bytes);
@@ -394,8 +397,13 @@ impl Service {
     }
 
     /// Grants the native commands to the workspace's origin and navigates
-    /// the main window there.
-    fn open(&self, app: &AppHandle, url: Url) -> Result<()> {
+    /// the main window there. Re-checks `run` and `quitting` before mutating
+    /// workspace state and before navigating so a superseded run never hijacks
+    /// the window during a concurrent restart or quit.
+    fn open(&self, app: &AppHandle, run: u64, url: Url) -> Result<()> {
+        if self.current.load(Ordering::Acquire) != run || self.quitting.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let previous = self.workspace.lock().unwrap().replace(url.clone());
         let result = (|| -> Result<()> {
             let origin = url.origin().ascii_serialization();
@@ -441,13 +449,24 @@ impl Service {
                 )?;
                 self.granted.lock().unwrap().insert(origin);
             }
+            if self.current.load(Ordering::Acquire) != run || self.quitting.load(Ordering::Acquire)
+            {
+                let mut workspace = self.workspace.lock().unwrap();
+                if workspace.as_ref() == Some(&url) {
+                    *workspace = previous.clone();
+                }
+                return Ok(());
+            }
             app.get_webview_window(window::MAIN)
                 .ok_or("桌面窗口已经关闭。")?
-                .navigate(url)?;
+                .navigate(url.clone())?;
             Ok(())
         })();
         if result.is_err() {
-            *self.workspace.lock().unwrap() = previous;
+            let mut workspace = self.workspace.lock().unwrap();
+            if workspace.as_ref() == Some(&url) {
+                *workspace = previous;
+            }
         }
         result
     }
@@ -658,11 +677,13 @@ impl Service {
     }
 }
 
-/// Clears local-only tray, quit-guard, and keep-awake state when the bundled service stops or restarts.
+/// Clears local-only tray, quit-guard, preview allowlist, and keep-awake state when the bundled service stops or restarts.
 fn reset_local_runtime(app: &AppHandle) {
     crate::quit::clear_local(app);
     crate::menu_bar::clear_local(app);
-    app.state::<Arc<crate::Desktop>>().awake.clear_all();
+    let desktop = app.state::<Arc<crate::Desktop>>();
+    desktop.awake.clear_all();
+    desktop.previews.clear();
 }
 
 /// The workspace URL `web --no-open` prints: the service's loopback root

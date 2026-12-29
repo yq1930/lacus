@@ -12,6 +12,7 @@ import { MAIN_BRANCH, type ApprovalRequest, type AutoReview, type ContextUsage, 
 import { ProtocolError, readAck, readHistory } from "../rpc/read"
 import { removeApproval, sessionCalls } from "./session-calls"
 import { useConnectionStore } from "./connection"
+import { usePanesStore } from "./panes"
 import { usePreferencesStore } from "./preferences"
 import { useSessionsStore } from "./sessions"
 import { useToastStore } from "./toast"
@@ -243,11 +244,32 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.projection.reasoningEffort = effort
       flush(channel)
     },
+    adoptServiceTier(sessionId, serviceTier) {
+      const channel = channels.get(sessionId)
+      if (channel === undefined) return
+      channel.main.projection.serviceTier = serviceTier
+      flush(channel)
+    },
     unconfirmed: () => translate("composer.submitUnknown"),
   })
   const { sessionMethods, sessionPermission, autoReviews } = calls
 
   const MAX_CACHED_CHANNELS = 16
+
+  function activeMemberSessionIds(ui = useUiStore()): Set<string> {
+    const panes = usePanesStore()
+    const ids = new Set<string>()
+    for (const parentId of [ui.viewingSessionId, ui.visibleSplitSessionId]) {
+      if (parentId === undefined) continue
+      const layout = panes.of(parentId)
+      if (!layout.open || layout.view !== "members") continue
+      const requestId = panes.activeMember[parentId]
+      if (requestId === undefined) continue
+      const member = channels.get(parentId)?.view.members.find((m) => m.requestId === requestId)
+      if (member?.sessionId !== undefined) ids.add(member.sessionId)
+    }
+    return ids
+  }
 
   function evictInactiveChannels(keepSessionId: string): void {
     if (channels.size <= MAX_CACHED_CHANNELS) return
@@ -255,6 +277,7 @@ export const useChatStore = defineStore("chat", () => {
     const protectedIds = new Set<string>([keepSessionId])
     if (ui.viewingSessionId !== undefined) protectedIds.add(ui.viewingSessionId)
     if (ui.visibleSplitSessionId !== undefined) protectedIds.add(ui.visibleSplitSessionId)
+    for (const memberId of activeMemberSessionIds(ui)) protectedIds.add(memberId)
     const candidates: Array<[string, number]> = []
     for (const [id, ch] of channels) {
       if (protectedIds.has(id)) continue
@@ -395,13 +418,16 @@ export const useChatStore = defineStore("chat", () => {
     }
   }
 
-  /** After a reconnect: resync visible and active sessions immediately, and mark idle background caches stale for on-demand resync. */
+  /** After a reconnect: resync visible, loading, and active sessions immediately, and mark idle background caches stale for on-demand resync. */
   function resync(): void {
     const ui = useUiStore()
+    const activeMembers = activeMemberSessionIds(ui)
     for (const channel of channels.values()) {
       if (channel.view.status === "closed") continue
-      const isVisible = channel.view.sessionId === ui.viewingSessionId || channel.view.sessionId === ui.visibleSplitSessionId
-      const isActive = channel.view.running || channel.view.sessionRunning || channel.view.approvals.length > 0 || channel.view.questions.length > 0 || channel.view.reviews.length > 0 || channel.view.criticActive !== undefined
+      const isVisible = channel.view.sessionId === ui.viewingSessionId
+        || channel.view.sessionId === ui.visibleSplitSessionId
+        || activeMembers.has(channel.view.sessionId)
+      const isActive = channel.view.status === "loading" || channel.view.running || channel.view.sessionRunning || channel.view.approvals.length > 0 || channel.view.questions.length > 0 || channel.view.reviews.length > 0 || channel.view.criticActive !== undefined
       if (isVisible || isActive) {
         channel.stale = false
         void sync(channel)
@@ -420,8 +446,10 @@ export const useChatStore = defineStore("chat", () => {
     const seq = ++channel.syncSeq
     const wasLive = channel.live
     channel.syncing = true
+    channel.olderRequest = undefined
     const { view } = channel
     view.syncing = true
+    view.loadingOlder = false
     const current = () => seq === channel.syncSeq && channels.get(view.sessionId) === channel
     if (view.status === "failed") {
       view.status = "loading"
@@ -489,7 +517,9 @@ export const useChatStore = defineStore("chat", () => {
     } catch (error) {
       if (!current()) return
       if (error instanceof RpcError && error.appError === "session_closed") closeChannel(channel)
-      else if (!(error instanceof ConnectionLost)) {
+      else if (error instanceof ConnectionLost) {
+        channel.stale = true
+      } else {
         view.status = "failed"
         view.error = loadError(error)
       }
@@ -920,7 +950,7 @@ export const useChatStore = defineStore("chat", () => {
     try {
       return await request
     } finally {
-      channel.olderRequest = undefined
+      if (channel.olderRequest === request) channel.olderRequest = undefined
     }
   }
 
@@ -960,8 +990,10 @@ export const useChatStore = defineStore("chat", () => {
         }
       }
       if (view.status !== "ready" || channel.syncing || channel.syncSeq !== seq || channels.get(sessionId) !== channel) return false
-      const events = pages.reverse().flat().concat(history.events)
+      const prepended = pages.reverse().flat()
+      const events = prepended.concat(history.events)
       const state = history.state.filter((event) => event.sequence < before)
+      for (const event of events) channel.lines.apply(MAIN_BRANCH, event)
       const projection = new Projection()
       projection.autoReviews = main.projection.autoReviews
       for (const event of state) projection.apply(event, false)
@@ -978,7 +1010,9 @@ export const useChatStore = defineStore("chat", () => {
       view.olderError = cause instanceof Error ? cause.message : String(cause)
       return false
     } finally {
-      view.loadingOlder = false
+      if (channel.syncSeq === seq && channels.get(sessionId) === channel) {
+        view.loadingOlder = false
+      }
     }
   }
 

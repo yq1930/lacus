@@ -1,5 +1,8 @@
 use super::{AgentIndex, SESSION_NAMESPACE};
-use crate::connection::{configuration_outcome, provider_error};
+use crate::{
+    connection::{configuration_outcome, provider_error},
+    settings::SettingsService,
+};
 use lacus_agent_capabilities::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params, reply},
     prompt::Prompt,
@@ -18,13 +21,18 @@ pub(crate) struct AgentsSessionPlugin {
     index: Key<AgentIndex>,
     tree: Key<TreeCommands>,
     methods: Key<SessionMethods>,
+    settings: Option<Arc<SettingsService>>,
 }
 impl AgentsSessionPlugin {
-    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+    pub fn new(
+        names: &Names<'_>,
+        settings: Option<Arc<SettingsService>>,
+    ) -> rutis::Result<Self> {
         Ok(Self {
             index: names.key()?,
             tree: names.key()?,
             methods: names.key()?,
+            settings,
         })
     }
 }
@@ -40,6 +48,7 @@ impl DynPlugin for AgentsSessionPlugin {
             let index = ctx.require_at(&self.index)?;
             let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
+            let settings = self.settings.clone();
             methods.register(
                 ctx,
                 SESSION_NAMESPACE,
@@ -51,6 +60,7 @@ impl DynPlugin for AgentsSessionPlugin {
                 Arc::new(move |_, value, cancel, _| {
                     let index = index.clone();
                     let tree = tree.clone();
+                    let settings = settings.clone();
                     Box::pin(async move {
                         #[derive(serde::Deserialize)]
                         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,7 +85,7 @@ impl DynPlugin for AgentsSessionPlugin {
                             .ok_or_else(crate::protocol::agent_unknown)?
                             .profile
                             .clone();
-                        let model = match profile.model {
+                        let mut model = match profile.model {
                             Some(target) if index.selects_models() => Some(
                                 index
                                     .model_selection()
@@ -94,6 +104,24 @@ impl DynPlugin for AgentsSessionPlugin {
                             }),
                             None => None,
                         };
+                        if let (Some(selection), Some(settings)) =
+                            (model.as_mut(), settings.as_ref())
+                        {
+                            let eff =
+                                crate::model_efficiency_settings::configured(settings, &cancel)
+                                    .await;
+                            let boost =
+                                crate::intelligence_boost::configured(settings, &cancel).await;
+                            crate::model_efficiency_settings::apply_auto_compact_window(
+                                selection,
+                                eff.auto_compact_window,
+                            );
+                            crate::intelligence_boost::apply_smart_context_ceiling(
+                                selection,
+                                eff.auto_compact_window,
+                                &boost,
+                            );
+                        }
                         let scope = PromptScope::Branch {
                             timeline: branch_id.clone(),
                         };

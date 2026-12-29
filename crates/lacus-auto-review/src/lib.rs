@@ -479,6 +479,9 @@ impl ReviewAsk for Reviewer {
                     None => AskReview::None,
                 });
             };
+            if self.state.get().policy.preset != PermissionPreset::Auto {
+                return Ok(AskReview::None);
+            }
             if let Some(reason) = reserved {
                 let ask = format!("Auto mode: {reason}");
                 return Ok(self.block(call_id, &request.call.name, reason, &ask, None));
@@ -507,32 +510,70 @@ impl ReviewAsk for Reviewer {
                 Some(settings) => auxiliary_model_settings::configured(&settings, &cancel).await,
                 None => None,
             };
-            let Some(model) = configured.or(adopted) else {
+            let Some(mut model) = configured.clone().or_else(|| adopted.clone()) else {
                 return Ok(AskReview::None);
             };
-            let token = cancel.child_token();
-            let reply = tokio::time::timeout(
-                TIMEOUT,
-                auxiliary.0.complete(
-                    model.clone(),
-                    AuxiliaryRequest {
-                        system: Some(SYSTEM.into()),
-                        messages: vec![Message::text(
-                            Role::User,
-                            prompt(&self.workspace, user_request.as_deref(), &request),
-                        )],
-                        max_output_tokens: Some(256),
-                        session_id: Some(self.session_id.clone()),
-                        reasoning_effort: None,
-                    },
-                    token.clone(),
-                ),
-            )
-            .await;
-            token.cancel();
-            let Ok(Ok(reply)) = reply else {
-                return Ok(AskReview::None);
+            let review_prompt = prompt(&self.workspace, user_request.as_deref(), &request);
+            let run_once = |target_model: ModelId| {
+                let auxiliary = auxiliary.clone();
+                let session_id = self.session_id.clone();
+                let review_prompt = review_prompt.clone();
+                let cancel = cancel.clone();
+                async move {
+                    let token = cancel.child_token();
+                    let res = tokio::time::timeout(
+                        TIMEOUT,
+                        auxiliary.0.complete(
+                            target_model,
+                            AuxiliaryRequest {
+                                system: Some(SYSTEM.into()),
+                                messages: vec![Message::text(Role::User, review_prompt)],
+                                max_output_tokens: Some(256),
+                                session_id: Some(session_id),
+                                reasoning_effort: None,
+                            },
+                            token.clone(),
+                        ),
+                    )
+                    .await;
+                    token.cancel();
+                    res
+                }
             };
+            let first = run_once(model.clone()).await;
+            let reply = match first {
+                Ok(Ok(reply)) => reply,
+                first_err => {
+                    let fallback = adopted
+                        .filter(|alt| configured.as_ref().is_some_and(|cfg| cfg != alt))
+                        .filter(|_| !cancel.is_cancelled());
+                    if let Some(fallback_model) = fallback {
+                        let err_detail = match &first_err {
+                            Ok(Err(err)) => err.to_string(),
+                            Err(_) => "timed out".to_owned(),
+                            Ok(Ok(_)) => unreachable!(),
+                        };
+                        tracing::warn!(
+                            configured_provider = %model.provider_id,
+                            configured_model = %model.model_id,
+                            fallback_provider = %fallback_model.provider_id,
+                            fallback_model = %fallback_model.model_id,
+                            error = %err_detail,
+                            "Auto review auxiliary model failed; falling back to branch model"
+                        );
+                        model = fallback_model;
+                        match run_once(model.clone()).await {
+                            Ok(Ok(reply)) => reply,
+                            _ => return Ok(AskReview::None),
+                        }
+                    } else {
+                        return Ok(AskReview::None);
+                    }
+                }
+            };
+            if self.state.get().policy.preset != PermissionPreset::Auto {
+                return Ok(AskReview::None);
+            }
             match verdict(&reply.text) {
                 Some((true, reason)) => {
                     Ok(self.admit(call_id, &request.call.name, &reason, None, Some(&model)))
@@ -623,7 +664,11 @@ impl Reviewer {
                                 .content
                                 .iter()
                                 .filter_map(|block| match block {
-                                    ContentBlock::Text { text } => Some(text.as_str()),
+                                    ContentBlock::Text { text }
+                                        if !text.trim_start().starts_with("<lacus-skill ") =>
+                                    {
+                                        Some(text.as_str())
+                                    }
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
@@ -848,27 +893,67 @@ fn extract_goal_objective(text: &str) -> Option<String> {
 
 /// The review's answer: whether it allows, and its reason on one line. A
 /// `deny` or an older `ask` blocks as `block` does; any other reply is no
-/// answer.
+/// answer. Scans all balanced `{...}` JSON objects and uses the last valid
+/// verdict so braces in preceding prose or quoted commands never corrupt it.
 fn verdict(text: &str) -> Option<(bool, String)> {
     #[derive(Deserialize)]
     struct Verdict {
         decision: String,
         reason: String,
     }
-    let json = text.get(text.find('{')?..=text.rfind('}')?)?;
-    let verdict: Verdict = serde_json::from_str(json).ok()?;
-    let reason = verdict
-        .reason
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if reason.is_empty() {
-        return None;
+    let mut candidates = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' if depth > 0 => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(begin) = start.take()
+                {
+                    candidates.push(&text[begin..=idx]);
+                }
+            }
+            _ => {}
+        }
     }
-    let reason = truncate(&reason, REASON_CHARS);
-    match verdict.decision.trim().to_ascii_lowercase().as_str() {
-        "allow" => Some((true, reason)),
-        "block" | "deny" | "ask" => Some((false, reason)),
-        _ => None,
+    for json in candidates.into_iter().rev() {
+        let Ok(verdict) = serde_json::from_str::<Verdict>(json) else {
+            continue;
+        };
+        let reason = verdict
+            .reason
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if reason.is_empty() {
+            continue;
+        }
+        let reason = truncate(&reason, REASON_CHARS);
+        match verdict.decision.trim().to_ascii_lowercase().as_str() {
+            "allow" => return Some((true, reason)),
+            "block" | "deny" | "ask" => return Some((false, reason)),
+            _ => continue,
+        }
     }
+    None
 }

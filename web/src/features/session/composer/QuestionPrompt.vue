@@ -104,7 +104,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (card.value?.isConnected !== true) return
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   if (outsideCard(event.target)) return
   if (busy.value || sent.value) return

@@ -271,10 +271,16 @@ impl McpProbe {
             server::McpServerError::Timeout { .. } => {
                 Self::failed(ProbeReason::Timeout, error, latency)
             }
-            server::McpServerError::InvalidResponse(_)
-            | server::McpServerError::ProtocolError { .. } => {
+            server::McpServerError::InvalidResponse(_) => {
                 Self::failed(ProbeReason::Response, error, latency)
             }
+            server::McpServerError::ProtocolError { code, .. } => Self {
+                reason: Some(ProbeReason::Response),
+                message: Some(format!(
+                    "MCP server returned JSON-RPC error {code} during discovery"
+                )),
+                ..Self::base(ProbeStatus::Failed, latency)
+            },
             server::McpServerError::Cleanup => Self::failed(ProbeReason::Cleanup, error, latency),
             _ => Self::failed(ProbeReason::Unavailable, error, latency),
         }

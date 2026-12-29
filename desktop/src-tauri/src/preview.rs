@@ -23,6 +23,10 @@ impl Previews {
                 .unwrap()
                 .contains(&url.origin().ascii_serialization())
     }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 /// An http or https address on this computer.

@@ -374,10 +374,6 @@ watch([activeText, () => props.file.path, editing, outlineOpen], ([source, path,
     symbols.value = latest === undefined ? [] : extractSymbols(latest, props.file.path)
   }, 300)
 }, { immediate: true })
-onBeforeUnmount(() => {
-  clearTimeout(draftDiffTimer)
-  clearTimeout(symbolsTimer)
-})
 const outlineAvailable = computed(() => symbols.value.length >= 2 && (editing.value ? draftView.value === "edit" : fileMode.value === "code"))
 const filteredSymbols = computed(() => {
   const query = outlineQuery.value.trim().toLowerCase()
@@ -531,22 +527,34 @@ const html = computed(() => {
 })
 const svgSource = computed(() => text.value === undefined ? "" : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text.value)}`)
 
-watch(text, async (value) => {
+let highlightPending = false
+let interruptedHighlight = false
+let interruptedDiff = false
+let interruptedDraftDiff = false
+let interruptedSymbols = false
+
+async function runHighlight(value: string | undefined): Promise<void> {
   const request = ++job
   highlighted.value = undefined
+  highlightPending = false
   const lang = fileLanguage(props.file.path)
   if (value === undefined || lang === undefined || value.length > HIGHLIGHT_MAX_CHARS) return
+  highlightPending = true
   try {
     const { tokens } = await codeToTokens(value, { lang, themes: { light: "vitesse-light", dark: "vitesse-dark" }, defaultColor: false })
-    if (request !== job) return
+    if (request !== job || unmounted) return
     highlighted.value = tokens.map((line) => line.map((token) => {
       const style = Object.entries(token.htmlStyle ?? {}).map(([key, color]) => `${key}:${color}`).join(";")
       return `<span style="${escapeHtml(style)}">${escapeHtml(token.content)}</span>`
     }).join(""))
   } catch {
     // An unbundled grammar leaves the file plain.
+  } finally {
+    if (request === job) highlightPending = false
   }
-}, { immediate: true })
+}
+
+watch(text, (value) => { void runHighlight(value) }, { immediate: true })
 
 watch(() => props.file.target?.seq, (seq) => { if (seq !== undefined) mode.value = "source" })
 // A file whose text arrives after the viewer opened shows as it would have.
@@ -1222,17 +1230,57 @@ function detachListeners(): void {
   viewportObserver?.disconnect()
   viewportObserver = undefined
 }
+function clearPendingWork(fromDeactivate: boolean): void {
+  if (fromDeactivate) {
+    interruptedDraftDiff = interruptedDraftDiff || draftDiffTimer !== undefined
+    interruptedSymbols = interruptedSymbols || symbolsTimer !== undefined
+    interruptedHighlight = interruptedHighlight || highlightPending
+    interruptedDiff = interruptedDiff || diffLoading.value
+  } else {
+    interruptedDraftDiff = false
+    interruptedSymbols = false
+    interruptedHighlight = false
+    interruptedDiff = false
+  }
+  clearTimeout(draftDiffTimer)
+  draftDiffTimer = undefined
+  clearTimeout(symbolsTimer)
+  symbolsTimer = undefined
+  ++job
+  highlightPending = false
+  ++diffSeq
+  diffLoading.value = false
+}
 onMounted(() => {
   attachListeners()
   observeBreadcrumb()
   void nextTick(updateCrumbFit)
 })
 onActivated(() => {
+  unmounted = false
   attachListeners()
   observeBreadcrumb()
   void nextTick(updateCrumbFit)
+  if (interruptedDraftDiff) {
+    interruptedDraftDiff = false
+    recomputeDraftDiff()
+  }
+  if (interruptedSymbols) {
+    interruptedSymbols = false
+    const latest = activeText.value
+    symbols.value = latest === undefined ? [] : extractSymbols(latest, props.file.path)
+  }
+  if (interruptedHighlight) {
+    interruptedHighlight = false
+    if (text.value !== undefined && highlighted.value === undefined) void runHighlight(text.value)
+  }
+  if (interruptedDiff || diffLines.value === undefined) {
+    interruptedDiff = false
+    if (fileMode.value === "diff" && diffAvailable.value) void loadGitDiff()
+  }
 })
 onDeactivated(() => {
+  clearPendingWork(true)
   detachListeners()
   closeOutline()
   crumbObserver?.disconnect()
@@ -1240,6 +1288,7 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   unmounted = true
+  clearPendingWork(false)
   detachListeners()
   crumbObserver?.disconnect()
   crumbObserver = undefined

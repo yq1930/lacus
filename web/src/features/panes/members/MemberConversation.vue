@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
 import { useModelsStore } from "../../../stores/models"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
@@ -21,6 +22,7 @@ const props = defineProps<{ member: SessionMember; sessionId?: string }>()
 const emit = defineEmits<{ back: [] }>()
 const { t, locale } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
 const models = useModelsStore()
 const panes = usePanesStore()
 const toast = useToastStore()
@@ -28,7 +30,12 @@ const ui = useUiStore()
 const root = ref<HTMLElement>()
 const { stoppingIds, stopOne } = useMemberStop(() => props.member.sessionId ?? "")
 
+let active = true
 watch(() => props.member.sessionId, (sessionId) => { if (sessionId !== undefined) chat.open(sessionId) }, { immediate: true })
+watch(() => connection.phase, (phase) => {
+  if (!active || phase !== "connected" || props.member.sessionId === undefined) return
+  chat.open(props.member.sessionId)
+})
 const view = computed(() => props.member.sessionId === undefined ? undefined : chat.views[props.member.sessionId])
 const status = computed(() => memberStatus(props.member))
 const stopping = computed(() => props.member.sessionId !== undefined && stoppingIds.value.has(props.member.sessionId))
@@ -96,10 +103,23 @@ function detachKeys(): void {
   listening = false
   if (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("keydown", onKeydown, true)
 }
-onMounted(attachKeys)
-onActivated(attachKeys)
-onDeactivated(detachKeys)
-onBeforeUnmount(detachKeys)
+onMounted(() => {
+  active = true
+  attachKeys()
+})
+onActivated(() => {
+  active = true
+  attachKeys()
+  if (props.member.sessionId !== undefined) chat.open(props.member.sessionId)
+})
+onDeactivated(() => {
+  active = false
+  detachKeys()
+})
+onBeforeUnmount(() => {
+  active = false
+  detachKeys()
+})
 </script>
 
 <template>

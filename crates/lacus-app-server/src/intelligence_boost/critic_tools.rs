@@ -294,15 +294,25 @@ pub(super) async fn run_tool_enabled_audit(
             }
         });
         let outcomes = futures_util::future::join_all(futs).await;
+        let last_idx = outcomes.len().saturating_sub(1);
+        let approaching_final = round + 2 >= params.max_tool_rounds
+            || deadline
+                .checked_duration_since(Instant::now())
+                .is_some_and(|rem| rem <= SYNTHESIS_RESERVE + Duration::from_secs(20));
         let mut result_parts = Vec::with_capacity(outcomes.len());
-        for (call, output, is_error) in outcomes {
+        for (idx, (call, mut output, is_error)) in outcomes.into_iter().enumerate() {
             let args_summary = serde_json::to_string(&call.input).unwrap_or_default();
             inspection_log.push(format!(
                 "### Tool `{}` ({})\n{}",
                 call.name,
                 clip_chars(&args_summary, 200),
-                clip_chars(&output, 3_000)
+                clip_chars(&output, 7_500)
             ));
+            if approaching_final && idx == last_idx {
+                output.push_str(
+                    "\n\n[Audit budget notice: This is your final response turn. Do NOT call any more tools; deliver your final verdict directly now using the required format.]",
+                );
+            }
             result_parts.push(MessagePart::ToolResult {
                 tool_use_id: call.id,
                 content: ToolContent::Blocks(vec![ContentBlock::Text { text: output }]),
@@ -325,13 +335,13 @@ pub(super) async fn run_tool_enabled_audit(
         )
     };
     // Preserve the most recent inspection evidence first when trimming to the
-    // 18K synthesis budget so late-round root-cause findings are never dropped.
+    // 28K synthesis budget so late-round root-cause findings are never dropped.
     let mut kept_entries: Vec<&str> = Vec::new();
     let mut evidence_chars = 0usize;
     let mut dropped_earlier = 0usize;
     for entry in inspection_log.iter().rev() {
         let len = entry.chars().count() + 2;
-        if evidence_chars + len > 18_000 && !kept_entries.is_empty() {
+        if evidence_chars + len > 28_000 && !kept_entries.is_empty() {
             dropped_earlier += 1;
             continue;
         }
@@ -349,7 +359,7 @@ pub(super) async fn run_tool_enabled_audit(
     };
     let synthesis_prompt = format!(
         "{initial_prompt_text}{prior_notes}\n\n## Additional Evidence Collected via Read-Only Inspection Tools\n{}\n\nInspection budget reached. Deliver your final response now strictly following the required format with no further tool calls.",
-        clip_chars(&evidence_body, 18_500)
+        clip_chars(&evidence_body, 28_500)
     );
     let synthesis_deadline = deadline.max(Instant::now() + Duration::from_secs(20));
     let synthesis_messages = vec![Message {
@@ -1204,7 +1214,7 @@ async fn tool_git_diff(
     let mut combined = filter_sensitive_diff_hunks(&diff);
 
     let mut untracked_cmd = git_workspace::git(&root);
-    untracked_cmd.args(["ls-files", "--others", "--exclude-standard", "--"]);
+    untracked_cmd.args(["ls-files", "-z", "--others", "--exclude-standard", "--"]);
     if let Some(rel) = &scoped_rel {
         untracked_cmd.arg(rel);
     } else {
@@ -1214,7 +1224,7 @@ async fn tool_git_diff(
         git_workspace::run_cancelled(untracked_cmd, Duration::from_secs(3), cancel).await
     {
         let mut added = 0usize;
-        for rel_line in untracked_list.lines() {
+        for rel_line in untracked_list.split('\0') {
             if added >= MAX_UNTRACKED_DIFF_FILES {
                 break;
             }

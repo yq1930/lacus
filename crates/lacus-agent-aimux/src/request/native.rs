@@ -250,8 +250,16 @@ pub(super) fn apply(
                 }
                 if let Some(effort) = anthropic.effort.as_deref() {
                     fields.remove("effort");
-                    if effort != "provider-default" {
-                        fields.insert("effort".into(), json!(effort));
+                    if effort == "none" {
+                        thinking.insert("type".into(), json!("disabled"));
+                        thinking.remove("budgetTokens");
+                    } else {
+                        if thinking.get("type").and_then(Value::as_str) == Some("disabled") {
+                            thinking.remove("type");
+                        }
+                        if effort != "provider-default" {
+                            fields.insert("effort".into(), json!(effort));
+                        }
                     }
                 }
                 if let Some(native) = &anthropic.thinking {

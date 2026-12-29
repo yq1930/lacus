@@ -4210,7 +4210,7 @@ fn pruned_text_body(
                     _ => Some(format!("[Pruned {name}: {path}]\n")),
                 };
             }
-            if matches!(name, "exec" | "shell" | "terminal_run")
+            if matches!(name, "exec" | "execute" | "shell" | "terminal_run")
                 && let Some(cmd) = input.get("command").and_then(Value::as_str)
             {
                 let brief: String = cmd.trim().chars().take(80).collect();

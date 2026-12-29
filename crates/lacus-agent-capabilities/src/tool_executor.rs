@@ -1251,6 +1251,7 @@ fn default_tool_timeout(
     if matches!(
         call.name.as_str(),
         "exec"
+            | "execute"
             | "wait"
             | "ask_user"
             | "exit_plan_mode"

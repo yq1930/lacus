@@ -2519,15 +2519,16 @@ impl DynPlugin for AgentsPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let directory = ctx.require_at(&self.directory)?;
             let parts = ctx.require_at(&self.parts)?;
+            let session_settings = settings.clone();
             parts.register(
                 ctx,
                 lacus_agent_runtime::PartScope::Session,
                 "AgentsSession",
-                |mount| {
-                    Ok(Some(
-                        Box::new(configuration::AgentsSessionPlugin::new(mount.names)?)
-                            as Box<dyn DynPlugin>,
-                    ))
+                move |mount| {
+                    Ok(Some(Box::new(configuration::AgentsSessionPlugin::new(
+                        mount.names,
+                        session_settings.clone(),
+                    )?) as Box<dyn DynPlugin>))
                 },
             )?;
             let mut builder = self.builder.clone();

@@ -55,11 +55,12 @@ export function sessionCalls(deps: {
   supports: (method: string) => boolean
   views: Record<string, SessionView>
   adoptModel: (sessionId: string, model: ModelId) => void
-  adoptEffort?: (sessionId: string, effort: string) => void
+  adoptEffort?: (sessionId: string, effort: string | undefined) => void
+  adoptServiceTier?: (sessionId: string, serviceTier: string | undefined) => void
   /** The words for a submit the service may have taken without saying so. */
   unconfirmed: () => string
 }) {
-  const { client, supports, views, adoptModel, adoptEffort, unconfirmed } = deps
+  const { client, supports, views, adoptModel, adoptEffort, adoptServiceTier, unconfirmed } = deps
 
   /** `queue` waits for the turn under way to end; `steer` enters it at its next tool result. */
   async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -353,17 +354,20 @@ export function sessionCalls(deps: {
   async function setEffort(sessionId: string, effort: string | undefined): Promise<string> {
     const normalized = effort === undefined || effort === "" ? undefined : effort
     const outcome = await client().call("session.model.update", { sessionId, branchId: MAIN_BRANCH, modelPreferences: { reasoningEffort: normalized ?? { action: "clear" } } }, readConfigurationOutcome)
-    if (outcome === "adopted" && normalized !== undefined) adoptEffort?.(sessionId, normalized)
+    if (outcome === "adopted") adoptEffort?.(sessionId, normalized)
     return outcome
   }
 
   /** Sets the main line's service tier; `undefined` clears the Session's tier back to the model's default. */
   async function setServiceTier(sessionId: string, serviceTier: string | undefined): Promise<string> {
-    return client().call("session.model.update", {
+    const normalized = serviceTier === undefined || serviceTier === "" ? undefined : serviceTier
+    const outcome = await client().call("session.model.update", {
       sessionId,
       branchId: MAIN_BRANCH,
-      modelPreferences: { serviceTier: serviceTier === undefined || serviceTier === "" ? { action: "clear" } : serviceTier },
+      modelPreferences: { serviceTier: normalized ?? { action: "clear" } },
     }, readConfigurationOutcome)
+    if (outcome === "adopted") adoptServiceTier?.(sessionId, normalized)
+    return outcome
   }
 
   /** Has the main line compact as if the model's window were `tokens` (`startup.autoCompactWindow`), keeping its model; `"auto"` follows the model's window again. */

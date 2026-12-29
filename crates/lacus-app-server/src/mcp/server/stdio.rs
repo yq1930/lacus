@@ -243,8 +243,9 @@ impl Transport<RoleClient> for StdioTransport {
         };
         match next {
             Some(Ok(message)) => Some(message),
-            Some(Err(_)) | None => {
-                let status =
+            other => {
+                let is_decode_error = matches!(other, Some(Err(_)));
+                let base_status =
                     match tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await
                     {
                         Ok(Ok(status)) => {
@@ -255,6 +256,11 @@ impl Transport<RoleClient> for StdioTransport {
                         Ok(Err(_)) => "MCP server exited; status unavailable".into(),
                         Err(_) => "MCP server output closed while it is still running".into(),
                     };
+                let status = if is_decode_error {
+                    format!("MCP server emitted invalid JSON-RPC on stdout; {base_status}")
+                } else {
+                    base_status
+                };
                 if let Some(drained) = self.drained.as_mut() {
                     let _ = tokio::time::timeout(Duration::from_millis(500), drained).await;
                     self.drained = None;

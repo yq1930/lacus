@@ -18,6 +18,25 @@ const route = useRoute()
 const router = useRouter()
 const dirty = ref(false)
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+const content = ref<HTMLFieldSetElement>()
+const hasOpenDialog = ref(false)
+let dialogObserver: MutationObserver | undefined
+function syncOpenDialogs(): void {
+  hasOpenDialog.value = content.value?.querySelector("dialog[open]") !== null
+}
+function observeDialogs(): void {
+  dialogObserver?.disconnect()
+  dialogObserver = undefined
+  const el = content.value
+  if (el === undefined) {
+    hasOpenDialog.value = false
+    return
+  }
+  syncOpenDialogs()
+  if (typeof MutationObserver !== "function") return
+  dialogObserver = new MutationObserver(syncOpenDialogs)
+  dialogObserver.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
+}
 provide(settingsDirtyKey, dirty)
 const search = ref("")
 const groups = SETTINGS_GROUPS.map((label) => ({
@@ -44,8 +63,16 @@ function beforeUnload(event: BeforeUnloadEvent): void {
 }
 onBeforeRouteLeave(allowLeave)
 onBeforeRouteUpdate(allowLeave)
-onMounted(() => window.addEventListener("beforeunload", beforeUnload))
-onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload))
+onMounted(() => {
+  window.addEventListener("beforeunload", beforeUnload)
+  observeDialogs()
+})
+watch(content, observeDialogs)
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", beforeUnload)
+  dialogObserver?.disconnect()
+  dialogObserver = undefined
+})
 </script>
 
 <template>
@@ -71,7 +98,11 @@ onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload))
         <RouterLink class="ui-icon-button" data-variant="ghost" :to="parent" :aria-label="t('back')"><ArrowLeft aria-hidden="true" /></RouterLink>
         <span>{{ t(category ?? 'settings') }}</span>
       </div>
-      <fieldset class="settings-content" :disabled="connection.phase !== 'connected' && !offline">
+      <fieldset
+        ref="content"
+        class="settings-content"
+        :disabled="connection.phase !== 'connected' && !offline && !hasOpenDialog"
+      >
         <RouterView v-slot="{ Component }"><component :is="Component" :key="route.path" /></RouterView>
       </fieldset>
     </div>

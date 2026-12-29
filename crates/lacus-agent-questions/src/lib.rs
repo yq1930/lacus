@@ -84,12 +84,9 @@ struct QuestionInput {
     question: String,
     options: Vec<OptionInput>,
     #[serde(default)]
-    multi_select: bool,
-    #[serde(default = "allowed")]
-    allow_custom: bool,
-}
-fn allowed() -> bool {
-    true
+    multi_select: Option<bool>,
+    #[serde(default)]
+    allow_custom: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,7 +95,7 @@ struct OptionInput {
     #[serde(rename = "description")]
     _description: Option<String>,
     #[serde(rename = "recommended", default)]
-    _recommended: bool,
+    _recommended: Option<bool>,
     preview: Option<String>,
 }
 
@@ -161,8 +158,8 @@ fn parse(input: serde_json::Map<String, Value>) -> Result<Vec<Question>, String>
                 id,
                 question: question.question,
                 labels,
-                multi_select: question.multi_select,
-                allow_custom: question.allow_custom,
+                multi_select: question.multi_select.unwrap_or(false),
+                allow_custom: question.allow_custom.unwrap_or(true),
             })
         })
         .collect()

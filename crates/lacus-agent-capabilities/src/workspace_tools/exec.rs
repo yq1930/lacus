@@ -2123,9 +2123,16 @@ pub fn format_offload_preview(
         if full.len() <= max {
             return full;
         }
-        let head_part = focused_head_lines(&full, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+        let (focus_start, focused) = focused_head_lines(&full, OFFLOAD_HEAD_BYTES);
+        let mut head_part = focused.trim_end_matches('\n');
         let reserve = marker(full.len() as u64).len() + 2;
-        let tail_budget = max.saturating_sub(head_part.len() + reserve);
+        let mut tail_budget = max.saturating_sub(head_part.len() + reserve);
+        if focus_start > 0
+            && focus_start.saturating_add(head_part.len()) >= full.len().saturating_sub(tail_budget)
+        {
+            head_part = head_lines(&full, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+            tail_budget = max.saturating_sub(head_part.len() + reserve);
+        }
         let tail_part = tail_lines(&full, tail_budget);
         let tail_part = tail_part.strip_prefix('\n').unwrap_or(tail_part);
         let shown = head_part.len() + tail_part.len();
@@ -2141,7 +2148,8 @@ pub fn format_offload_preview(
     let tail_sanitized = truncate_preview_long_lines(&compact_build_and_test_noise(
         &collapse_repeated_lines(&sanitize(tail)),
     ));
-    let head_part = focused_head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES).trim_end_matches('\n');
+    let (_, focused_head) = focused_head_lines(&head_sanitized, OFFLOAD_HEAD_BYTES);
+    let head_part = focused_head.trim_end_matches('\n');
     let reserve = marker(total_bytes).len() + 2;
     let tail_budget = max.saturating_sub(head_part.len() + reserve);
     let tail_part = tail_lines(&tail_sanitized, tail_budget);
@@ -2153,14 +2161,14 @@ pub fn format_offload_preview(
 
 /// Picks a failure-focused window when the head starts with low-signal output
 /// and a clear error/failure appears later in the same buffer; otherwise falls
-/// back to the standard leading lines.
-fn focused_head_lines(text: &str, max: usize) -> &str {
+/// back to the standard leading lines. Returns `(start_offset, slice)`.
+fn focused_head_lines(text: &str, max: usize) -> (usize, &str) {
     if text.len() <= max {
-        return text;
+        return (0, text);
     }
     let plain_head = head_lines(text, max);
     if contains_failure_signal(plain_head) {
-        return plain_head;
+        return (0, plain_head);
     }
     let mut offset = 0usize;
     let mut line_starts = Vec::new();
@@ -2168,11 +2176,11 @@ fn focused_head_lines(text: &str, max: usize) -> &str {
         line_starts.push(offset);
         if contains_failure_signal(line) {
             let context_start = line_starts[line_starts.len().saturating_sub(3)];
-            return head_lines(&text[context_start..], max);
+            return (context_start, head_lines(&text[context_start..], max));
         }
         offset += line.len() + 1;
     }
-    plain_head
+    (0, plain_head)
 }
 
 fn contains_failure_signal(text: &str) -> bool {
@@ -2458,7 +2466,6 @@ fn truncate_preview_lines(sanitized: &str) -> String {
 }
 
 const FIRST_FAILURE_EXCERPT_MAX_BYTES: usize = 3_072;
-const EXTREME_SINGLE_LINE_OFFLOAD_BYTES: usize = 32_768;
 
 /// Merged canonical output of one command, inline until it outgrows the
 /// budget, then in the output file (TS `ExecOutputCapture`).
@@ -2554,14 +2561,14 @@ impl Capture {
                 return Ok(());
             }
         }
-        // Only force-offload truly huge minified single lines (>32 KiB); modest
-        // 4–32 KiB lines stay inline and get cleanly middle-truncated by
-        // `truncate_inline_long_lines`.
+        // Offload whenever any single line would be truncated inline by
+        // `truncate_inline_long_lines` so the model always gets a recoverable
+        // `outputPath` instead of permanently losing JSON/stack-trace payloads.
         if self.file.is_none()
             && self
                 .inline
                 .split('\n')
-                .any(|line| line.len() > EXTREME_SINGLE_LINE_OFFLOAD_BYTES)
+                .any(|line| line.len() > MAX_INLINE_LINE_BYTES)
         {
             self.create_file().await?;
         }
@@ -2948,11 +2955,42 @@ impl ExecProcess {
         mut self,
         task_id: &str,
         cancel: CancellationToken,
+        file_reads: Option<(Arc<super::FileReads>, PathBuf)>,
+        detect_interactive_stall: bool,
     ) -> (ExecStatus, ToolResult) {
+        let stall_output = self.output.clone();
+        let interactive_stall = async move {
+            if !detect_interactive_stall {
+                std::future::pending::<&'static str>().await
+            } else {
+                const PROMPT_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
+                const POLL_INTERVAL: Duration = Duration::from_secs(2);
+                tokio::time::sleep(PROMPT_IDLE_THRESHOLD).await;
+                loop {
+                    let prompt_match = {
+                        let capture = stall_output.capture.lock().await;
+                        if capture.last_output_at.elapsed() >= PROMPT_IDLE_THRESHOLD {
+                            looks_like_interactive_prompt(&capture.preview)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(kind) = prompt_match {
+                        return kind;
+                    }
+                    tokio::time::sleep(POLL_INTERVAL).await;
+                }
+            }
+        };
+        let mut stalled_prompt: Option<&'static str> = None;
         let observed = tokio::select! {
             biased;
             observed = self.next() => observed.map(Some),
             _ = cancel.cancelled() => Ok(None),
+            kind = interactive_stall => {
+                stalled_prompt = Some(kind);
+                Ok(None)
+            }
         };
         let mut unterminated = None;
         let exit = match &observed {
@@ -2977,6 +3015,13 @@ impl ExecProcess {
                 format!(
                     "exec output offload failed: {}",
                     settled.failure.as_deref().unwrap_or_default()
+                ),
+                "failed",
+            ),
+            _ if let Some(prompt_kind) = stalled_prompt => (
+                ExecStatus::Failed,
+                format!(
+                    "Command stopped early after waiting 15s+ on an interactive {prompt_kind} with non-interactive stdin (/dev/null). Re-run with non-interactive flags (e.g. -y, --yes, --force, or CI=1)."
                 ),
                 "failed",
             ),
@@ -3007,12 +3052,25 @@ impl ExecProcess {
                 "failed",
             ),
         };
-        let note = match exit {
+        let mut note = match exit {
             Some(status) if !status.success() && settled.failure.is_none() => {
                 self.format_exit_failure_note(status, &settled)
             }
             _ => summary.clone(),
         };
+        if status != ExecStatus::Cancelled
+            && unterminated.is_none()
+            && settled.failure.is_none()
+            && let Some((reads, cwd)) = file_reads
+        {
+            let externally_changed = reads.externally_modified_paths(&cwd).await;
+            if !externally_changed.is_empty() {
+                note.push_str(&format!(
+                    "\n[Files modified on disk during command (re-read before editing): {}]",
+                    externally_changed.join(", ")
+                ));
+            }
+        }
         let mut structured = object(json!({
             "type": "finished",
             "status": name,
@@ -3022,6 +3080,9 @@ impl ExecProcess {
             "timedOut": name == "timed_out",
             "summary": summary,
         }));
+        if stalled_prompt.is_some() {
+            structured.insert("code".into(), "exec_interactive_stall".into());
+        }
         if let Some(path) = &settled.output_path {
             structured.insert("outputPath".into(), path.clone().into());
         }
@@ -3347,6 +3408,7 @@ async fn run_process(
     }
     if background {
         return hand_off(
+            tools,
             branch,
             call,
             context,
@@ -3467,7 +3529,7 @@ async fn run_process(
         None => futures_util::FutureExt::now_or_never(process.next()),
     };
     let Some(observed) = observed else {
-        return hand_off(branch, call, context, request, process, why, &cancel).await;
+        return hand_off(tools, branch, call, context, request, process, why, &cancel).await;
     };
     let exit = match observed {
         Ok(Observed::Exited(status)) => status,
@@ -3601,7 +3663,9 @@ enum HandOff {
 
 /// Moves a running command to this branch's BackgroundExec. Its answer
 /// observed no exit: the call saw that the command started and nothing more.
+#[allow(clippy::too_many_arguments)]
 async fn hand_off(
+    tools: &WorkspaceTools,
     branch: &Branch,
     call: &ToolCall,
     context: &ToolExecutionContext,
@@ -3647,6 +3711,10 @@ async fn hand_off(
         HandOff::Requested => 0,
         HandOff::Waited | HandOff::Moved => process.wall_time_ms(),
     };
+    let file_reads = branch
+        .service::<super::FileReads>()
+        .ok()
+        .map(|reads| (reads, tools.cwd.clone()));
     let started = background
         .start(
             StartRequest {
@@ -3663,6 +3731,8 @@ async fn hand_off(
                     .take(DESCRIPTION_CHARS)
                     .collect(),
                 output_path: output_path.clone(),
+                file_reads,
+                detect_interactive_stall: !matches!(why, HandOff::Requested),
             },
             process,
         )

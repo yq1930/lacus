@@ -1110,7 +1110,18 @@ impl McpServer {
                         if self.failure() == previous {
                             self.set_failure(error.to_string());
                         }
-                        closed.await.map_err(|_| McpServerError::Cleanup)??;
+                        match closed.await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(cleanup_error)) => {
+                                tracing::debug!(
+                                    error = %cleanup_error,
+                                    "MCP failed-init transport cleanup error"
+                                );
+                            }
+                            Err(_) => {
+                                tracing::debug!("MCP failed-init transport cleanup channel closed");
+                            }
+                        }
                         return Err(init_error);
                     }
                 }
@@ -1347,6 +1358,10 @@ impl McpServer {
                 McpServerError::InsufficientScope(scopes.clone())
             }
             Some(McpServerError::SessionExpired) => McpServerError::SessionExpired,
+            Some(McpServerError::Timeout { millis, origin }) => McpServerError::Timeout {
+                millis: *millis,
+                origin,
+            },
             _ => McpServerError::RequestFailed,
         }
     }
@@ -1619,34 +1634,31 @@ async fn save_mcp_offload(
     full: String,
     target: Option<&McpOutputTarget>,
 ) -> std::io::Result<PathBuf> {
-    let full = Arc::new(full);
-    if let Some(target) = target {
-        let directory = target.directory.clone();
-        let text = full.clone();
-        let written =
-            tokio::task::spawn_blocking(move || write_mcp_offload_in(&directory, &text)).await;
-        if let Ok(Ok(path)) = written {
-            match target
-                .files
-                .0
-                .register(target.session_id.clone(), path.clone())
-                .await
-            {
-                Ok(()) => return Ok(path),
-                Err(_) => {
-                    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
-                }
-            }
+    let Some(target) = target else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "No session-scoped output directory available for MCP offload",
+        ));
+    };
+    let directory = target.directory.clone();
+    let path = tokio::task::spawn_blocking(move || write_mcp_offload_in(&directory, &full))
+        .await
+        .map_err(std::io::Error::other)??;
+    match target
+        .files
+        .0
+        .register(target.session_id.clone(), path.clone())
+        .await
+    {
+        Ok(()) => Ok(path),
+        Err(err) => {
+            let cleanup_path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&cleanup_path)).await;
+            Err(std::io::Error::other(format!(
+                "Failed to register MCP offload file: {err}"
+            )))
         }
     }
-    tokio::task::spawn_blocking(move || write_mcp_offload(&full))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-fn write_mcp_offload(full: &str) -> std::io::Result<PathBuf> {
-    let directory = std::env::temp_dir().join("lacus-mcp-output");
-    write_mcp_offload_in(&directory, full)
 }
 
 fn write_mcp_offload_in(directory: &Path, full: &str) -> std::io::Result<PathBuf> {

@@ -146,7 +146,11 @@ impl Connection {
         if params.before == Some(0) {
             return Err(RpcError::invalid("before must be at least 1"));
         }
-        if params.latest_turn && params.limit.is_some_and(|limit| limit > HISTORY_TURN_LIMIT) {
+        if params.latest_turn
+            && params
+                .limit
+                .is_some_and(|limit| limit == 0 || limit > HISTORY_TURN_LIMIT)
+        {
             return Err(RpcError::invalid(format!(
                 "latestTurn limit must be between 1 and {HISTORY_TURN_LIMIT}"
             )));
@@ -157,8 +161,11 @@ impl Connection {
             params.limit.unwrap_or(HISTORY_PAGE_LIMIT)
         };
         let window = params.latest_turn || params.before.is_some();
+        if window && limit == 0 {
+            return Err(RpcError::invalid("history window limit must be at least 1"));
+        }
         if let Some(before) = params.state_before
-            && (window || before == 0 || limit > HISTORY_PAGE_LIMIT)
+            && (window || before == 0 || limit == 0 || limit > HISTORY_PAGE_LIMIT)
         {
             return Err(RpcError::invalid("Invalid state history range or limit"));
         }
@@ -299,12 +306,36 @@ impl Connection {
             .history_page(&params.session_id, branch, after, limit, through)
             .await
             .map_err(history_error)?;
-        let next_after = events.last().map_or(after, |event| event.sequence);
+        let version = self.protocol_version();
+        let mut visible_events = Vec::with_capacity(events.len());
+        let mut bytes = 0usize;
+        let mut next_after = after;
+        for event in events {
+            let seq = event.sequence;
+            if let Some(visible) = wire::ProductEvent::new(event, version) {
+                let size = serde_json::to_vec(&visible)
+                    .map_err(|error| RpcError::wire(-32603, error.to_string()))?
+                    .len();
+                if size > HISTORY_FRAME_BYTES {
+                    if visible_events.is_empty() {
+                        return Err(RpcError::app(
+                            -32000,
+                            "history_too_large",
+                            "A history event exceeds the frame limit",
+                        ));
+                    }
+                    break;
+                }
+                if !visible_events.is_empty() && bytes + size > HISTORY_FRAME_BYTES {
+                    break;
+                }
+                bytes += size;
+                visible_events.push(visible);
+            }
+            next_after = seq;
+        }
         Ok(Reply::History(wire::HistoryResult {
-            events: events
-                .into_iter()
-                .filter_map(|event| wire::ProductEvent::new(event, self.protocol_version()))
-                .collect(),
+            events: visible_events,
             through,
             next_after,
             done: next_after == through,

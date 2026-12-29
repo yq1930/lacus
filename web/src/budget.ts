@@ -93,13 +93,61 @@ function trailing(text: string): number | undefined {
   return found !== undefined && found[1].trim() === "" ? found[0] : undefined
 }
 
+/**
+ * Masks fenced code blocks, inline backtick spans, and quoted string literals
+ * with spaces (preserving length) so verbose `use/spend N tokens` checks ignore
+ * code snippets and quoted examples, matching `crates/lacus-goal/src/budget.rs`.
+ */
+function maskCodeAndQuotes(text: string): string {
+  const out: string[] = []
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]!
+    if (ch === "`") {
+      let ticks = 0
+      while (i + ticks < text.length && text[i + ticks] === "`") ticks++
+      out.push(" ".repeat(ticks))
+      i += ticks
+      while (i < text.length) {
+        if (text[i] === "`" && text.slice(i, i + ticks) === "`".repeat(ticks)) {
+          out.push(" ".repeat(ticks))
+          i += ticks
+          break
+        }
+        out.push(text[i] === "\n" ? "\n" : " ")
+        i++
+      }
+      continue
+    }
+    if (ch === "\"" || (ch === "'" && (i === 0 || !/[A-Za-z0-9]/.test(text[i - 1]!)))) {
+      let end = -1
+      for (let j = i + 1; j < text.length; j++) {
+        if (text[j] === ch || text[j] === "\n") {
+          end = j
+          break
+        }
+      }
+      if (end !== -1 && text[end] === ch) {
+        const span = end - i + 1
+        out.push(" ".repeat(span))
+        i += span
+        continue
+      }
+    }
+    out.push(ch)
+    i++
+  }
+  return out.join("")
+}
+
 function verbose(text: string): number | undefined {
+  const masked = maskCodeAndQuotes(text)
   // ASCII lowercasing keeps every offset.
-  const lower = text.replace(/[A-Z]/g, (c) => c.toLowerCase())
+  const lower = masked.replace(/[A-Z]/g, (c) => c.toLowerCase())
   for (const verb of ["use", "spend"]) {
     for (let at = lower.indexOf(verb); at !== -1; at = lower.indexOf(verb, at + verb.length)) {
       if (wordChar(lower[at - 1])) continue
-      const rest = text.slice(at + verb.length)
+      const rest = masked.slice(at + verb.length)
       const gap = spaces(rest)
       if (gap === 0) continue
       const found = amount(rest.slice(gap), false)

@@ -787,6 +787,47 @@ fn build_http_headers(
     build_http_headers_for_route(connection, BackendRoute::OpenAICompatible, content_type)
 }
 
+fn has_ambient_proxy_for(url: &url::Url) -> bool {
+    let env_non_empty = |keys: &[&str]| {
+        keys.iter().any(|key| {
+            std::env::var(key)
+                .ok()
+                .is_some_and(|val| !val.trim().is_empty())
+        })
+    };
+    let configured = match url.scheme() {
+        "https" => env_non_empty(&["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]),
+        "http" => env_non_empty(&["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]),
+        _ => false,
+    };
+    if !configured {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(no_proxy) = std::env::var(key) {
+            for raw in no_proxy.split(',') {
+                let entry = raw.trim().to_ascii_lowercase();
+                if entry.is_empty() {
+                    continue;
+                }
+                if entry == "*" {
+                    return false;
+                }
+                let entry_host = entry.split(':').next().unwrap_or(&entry);
+                let bare = entry_host.trim_start_matches('.');
+                if host_lower == bare || host_lower.ends_with(&format!(".{bare}")) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn is_benchmark_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -850,10 +891,11 @@ async fn validate_download_url(
                 }
                 return Err(format!("Image host {host:?} did not resolve to any address"));
             }
-            if has_proxy && addrs.iter().all(|ip| is_benchmark_ip(*ip)) {
-                // Fake-IP DNS proxies (e.g. Clash/Mihomo/Surge) synthesize
-                // 198.18.0.0/15 locally; defer hostname resolution to the proxy.
-                return Ok(Vec::new());
+            if addrs.iter().all(|ip| is_benchmark_ip(*ip)) {
+                // Fake-IP DNS proxies (e.g. Clash/Mihomo/Surge TUN or proxy)
+                // synthesize 198.18.0.0/15 locally: defer to the proxy when one
+                // is configured, or pin directly to the TUN Fake-IP otherwise.
+                return Ok(if has_proxy { Vec::new() } else { addrs });
             }
             if let Some(bad) = addrs
                 .iter()
@@ -890,7 +932,7 @@ async fn download_image_url(
     let mut current_url =
         url::Url::parse(url_str).map_err(|e| format!("Invalid image URL from provider: {e}"))?;
     let mut hop_trusted = trusted_origin.filter(|origin| !origin.trim().is_empty());
-    let has_proxy = network
+    let explicit_proxy = network
         .proxy
         .as_deref()
         .map(str::trim)
@@ -898,6 +940,7 @@ async fn download_image_url(
     let timeout = network.timeout_ms.map(std::time::Duration::from_millis);
     let mut followed = 0usize;
     loop {
+        let has_proxy = explicit_proxy || has_ambient_proxy_for(&current_url);
         let validated_ips =
             race_abort(&signal, validate_download_url(&current_url, hop_trusted, has_proxy))
                 .await?;

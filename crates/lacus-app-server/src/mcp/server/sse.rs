@@ -189,6 +189,9 @@ impl Transport<RoleClient> for SseTransport {
             {
                 return Err(McpServerError::InsufficientScope(scopes));
             }
+            if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+                return Err(McpServerError::SessionExpired);
+            }
             if !response.status().is_success() {
                 return Err(McpServerError::RequestFailed);
             }

@@ -131,18 +131,158 @@ pub(crate) fn reserved(
         }
         Some("execute_process") => {
             // A persistent shell keeps the directory its last command left;
-            // `exec` and `terminal_run` start in the Session's directory.
+            // `exec`, `terminal_run`, and `evaluate_candidates` start in the Session's directory.
             let dir = match input("cwd") {
                 Some(cwd) => paths.resolve(Some(&paths.workspace), cwd),
-                None if matches!(call.name.as_str(), "exec" | "terminal_run") => {
+                None if matches!(
+                    call.name.as_str(),
+                    "exec" | "terminal_run" | "evaluate_candidates"
+                ) =>
+                {
                     Some(paths.workspace.clone())
                 }
                 None => None,
             };
-            paths.script(input("command")?, &[dir], 0)
+            let command = input("command").or_else(|| {
+                (call.name == "evaluate_candidates")
+                    .then(|| input("verifyCommand"))
+                    .flatten()
+            })?;
+            paths.script(command, &[dir], 0)
         }
         _ => None,
     }
+}
+
+/// Extracts only the target file operands of an in-place `sed -i` / `perl -i`
+/// invocation, skipping `-e`/`-f`/`-E` expressions, BSD `sed -i ''` backup
+/// suffix, and the first positional script when no `-e`/`-f` flag was given,
+/// so regex metacharacters like `$` or `$1` are never misread as shell paths.
+fn inplace_script_targets(program: &str, args: &[String]) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut has_explicit_script = false;
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            targets.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if program == "sed" {
+            if arg == "-e" || arg == "-f" || arg == "--expression" || arg == "--file" {
+                has_explicit_script = true;
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--expression=") || arg.starts_with("--file=") {
+                has_explicit_script = true;
+                i += 1;
+                continue;
+            }
+            if arg == "-i" {
+                // Only skip BSD/macOS empty backup extension `sed -i '' ...`;
+                // never skip non-empty dotfile names (e.g. GNU `sed -e '...' -i .bashrc`).
+                if args.get(i + 1).is_some_and(|next| next.is_empty()) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix('-')
+                && !rest.is_empty()
+            {
+                // Scan bundled short flags left-to-right (`-ne'...'`, `-Ee '...'`, `-i.bak`).
+                let mut consumes_next = false;
+                let mut chars = rest.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        'e' | 'f' => {
+                            has_explicit_script = true;
+                            if chars.peek().is_none() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        'i' => {
+                            // Anything remaining in the same token is the backup suffix.
+                            if chars.peek().is_none()
+                                && args.get(i + 1).is_some_and(|next| next.is_empty())
+                            {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+            targets.push(arg.clone());
+            i += 1;
+        } else {
+            // perl
+            if arg == "-e" || arg == "-E" {
+                has_explicit_script = true;
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix('-')
+                && !rest.is_empty()
+            {
+                // Scan bundled short flags left-to-right and stop immediately at
+                // value-consuming flags (`i`, `I`, `M`, `m`, `F`, `x`, `0`, `C`, `d`)
+                // so backup suffixes like `-i.save` never trigger `-e`.
+                let mut consumes_next = false;
+                let mut chars = rest.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        'e' | 'E' => {
+                            has_explicit_script = true;
+                            if chars.peek().is_none() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        'I' | 'M' | 'm' | 'F' => {
+                            if chars.peek().is_none() {
+                                consumes_next = true;
+                            }
+                            break;
+                        }
+                        'i' | 'x' | '0' | 'C' | 'd' => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                i += if consumes_next { 2 } else { 1 };
+                continue;
+            }
+            targets.push(arg.clone());
+            i += 1;
+        }
+    }
+    if !has_explicit_script && !targets.is_empty() {
+        targets.remove(0);
+    }
+    targets
 }
 
 struct Paths {
@@ -316,9 +456,16 @@ impl Paths {
             "tee" | "touch" | "mkdir" | "truncate" => self
                 .writes_protected(dir, operands)
                 .then_some(CONFIGURATION),
-            "sed" | "perl" if args.iter().any(|arg| arg.starts_with("-i")) => self
-                .writes_protected(dir, operands)
-                .then_some(CONFIGURATION),
+            "sed" | "perl"
+                if args
+                    .iter()
+                    .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
+                    || (program == "perl" && short_flag(args, 'i')) =>
+            {
+                let targets = inplace_script_targets(program, args);
+                self.writes_protected(dir, &targets)
+                    .then_some(CONFIGURATION)
+            }
             "chmod" => {
                 let targets = operands.get(1..).unwrap_or_default();
                 targets

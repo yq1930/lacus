@@ -43,8 +43,9 @@ Compare ONLY concrete evidence: verification pass/fail outcomes, completeness ag
 Rules:
 - A candidate that passed real verification ALWAYS beats a candidate that failed verification.
 - Among passing candidates, pick the one with highest correctness, best edge-case safety, and cleanest minimal scope.
+- If ALL candidates are defective, incomplete, hacky, or fail acceptance criteria, output `WINNER: NONE` and explain why none should be merged.
 Output format:
-WINNER: <exact candidate label>
+WINNER: <exact candidate label, or NONE>
 RANKING: <label1> > <label2> [> <label3> ...]
 RATIONALE:
 - Concise bullet points explaining concrete technical differences (at most 5 bullets).";
@@ -417,19 +418,24 @@ impl EvaluateCandidatesHandler {
         }
         // Promote the Comparative Judge's chosen WINNER to rank #1 when allowed
         // (never overriding an objectively verified passing candidate with a failed one).
+        let mut judge_rejected_all = false;
         if let Some((_, verdict)) = &judge_summary
             && let Some(winner_label) = parse_judge_winner(verdict)
-            && let Some(pos) = ranked_indices
+        {
+            if winner_label.eq_ignore_ascii_case("none") {
+                judge_rejected_all = true;
+            } else if let Some(pos) = ranked_indices
                 .iter()
                 .position(|&idx| reports[idx].label.eq_ignore_ascii_case(winner_label))
-        {
-            let chosen_idx = ranked_indices[pos];
-            let eligible = !run_verify
-                || passing_count == 0
-                || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed);
-            if eligible {
-                ranked_indices.remove(pos);
-                ranked_indices.insert(0, chosen_idx);
+            {
+                let chosen_idx = ranked_indices[pos];
+                let eligible = !run_verify
+                    || passing_count == 0
+                    || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed);
+                if eligible {
+                    ranked_indices.remove(pos);
+                    ranked_indices.insert(0, chosen_idx);
+                }
             }
         }
 
@@ -530,15 +536,24 @@ impl EvaluateCandidatesHandler {
                 "WARNING: All candidates failed verification (no branch is recommended for merge; fix or regenerate before calling `apply`)."
                     .to_owned(),
             );
+        } else if judge_rejected_all {
+            lines.push(String::new());
+            lines.push(
+                "WARNING: Comparative Judge returned WINNER: NONE (all candidates had defects or missed acceptance criteria; no branch is recommended for merge)."
+                    .to_owned(),
+            );
         }
-        let top_branch = if all_candidates_failed {
+        let top_branch = if all_candidates_failed || judge_rejected_all {
             None
         } else {
             ranked_indices.first().map(|&i| reports[i].branch.as_str())
         };
         let mut structured = serde_json::Map::new();
         structured.insert("recommendedBranch".into(), json!(top_branch));
-        structured.insert("allCandidatesFailed".into(), json!(all_candidates_failed));
+        structured.insert(
+            "allCandidatesFailed".into(),
+            json!(all_candidates_failed || judge_rejected_all),
+        );
         structured.insert("candidates".into(), json!(structured_candidates));
         if let Some((judge_model, verdict)) = judge_summary {
             structured.insert("judgeModel".into(), json!(judge_model));
@@ -573,10 +588,19 @@ impl EvaluateCandidatesHandler {
         if super::is_test_or_local_model(&judge_model) {
             return None;
         }
+        const TOTAL_JUDGE_BUDGET: usize = 36_000;
         let mut sections = Vec::new();
         if !goal.trim().is_empty() {
-            sections.push(format!("## Task Goal & Acceptance Criteria\n{}", clip_chars(goal.trim(), 2_000)));
+            sections.push(format!(
+                "## Task Goal & Acceptance Criteria\n{}",
+                clip_chars(goal.trim(), 2_000)
+            ));
         }
+        let header_chars: usize = sections.iter().map(|s| s.chars().count() + 2).sum();
+        let per_candidate_budget = TOTAL_JUDGE_BUDGET
+            .saturating_sub(header_chars)
+            / reports.len().max(1);
+        let per_candidate_diff_budget = per_candidate_budget.saturating_sub(1_600).max(2_400);
         for report in reports {
             let verify_line = match &report.verify {
                 Some(v) => format!(
@@ -600,7 +624,7 @@ impl EvaluateCandidatesHandler {
                 report.shortstat,
                 report.files_changed.join(", "),
                 verify_line,
-                report.diff_excerpt
+                clip_chars(&report.diff_excerpt, per_candidate_diff_budget)
             ));
         }
         let request = AuxiliaryRequest {
@@ -609,7 +633,7 @@ impl EvaluateCandidatesHandler {
                 role: Role::User,
                 content: MessageContent::Parts(vec![MessagePart::Text {
                     provider_metadata: None,
-                    text: clip_chars(&sections.join("\n\n"), 24_000),
+                    text: clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET),
                     start_time: None,
                     end_time: None,
                 }]),
@@ -1228,9 +1252,13 @@ fn parse_judge_winner(verdict: &str) -> Option<&str> {
         else {
             continue;
         };
-        let candidate = rest
+        let without_parens = rest.split('(').next().unwrap_or(rest);
+        let candidate = without_parens
             .trim()
-            .trim_matches(|character: char| character.is_whitespace() || matches!(character, '`' | '*' | '_' | '"' | '\''))
+            .trim_matches(|character: char| {
+                character.is_whitespace()
+                    || matches!(character, '`' | '*' | '_' | '"' | '\'' | '[' | ']')
+            })
             .trim();
         if !candidate.is_empty() {
             return Some(candidate);

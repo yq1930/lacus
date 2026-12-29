@@ -427,6 +427,25 @@ impl Service {
     async fn lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
         self.lock_path(&self.path, cancel).await
     }
+    /// Acquires the account file lock without aborting on `self.stopping` (within
+    /// a bounded deadline) so an already-rotated single-use refresh token is
+    /// still persisted to disk during shutdown.
+    async fn lease_for_persist(&self) -> Result<FileLease> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let cancel = CancellationToken::new();
+        loop {
+            match self.files.lock(&self.path, &cancel).await {
+                Ok(lease) => return Ok(lease),
+                Err(FileStorageError::Locked) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(OAuthError::Closed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     async fn refresh_lease(&self, cancel: &CancellationToken) -> Result<FileLease> {
         self.lock_path(&self.refresh_lock_path, cancel).await
     }
@@ -1128,18 +1147,34 @@ impl Service {
             ])
             .send();
         // Do not abort an in-flight rotating refresh token exchange on caller
-        // cancellation: the server may have already consumed the old single-use
-        // refresh token, so let the bounded HTTP request finish and persist the
-        // new token before returning `OAuthError::Cancelled` to the caller.
-        let response = tokio::select! {
-            biased;
-            _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-            response = sent => response.map_err(|_| OAuthError::Transient(None))?,
+        // cancellation or shutdown: the server may have already consumed the
+        // old single-use refresh token, so let the bounded HTTP request finish
+        // and persist the new token before returning Cancelled / Closed.
+        let response = {
+            let mut sent = std::pin::pin!(sent);
+            tokio::select! {
+                biased;
+                response = &mut sent => response.map_err(|_| OAuthError::Transient(None))?,
+                _ = self.stopping.cancelled() => {
+                    match tokio::time::timeout(Duration::from_secs(15), sent).await {
+                        Ok(Ok(response)) => response,
+                        _ => return Err(OAuthError::Closed),
+                    }
+                }
+            }
         };
-        let (status, value) = tokio::select! {
-            biased;
-            _ = self.stopping.cancelled() => return Err(OAuthError::Closed),
-            result = response_json(response) => result?,
+        let (status, value) = {
+            let mut body = std::pin::pin!(response_json(response));
+            tokio::select! {
+                biased;
+                result = &mut body => result?,
+                _ = self.stopping.cancelled() => {
+                    match tokio::time::timeout(Duration::from_secs(10), body).await {
+                        Ok(result) => result?,
+                        Err(_) => return Err(OAuthError::Closed),
+                    }
+                }
+            }
         };
         let error = if status.is_success() {
             None
@@ -1156,7 +1191,7 @@ impl Service {
         } else {
             None
         };
-        let mut lease = self.lease(&CancellationToken::new()).await?;
+        let mut lease = self.lease_for_persist().await?;
         let current = self.read(&mut lease, &CancellationToken::new()).await?;
         if (
             current

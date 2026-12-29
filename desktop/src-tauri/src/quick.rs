@@ -39,6 +39,13 @@ const DROP: f64 = 0.22;
 const READY_WAIT: Duration = Duration::from_millis(2500);
 
 #[derive(Default)]
+struct ReadyGate {
+    generation: u64,
+    setup_done: bool,
+    ready_pending: bool,
+}
+
+#[derive(Default)]
 pub struct QuickEntry {
     /// The shortcut registered now.
     shortcut: Mutex<Option<Shortcut>>,
@@ -46,6 +53,9 @@ pub struct QuickEntry {
     changing: tokio::sync::Mutex<()>,
     /// The window's page has drawn, so showing it shows the box at once.
     ready: AtomicBool,
+    /// Coordinates `quick_entry_ready` IPC with `make_panel()` / `place()` so
+    /// the window is never shown before its panel class and position are set.
+    ready_gate: Mutex<ReadyGate>,
     /// The window is the panel (`make_panel`), which takes the keyboard
     /// without activating Lacus; otherwise showing it activates Lacus.
     panel: AtomicBool,
@@ -139,6 +149,12 @@ pub fn toggle(app: &AppHandle) {
         return;
     };
     let generation = desktop.quick.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut gate = desktop.quick.ready_gate.lock().unwrap();
+        gate.generation = generation;
+        gate.setup_done = false;
+        gate.ready_pending = false;
+    }
     url.set_fragment(None);
     url.set_query(None);
     url.set_path("/quick");
@@ -186,6 +202,21 @@ pub fn toggle(app: &AppHandle) {
         }
     });
     place(app, &quick);
+    let ready_arrived_early = {
+        let mut gate = desktop.quick.ready_gate.lock().unwrap();
+        if gate.generation == generation {
+            gate.setup_done = true;
+            gate.ready_pending
+        } else {
+            false
+        }
+    };
+    if ready_arrived_early
+        && desktop.quick.generation.load(Ordering::Acquire) == generation
+        && !desktop.quick.ready.swap(true, Ordering::AcqRel)
+    {
+        show(app, &quick);
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(READY_WAIT).await;
@@ -354,6 +385,10 @@ pub fn discard(app: &AppHandle) {
         let desktop = app.state::<Arc<Desktop>>();
         desktop.quick.generation.fetch_add(1, Ordering::AcqRel);
         desktop.quick.panel.store(false, Ordering::Release);
+        let mut gate = desktop.quick.ready_gate.lock().unwrap();
+        gate.generation = 0;
+        gate.setup_done = false;
+        gate.ready_pending = false;
     }
     if let Some(quick) = app.get_webview_window(LABEL) {
         let _ = quick.destroy();
@@ -424,23 +459,27 @@ fn window_generation(window: &WebviewWindow) -> Option<u64> {
         .and_then(|(_, value)| value.parse().ok())
 }
 
-/// The box's page has drawn: a window waiting for it shows now.
+/// The box's page has drawn: a window waiting for it shows now, once
+/// `make_panel` and `place` have completed.
 #[tauri::command]
 pub fn quick_entry_ready(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    let current = app
-        .state::<Arc<Desktop>>()
-        .quick
-        .generation
-        .load(Ordering::Acquire);
-    if is_quick(&app, &window)?
-        && window_generation(&window) == Some(current)
-        && !app
-            .state::<Arc<Desktop>>()
-            .quick
-            .ready
-            .swap(true, Ordering::AcqRel)
-    {
-        show(&app, &window);
+    let desktop = app.state::<Arc<Desktop>>();
+    let current = desktop.quick.generation.load(Ordering::Acquire);
+    if is_quick(&app, &window)? && window_generation(&window) == Some(current) {
+        let can_show = {
+            let mut gate = desktop.quick.ready_gate.lock().unwrap();
+            if gate.generation != current {
+                false
+            } else if gate.setup_done {
+                true
+            } else {
+                gate.ready_pending = true;
+                false
+            }
+        };
+        if can_show && !desktop.quick.ready.swap(true, Ordering::AcqRel) {
+            show(&app, &window);
+        }
     }
     Ok(())
 }

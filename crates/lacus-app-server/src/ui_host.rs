@@ -502,18 +502,20 @@ impl UiHost {
     }
 
     pub fn status(&self, hub: &ConnectionHub) -> UiStatusResult {
-        let instances = self.instances.lock().expect("ui registry");
-        let mut listed: Vec<UiInstance> = instances
-            .iter()
-            .map(|(id, instance)| UiInstance {
-                ui_id: id.clone(),
-                session_id: instance.session_id.clone(),
-                kind: instance.kind.clone(),
-                since_ms: instance.since.elapsed().as_millis() as u64,
-                generation: instance.generation,
-                state: instance.state(),
-            })
-            .collect();
+        let mut listed: Vec<UiInstance> = {
+            let instances = self.instances.lock().expect("ui registry");
+            instances
+                .iter()
+                .map(|(id, instance)| UiInstance {
+                    ui_id: id.clone(),
+                    session_id: instance.session_id.clone(),
+                    kind: instance.kind.clone(),
+                    since_ms: instance.since.elapsed().as_millis() as u64,
+                    generation: instance.generation,
+                    state: instance.state(),
+                })
+                .collect()
+        };
         listed.sort_by(|a, b| b.since_ms.cmp(&a.since_ms).then(a.ui_id.cmp(&b.ui_id)));
         UiStatusResult {
             instances: listed,
