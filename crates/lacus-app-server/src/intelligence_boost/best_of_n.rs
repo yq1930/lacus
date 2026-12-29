@@ -749,6 +749,16 @@ impl EvaluateCandidatesHandler {
         {
             return err_result(format!("Winner branch `{winner}` does not exist."));
         }
+        // Refuse if the winning candidate worktree still has uncommitted edits
+        // or untracked files so merging + cleaning up never loses code silently.
+        if let Some(winner_wt) = worktrees_by_branch.get(&winner)
+            && git_has_uncommitted(winner_wt).await
+        {
+            return err_result(format!(
+                "Refused to merge winner branch `{winner}`: its worktree at `{}` still has uncommitted changes or untracked files. Commit them in that worktree before applying.",
+                winner_wt.display()
+            ));
+        }
         // Refuse if leader working tree has uncommitted tracked edits so user work is safe.
         let mut status_cmd = git_workspace::git(&repo_root);
         status_cmd.args(["status", "--porcelain", "--untracked-files=no"]);
@@ -832,6 +842,9 @@ impl EvaluateCandidatesHandler {
                     _ => false,
                 };
                 if !allowed {
+                    continue;
+                }
+                if target_branch == winner && git_has_uncommitted(wt_path).await {
                     continue;
                 }
                 let mut rm = git_workspace::git(&repo_root);

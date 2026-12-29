@@ -149,7 +149,11 @@ pub fn source_declaration() -> SourceDeclaration {
                 }
             }
         }),
-        user_only: vec!["/searchService".into(), "/allowPrivateHosts".into()],
+        user_only: vec![
+            "/searchService".into(),
+            "/allowPrivateHosts".into(),
+            "/proxy".into(),
+        ],
     }
 }
 

@@ -419,7 +419,7 @@ pub(super) fn read(
     waited: Option<bool>,
 ) -> String {
     let (rendered_lines, full_screen, dropped) = {
-        let (start, end, maybe_render) = {
+        let (start, end, resize_version, maybe_render) = {
             let output = terminal.output.lock().unwrap();
             let end_len = if output.ended {
                 output.data.len()
@@ -427,15 +427,18 @@ pub(super) fn read(
                 complete(&output.data)
             };
             let end_offset = output.start + end_len as u64;
+            let resize_version = output.resize_version;
             let cached = terminal
                 .render_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .filter(|(s, e, _, _)| *s == output.start && *e == end_offset)
-                .map(|(_, _, lines, full_screen)| (lines.clone(), *full_screen));
+                .filter(|(s, e, rv, _, _)| {
+                    *s == output.start && *e == end_offset && *rv == resize_version
+                })
+                .map(|(_, _, _, lines, full_screen)| (lines.clone(), *full_screen));
             if let Some(cached) = cached {
-                (output.start, end_offset, Ok(cached))
+                (output.start, end_offset, resize_version, Ok(cached))
             } else {
                 let sizes: Vec<_> = output
                     .sizes
@@ -445,6 +448,7 @@ pub(super) fn read(
                 (
                     output.start,
                     end_offset,
+                    resize_version,
                     Err((output.data[..end_len].to_vec(), sizes)),
                 )
             }
@@ -455,11 +459,14 @@ pub(super) fn read(
                 let rendered = text::render(&bytes, &sizes);
                 let lines = Arc::new(rendered.lines);
                 let full_screen = rendered.full_screen;
-                *terminal
-                    .render_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) =
-                    Some((start, end, lines.clone(), full_screen));
+                let current_version = terminal.output.lock().unwrap().resize_version;
+                if current_version == resize_version {
+                    *terminal
+                        .render_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some((start, end, resize_version, lines.clone(), full_screen));
+                }
                 (lines, full_screen)
             }
         };

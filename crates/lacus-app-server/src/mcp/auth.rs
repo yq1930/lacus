@@ -1071,19 +1071,34 @@ impl Credential {
             return Ok(result);
         };
         self.challenge(challenge);
-        let retry = match sent {
-            Some(sent) => self.refresh(Stale::Rejected(sent)).await?,
-            None => self.bearer().await?.ok_or(Refusal::Required)?,
+        let (retry, refreshed) = match sent {
+            Some(sent) => (self.refresh(Stale::Rejected(sent)).await?, true),
+            None => (self.bearer().await?.ok_or(Refusal::Required)?, false),
         };
         let result = call(Some(retry.clone())).await;
         let Some(challenge) = unauthorized(&result) else {
             return Ok(result);
         };
         self.challenge(challenge);
+        // When the first request carried no bearer (`sent == None`), `retry`
+        // came directly from local cache without attempting a refresh yet.
+        // Refresh once before expiring so a valid `refresh_token` is never
+        // permanently destroyed by a stale cached access token.
+        let final_rejected = if !refreshed {
+            let fresh = self.refresh(Stale::Rejected(retry)).await?;
+            let result = call(Some(fresh.clone())).await;
+            let Some(challenge) = unauthorized(&result) else {
+                return Ok(result);
+            };
+            self.challenge(challenge);
+            fresh
+        } else {
+            retry
+        };
         let key = self.key.clone();
         self.auth
             .owned(&CancellationToken::new(), move |auth| async move {
-                Ok(auth.expire(key, retry).await)
+                Ok(auth.expire(key, final_rejected).await)
             })
             .await
             .map_err(|_| Refusal::Unavailable)??;

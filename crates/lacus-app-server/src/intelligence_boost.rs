@@ -1540,7 +1540,7 @@ impl BranchFold {
             && !hides_failure
             && match tier {
                 Some(VerifyTier::TestRun) => true,
-                Some(VerifyTier::BuildOrLint) => !requires_test_run,
+                Some(VerifyTier::BehavioralProbe | VerifyTier::BuildOrLint) => !requires_test_run,
                 None => false,
             };
         let after_last_edit = verify_seq > 0 && verify_seq >= self.turn.task_last_edit_seq;
@@ -1557,6 +1557,8 @@ impl BranchFold {
                 self.turn.consecutive_test_failures = 0;
                 self.turn.task_last_failed_was_test = false;
                 self.turn.task_had_passing_test_run = true;
+            } else if matches!(tier, Some(VerifyTier::BehavioralProbe)) {
+                self.turn.task_had_passing_test_run = true;
             }
             self.turn.consecutive_exec_failures = self
                 .turn
@@ -1571,7 +1573,7 @@ impl BranchFold {
         } else if !zero_test
             && !hides_failure
             && after_last_edit
-            && matches!(tier, Some(VerifyTier::BuildOrLint))
+            && matches!(tier, Some(VerifyTier::BuildOrLint | VerifyTier::BehavioralProbe))
         {
             // A passing build/lint clears build failures and syntax diagnostics
             // without masking persistent test failures in a patch spiral.
@@ -1705,6 +1707,7 @@ struct TurnAuditSnapshot {
     post_critic_edit: bool,
     post_critic_hard_gate_used: bool,
     escalation_follow_ups: u8,
+    last_escalation_fingerprint: Option<String>,
     spec_probe_follow_ups: u8,
 }
 
@@ -1851,10 +1854,7 @@ impl BranchFold {
                         let InputBlock::Raw { text, .. } = block;
                         if text.starts_with(VERIFICATION_GATE_OPEN) {
                             own_boost_msg = true;
-                            if self.last_critic_seq > 0
-                                && self.turn.task_last_edit_seq > self.last_critic_seq
-                                && self.gate_follow_ups >= 1
-                            {
+                            if text.contains("Post-critic hard verification gate") {
                                 self.post_critic_hard_gate_used = true;
                             }
                             self.gate_follow_ups = self.gate_follow_ups.saturating_add(1);
@@ -1867,6 +1867,7 @@ impl BranchFold {
                             self.critic_follow_ups = self.critic_follow_ups.saturating_add(1);
                             self.last_critic_seq = event.sequence;
                             self.last_critic_issues = extract_critic_review_issues(text);
+                            self.post_critic_hard_gate_used = false;
                         } else if text.starts_with(ESCALATION_RESCUE_OPEN) {
                             own_boost_msg = true;
                             self.escalation_follow_ups =
@@ -2394,6 +2395,7 @@ impl BranchFold {
             post_critic_edit,
             post_critic_hard_gate_used: self.post_critic_hard_gate_used,
             escalation_follow_ups: self.escalation_follow_ups,
+            last_escalation_fingerprint: self.last_escalation_fingerprint.clone(),
             spec_probe_follow_ups: self.spec_probe_follow_ups,
         })
     }
@@ -2665,6 +2667,8 @@ impl BranchOwner {
         let stalled_in_failure_spiral = !self.is_member
             && !snapshot.task_code_files.is_empty()
             && snapshot.last_exec_failed.is_some()
+            && snapshot.last_exec_failed.as_deref()
+                != snapshot.last_escalation_fingerprint.as_deref()
             && (snapshot.consecutive_exec_failures >= 2
                 || (snapshot.gate_follow_ups >= 1 && snapshot.consecutive_exec_failures >= 1));
         if config.effective_auto_escalation()
@@ -2728,6 +2732,10 @@ impl BranchOwner {
             .await;
             let superseded = self.is_audit_superseded(audit_id);
             self.finish_audit(audit_id);
+            if !audit_cancel.is_cancelled() && !superseded {
+                self.state.lock().unwrap().last_escalation_fingerprint =
+                    snapshot.last_exec_failed.clone();
+            }
             match rescue {
                 Ok(outcome)
                     if !outcome.text.trim().is_empty()
@@ -2932,8 +2940,13 @@ impl BranchOwner {
                         "gapsCount": gaps.len(),
                     }),
                 );
+                let gate_lead = if !regular_gate_allowed && post_critic_hard_gate {
+                    "Post-critic hard verification gate paused finalization because concrete gaps were detected:"
+                } else {
+                    "Pre-completion verification gate paused finalization because concrete gaps were detected:"
+                };
                 let body = format!(
-                    "{VERIFICATION_GATE_OPEN}\nPre-completion verification gate paused finalization because concrete gaps were detected:\n{}\n\nResolve these items, verify with real command output, update `todo_write` if active, and then provide your final verified response.\n</lacus-verification-gate>",
+                    "{VERIFICATION_GATE_OPEN}\n{gate_lead}\n{}\n\nResolve these items, verify with real command output, update `todo_write` if active, and then provide your final verified response.\n</lacus-verification-gate>",
                     gaps.iter()
                         .enumerate()
                         .map(|(idx, item)| format!("{}. {item}", idx + 1))
@@ -4437,9 +4450,10 @@ fn is_code_or_config_path(path: &str) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum VerifyTier {
     BuildOrLint,
+    BehavioralProbe,
     TestRun,
 }
 
@@ -4569,14 +4583,26 @@ fn is_exploratory_read_command(command: &str) -> bool {
         "diff",
     ];
     let mut saw_any = false;
-    for raw_seg in command.split([';', '\n']).flat_map(|s| s.split("&&")).flat_map(|s| s.split("||")) {
-        let seg = strip_leading_env_assignments(raw_seg);
+    let cleaned = strip_heredoc_bodies(command);
+    for (raw_seg, _) in split_shell_segments_with_connectors(&cleaned) {
+        let ungrouped = raw_seg
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
+        let seg = strip_leading_command_wrappers(ungrouped);
         if seg.is_empty() || seg.starts_with("cd ") {
             continue;
         }
-        // Check the primary command before any pipe (`|`).
-        let first_pipe = seg.split('|').next().unwrap_or(seg).trim();
-        let lower = first_pipe.to_ascii_lowercase();
+        // Check the primary command before any unquoted pipe (`|`).
+        let pipes = split_unquoted_pipes(seg);
+        let first_pipe = pipes
+            .first()
+            .map(String::as_str)
+            .unwrap_or(seg)
+            .trim();
+        let first_cmd = strip_leading_command_wrappers(first_pipe);
+        let lower = first_cmd.to_ascii_lowercase();
         saw_any = true;
         let is_probe = PROBE_PREFIXES.iter().any(|prefix| {
             lower == *prefix
@@ -5384,7 +5410,7 @@ pub(crate) fn classify_verification_command(
                         continue;
                     }
                     if compile_only_test {
-                        best = Some(VerifyTier::BuildOrLint);
+                        best = best.max(Some(VerifyTier::BuildOrLint));
                         continue;
                     }
                     return Some(VerifyTier::TestRun);
@@ -5392,7 +5418,7 @@ pub(crate) fn classify_verification_command(
                 if matches!(sub, "check" | "build" | "clippy" | "doc")
                     || (sub == "fmt" && tokens.iter().any(|t| *t == "--check"))
                 {
-                    best = Some(VerifyTier::BuildOrLint);
+                    best = best.max(Some(VerifyTier::BuildOrLint));
                     continue;
                 }
             }
@@ -5435,7 +5461,7 @@ pub(crate) fn classify_verification_command(
                         continue;
                     }
                     if compile_only_test {
-                        best = Some(VerifyTier::BuildOrLint);
+                        best = best.max(Some(VerifyTier::BuildOrLint));
                         continue;
                     }
                     return Some(VerifyTier::TestRun);
@@ -5455,7 +5481,7 @@ pub(crate) fn classify_verification_command(
                     || sub.starts_with("lint:")
                     || sub.starts_with("check:")
                 {
-                    best = Some(VerifyTier::BuildOrLint);
+                    best = best.max(Some(VerifyTier::BuildOrLint));
                     continue;
                 }
             }
@@ -5470,7 +5496,7 @@ pub(crate) fn classify_verification_command(
                 continue;
             }
             if compile_only_test {
-                best = Some(VerifyTier::BuildOrLint);
+                best = best.max(Some(VerifyTier::BuildOrLint));
                 continue;
             }
             return Some(VerifyTier::TestRun);
@@ -5486,11 +5512,11 @@ pub(crate) fn classify_verification_command(
                         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
             })
         {
-            best = Some(VerifyTier::BuildOrLint);
+            best = best.max(Some(VerifyTier::BuildOrLint));
             continue;
         }
         if is_inline_behavioral_probe(&lower, &tokens, edited_files) {
-            best = Some(VerifyTier::BuildOrLint);
+            best = best.max(Some(VerifyTier::BehavioralProbe));
             continue;
         }
         if SCRIPT_PREFIXES
@@ -5505,7 +5531,7 @@ pub(crate) fn classify_verification_command(
                 !basename.is_empty() && lower.contains(basename)
             })
         {
-            best = Some(VerifyTier::BuildOrLint);
+            best = best.max(Some(VerifyTier::BuildOrLint));
         }
     }
     best

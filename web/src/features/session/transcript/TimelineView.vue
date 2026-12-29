@@ -1999,7 +1999,7 @@ onBeforeUnmount(() => {
                 <p v-else class="compaction-panel-text" data-find>{{ shown(entry.row.body) }}</p>
               </div>
             </div>
-            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="entry.row.command" :output="entry.row.output" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" />
+            <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="entry.row.command" :output="entry.row.output" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" :reveal="find.revealedShell.value?.key === entry.row.key ? find.revealedShell.value.seq : undefined" />
             <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
                 <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">

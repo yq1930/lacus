@@ -508,7 +508,12 @@ watch(findQuery, () => {
   jumpLine.value = undefined
   replaceCursor.value = undefined
 })
+let preserveReplaceCursor = false
 watch([findIndex, findMatchCase, findRegex, findOpen], () => {
+  if (preserveReplaceCursor) {
+    preserveReplaceCursor = false
+    return
+  }
   replaceCursor.value = undefined
 })
 watch(findMatches, (matches) => {
@@ -773,6 +778,17 @@ function expandRegexReplacement(template: string, match: RegExpExecArray, input:
   return out
 }
 
+function findNextNonEmptyMatch(regex: RegExp, line: string, startCol: number): RegExpExecArray | null {
+  regex.lastIndex = Math.min(Math.max(startCol, 0), line.length)
+  for (;;) {
+    const match = regex.exec(line)
+    if (match === null) return null
+    if (match[0].length > 0) return match
+    if (match.index >= line.length) return null
+    regex.lastIndex = match.index + 1
+  }
+}
+
 function replaceCurrent(): void {
   if (!editing.value || findMatches.value.length === 0) return
   const lineNumber = currentFindLine.value ?? findMatches.value[0]
@@ -787,8 +803,7 @@ function replaceCurrent(): void {
   let lineOffset = 0
   for (let i = 0; i < lineIndex; i++) lineOffset += allLines[i]!.length + 1
   const startCol = replaceCursor.value?.line === lineNumber ? Math.min(replaceCursor.value.col, currentLine.length) : 0
-  regex.lastIndex = startCol
-  let match = regex.exec(currentLine)
+  let match = findNextNonEmptyMatch(regex, currentLine, startCol)
   if (match === null && startCol > 0) {
     // No remaining matches on this line after the cursor; step to next matching line if available.
     if (findMatches.value.length > 1) {
@@ -796,8 +811,7 @@ function replaceCurrent(): void {
       stepFind(1)
       return
     }
-    regex.lastIndex = 0
-    match = regex.exec(currentLine)
+    match = findNextNonEmptyMatch(regex, currentLine, 0)
   }
   if (match === null || match[0].length === 0) return
   const replacement = replaceQuery.value
@@ -810,24 +824,38 @@ function replaceCurrent(): void {
     const nextSource = `${source.slice(0, absStart)}${nextText}${source.slice(absEnd)}`
     files.setDraft(props.sessionId, props.file.path, nextSource)
   }
-  const nextCol = match.index + nextText.length
-  const updatedLine = `${currentLine.slice(0, match.index)}${nextText}${currentLine.slice(match.index + match[0].length)}`
+  const suffix = currentLine.slice(match.index + match[0].length)
+  const lastNewline = nextText.lastIndexOf("\n")
+  const addedLines = lastNewline === -1 ? 0 : nextText.split("\n").length - 1
+  const probeLine = lastNewline === -1
+    ? `${currentLine.slice(0, match.index)}${nextText}${suffix}`
+    : `${nextText.slice(lastNewline + 1)}${suffix}`
+  const nextCol = lastNewline === -1
+    ? match.index + nextText.length
+    : nextText.length - lastNewline - 1
   const probe = buildReplaceRegex(true)
-  let moreOnLine = false
-  if (probe !== null) {
-    probe.lastIndex = nextCol
-    const nextMatch = probe.exec(updatedLine)
-    moreOnLine = nextMatch !== null && nextMatch[0].length > 0
-  }
+  const moreOnLine = probe !== null && findNextNonEmptyMatch(probe, probeLine, nextCol) !== null
   if (moreOnLine) {
-    replaceCursor.value = { line: lineNumber, col: nextCol }
+    const targetLine = lineNumber + addedLines
+    replaceCursor.value = { line: targetLine, col: nextCol }
+    if (addedLines > 0) {
+      void nextTick(() => {
+        const idx = findMatches.value.indexOf(targetLine)
+        if (idx !== -1 && findIndex.value !== idx) {
+          preserveReplaceCursor = true
+          findIndex.value = idx
+        }
+      })
+    }
   } else {
     replaceCursor.value = undefined
-    // If line still matches (e.g., replacement contains query earlier on line), advance to next matching line.
+    // If any line in [lineNumber, targetLine] still matches (e.g., replacement contains query), advance past targetLine.
+    const targetLine = lineNumber + addedLines
     void nextTick(() => {
-      const idx = findMatches.value.indexOf(lineNumber)
-      if (idx !== -1 && findMatches.value.length > 1) {
-        findIndex.value = (idx + 1) % findMatches.value.length
+      if (findMatches.value.length <= 1) return
+      if (findMatches.value.some((line) => line >= lineNumber && line <= targetLine)) {
+        const nextIdx = findMatches.value.findIndex((line) => line > targetLine)
+        findIndex.value = nextIdx === -1 ? 0 : nextIdx
       }
     })
   }

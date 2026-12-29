@@ -382,6 +382,7 @@ impl Paths {
             interpreter if INTERPRETERS.contains(&interpreter) && simple.piped && downloading => {
                 Some(DOWNLOADED)
             }
+            "env" => self.env_command(simple, args, xargs, dirs, downloading, depth),
             "eval" => self.script(&args.join(" "), dirs, depth + 1),
             "git" => git(args),
             "defaults" => operands
@@ -467,7 +468,15 @@ impl Paths {
                     .then_some(CONFIGURATION)
             }
             "chmod" => {
-                let targets = operands.get(1..).unwrap_or_default();
+                let has_reference_eq = args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg.starts_with("--reference="));
+                let targets = if has_reference_eq {
+                    &operands[..]
+                } else {
+                    operands.get(1..).unwrap_or_default()
+                };
                 targets
                     .iter()
                     .any(|target| {
@@ -481,7 +490,16 @@ impl Paths {
                     .then_some(CONFIGURATION)
             }
             "chown" | "chgrp" | "chflags" | "xattr" | "setfacl" | "chattr" => {
-                let targets = operands.get(1..).unwrap_or_default();
+                let has_reference_eq = matches!(program, "chown" | "chgrp")
+                    && args
+                        .iter()
+                        .take_while(|arg| *arg != "--")
+                        .any(|arg| arg.starts_with("--reference="));
+                let targets = if has_reference_eq {
+                    &operands[..]
+                } else {
+                    operands.get(1..).unwrap_or_default()
+                };
                 targets
                     .iter()
                     .any(|target| {
@@ -498,6 +516,190 @@ impl Paths {
                 .then_some(CONFIGURATION),
             _ => None,
         }
+    }
+
+    /// Handles `env` invocations carrying `-C`/`--chdir` or `-S`/`--split-string`
+    /// so directory changes and split command strings are evaluated accurately.
+    fn env_command(
+        &self,
+        simple: &Simple,
+        args: &[String],
+        xargs: bool,
+        dirs: &[Option<PathBuf>],
+        downloading: bool,
+        depth: usize,
+    ) -> Option<&'static str> {
+        if depth >= MAX_DEPTH {
+            return Some(UNREADABLE);
+        }
+        let mut effective_dirs = dirs.to_vec();
+        let mut split_scripts: Vec<String> = Vec::new();
+        let mut index = 0;
+        let mut options = true;
+        while let Some(arg) = args.get(index) {
+            if options && arg == "--" {
+                index += 1;
+                options = false;
+                continue;
+            }
+            if options && arg == "-" {
+                index += 1;
+                continue;
+            }
+            if options && arg.starts_with('-') {
+                if let Some(val) = arg.strip_prefix("--chdir=") {
+                    let mut next_dirs = Vec::new();
+                    for dir in &effective_dirs {
+                        match self.written(dir.as_deref(), val) {
+                            Some(path) => {
+                                add(&mut next_dirs, Some(normalize(&path)));
+                                add(&mut next_dirs, Some(physical(&path)));
+                            }
+                            None => add(&mut next_dirs, None),
+                        }
+                    }
+                    effective_dirs = next_dirs;
+                    index += 1;
+                    continue;
+                }
+                if arg == "--chdir" || arg == "-C" {
+                    let Some(val) = args.get(index + 1) else {
+                        return Some(UNREADABLE);
+                    };
+                    let mut next_dirs = Vec::new();
+                    for dir in &effective_dirs {
+                        match self.written(dir.as_deref(), val) {
+                            Some(path) => {
+                                add(&mut next_dirs, Some(normalize(&path)));
+                                add(&mut next_dirs, Some(physical(&path)));
+                            }
+                            None => add(&mut next_dirs, None),
+                        }
+                    }
+                    effective_dirs = next_dirs;
+                    index += 2;
+                    continue;
+                }
+                if let Some(val) = arg.strip_prefix("--split-string=") {
+                    split_scripts.push(val.to_owned());
+                    index += 1;
+                    continue;
+                }
+                if arg == "--split-string" || arg == "-S" {
+                    let Some(val) = args.get(index + 1) else {
+                        return Some(UNREADABLE);
+                    };
+                    split_scripts.push(val.clone());
+                    index += 2;
+                    continue;
+                }
+                if arg == "-u" || arg == "--unset" {
+                    if args.get(index + 1).is_none() {
+                        return Some(UNREADABLE);
+                    }
+                    index += 2;
+                    continue;
+                }
+                if !arg.starts_with("--") {
+                    let bytes = arg.as_bytes();
+                    let mut handled = false;
+                    let mut pos = 1;
+                    while pos < bytes.len() {
+                        match bytes[pos] {
+                            b'C' => {
+                                let val = if pos + 1 < bytes.len() {
+                                    &arg[pos + 1..]
+                                } else {
+                                    let Some(next) = args.get(index + 1) else {
+                                        return Some(UNREADABLE);
+                                    };
+                                    index += 1;
+                                    next.as_str()
+                                };
+                                let mut next_dirs = Vec::new();
+                                for dir in &effective_dirs {
+                                    match self.written(dir.as_deref(), val) {
+                                        Some(path) => {
+                                            add(&mut next_dirs, Some(normalize(&path)));
+                                            add(&mut next_dirs, Some(physical(&path)));
+                                        }
+                                        None => add(&mut next_dirs, None),
+                                    }
+                                }
+                                effective_dirs = next_dirs;
+                                handled = true;
+                                break;
+                            }
+                            b'S' => {
+                                let val = if pos + 1 < bytes.len() {
+                                    &arg[pos + 1..]
+                                } else {
+                                    let Some(next) = args.get(index + 1) else {
+                                        return Some(UNREADABLE);
+                                    };
+                                    index += 1;
+                                    next.as_str()
+                                };
+                                split_scripts.push(val.to_owned());
+                                handled = true;
+                                break;
+                            }
+                            b'u' => {
+                                if pos + 1 == bytes.len() {
+                                    if args.get(index + 1).is_none() {
+                                        return Some(UNREADABLE);
+                                    }
+                                    index += 1;
+                                }
+                                handled = true;
+                                break;
+                            }
+                            _ => pos += 1,
+                        }
+                    }
+                    if handled {
+                        index += 1;
+                        continue;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            if assignment(arg) {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        let remaining = args.get(index..).unwrap_or_default();
+        for split in &split_scripts {
+            let combined = if remaining.is_empty() {
+                format!("env {split}")
+            } else {
+                format!("env {split} {}", remaining.join(" "))
+            };
+            if let Some(reason) = self.script(&combined, &effective_dirs, depth + 1) {
+                return Some(reason);
+            }
+        }
+        if !split_scripts.is_empty() || remaining.is_empty() {
+            return None;
+        }
+        let (inner_words, inner_xargs) = command(remaining);
+        let inner_simple = Simple {
+            words: Vec::new(),
+            writes: Vec::new(),
+            piped: simple.piped,
+            joined: simple.joined,
+        };
+        self.simple(
+            &inner_simple,
+            inner_words,
+            xargs || inner_xargs,
+            &effective_dirs,
+            downloading,
+            depth + 1,
+        )
     }
 
     /// Where `cd`, `pushd` or `popd` with `operands` may lead from `places`.
@@ -1250,6 +1452,11 @@ fn command(words: &[String]) -> (&[String], bool) {
         if !matches!(name, "env" | "nice" | "timeout" | "xargs" | "stdbuf") {
             break;
         }
+        // Leave `env` with `-C`/`--chdir` or `-S`/`--split-string` intact so
+        // `Paths::env_command` can update directories and inspect split scripts.
+        if name == "env" && env_has_chdir_or_split(tail) {
+            break;
+        }
         xargs |= name == "xargs";
         rest = tail;
         while let Some((option, tail)) = rest.split_first() {
@@ -1279,6 +1486,46 @@ fn command(words: &[String]) -> (&[String], bool) {
         }
     }
     (rest, xargs)
+}
+
+fn env_has_chdir_or_split(args: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(option) = args.get(index) {
+        if option == "--" || (!option.starts_with('-') && !assignment(option)) {
+            break;
+        }
+        if option == "-C"
+            || option == "-S"
+            || option == "--chdir"
+            || option == "--split-string"
+            || option.starts_with("--chdir=")
+            || option.starts_with("--split-string=")
+        {
+            return true;
+        }
+        if option == "-u" || option == "--unset" {
+            index += 2;
+            continue;
+        }
+        if option.starts_with('-') && !option.starts_with("--") {
+            let bytes = option.as_bytes();
+            for (offset, b) in bytes[1..].iter().enumerate() {
+                let pos = offset + 1;
+                match b {
+                    b'C' | b'S' => return true,
+                    b'u' => {
+                        if pos + 1 == bytes.len() {
+                            index += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 fn assignment(word: &str) -> bool {

@@ -499,8 +499,13 @@ fn plain(script: &str) -> Option<Vec<Command>> {
             }
             '>' => {
                 reader.end_descriptor();
-                chars.next_if_eq(&'>');
+                let append = chars.next_if_eq(&'>').is_some();
                 if chars.next_if_eq(&'&').is_some() {
+                    // In zsh, `>>&word` appends stdout+stderr to a file named
+                    // `word` rather than duplicating a file descriptor.
+                    if append {
+                        return None;
+                    }
                     let mut descriptor = false;
                     while chars.next_if(char::is_ascii_digit).is_some() {
                         descriptor = true;

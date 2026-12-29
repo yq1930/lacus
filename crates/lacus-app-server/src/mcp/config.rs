@@ -524,6 +524,14 @@ fn decode_remote(
         _ => return Err(entry_error(id, Some("url"), "a nonempty string")),
     };
     let headers = string_map(entry, id, "headers")?;
+    {
+        let mut seen = std::collections::HashSet::with_capacity(headers.len());
+        for name in headers.keys() {
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(entry_error(id, Some("headers"), "duplicate header name"));
+            }
+        }
+    }
     let auth = decode_auth(id, entry)?;
     let oauth = decode_oauth(id, entry)?;
     if oauth.is_some() {

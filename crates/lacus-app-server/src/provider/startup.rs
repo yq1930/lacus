@@ -377,25 +377,55 @@ impl ProviderService {
                 .and_then(|provider| provider.preferences.get(&selected.model_id))
                 .cloned()
                 .unwrap_or_default();
-            let prefs = ModelPreferences {
-                reasoning_effort: preferences.reasoning_effort.or(saved.reasoning_effort),
-                service_tier: preferences.service_tier.or(saved.service_tier),
-            };
             let protocol = provider_protocol(selected.metadata.as_ref())
                 .ok_or_else(|| failure("Missing adopted model protocol"))?;
-            let config = preferences::configure(
-                &prefs,
-                selected
-                    .capability_snapshot
-                    .as_ref()
-                    .expect("Provider adopts capabilities"),
-                protocol,
-                selected
-                    .config
-                    .as_ref()
-                    .expect("Provider adopts configuration"),
-            )
-            .map_err(failure)?;
+            let snapshot = selected
+                .capability_snapshot
+                .as_ref()
+                .expect("Provider adopts capabilities");
+            let base_config = selected
+                .config
+                .as_ref()
+                .expect("Provider adopts configuration");
+            // Drop stale saved per-model preferences if a model's capabilities
+            // or endpoint protocol changed since the preference was stored,
+            // while keeping explicit per-request preferences strictly validated.
+            let reasoning_effort = match preferences.reasoning_effort {
+                Some(explicit) => Some(explicit),
+                None => saved.reasoning_effort.filter(|effort| {
+                    preferences::configure(
+                        &ModelPreferences {
+                            reasoning_effort: Some(effort.clone()),
+                            service_tier: None,
+                        },
+                        snapshot,
+                        protocol,
+                        base_config,
+                    )
+                    .is_ok()
+                }),
+            };
+            let service_tier = match preferences.service_tier {
+                Some(explicit) => Some(explicit),
+                None => saved.service_tier.filter(|tier| {
+                    preferences::configure(
+                        &ModelPreferences {
+                            reasoning_effort: None,
+                            service_tier: Some(tier.clone()),
+                        },
+                        snapshot,
+                        protocol,
+                        base_config,
+                    )
+                    .is_ok()
+                }),
+            };
+            let prefs = ModelPreferences {
+                reasoning_effort,
+                service_tier,
+            };
+            let config = preferences::configure(&prefs, snapshot, protocol, base_config)
+                .map_err(failure)?;
             ModelSelection {
                 config: Some(config),
                 ..selected

@@ -63,7 +63,7 @@ pub(super) struct Route {
     input_id: String,
     applied_seq: Option<u64>,
     turn_id: Option<String>,
-    carried_from_failed_turn: bool,
+    pub(super) carried_from_failed_turn: bool,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]

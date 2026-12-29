@@ -61,7 +61,7 @@ pub(super) fn metadata(
                 }
             }
         }
-        ModelProtocol::Gemini => string("thoughtSignature")?
+        ModelProtocol::Gemini => continuation("thoughtSignature")?
             .map(|thought_signature| ContentMetadata::Gemini { thought_signature }),
         ModelProtocol::XaiResponses => {
             let encrypted_content = continuation("reasoningEncryptedContent")?;

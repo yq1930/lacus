@@ -233,7 +233,12 @@ pub(super) fn apply(
             // setting makes the alias one, so the setting reaches the wire
             // instead of being dropped. This replaces the 0.5 patch that
             // preserved explicit reasoning for deployment aliases.
-            if fields.contains_key("reasoningEffort") || fields.contains_key("reasoningSummary") {
+            if fields
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| effort != "none")
+                || fields.contains_key("reasoningSummary")
+            {
                 fields.insert("forceReasoning".into(), json!(true));
             }
             fields.insert("store".into(), json!(false));

@@ -2109,6 +2109,7 @@ impl ProviderService {
                                 record.credential = None;
                                 record.headers.clear();
                                 record.network = ModelNetwork::default();
+                                record.bedrock_region = None;
                                 record.model_config_overrides.clear();
                                 record.user_models.clear();
                                 record.model_preferences.clear();
@@ -2122,6 +2123,7 @@ impl ProviderService {
                                     record.endpoint_types = seed.endpoint_types;
                                     record.definition_fingerprint = seed.definition_fingerprint;
                                 }
+                                validate_static_record(&provider_id, &mut record)?;
                             }
                             record.version =
                                 record.version.checked_add(1).ok_or(ProviderError::Failed)?;

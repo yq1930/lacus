@@ -64,7 +64,6 @@ const loadedCwd = ref("")
 const selected = ref("")
 const loading = ref(false)
 const writing = ref(false)
-const busy = computed(() => loading.value || writing.value)
 const error = ref("")
 const warnings = ref<string[]>([])
 const efficiency = ref<ModelEfficiencySettings>()
@@ -73,6 +72,8 @@ const efficiencyWriting = ref(false)
 const boost = ref<IntelligenceBoostSettings>()
 const boostError = ref("")
 const boostWriting = ref(false)
+const anyWriting = computed(() => writing.value || boostWriting.value || efficiencyWriting.value)
+const busy = computed(() => loading.value || anyWriting.value)
 let loadSeq = 0
 let mounted = true
 const options = computed(() => models.providers?.flatMap((provider) => provider.models.map((model) => ({ key: JSON.stringify([provider.providerId, model.id]), providerId: provider.providerId, modelId: model.id, label: `${provider.name} / ${model.name}` }))) ?? [])
@@ -207,7 +208,7 @@ function reset(): void {
   shellPath.value = shell.value?.executablePath ?? ""
 }
 async function load(): Promise<void> {
-  if (writing.value) return
+  if (anyWriting.value) return
   const seq = ++loadSeq
   loading.value = true
   error.value = ""
@@ -476,7 +477,7 @@ async function apply(): Promise<void> {
   if (!mounted) return
   error.value = failure
 }
-reloadSettingsOnReconnect(connection, load)
+reloadSettingsOnReconnect(connection, load, anyWriting)
 onMounted(load)
 onBeforeUnmount(() => { mounted = false })
 </script>

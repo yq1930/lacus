@@ -295,11 +295,14 @@ onMounted(() => {
   takeCommand()
 })
 onActivated(() => {
+  const reactivating = !panelActive
   panelActive = true
   attachObserver()
   if (staleOnDeactivate) {
     staleOnDeactivate = false
     refreshAfterRun()
+  } else if (reactivating && current.value !== undefined) {
+    void files.reload(props.sessionId, current.value.path)
   }
 })
 onDeactivated(() => {

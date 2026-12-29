@@ -2558,10 +2558,10 @@ impl CollaborationSession {
                             let awaiting_human = {
                                 let state = this.state.lock().unwrap();
                                 state.branches.get(&branch_id).is_some_and(|branch| {
-                                    branch
-                                        .approvals
-                                        .values()
-                                        .any(|route| route.descriptor.delegation_id == op_id)
+                                    branch.approvals.values().any(|route| {
+                                        route.descriptor.delegation_id == op_id
+                                            && !route.carried_from_failed_turn
+                                    })
                                 })
                             };
                             if awaiting_human {
@@ -3576,6 +3576,9 @@ async fn outcome(
                                     if is_real_verify {
                                         last_pass_exec_seq =
                                             last_pass_exec_seq.max(event.sequence);
+                                        if event.sequence >= last_edit_seq {
+                                            file_diagnostics.clear();
+                                        }
                                     }
                                     "PASS".to_owned()
                                 };
@@ -3634,6 +3637,9 @@ async fn outcome(
                     // launched before a later edit cannot falsely satisfy post-edit verification.
                     if is_real_verify && started_seq > 0 {
                         last_pass_exec_seq = last_pass_exec_seq.max(started_seq);
+                        if started_seq >= last_edit_seq {
+                            file_diagnostics.clear();
+                        }
                     }
                     "PASS bg".to_owned()
                 };

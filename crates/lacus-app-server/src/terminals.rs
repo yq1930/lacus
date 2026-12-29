@@ -132,6 +132,9 @@ struct Output {
     /// The terminal's size from each offset on, oldest first; the first also
     /// holds before its offset. The `terminal` tool lays the output out by it.
     sizes: Vec<(u64, PtySize)>,
+    /// Incremented whenever `sizes` changes so concurrent `tool::read` renders
+    /// never poison `render_cache` with a stale column-width layout.
+    resize_version: u64,
     ended: bool,
     exit: Option<Option<u32>>,
 }
@@ -145,7 +148,15 @@ impl Output {
     fn push(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
         if self.data.len() > 2 * RETAINED {
-            let dropped = self.data.len() - RETAINED;
+            let mut dropped = self.data.len() - RETAINED;
+            let mut skipped = 0;
+            while dropped < self.data.len()
+                && (self.data[dropped] & 0xC0) == 0x80
+                && skipped < 3
+            {
+                dropped += 1;
+                skipped += 1;
+            }
             self.data.drain(..dropped);
             self.start += dropped as u64;
             let from = self
@@ -162,8 +173,14 @@ impl Output {
         let at = self.end();
         match self.sizes.last_mut() {
             Some((_, last)) if (last.cols, last.rows) == (size.cols, size.rows) => {}
-            Some((offset, last)) if *offset == at => *last = size,
-            _ => self.sizes.push((at, size)),
+            Some((offset, last)) if *offset == at => {
+                *last = size;
+                self.resize_version = self.resize_version.wrapping_add(1);
+            }
+            _ => {
+                self.sizes.push((at, size));
+                self.resize_version = self.resize_version.wrapping_add(1);
+            }
         }
     }
 
@@ -226,7 +243,7 @@ struct Terminal {
     pty: tokio::sync::Mutex<PtyProcessTree>,
     input: mpsc::Sender<Vec<u8>>,
     output: Arc<Mutex<Output>>,
-    render_cache: Mutex<Option<(u64, u64, Arc<Vec<String>>, bool)>>,
+    render_cache: Mutex<Option<(u64, u64, u64, Arc<Vec<String>>, bool)>>,
     changed: Arc<watch::Sender<()>>,
     closed: CancellationToken,
 }

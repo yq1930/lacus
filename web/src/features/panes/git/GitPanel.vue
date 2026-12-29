@@ -759,6 +759,21 @@ function unstageFile(file: GitChangedFile): void {
   void runStage("unstage", { paths: [file.path] }, `unstage:${file.path}`)
 }
 
+function reloadOpenDiscardedFile(sessionId: string, directory: string, relPath: string): void {
+  const openTabs = files.bySession[sessionId]
+  if (openTabs === undefined || openTabs.length === 0) return
+  const normRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "")
+  const normDir = directory.replace(/\\/g, "/").replace(/\/+$/, "")
+  const normRoot = (workingTree.value?.root ?? directory).replace(/\\/g, "/").replace(/\/+$/, "")
+  const full = `${normRoot}/${normRel}`
+  for (const tab of openTabs) {
+    const normTab = tab.path.replace(/\\/g, "/")
+    if (normTab === full || (normRoot === normDir && normTab === normRel)) {
+      void files.reload(sessionId, tab.path)
+    }
+  }
+}
+
 async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void> {
   const sessionId = props.sessionId
   const directory = cwd.value
@@ -772,6 +787,7 @@ async function discardFile(group: TreeGroup, file: GitChangedFile): Promise<void
   try {
     await git.discard(directory, { paths: [file.path], includeUntracked: untracked })
     if (!stillCurrent(sessionId, directory, token)) return
+    reloadOpenDiscardedFile(sessionId, directory, file.path)
     toast.push({ tone: "success", title: t("git.discarded"), description: file.path })
     await reloadAfterChange()
   } catch (cause) {
@@ -1101,6 +1117,7 @@ async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }
   try {
     await git.applyPatch(directory, row.file.path, hunkFilePatch(row, hunk), "discard")
     if (!stillCurrent(sessionId, directory, token)) return
+    reloadOpenDiscardedFile(sessionId, directory, row.file.path)
     toast.push({ tone: "success", title: t("git.discarded"), description: row.file.path })
     await reloadAfterChange()
   } catch (cause) {

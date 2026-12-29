@@ -291,7 +291,10 @@ impl MemberWorktrees {
             if commits > 0 {
                 let mut diff = git(&root);
                 diff.args(["diff", "--name-only"]);
-                diff.arg(format!("{leader_head}..HEAD"));
+                // Three-dot diff reports only files changed on this member's
+                // branch since its merge-base with `leader_head`, avoiding
+                // attributing unrelated commits merged into the leader earlier.
+                diff.arg(format!("{leader_head}...HEAD"));
                 if let Ok(diff_text) = run(diff, GIT_TIMEOUT).await {
                     for line in diff_text.lines() {
                         let path = line.trim();

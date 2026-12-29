@@ -634,7 +634,10 @@ impl FileReads {
             return Vec::new();
         }
         let cwd = cwd.to_path_buf();
-        let (found, unchanged_stats): (Vec<(PathBuf, FileStat, String)>, Vec<(PathBuf, FileStat)>) =
+        let (found, unchanged_stats): (
+            Vec<(PathBuf, [u8; 32], FileStat, String)>,
+            Vec<(PathBuf, [u8; 32], FileStat)>,
+        ) =
             tokio::task::spawn_blocking(move || {
                 use sha2::{Digest, Sha256};
                 let mut changed = Vec::new();
@@ -654,7 +657,7 @@ impl FileReads {
                     {
                         let digest: [u8; 32] = Sha256::digest(&bytes).into();
                         if digest == old_rev {
-                            unchanged.push((path, now_stat));
+                            unchanged.push((path, old_rev, now_stat));
                             continue;
                         }
                     }
@@ -663,7 +666,7 @@ impl FileReads {
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .into_owned();
-                    changed.push((path, now_stat, display));
+                    changed.push((path, old_rev, now_stat, display));
                     if changed.len() >= MAX_REPORTED {
                         break;
                     }
@@ -676,25 +679,30 @@ impl FileReads {
             return Vec::new();
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        for (path, now_stat) in unchanged_stats {
-            if let Some(binding) = state.bindings.get_mut(&path) {
+        for (path, old_rev, now_stat) in unchanged_stats {
+            if let Some(binding) = state.bindings.get_mut(&path)
+                && binding.text.raw_revision == old_rev
+            {
                 binding.stat = Some(now_stat);
             }
         }
         let mut display_paths = Vec::with_capacity(found.len());
-        for (path, now_stat, display) in found {
-            state.reported_external_stats.insert(path.clone(), now_stat);
-            let old_calls: Vec<String> = state
-                .bindings
-                .get_mut(&path)
-                .map(|binding| {
-                    binding
-                        .windows
-                        .drain(..)
-                        .flat_map(|window| window.source_calls)
-                        .collect()
-                })
-                .unwrap_or_default();
+        for (path, old_rev, now_stat, display) in found {
+            let Some(binding) = state.bindings.get_mut(&path) else {
+                continue;
+            };
+            // A concurrent tool call (`read`/`edit`/`write`) already updated
+            // this binding to a newer revision; do not overwrite its stat or
+            // drain its fresh read windows.
+            if binding.text.raw_revision != old_rev {
+                continue;
+            }
+            let old_calls: Vec<String> = binding
+                .windows
+                .drain(..)
+                .flat_map(|window| window.source_calls)
+                .collect();
+            state.reported_external_stats.insert(path, now_stat);
             state.superseded_calls.extend(old_calls);
             display_paths.push(display);
         }
@@ -1177,11 +1185,15 @@ fn parse_hydrated_read(fields: &JsonObject, parent_offloaded: bool) -> Option<Hy
     let revision = parse_revision(fields.get("revision")?.as_str()?)?;
     let binding = parse_hydrated_binding(fields)?;
     let lines = fields.get("lines").and_then(Value::as_u64)?;
-    let offloaded = parent_offloaded
-        || fields
-            .get("offloaded")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    let inlined = fields
+        .get("inlined")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let own_offloaded = fields
+        .get("offloaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let offloaded = (parent_offloaded && !inlined) || own_offloaded;
     let unchanged = fields
         .get("unchanged")
         .and_then(Value::as_bool)

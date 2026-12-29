@@ -163,7 +163,14 @@ export const useFilesStore = defineStore("files", () => {
     const index = files.findIndex((file) => file.path === view.path)
     let next: OpenFile[]
     if (index !== -1) {
-      next = files.map((file, at) => at === index ? { ...file, preview: file.preview && !keep, view: file.draft === undefined ? view : file.view, error: undefined, target: target ?? file.target } : file)
+      next = files.map((file, at) => {
+        if (at !== index) return file
+        const same = sameContent(file.view, view)
+        if (file.draft !== undefined) {
+          return { ...file, preview: file.preview && !keep, error: undefined, stale: !same, target: target ?? file.target }
+        }
+        return { ...file, preview: file.preview && !keep, view, error: undefined, stale: false, target: target ?? file.target }
+      })
     } else {
       const opened: OpenFile = { path: view.path, preview: !keep, view, target }
       // A tab with unsaved changes is never given away.

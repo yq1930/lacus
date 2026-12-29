@@ -56,6 +56,7 @@ const error = ref("")
 const panelActive = ref(true)
 /** The Session this panel already gave a first terminal, so closing the last tab leaves it empty. */
 let offered: string | undefined
+let loadedSession: string | undefined
 let needsReload = false
 const closing = new Set<string>()
 let sessionSeq = 0
@@ -228,10 +229,29 @@ async function loadTerminals(sessionId: string): Promise<void> {
     needsReload = true
     return
   }
+  loadedSession = sessionId
   if (sessionId !== props.sessionId || offered === sessionId) return
-  offered = sessionId
-  if (list.value.length === 0) await openTerminal()
+  if (list.value.length === 0) {
+    if (cwd.value === undefined) return
+    offered = sessionId
+    await openTerminal()
+  } else {
+    offered = sessionId
+  }
 }
+
+watch(cwd, (dir) => {
+  if (dir === undefined || connection.phase !== "connected") return
+  if (loadedSession !== props.sessionId || offered === props.sessionId) return
+  if (list.value.length === 0 && !opening.value) {
+    if (!panelActive.value) {
+      needsReload = true
+      return
+    }
+    offered = props.sessionId
+    void openTerminal()
+  }
+})
 
 watch(() => [props.sessionId, connection.phase === "connected"] as const, ([sessionId, ready]) => {
   if (!ready) return

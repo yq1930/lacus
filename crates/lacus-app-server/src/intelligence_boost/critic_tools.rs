@@ -362,12 +362,20 @@ pub(super) async fn run_tool_enabled_audit(
     // `ToolResult` blocks (or when round 0 used tools): omitting `tools` causes
     // HTTP 400 on Anthropic / ValidationException on Bedrock and changes
     // `auxiliary_prompt_cache_key`, breaking KV cache reuse.
+    // When the tool loop hit `MaxTokens`, step reasoning down to `"low"` so the
+    // synthesis round spends its output budget on the final verdict instead of
+    // exhausting thinking tokens again.
+    let synth_effort = if hit_max_tokens {
+        "low".to_owned()
+    } else {
+        params.reasoning_effort.clone()
+    };
     let synth_request = AuxiliaryRequest {
         system: Some(params.system_prompt.clone()),
         messages: messages.clone(),
         max_output_tokens: Some(params.max_output_tokens),
         session_id: Some(params.session_id.clone()),
-        reasoning_effort: Some(params.reasoning_effort.clone()),
+        reasoning_effort: Some(synth_effort),
     };
     let synth_cancel = cancel.child_token();
     let synth_result = tokio::time::timeout(
@@ -403,9 +411,10 @@ pub(super) async fn run_tool_enabled_audit(
             });
         }
         _ => {
-            // Model insisted on another tool call or provider rejected tool
-            // schema: flatten history to plain text (no ToolUse/ToolResult
-            // parts) and run a clean tool-free single-shot fallback.
+            // Model insisted on another tool call, hit MaxTokens, or provider
+            // rejected tool schema: flatten history to plain text (no ToolUse/
+            // ToolResult parts) and run a low-effort tool-free single-shot
+            // fallback so remaining output tokens go to the concrete verdict.
             let flat = flatten_messages_for_single_shot(&messages);
             let fallback_deadline = Instant::now() + Duration::from_secs(20);
             let final_reply = run_single_shot(
@@ -415,7 +424,7 @@ pub(super) async fn run_tool_enabled_audit(
                 flat,
                 params.max_output_tokens,
                 &params.session_id,
-                &params.reasoning_effort,
+                "low",
                 fallback_deadline,
                 cancel,
             )

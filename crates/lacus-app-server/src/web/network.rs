@@ -655,9 +655,19 @@ async fn open_tunnel_authority(
         }
         addrs
     };
+    const PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+    let multi = proxy_addrs.len() > 1;
     let mut tcp = None;
     for addr in proxy_addrs {
-        if let Ok(stream) = TcpStream::connect(addr).await {
+        let connected = if multi {
+            tokio::time::timeout(PER_ADDR_CONNECT_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            TcpStream::connect(addr).await.ok()
+        };
+        if let Some(stream) = connected {
             tcp = Some(stream);
             break;
         }
@@ -1093,6 +1103,8 @@ async fn send_once(
         }
         let ips = resolved?;
         policy.check(&ips)?;
+        const PER_ADDR_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+        let multi = ips.len() > 1;
         let mut last_err = WebError::new("connect_failed", "The connection failed.");
         for ip in ips {
             let attempt = async {
@@ -1110,7 +1122,15 @@ async fn send_once(
                     Ok(base_stream)
                 }
             };
-            match attempt.await {
+            let outcome = if multi {
+                match tokio::time::timeout(PER_ADDR_CONNECT_TIMEOUT, attempt).await {
+                    Ok(result) => result,
+                    Err(_) => Err(WebError::new("timeout", "Connection timed out.")),
+                }
+            } else {
+                attempt.await
+            };
+            match outcome {
                 Ok(stream) => return Ok(stream),
                 Err(err) => {
                     if cancel.is_cancelled() {

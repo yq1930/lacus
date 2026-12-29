@@ -7,6 +7,7 @@
 import type { TimelineRow } from "../../../projection"
 import { withoutLoadedReferences } from "../../../skill-references"
 import { formatTokens, type Translate } from "../composer/usage-format"
+import { stripAnsi } from "./ansi"
 import { sectionText, toolPanel } from "./tool-panel"
 import type { DisplayRow } from "./work"
 
@@ -108,7 +109,13 @@ export function rowParts(entry: DisplayRow, context: FindContext): FindPart[] {
     case "assistant": return part(markdownPlain(shown(row.text)))
     case "error": return part(context.failureHeading(row.text) ?? shown(row.text))
     case "interrupted": return part(context.t(row.cause === "quit" ? "timeline.interruptedQuit" : "timeline.interruptedRestart"))
-    case "shell": return [...part(shown(row.command)), ...part(shown(row.output))]
+    case "shell": {
+      const output = stripAnsi(shown(row.output))
+      return [
+        ...part(shown(row.command)),
+        ...(output.trim() === "" ? [] : [{ scope: ROW_SCOPE, opens: true, text: output }]),
+      ]
+    }
     case "member-result": return [
       ...part(shown(row.task)),
       ...(row.summary === undefined ? [] : part(shown(row.summary))),

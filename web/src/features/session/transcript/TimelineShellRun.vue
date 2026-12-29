@@ -25,6 +25,8 @@ const props = defineProps<{
   dismissible?: boolean
   sessionId?: string
   cwd?: string
+  /** In-transcript find matched inside collapsed shell output: incrementing token expands it even after manual collapse. */
+  reveal?: number
 }>()
 const emit = defineEmits<{ stop: []; dismiss: [] }>()
 const { t } = useI18n()
@@ -38,6 +40,9 @@ const pre = ref<HTMLElement>()
 const COLLAPSED_OUTPUT_LINES = 12
 const ASK_AI_OUTPUT_LINES = 30
 const outputCollapsed = ref(true)
+watch(() => props.reveal, (seq) => {
+  if (seq !== undefined && seq > 0) outputCollapsed.value = false
+}, { immediate: true })
 const copied = ref<"command" | "output">()
 const rerunning = ref(false)
 const following = ref(true)

@@ -247,7 +247,7 @@ fn patch_configuration(
     configuration: &mut McpServerSettings,
     patch: ConfigurationPatch,
 ) -> Result<(), RpcError> {
-    let (changes, secrets) = match configuration {
+    let (changes, secrets, case_insensitive) = match configuration {
         McpServerSettings::Stdio {
             command,
             args,
@@ -277,7 +277,7 @@ fn patch_configuration(
             if let Some(value) = patch.cwd {
                 *cwd = (!value.is_empty()).then_some(value);
             }
-            (patch.env, env)
+            (patch.env, env, false)
         }
         McpServerSettings::Remote {
             url,
@@ -333,19 +333,44 @@ fn patch_configuration(
                     }
                 }
             }
-            (patch.headers, headers)
+            (patch.headers, headers, true)
         }
     };
-    for (name, value) in changes.into_iter().flatten() {
+    let Some(changes) = changes else {
+        return Ok(());
+    };
+    for name in changes.keys() {
         if name.trim().is_empty() {
             return Err(RpcError::invalid("secret field names must not be empty"));
         }
-        match value {
-            Some(value) => {
+    }
+    if case_insensitive {
+        let mut seen_inserts = std::collections::HashSet::new();
+        for (name, value) in &changes {
+            if value.is_some() && !seen_inserts.insert(name.to_ascii_lowercase()) {
+                return Err(RpcError::invalid("duplicate header name"));
+            }
+        }
+        for (name, value) in &changes {
+            if value.is_none() {
+                secrets.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            }
+        }
+        for (name, value) in changes {
+            if let Some(value) = value {
+                secrets.retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
                 secrets.insert(name, value);
             }
-            None => {
-                secrets.remove(&name);
+        }
+    } else {
+        for (name, value) in changes {
+            match value {
+                Some(value) => {
+                    secrets.insert(name, value);
+                }
+                None => {
+                    secrets.remove(&name);
+                }
             }
         }
     }

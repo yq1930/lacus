@@ -70,6 +70,7 @@ impl QuitGuard {
         let mut asking = self.asking.lock().unwrap();
         if asking.as_deref() == Some(label) {
             *asking = None;
+            self.asking_generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -82,6 +83,10 @@ pub fn window_closed(app: &AppHandle, label: &str) {
     let mut asking = desktop.quit.asking.lock().unwrap();
     if asking.as_deref() == Some(label) {
         *asking = None;
+        desktop
+            .quit
+            .asking_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -96,6 +101,10 @@ pub fn clear_local(app: &AppHandle) {
         .is_some_and(|label| !label.starts_with(ssh::PREFIX))
     {
         *asking = None;
+        desktop
+            .quit
+            .asking_generation
+            .fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -244,7 +253,7 @@ pub fn request(app: &AppHandle, stop: Stop) {
         let generation = desktop
             .quit
             .asking_generation
-            .fetch_add(1, Ordering::Relaxed)
+            .fetch_add(1, Ordering::AcqRel)
             + 1;
         (attached, generation)
     };
@@ -255,13 +264,13 @@ pub fn request(app: &AppHandle, stop: Stop) {
     dialog.show(move |confirmed| {
         let desktop = app.state::<Arc<Desktop>>();
         let mut asking = desktop.quit.asking.lock().unwrap();
-        if asking.as_deref() == Some(attached.as_str())
-            && desktop.quit.asking_generation.load(Ordering::Relaxed) == generation
-        {
+        let is_current = asking.as_deref() == Some(attached.as_str())
+            && desktop.quit.asking_generation.load(Ordering::Acquire) == generation;
+        if is_current {
             *asking = None;
         }
         drop(asking);
-        if confirmed {
+        if confirmed && is_current {
             proceed(&app, stop);
         }
     });

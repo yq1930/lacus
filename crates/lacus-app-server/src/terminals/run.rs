@@ -322,8 +322,8 @@ impl RunTool {
         result.structured_content = Some(object(json!({
             "action": "run",
             "terminalId": id,
-            "title": title,
-            "cwd": terminal.cwd,
+            "title": shown,
+            "cwd": hide_secrets(&terminal.cwd),
         })));
         result.effects = Some(vec![ToolEffect::CommandRun {
             command,
@@ -375,7 +375,7 @@ impl RunTool {
         result.structured_content = Some(object(json!({
             "action": "stop",
             "terminalId": id,
-            "title": terminal.title,
+            "title": hide_secrets(&terminal.title),
         })));
         Ok(result)
     }
@@ -397,7 +397,7 @@ impl RunTool {
         result.structured_content = Some(object(json!({
             "action": "close",
             "terminalId": id,
-            "title": terminal.title,
+            "title": hide_secrets(&terminal.title),
         })));
         Ok(result)
     }

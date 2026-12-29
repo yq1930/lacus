@@ -944,6 +944,8 @@ struct MatchContext {
 struct FileCount {
     file: String,
     match_count: usize,
+    #[serde(skip)]
+    capped: bool,
 }
 #[derive(Serialize)]
 struct SkippedFile {
@@ -1629,6 +1631,7 @@ impl FileSearch<'_> {
             active_file: false,
             raw: 0,
             eligible: 0,
+            capped: false,
             current: Vec::new(),
             prefix_committed: false,
             before: VecDeque::new(),
@@ -1754,6 +1757,7 @@ impl FileSearch<'_> {
         let text = String::from_utf8_lossy(&bytes);
         let haystack = text.as_bytes();
         let mut found = Vec::new();
+        let mut file_capped = false;
         let mut at = 0;
         while at <= haystack.len() {
             self.active.check()?;
@@ -1761,7 +1765,10 @@ impl FileSearch<'_> {
                 break;
             };
             if found.len() >= self.max_per_file {
-                results.truncated = true;
+                file_capped = true;
+                if self.request.mode != OutputMode::Files {
+                    results.truncated = true;
+                }
                 break;
             }
             let start = text.floor_char_boundary(found_match.start());
@@ -1797,6 +1804,7 @@ impl FileSearch<'_> {
                 results.add_file(FileCount {
                     file: cached_relative(&mut file, root, path),
                     match_count: found.len(),
+                    capped: file_capped,
                 })?;
             }
             return Ok(());
@@ -1865,6 +1873,7 @@ struct FileSink<'a, 'p> {
     active_file: bool,
     raw: usize,
     eligible: usize,
+    capped: bool,
     current: Vec<ContentMatch>,
     prefix_committed: bool,
     before: VecDeque<(u64, String)>,
@@ -1900,6 +1909,7 @@ impl FileSink<'_, '_> {
         self.results.add_file(FileCount {
             file: cached_relative(&mut self.file, root, path),
             match_count: self.eligible,
+            capped: self.capped,
         })
     }
     fn commit(&mut self) -> Result<bool, SearchError> {
@@ -1908,11 +1918,16 @@ impl FileSink<'_, '_> {
             OutputMode::Files => self.commit_file(),
         }
     }
-    /// The per-file match ceiling was reached: keep the prefix, mark truncation.
+    /// The per-file match ceiling was reached: keep the prefix, mark truncation
+    /// (in `Files` mode the file itself is included, so only per-file `capped`
+    /// is set without marking the file list globally truncated).
     fn commit_prefix(&mut self) -> Result<bool, SearchError> {
+        self.capped = true;
         let stopped = self.commit()?;
         self.prefix_committed = true;
-        self.results.truncated = true;
+        if self.request.mode != OutputMode::Files {
+            self.results.truncated = true;
+        }
         self.last = None;
         self.before.clear();
         Ok(stopped)
@@ -2348,11 +2363,7 @@ fn format_files(files: &[FileCount], truncated: bool) -> String {
     let lines: Vec<String> = files
         .iter()
         .map(|file| {
-            let plus = if file.match_count == GREP_MAX_MATCHES_PER_FILE {
-                "+"
-            } else {
-                ""
-            };
+            let plus = if file.capped { "+" } else { "" };
             format!("{}: {}{plus} matches", file.file, file.match_count)
         })
         .collect();

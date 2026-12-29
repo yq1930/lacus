@@ -46,6 +46,9 @@ export function useTimelineFind(options: Options) {
   const index = ref(0)
   /** The user message the current match falls in, which opens past its clipped height. */
   const revealedUser = ref<string>()
+  /** The shell run row the current match falls in, which expands its collapsed output. */
+  const revealedShell = ref<{ key: string; seq: number }>()
+  let revealShellSeq = 0
   /** The work item the current match falls in, which opens past progressive batching/filters. */
   const revealedWorkItem = ref<string>()
   const opened = { groups: new Set<string>(), items: new Set<string>(), audits: new Set<string>() }
@@ -246,6 +249,9 @@ export function useTimelineFind(options: Options) {
       opened.audits.add(audit)
     }
     revealedUser.value = entry?.kind === "row" && entry.row.kind === "user" ? entry.row.key : undefined
+    revealedShell.value = entry?.kind === "row" && entry.row.kind === "shell" && match.opens
+      ? { key: entry.row.key, seq: ++revealShellSeq }
+      : undefined
     revealedWorkItem.value = entry?.kind === "work" ? item?.id : undefined
   }
 
@@ -322,6 +328,7 @@ export function useTimelineFind(options: Options) {
     opened.items.clear()
     opened.audits.clear()
     revealedWorkItem.value = undefined
+    revealedShell.value = undefined
     revealedUser.value = undefined
     current = undefined
     searched = undefined
@@ -343,7 +350,7 @@ export function useTimelineFind(options: Options) {
   })
 
   return {
-    open, query, matchCase, useRegex, scope, index, total, revealedUser, revealedWorkItem,
+    open, query, matchCase, useRegex, scope, index, total, revealedUser, revealedShell, revealedWorkItem,
     capped: computed(() => result.value.capped),
     invalidRegex: computed(() => result.value.invalid),
     /** Whether the search has caught up with what was typed. */

@@ -380,6 +380,9 @@ pub(super) async fn run(
         let (mut summary, inlined_indices) =
             batch_offload_summary(&files, &per_file_text, &full, total_chars, &path);
         for idx in inlined_indices {
+            if let Some(Value::Object(obj)) = files.get_mut(idx) {
+                obj.insert("inlined".into(), Value::Bool(true));
+            }
             if let Some((_, Some((p, rev, win)))) = per_file_text.get(idx) {
                 reads.record_window(p, rev, win.clone());
             }
@@ -481,9 +484,10 @@ fn batch_offload_summary(
             continue;
         };
         let len = js_len(body);
+        let path_units = js_len(path);
         if len <= remaining && len <= 12_000 {
             sections.push(format!("==> {path} (inlined) <==\n{body}"));
-            remaining = remaining.saturating_sub(len + path.len() + 24);
+            remaining = remaining.saturating_sub(len + path_units + 24);
             inlined.push(idx);
         } else if remaining >= 600 {
             let mut excerpt = String::new();
@@ -500,12 +504,12 @@ fn batch_offload_summary(
             if !head.is_empty() {
                 excerpt.push_str(&head);
             }
-            let clipped: String = excerpt.chars().take(remaining.min(2_800)).collect();
+            let clipped = js_prefix(&excerpt, remaining.min(2_800));
             if !clipped.is_empty() {
                 sections.push(format!(
                     "==> {path} (excerpt; read with offset/limit for full content) <==\n{clipped}"
                 ));
-                remaining = remaining.saturating_sub(clipped.len() + path.len() + 64);
+                remaining = remaining.saturating_sub(js_len(clipped) + path_units + 64);
             }
         }
     }

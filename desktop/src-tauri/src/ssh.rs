@@ -769,6 +769,12 @@ fn lost(app: &AppHandle, host: &Host) {
             "关闭窗口".into(),
         ))
         .show(move |reconnect| {
+            // If the user already reconnected this host from the main window
+            // while this sheet was open, ignore the stale sheet decision so we
+            // neither destroy an active window nor tear down a live tunnel.
+            if ssh(&handle).links.lock().unwrap().contains_key(&id) {
+                return;
+            }
             let label = format!("{PREFIX}{id}");
             if !reconnect {
                 if let Some(window) = handle.get_webview_window(&label) {
@@ -786,6 +792,9 @@ fn lost(app: &AppHandle, host: &Host) {
                 else {
                     return;
                 };
+                if ssh.links.lock().unwrap().contains_key(&id) {
+                    return;
+                }
                 let result = connect_and_show(&app, &ssh, &host).await;
                 if let Err(error) = result
                     && let Some(window) = app.get_webview_window(&label)

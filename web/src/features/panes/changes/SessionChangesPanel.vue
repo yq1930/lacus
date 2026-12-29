@@ -447,6 +447,17 @@ async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }
   try {
     await git.applyPatch(directory, row.file.path, hunkFilePatch(row.file, hunk), "discard")
     if (unmounted || props.sessionId !== sessionId || cwd.value !== directory) return
+    const openTabs = filesStore.bySession[sessionId] ?? []
+    const normRel = row.file.path.replace(/\\/g, "/").replace(/^\/+/, "")
+    const normDir = directory.replace(/\\/g, "/").replace(/\/+$/, "")
+    const normRoot = (tree.value?.root ?? directory).replace(/\\/g, "/").replace(/\/+$/, "")
+    const full = `${normRoot}/${normRel}`
+    for (const tab of openTabs) {
+      const normTab = tab.path.replace(/\\/g, "/")
+      if (normTab === full || (normRoot === normDir && normTab === normRel)) {
+        void filesStore.reload(sessionId, tab.path)
+      }
+    }
     toast.push({ tone: "success", title: t("git.discarded"), description: row.file.path })
     await loadTree()
   } catch (cause) {

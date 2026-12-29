@@ -1104,6 +1104,7 @@ async fn track(
     let mut interrupted = false;
     let mut stopped = false;
     let mut stop_sent_at: Option<DateTime<Utc>> = None;
+    let mut stop_started_at: Option<DateTime<Utc>> = None;
     let mut withdraw_started_at: Option<DateTime<Utc>> = None;
     let mut withdraw_for_timeout = false;
     loop {
@@ -1239,6 +1240,7 @@ async fn track(
                     _ => {}
                 }
             } else {
+                let started = *stop_started_at.get_or_insert_with(Utc::now);
                 match sessions(
                     shared.sessions.as_ref(),
                     "stop",
@@ -1251,6 +1253,14 @@ async fn track(
                         stop_sent_at = Some(Utc::now());
                     }
                     Ok(Err(code)) if !is_reloading(&code) => {
+                        return finish(shared, run_id, RunState::TimedOut, "timed_out".into())
+                            .await;
+                    }
+                    Ok(Err(_)) | Err(_)
+                        if Utc::now() >= started + Duration::seconds(STOP_GRACE_SECONDS) =>
+                    {
+                        // Bound retries when `stop` keeps returning `reloading` or
+                        // transport errors so a stuck session never leaks a slot.
                         return finish(shared, run_id, RunState::TimedOut, "timed_out".into())
                             .await;
                     }

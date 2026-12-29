@@ -829,8 +829,8 @@ pub(crate) fn convert(
             );
         }
     }
-    if *kind == ProviderKind::Bedrock
-        && options
+    if *kind == ProviderKind::Bedrock {
+        let thinking_enabled = options
             .provider_options
             .as_ref()
             .and_then(|p| p.get("bedrock"))
@@ -838,20 +838,25 @@ pub(crate) fn convert(
             .and_then(|p| p.get("thinking"))
             .and_then(|p| p.get("type"))
             .and_then(Value::as_str)
-            != Some("enabled")
-    {
-        strip_reasoning(
-            &mut options.prompt,
-            &mut cache_prefix_end,
-            &mut last_real_user_prompt_idx,
-            kind,
-        );
+            == Some("enabled");
+        if thinking_enabled {
+            options.temperature = None;
+            options.top_p = None;
+        } else {
+            strip_reasoning(
+                &mut options.prompt,
+                &mut cache_prefix_end,
+                &mut last_real_user_prompt_idx,
+                kind,
+            );
+        }
     }
     let reasoning_disabled = reasoning_explicitly_disabled(kind, preset, &options);
     if matches!(
         kind,
         ProviderKind::OpenaiCompatible
             | ProviderKind::OpenaiChat
+            | ProviderKind::OpenaiResponses
             | ProviderKind::Xai
             | ProviderKind::Gemini
     ) && reasoning_disabled
@@ -1522,6 +1527,9 @@ fn continuation(
             ("anthropic", json!({"redactedData":data}))
         }
         (ProviderKind::Gemini, ContentMetadata::Gemini { thought_signature }) => {
+            if thought_signature.is_empty() {
+                return Ok(true);
+            }
             ("google", json!({"thoughtSignature":thought_signature}))
         }
         (
@@ -1629,7 +1637,7 @@ fn reasoning_explicitly_disabled(
         return true;
     }
     let namespace = match kind {
-        ProviderKind::OpenaiChat => "openai",
+        ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => "openai",
         ProviderKind::OpenaiCompatible => preset.unwrap_or("openai"),
         ProviderKind::Xai => "xai",
         ProviderKind::Gemini => "google",
@@ -1652,7 +1660,9 @@ fn reasoning_explicitly_disabled(
                     == Some("disabled")
                 || values.get("enable_thinking").and_then(Value::as_bool) == Some(false)
         }
-        ProviderKind::Xai => values.get("reasoningEffort").and_then(Value::as_str) == Some("none"),
+        ProviderKind::OpenaiResponses | ProviderKind::Xai => {
+            values.get("reasoningEffort").and_then(Value::as_str) == Some("none")
+        }
         ProviderKind::Gemini => {
             values
                 .get("thinkingConfig")
