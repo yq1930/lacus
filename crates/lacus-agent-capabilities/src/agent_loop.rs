@@ -1911,17 +1911,29 @@ impl LoopGuard {
                     record.tool == call.name && record.args == args && record.output == output
                 })
                 .count();
-            let window_repeats = if !is_error {
-                1 + self
-                    .recent
-                    .iter()
-                    .filter(|record| {
-                        record.tool == call.name
-                            && record.args == args
-                            && !record.is_error
-                            && record.output == output
-                    })
-                    .count()
+            let is_polling_call = call.name == "wait"
+                || (call.name == "agent"
+                    && call
+                        .input
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|a| a == "list"));
+            let window_repeats = if !is_error && !is_polling_call {
+                let mut count = 1usize;
+                for record in self.recent.iter().rev() {
+                    if record.tool == call.name
+                        && record.args == args
+                        && !record.is_error
+                        && record.output == output
+                    {
+                        count += 1;
+                        continue;
+                    }
+                    if loop_progress_resets(&call.name, &args, &target_keys, record) {
+                        break;
+                    }
+                }
+                count
             } else {
                 0
             };
@@ -2297,6 +2309,34 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             xai.reasoning_effort = Some(next);
             changed = true;
         }
+        if let Some(deepseek) = options.deepseek.as_mut()
+            && let Some(current) = deepseek.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            deepseek.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(moonshotai) = options.moonshotai.as_mut()
+            && let Some(current) = moonshotai.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            moonshotai.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(zenmux) = options.zenmux.as_mut()
+            && let Some(current) = zenmux.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            zenmux.reasoning_effort = Some(next);
+            changed = true;
+        }
+        if let Some(aihubmix) = options.aihubmix.as_mut()
+            && let Some(current) = aihubmix.reasoning_effort.as_deref()
+            && let Some(next) = step_down_effort_value(current, allowed_slice)
+        {
+            aihubmix.reasoning_effort = Some(next);
+            changed = true;
+        }
         if let Some(thinking) = options
             .gemini
             .as_mut()
@@ -2306,6 +2346,71 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             && budget > 2_048.0
         {
             thinking.thinking_budget = Some((budget / 2.0).floor().max(1_024.0));
+            changed = true;
+        }
+    }
+    if !changed {
+        let has_explicit_reasoning = config.reasoning.as_ref().is_some_and(|r| {
+            r.effort.is_some() || r.budget_tokens.is_some()
+        }) || config.provider_options.as_ref().is_some_and(|opts| {
+            opts.openai
+                .as_ref()
+                .and_then(|o| o.reasoning_effort.as_deref())
+                .is_some()
+                || opts
+                    .openai_compatible
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+                || opts.anthropic.as_ref().is_some_and(|a| {
+                    a.effort.is_some() || a.thinking.is_some()
+                })
+                || opts
+                    .gemini
+                    .as_ref()
+                    .and_then(|g| g.thinking_config.as_ref())
+                    .is_some()
+                || opts
+                    .xai
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+                || opts
+                    .deepseek
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+                || opts
+                    .moonshotai
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+                || opts
+                    .zenmux
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+                || opts
+                    .aihubmix
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref())
+                    .is_some()
+        });
+        if !has_explicit_reasoning
+            && let Some(options) = allowed_slice
+            && let Some(lower) = ["medium", "low"]
+                .into_iter()
+                .find_map(|candidate| {
+                    options
+                        .iter()
+                        .find(|opt| opt.eq_ignore_ascii_case(candidate))
+                        .cloned()
+                })
+        {
+            config
+                .reasoning
+                .get_or_insert_with(Default::default)
+                .effort = Some(lower);
             changed = true;
         }
     }

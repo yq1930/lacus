@@ -375,7 +375,10 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
                 let _ = std::fs::remove_file(&startup_note);
                 return Ok(Some(client));
             }
-            shutdown(client).await?;
+            // Fall through to the serialized `acquire_start_lock` path before
+            // shutting down or replacing an outdated daemon so concurrent CLI
+            // processes do not race `shutdown` against a freshly launched one.
+            drop(client);
         }
         Err(error) if missing(&error) => {}
         Err(error) => return Err(error.into()),

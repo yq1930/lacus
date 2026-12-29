@@ -409,6 +409,20 @@ pub fn page_command(app: &AppHandle, command: &str) {
     }
 }
 
+/// Runs a page command specifically in the local main window (bringing it
+/// forward), used by local tray/menu-bar actions that must not hijack an
+/// active SSH remote host window.
+pub fn main_page_command(app: &AppHandle, command: &str) {
+    show(app);
+    if let Some(window) = app.get_webview_window(MAIN)
+        && let Ok(detail) = serde_json::to_string(command)
+    {
+        let _ = window.eval(format!(
+            "window.dispatchEvent(new CustomEvent(\"lacus:command\", {{ detail: {detail} }}))"
+        ));
+    }
+}
+
 /// Closing the window hides it; the service and its sessions keep running
 /// until the app quits.
 pub fn hide(app: &AppHandle) {

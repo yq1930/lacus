@@ -307,9 +307,10 @@ impl Connection {
             .await
             .map_err(history_error)?;
         let version = self.protocol_version();
-        let mut visible_events = Vec::with_capacity(events.len());
+        let mut visible_events: Vec<(u64, wire::ProductEvent)> = Vec::with_capacity(events.len());
         let mut bytes = 0usize;
         let mut next_after = after;
+        let mut stopped_early = false;
         for event in events {
             let seq = event.sequence;
             if let Some(visible) = wire::ProductEvent::new(event, version) {
@@ -324,18 +325,51 @@ impl Connection {
                             "A history event exceeds the frame limit",
                         ));
                     }
+                    stopped_early = true;
                     break;
                 }
                 if !visible_events.is_empty() && bytes + size > HISTORY_FRAME_BYTES {
+                    stopped_early = true;
                     break;
                 }
                 bytes += size;
-                visible_events.push(visible);
+                visible_events.push((seq, visible));
             }
             next_after = seq;
         }
+        if stopped_early && next_after > after {
+            let tree = session
+                .session_service::<TreeCommands>()
+                .map_err(history_error)?;
+            let read = if session.ended_head(branch).is_some() {
+                WindowRead::Ended(&tree)
+            } else {
+                WindowRead::Open(&session)
+            };
+            let snapped = match batch_end_at_or_below(&read, branch, next_after, after + 1).await {
+                Err(error)
+                    if error
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data.app_error == "branch_ended") =>
+                {
+                    batch_end_at_or_below(&WindowRead::Ended(&tree), branch, next_after, after + 1)
+                        .await?
+                }
+                other => other?,
+            };
+            let Some(snapped) = snapped else {
+                return Err(RpcError::app(
+                    -32000,
+                    "history_too_large",
+                    "A history batch exceeds the frame limit",
+                ));
+            };
+            next_after = snapped;
+            visible_events.retain(|(seq, _)| *seq <= snapped);
+        }
         Ok(Reply::History(wire::HistoryResult {
-            events: visible_events,
+            events: visible_events.into_iter().map(|(_, ev)| ev).collect(),
             through,
             next_after,
             done: next_after == through,

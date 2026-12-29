@@ -1294,10 +1294,26 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                 });
                             }
                             if let Some(snapshot) = decision {
-                                let runner = owner.clone();
-                                owner.tasks.spawn(async move {
-                                    runner.evaluate_turn(snapshot).await;
-                                });
+                                if owner.is_member {
+                                    // For collaboration members, run the fast Stage A
+                                    // verification/commit check synchronously before the
+                                    // dispatcher advances past `turn/end`, so `session.idle`
+                                    // observes any appended `<lacus-verification-gate>`
+                                    // instead of settling the member early.
+                                    let runner = owner.clone();
+                                    tokio::select! {
+                                        _ = owner.stop.cancelled() => {}
+                                        _ = tokio::time::timeout(
+                                            Duration::from_secs(6),
+                                            runner.evaluate_turn(snapshot),
+                                        ) => {}
+                                    }
+                                } else {
+                                    let runner = owner.clone();
+                                    owner.tasks.spawn(async move {
+                                        runner.evaluate_turn(snapshot).await;
+                                    });
+                                }
                             }
                             Ok(())
                         })
@@ -1507,10 +1523,15 @@ impl BranchFold {
                         self.turn.consecutive_test_failures =
                             self.turn.consecutive_test_failures.saturating_add(1);
                     }
-                    _ => {
+                    Some(_) => {
                         self.turn.consecutive_build_failures =
                             self.turn.consecutive_build_failures.saturating_add(1);
                     }
+                    None if !self.turn.task_code_files.is_empty() => {
+                        self.turn.consecutive_build_failures =
+                            self.turn.consecutive_build_failures.saturating_add(1);
+                    }
+                    None => {}
                 }
                 self.turn.consecutive_exec_failures = self
                     .turn
@@ -1593,6 +1614,14 @@ impl BranchFold {
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
+        } else if tier.is_none()
+            && !exploratory_only
+            && self.turn.consecutive_build_failures == 0
+            && self.turn.consecutive_test_failures == 0
+        {
+            // A subsequent passing non-verify command clears an earlier
+            // non-verify failure when no build/test failure streak is active.
+            self.turn.task_last_exec_failed = None;
         }
         let status = if zero_test {
             format!("PASS - 0 TESTS{background_tag}")
@@ -4370,14 +4399,63 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
         (!prior.is_empty()).then(|| clip_chars(&prior, 2_400))
     };
 
-    // Pass 1: prioritize explicit `VERDICT:` lines (taking the last one so a
-    // quoted `PASS` in body prose never overrides the concluding verdict).
+    let update_code_fence = |fence_char: &mut Option<char>, raw_trimmed: &str| -> bool {
+        let marker = if raw_trimmed.starts_with("```") {
+            Some('`')
+        } else if raw_trimmed.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        let Some(ch) = marker else {
+            return false;
+        };
+        let rest = raw_trimmed.trim_start_matches(ch);
+        match *fence_char {
+            None => {
+                // Single-line inline code span like ```VERDICT: PASS``` opens and
+                // closes on the same line; skip it without leaving the fence open.
+                let closing = if ch == '`' { "```" } else { "~~~" };
+                if !rest.contains(closing) {
+                    *fence_char = Some(ch);
+                }
+                true
+            }
+            Some(open_ch) if open_ch == ch && rest.trim().is_empty() => {
+                *fence_char = None;
+                true
+            }
+            Some(_) => true,
+        }
+    };
+
+    // Pass 1: prioritize explicit `VERDICT:` lines outside fenced code blocks
+    // and blockquotes. If the first substantive line is an explicit
+    // `VERDICT: REVISE` with findings, ignore later inline `VERDICT: PASS` or
+    // repeated `VERDICT: REVISE` examples inside the body prose.
     let mut explicit_verdict: Option<CriticVerdict> = None;
+    let mut locked_opening_revise = false;
+    let mut saw_non_empty = false;
+    let mut fence_char: Option<char> = None;
     for (idx, line) in lines.iter().enumerate() {
+        let raw_trimmed = line.trim_start();
+        if update_code_fence(&mut fence_char, raw_trimmed) || fence_char.is_some() {
+            continue;
+        }
+        if raw_trimmed.starts_with('>') {
+            continue;
+        }
         let cleaned = clean_line(line);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let is_first_substantive = !saw_non_empty;
+        saw_non_empty = true;
         let upper = cleaned.to_ascii_uppercase();
         if upper.starts_with("VERDICT: PASS") || upper.starts_with("VERDICT:PASS") {
-            explicit_verdict = Some(CriticVerdict::Pass);
+            if !locked_opening_revise {
+                explicit_verdict = Some(CriticVerdict::Pass);
+            }
             continue;
         }
         if let Some(inline) = REVISE_PREFIXES.iter().find_map(|prefix| {
@@ -4385,18 +4463,36 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
                 cleaned[prefix.len()..].trim_start_matches([':', '-', ' ', '\t'])
             })
         }) {
-            explicit_verdict = Some(match collect_revise_body(idx, inline) {
-                Some(body) => CriticVerdict::Revise(body),
+            if locked_opening_revise {
+                continue;
+            }
+            let parsed = match collect_revise_body(idx, inline) {
+                Some(body) => {
+                    if is_first_substantive {
+                        locked_opening_revise = true;
+                    }
+                    CriticVerdict::Revise(body)
+                }
                 None => CriticVerdict::Unparsed,
-            });
+            };
+            explicit_verdict = Some(parsed);
         }
     }
     if let Some(verdict) = explicit_verdict {
         return verdict;
     }
 
-    // Pass 2: fallback to standalone bare `PASS` / `REVISE` / `FAIL` lines.
+    // Pass 2: fallback to standalone bare `PASS` / `REVISE` / `FAIL` lines
+    // outside fenced code blocks and blockquotes.
+    fence_char = None;
     for (idx, line) in lines.iter().enumerate() {
+        let raw_trimmed = line.trim_start();
+        if update_code_fence(&mut fence_char, raw_trimmed) || fence_char.is_some() {
+            continue;
+        }
+        if raw_trimmed.starts_with('>') {
+            continue;
+        }
         let cleaned = clean_line(line);
         let upper = cleaned.to_ascii_uppercase();
         if upper == "PASS" {
@@ -4503,7 +4599,7 @@ fn extract_post_edit_diagnostic(text: &str) -> Option<String> {
     None
 }
 
-fn is_code_or_config_path(path: &str) -> bool {
+pub(crate) fn is_code_or_config_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let Some((_, ext)) = lower.rsplit_once('.') else {
         return false;
@@ -4569,7 +4665,7 @@ fn normalize_task_path(raw: &str, cwd: &str) -> String {
     stripped.trim_start_matches("./").to_owned()
 }
 
-fn is_test_file_path(path: &str) -> bool {
+pub(crate) fn is_test_file_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/tests/")
         || lower.starts_with("tests/")
@@ -5403,6 +5499,11 @@ pub(crate) fn classify_verification_command(
         "swift test",
         "rspec",
         "phpunit",
+        "ctest",
+        "tox",
+        "nox",
+        "mix test",
+        "just test",
     ];
     const BUILD_OR_LINT: &[&str] = &[
         "cargo check",
@@ -5459,6 +5560,9 @@ pub(crate) fn classify_verification_command(
         "bash -n",
         "zsh -n",
         "sh -n",
+        "mix compile",
+        "mix dialyzer",
+        "mix credo",
     ];
     const SCRIPT_PREFIXES: &[&str] = &[
         "python ",
@@ -5594,6 +5698,104 @@ pub(crate) fn classify_verification_command(
                 }
                 if matches!(sub, "check" | "build" | "clippy" | "doc")
                     || (sub == "fmt" && tokens.iter().any(|t| *t == "--check"))
+                {
+                    best = best.max(Some(VerifyTier::BuildOrLint));
+                    continue;
+                }
+            }
+        }
+
+        // Handle `python3 [flags...] -m <module>` (e.g. `python3 -u -m pytest`,
+        // `python -B -m py_compile foo.py`, `python3 -m mypy src`).
+        if matches!(tokens.first().copied(), Some("python" | "python3")) {
+            let mut i = 1;
+            let mut module_name: Option<&str> = None;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok == "-m" {
+                    module_name = tokens.get(i + 1).copied();
+                    break;
+                }
+                if matches!(tok, "-w" | "-x") {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if let Some(module) = module_name {
+                if matches!(module, "pytest" | "unittest") {
+                    if listing_only_test {
+                        continue;
+                    }
+                    return Some(VerifyTier::TestRun);
+                }
+                if matches!(
+                    module,
+                    "py_compile"
+                        | "compileall"
+                        | "mypy"
+                        | "pyright"
+                        | "basedpyright"
+                        | "ruff"
+                        | "flake8"
+                        | "pylint"
+                ) {
+                    best = best.max(Some(VerifyTier::BuildOrLint));
+                    continue;
+                }
+            }
+        }
+
+        // Handle task runners (`just`, `turbo`, `nx`, `mix`).
+        if let Some(runner @ ("just" | "turbo" | "nx" | "mix")) = tokens.first().copied() {
+            let mut i = 1;
+            let mut target: Option<&str> = None;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if matches!(
+                    tok,
+                    "--filter" | "-f" | "--cwd" | "--project" | "-p" | "--target" | "-t"
+                ) {
+                    if matches!(tok, "--target" | "-t") {
+                        target = tokens.get(i + 1).copied();
+                        break;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok, "run" | "run-many" | "affected") && matches!(runner, "turbo" | "nx")
+                {
+                    i += 1;
+                    continue;
+                }
+                target = Some(tok);
+                break;
+            }
+            if let Some(sub) = target {
+                if sub == "test"
+                    || sub.starts_with("test:")
+                    || sub.ends_with(":test")
+                    || sub == "tests"
+                {
+                    if listing_only_test {
+                        continue;
+                    }
+                    return Some(VerifyTier::TestRun);
+                }
+                if matches!(
+                    sub,
+                    "build" | "check" | "lint" | "typecheck" | "type-check" | "compile" | "verify"
+                ) || sub.starts_with("build:")
+                    || sub.starts_with("lint:")
+                    || sub.starts_with("check:")
                 {
                     best = best.max(Some(VerifyTier::BuildOrLint));
                     continue;

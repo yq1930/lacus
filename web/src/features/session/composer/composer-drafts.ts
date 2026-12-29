@@ -299,26 +299,97 @@ function hydrateDraft(draft: ComposerDraft, stored: StoredDraft): void {
   if (maxId >= draft.nextId) draft.nextId = maxId
 }
 
+function storedEqual(a: StoredDraft | undefined, b: StoredDraft | undefined): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined) return false
+  return a.updatedAt === b.updatedAt
+    && a.text === b.text
+    && JSON.stringify(a.mentions) === JSON.stringify(b.mentions)
+    && JSON.stringify(a.pastes) === JSON.stringify(b.pastes)
+    && JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? [])
+}
+
+function nonStorablePastes(pastes: ReadonlyArray<{ id: number; text: string }>): Array<{ id: number; text: string }> {
+  const retained: Array<{ id: number; text: string }> = []
+  let bytes = 0
+  for (const paste of pastes) {
+    const size = utf8ByteLength(paste.text)
+    if (bytes + size > MAX_STORED_PASTE_BYTES) {
+      retained.push({ ...paste })
+    } else {
+      bytes += size
+    }
+  }
+  return retained
+}
+
+function nonStorableFiles(files: ReadonlyArray<DraftFile & { id: number }>): Array<DraftFile & { id: number }> {
+  const retained: Array<DraftFile & { id: number }> = []
+  let bytes = 0
+  for (const file of files) {
+    if (file.pdfBase64 !== undefined || file.officeBase64 !== undefined) {
+      retained.push({ ...file })
+      continue
+    }
+    const size = utf8ByteLength(file.name) + utf8ByteLength(file.text)
+    if (bytes + size > MAX_STORED_FILE_BYTES) {
+      retained.push({ ...file })
+    } else {
+      bytes += size
+    }
+  }
+  return retained
+}
+
 function syncCachedDraft(store: Store, key: string, draft: ComposerDraft, stored: StoredDraft | undefined): void {
   if (store.dirty.has(key) || store.deleted.has(key) || draft.sending || draft.reading > 0) return
-  const retainedFiles = draft.files.filter((file) => file.pdfBase64 !== undefined || file.officeBase64 !== undefined)
+  const retainedPastes = nonStorablePastes(draft.pastes)
+  const retainedFiles = nonStorableFiles(draft.files)
   store.hydrating.add(key)
   try {
     if (stored === undefined) {
       draft.text = ""
       draft.mentions = []
-      draft.pastes = []
+      draft.pastes = retainedPastes
       draft.files = retainedFiles
     } else {
       draft.text = stored.text
       draft.mentions = stored.mentions.map((mention) => ({ ...mention }))
-      draft.pastes = stored.pastes.map((paste) => ({ ...paste }))
+      const storedPastes = stored.pastes.map((paste) => ({ ...paste }))
       const storedFiles = (stored.files ?? []).map((file) => ({ ...file }))
-      draft.files = [...storedFiles, ...retainedFiles]
-      const maxPasteId = draft.pastes.reduce((max, paste) => Math.max(max, paste.id), 0)
-      const maxFileId = draft.files.reduce((max, file) => Math.max(max, file.id), 0)
-      const maxId = Math.max(maxPasteId, maxFileId)
-      if (maxId >= draft.nextId) draft.nextId = maxId
+      const usedIds = new Set<number>()
+      let maxId = draft.nextId
+      for (const paste of storedPastes) {
+        usedIds.add(paste.id)
+        if (paste.id > maxId) maxId = paste.id
+      }
+      for (const file of storedFiles) {
+        usedIds.add(file.id)
+        if (file.id > maxId) maxId = file.id
+      }
+      const dedupedPastes = retainedPastes.map((paste) => {
+        if (!usedIds.has(paste.id)) {
+          usedIds.add(paste.id)
+          if (paste.id > maxId) maxId = paste.id
+          return paste
+        }
+        const id = ++maxId
+        usedIds.add(id)
+        return { ...paste, id }
+      })
+      const dedupedFiles = retainedFiles.map((file) => {
+        if (!usedIds.has(file.id)) {
+          usedIds.add(file.id)
+          if (file.id > maxId) maxId = file.id
+          return file
+        }
+        const id = ++maxId
+        usedIds.add(id)
+        return { ...file, id }
+      })
+      draft.pastes = [...storedPastes, ...dedupedPastes]
+      draft.files = [...storedFiles, ...dedupedFiles]
+      draft.nextId = maxId
     }
   } finally {
     store.hydrating.delete(key)
@@ -346,6 +417,7 @@ function createStore(app: App): Store {
     }
     const onStorage = (event: StorageEvent): void => {
       if (event.key !== null && event.key !== STORAGE_KEY) return
+      const previous = { ...store.persisted }
       const latest = readStored()
       for (const key of store.deleted) delete latest[key]
       for (const key of store.dirty) {
@@ -353,7 +425,11 @@ function createStore(app: App): Store {
         if (local !== undefined) latest[key] = local
       }
       replaceRecord(store.persisted, latest)
-      for (const [key, draft] of store.drafts) syncCachedDraft(store, key, draft, latest[key])
+      for (const [key, draft] of store.drafts) {
+        if (!storedEqual(previous[key], latest[key])) {
+          syncCachedDraft(store, key, draft, latest[key])
+        }
+      }
       syncPresent(store)
     }
     window.addEventListener("storage", onStorage)

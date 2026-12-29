@@ -187,7 +187,9 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
         RESTART_SERVICE => quit::request(app, quit::Stop::Restart),
         QUIT => quit::request(app, quit::Stop::Quit),
         CLOSE_WINDOW => {
-            let Some(window) = front() else {
+            let Some(window) = app.webview_windows().into_values().find(|window| {
+                window.is_focused().unwrap_or(false) && window.is_visible().unwrap_or(false)
+            }) else {
                 return;
             };
             let is_local_workspace = window::shows_workspace(window.label())

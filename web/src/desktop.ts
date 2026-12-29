@@ -197,7 +197,7 @@ export async function readDroppedFile(path: string): Promise<File> {
 
 /** Closes the desktop app window that asked, hiding the main window. */
 export async function closeDesktopWindow(): Promise<void> {
-  await shell?.core.invoke("close_window")
+  await (shell ?? remoteShell)?.core.invoke("close_window")
 }
 
 /** An application the desktop app opens a folder in: an editor, a terminal or Finder. */

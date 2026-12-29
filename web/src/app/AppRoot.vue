@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, watch } from "vue"
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import AppShell from "./AppShell.vue"
 import BrandMark from "../components/BrandMark.vue"
-import { quickWindow } from "../desktop"
+import { closeDesktopWindow, closeQuickEntry, quickWindow } from "../desktop"
 import { useConnectionStore } from "../stores/connection"
 
 /** The quick entry window shows only its box, loaded on its own. */
@@ -23,6 +23,31 @@ const title = computed(() => {
 watch([showShell, title], ([shell, next]) => {
   if (!shell) document.title = `${next} — ${t("brand.product")}`
 }, { immediate: true })
+
+function onCommand(event: Event): void {
+  if (showShell.value && !quickWindow) return
+  const detail = (event as CustomEvent<string>).detail
+  if (detail !== "closeTabOrWindow" && detail !== "closeTab") return
+  if (quickWindow) closeQuickEntry()
+  else void closeDesktopWindow().catch(() => undefined)
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  if (showShell.value || !quickWindow || event.key !== "Escape") return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  closeQuickEntry()
+}
+
+onMounted(() => {
+  window.addEventListener("lacus:command", onCommand)
+  window.addEventListener("keydown", onKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener("lacus:command", onCommand)
+  window.removeEventListener("keydown", onKeydown)
+})
 </script>
 
 <template>

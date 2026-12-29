@@ -980,9 +980,24 @@ impl Stats {
             return request;
         };
         let base = request.config.clone().unwrap_or_default();
-        let Ok(config) = reasoning_config(&base, snapshot, http.protocol, effort) else {
-            self.reasoning = SummaryReasoning::Inherit;
-            return request;
+        let config = match reasoning_config(&base, snapshot, http.protocol, effort) {
+            Ok(config) => config,
+            Err(_) if self.reasoning == SummaryReasoning::Off => {
+                match reasoning_config(&base, snapshot, http.protocol, "low") {
+                    Ok(config) => {
+                        self.reasoning = SummaryReasoning::Low;
+                        config
+                    }
+                    Err(_) => {
+                        self.reasoning = SummaryReasoning::Inherit;
+                        return request;
+                    }
+                }
+            }
+            Err(_) => {
+                self.reasoning = SummaryReasoning::Inherit;
+                return request;
+            }
         };
         let mut mapped = (*request).clone();
         mapped.config = Some(config);
@@ -1271,7 +1286,13 @@ fn fork_uses_heavy_reasoning(request: &ModelRequest) -> bool {
     let Some(config) = request.config.as_ref() else {
         return false;
     };
-    if is_heavy(config.reasoning.as_ref().and_then(|r| r.effort.as_deref())) {
+    if is_heavy(config.reasoning.as_ref().and_then(|r| r.effort.as_deref()))
+        || config
+            .reasoning
+            .as_ref()
+            .and_then(|r| r.budget_tokens)
+            .is_some_and(|budget| budget >= 8_192.0)
+    {
         return true;
     }
     if let Some(options) = config.provider_options.as_ref() {
@@ -1283,7 +1304,37 @@ fn fork_uses_heavy_reasoning(request: &ModelRequest) -> bool {
                     .and_then(|o| o.reasoning_effort.as_deref()),
             )
             || is_heavy(options.anthropic.as_ref().and_then(|o| o.effort.as_deref()))
+            || options
+                .anthropic
+                .as_ref()
+                .and_then(|a| a.thinking.as_ref())
+                .and_then(|t| t.budget_tokens)
+                .is_some_and(|budget| budget >= 8_192.0)
             || is_heavy(options.xai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_heavy(
+                options
+                    .deepseek
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
+            || is_heavy(
+                options
+                    .moonshotai
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
+            || is_heavy(
+                options
+                    .zenmux
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
+            || is_heavy(
+                options
+                    .aihubmix
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
         {
             return true;
         }
@@ -1519,139 +1570,228 @@ fn build_pruned_compaction_supplement(
         return None;
     }
     let slice = &history[..retain_idx.min(history.len())];
-    // Map ToolUse id -> (name, input) from the unpruned history because
-    // `HistoryRenderer` strips `structured_content` from rendered ToolResults.
-    let mut tool_calls = std::collections::HashMap::<&str, (&str, &JsonObject)>::new();
+    // Align ToolUse -> ToolResult chronologically with per-id queues so
+    // repeated tool_use_ids (e.g. `call_0` across turns) never mispair.
+    let mut pending_calls =
+        std::collections::HashMap::<&str, std::collections::VecDeque<(&str, &JsonObject)>>::new();
+    let mut last_calls = std::collections::HashMap::<&str, (&str, &JsonObject)>::new();
+    let mut paired_results: Vec<(
+        &str,
+        &ToolContent,
+        Option<&JsonObject>,
+        Option<bool>,
+        Option<(&str, &JsonObject)>,
+    )> = Vec::new();
     for entry in slice {
         let MessageContent::Parts(parts) = &entry.message.content else {
             continue;
         };
         for part in parts {
-            if let MessagePart::ToolUse {
-                id, name, input, ..
-            } = part
-            {
-                tool_calls.insert(id.as_str(), (name.as_str(), input));
+            match part {
+                MessagePart::ToolUse {
+                    id, name, input, ..
+                } => {
+                    pending_calls
+                        .entry(id.as_str())
+                        .or_default()
+                        .push_back((name.as_str(), input));
+                    last_calls.insert(id.as_str(), (name.as_str(), input));
+                }
+                MessagePart::ToolResult {
+                    tool_use_id,
+                    content,
+                    structured_content,
+                    is_error,
+                } => {
+                    let paired = pending_calls
+                        .get_mut(tool_use_id.as_str())
+                        .and_then(|queue| queue.pop_front())
+                        .or_else(|| last_calls.get(tool_use_id.as_str()).copied());
+                    if pruned_tool_ids.contains(tool_use_id.as_str()) {
+                        paired_results.push((
+                            tool_use_id.as_str(),
+                            content,
+                            structured_content.as_ref(),
+                            *is_error,
+                            paired,
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
     }
+    let is_verify_cmd = |cmd: &str| -> bool {
+        let lower = cmd.to_ascii_lowercase();
+        [
+            "cargo test",
+            "cargo check",
+            "cargo clippy",
+            "cargo build",
+            "pytest",
+            "unittest",
+            "npm test",
+            "npm run test",
+            "npm run build",
+            "npm run typecheck",
+            "pnpm test",
+            "pnpm build",
+            "vitest",
+            "jest",
+            "go test",
+            "go build",
+            "tsc",
+            "vue-tsc",
+            "mypy",
+            "pyright",
+            "ruff",
+            "eslint",
+            "make test",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    };
     let mut lines = Vec::new();
     let mut used = 0usize;
-    // Prioritize newest edits and errors within the 4K supplement budget, then
-    // reverse back to chronological order before returning.
-    for entry in slice.iter().rev() {
+    let mut passing_verify_lines = 0usize;
+    // Prioritize newest edits, errors, and passing verification runs within the
+    // 4K supplement budget, then reverse back to chronological order.
+    for (tool_use_id, content, structured_content, is_error, paired) in
+        paired_results.into_iter().rev()
+    {
         if used >= MAX_SUPPLEMENT_CHARS {
             break;
         }
-        let MessageContent::Parts(parts) = &entry.message.content else {
-            continue;
-        };
-        for part in parts.iter().rev() {
-            if used >= MAX_SUPPLEMENT_CHARS {
-                break;
-            }
-            if let MessagePart::ToolResult {
-                tool_use_id,
-                content,
-                structured_content,
-                is_error,
-            } = part
-                && pruned_tool_ids.contains(tool_use_id.as_str())
-            {
-                let raw = tool_content_all_text(content);
-                let paired = tool_calls.get(tool_use_id.as_str()).copied();
-                let is_file_mutation = paired
-                    .is_some_and(|(name, _)| matches!(name, "edit" | "write"));
-                if *is_error != Some(true) && (is_file_mutation || structured_content.is_some()) {
-                    let path = structured_content
-                        .as_ref()
-                        .and_then(|map| map.get("path").and_then(serde_json::Value::as_str))
-                        .or_else(|| {
-                            paired.and_then(|(_, input)| {
-                                input
-                                    .get("path")
-                                    .or_else(|| input.get("file_path"))
-                                    .and_then(serde_json::Value::as_str)
-                            })
-                        });
-                    let diff_source = structured_content
-                        .as_ref()
-                        .and_then(|map| map.get("diff").and_then(serde_json::Value::as_str))
-                        .unwrap_or(raw.as_str());
-                    if let Some(path) = path {
-                        let hunks: Vec<&str> = diff_source
-                            .lines()
-                            .filter(|l| {
-                                l.starts_with("@@ ") || l.starts_with('+') || l.starts_with('-')
-                            })
-                            .filter(|l| !l.starts_with("+++ ") && !l.starts_with("--- "))
-                            .take(8)
-                            .collect();
-                        let line = if !hunks.is_empty() {
-                            let snippet: String = hunks.join(" | ").chars().take(360).collect();
-                            format!("- Edited `{path}`: {snippet}")
-                        } else if let Some((name, input)) =
-                            paired.filter(|(n, _)| matches!(*n, "edit" | "write"))
-                        {
-                            let decls = if name == "write" {
-                                input
-                                    .get("content")
-                                    .and_then(serde_json::Value::as_str)
-                                    .map(extract_write_declarations)
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            if !decls.is_empty() {
-                                let summary: String =
-                                    decls.join(" | ").chars().take(320).collect();
-                                format!("- write `{path}` (defs: {summary})")
-                            } else {
-                                let first_line: String = raw
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .chars()
-                                    .take(200)
-                                    .collect();
-                                if first_line.is_empty() {
-                                    format!("- {name} `{path}`")
-                                } else {
-                                    format!("- {name} `{path}`: {first_line}")
-                                }
-                            }
-                        } else {
-                            continue;
-                        };
-                        used += line.len() + 1;
-                        lines.push(line);
-                        continue;
-                    }
-                }
-                if *is_error == Some(true) {
-                    let excerpt: String = if let Some(pos) = raw.find("Key failure lines:") {
-                        raw[pos..].chars().take(320).collect()
+        let raw = tool_content_all_text(content);
+        let is_file_mutation = paired.is_some_and(|(name, _)| matches!(name, "edit" | "write"));
+        if is_error != Some(true) && (is_file_mutation || structured_content.is_some()) {
+            let path = structured_content
+                .and_then(|map| map.get("path").and_then(serde_json::Value::as_str))
+                .or_else(|| {
+                    paired.and_then(|(_, input)| {
+                        input
+                            .get("path")
+                            .or_else(|| input.get("file_path"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                });
+            let diff_source = structured_content
+                .and_then(|map| map.get("diff").and_then(serde_json::Value::as_str))
+                .unwrap_or(raw.as_str());
+            if let Some(path) = path {
+                let hunks: Vec<&str> = diff_source
+                    .lines()
+                    .filter(|l| l.starts_with("@@ ") || l.starts_with('+') || l.starts_with('-'))
+                    .filter(|l| !l.starts_with("+++ ") && !l.starts_with("--- "))
+                    .take(8)
+                    .collect();
+                let line = if !hunks.is_empty() {
+                    let snippet: String = hunks.join(" | ").chars().take(360).collect();
+                    format!("- Edited `{path}`: {snippet}")
+                } else if let Some((name, input)) =
+                    paired.filter(|(n, _)| matches!(*n, "edit" | "write"))
+                {
+                    let decls = if name == "write" {
+                        input
+                            .get("content")
+                            .and_then(serde_json::Value::as_str)
+                            .map(extract_write_declarations)
+                            .unwrap_or_default()
                     } else {
-                        raw.lines()
-                            .rev()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                            .chars()
-                            .take(320)
-                            .collect()
+                        Vec::new()
                     };
-                    if !excerpt.trim().is_empty() {
-                        let label = paired.map(|(n, _)| n).unwrap_or(tool_use_id.as_str());
-                        let line = format!("- Earlier tool error ({label}): {}", excerpt.trim());
-                        used += line.len() + 1;
-                        lines.push(line);
+                    if !decls.is_empty() {
+                        let summary: String = decls.join(" | ").chars().take(320).collect();
+                        format!("- write `{path}` (defs: {summary})")
+                    } else {
+                        let first_line: String = raw
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(200)
+                            .collect();
+                        if first_line.is_empty() {
+                            format!("- {name} `{path}`")
+                        } else {
+                            format!("- {name} `{path}`: {first_line}")
+                        }
                     }
-                }
+                } else {
+                    continue;
+                };
+                used += line.len() + 1;
+                lines.push(line);
+                continue;
+            }
+        }
+        let is_running_or_failed_exec = structured_content.is_some_and(|map| {
+            map.get("type").and_then(serde_json::Value::as_str) == Some("running")
+                || map.get("status").and_then(serde_json::Value::as_str) == Some("running")
+                || map.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+                || map.get("runInBackground").and_then(serde_json::Value::as_bool) == Some(true)
+                || map
+                    .get("exitCode")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|code| code != 0)
+        });
+        if is_error != Some(true)
+            && !is_running_or_failed_exec
+            && passing_verify_lines < 4
+            && let Some((name, input)) = paired.filter(|(n, _)| matches!(*n, "exec" | "execute"))
+            && input
+                .get("runInBackground")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+            && input.get("background").and_then(serde_json::Value::as_bool) != Some(true)
+            && let Some(cmd) = input
+                .get("command")
+                .or_else(|| input.get("cmd"))
+                .and_then(serde_json::Value::as_str)
+            && is_verify_cmd(cmd)
+        {
+            let compact_cmd: String = cmd.trim().chars().take(120).collect();
+            let last_line: String = raw
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(180)
+                .collect();
+            let line = if last_line.is_empty() {
+                format!("- Passed {name} `{compact_cmd}`")
+            } else {
+                format!("- Passed {name} `{compact_cmd}`: {last_line}")
+            };
+            used += line.len() + 1;
+            passing_verify_lines += 1;
+            lines.push(line);
+            continue;
+        }
+        if is_error == Some(true) {
+            let excerpt: String = if let Some(pos) = raw.find("Key failure lines:") {
+                raw[pos..].chars().take(320).collect()
+            } else {
+                raw.lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+                    .chars()
+                    .take(320)
+                    .collect()
+            };
+            if !excerpt.trim().is_empty() {
+                let label = paired.map(|(n, _)| n).unwrap_or(tool_use_id);
+                let line = format!("- Earlier tool error ({label}): {}", excerpt.trim());
+                used += line.len() + 1;
+                lines.push(line);
             }
         }
     }

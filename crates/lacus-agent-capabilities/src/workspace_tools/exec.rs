@@ -2771,15 +2771,16 @@ pub async fn pump(
 ) {
     let mut decoder = Decoder::default();
     let mut buffer = vec![0; 16 * 1024];
-    let mut drain_budget = EXIT_STDIO_GRACE;
+    let mut drain_deadline: Option<Instant> = None;
     loop {
         let draining = stop.is_cancelled();
-        let started = Instant::now();
         let read = if draining {
-            if drain_budget.is_zero() {
+            let deadline = *drain_deadline.get_or_insert_with(|| Instant::now() + EXIT_STDIO_GRACE);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(drain_budget, pipe.read(&mut buffer)).await {
+            match tokio::time::timeout(remaining, pipe.read(&mut buffer)).await {
                 Ok(read) => read,
                 Err(_) => break,
             }
@@ -2793,9 +2794,6 @@ pub async fn pump(
             Ok(0) | Err(_) => break,
             Ok(count) => {
                 let text = decoder.write(&buffer[..count]);
-                if draining {
-                    drain_budget = drain_budget.saturating_sub(started.elapsed());
-                }
                 output.push(&text).await;
             }
         }

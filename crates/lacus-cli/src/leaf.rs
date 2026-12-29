@@ -270,21 +270,49 @@ impl Accept {
                 use tokio::io::AsyncReadExt;
                 listener.set_nonblocking(true)?;
                 let listener = tokio::net::TcpListener::from_std(listener)?;
-                let (mut stream, _) = listener.accept().await?;
-                let mut line = Vec::new();
-                while line.len() <= token.len() {
-                    let byte = stream.read_u8().await?;
-                    if byte == b'\n' {
-                        break;
+                let accept_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                let token_bytes = token.as_bytes();
+                let stream = loop {
+                    let (mut stream, _) =
+                        match tokio::time::timeout_at(accept_deadline, listener.accept()).await {
+                            Ok(Ok(accepted)) => accepted,
+                            Ok(Err(error)) => return Err(error),
+                            Err(_) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for leaf connection",
+                                ));
+                            }
+                        };
+                    let read_result = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        async {
+                            let mut line = Vec::with_capacity(token_bytes.len());
+                            while line.len() <= token_bytes.len() {
+                                let byte = stream.read_u8().await?;
+                                if byte == b'\n' {
+                                    return Ok::<Option<Vec<u8>>, std::io::Error>(Some(line));
+                                }
+                                line.push(byte);
+                            }
+                            Ok(None)
+                        },
+                    )
+                    .await;
+                    let Ok(Ok(Some(line))) = read_result else {
+                        continue;
+                    };
+                    if line.len() == token_bytes.len() {
+                        let mut diff = 0u8;
+                        for (a, b) in line.iter().zip(token_bytes.iter()) {
+                            diff |= a ^ b;
+                        }
+                        if diff == 0 {
+                            break stream;
+                        }
                     }
-                    line.push(byte);
-                }
-                if line != token.as_bytes() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "the leaf token did not match",
-                    ));
-                }
+                };
                 let stream = stream.into_std()?;
                 stream.set_nonblocking(false)?;
                 stream.set_nodelay(true)?;

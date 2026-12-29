@@ -74,14 +74,28 @@ impl Task {
     }
 }
 
-#[derive(Default)]
 struct State {
     /// Rejects new starts.
     closing: bool,
     closed: bool,
+    /// Branch-scoped lifecycle token (child of `BackgroundExec::unload`),
+    /// refreshed when a closed branch is resumed via `branch/resume`.
+    lifecycle: CancellationToken,
     tasks: HashMap<String, Task>,
     /// The commands calls still wait on, by call id.
     calls: HashMap<String, Waiting>,
+}
+
+impl State {
+    fn new(unload: &CancellationToken) -> Self {
+        Self {
+            closing: false,
+            closed: false,
+            lifecycle: unload.child_token(),
+            tasks: HashMap::new(),
+            calls: HashMap::new(),
+        }
+    }
 }
 
 /// A command a call still waits on: its capture, and the signal that moves it
@@ -117,8 +131,8 @@ pub struct BackgroundExec {
     timeline: Arc<Timeline>,
     /// Gives each task its Session hold.
     session: Arc<SessionLifecycle>,
-    /// Parent of every task's cancellation; cancelled on unload and branch close.
-    lifecycle: CancellationToken,
+    /// Cancelled on plugin unload; branch-scoped tokens live in `State`.
+    unload: CancellationToken,
     /// Supervising tasks, each holding one process until `exec/ended`.
     tasks: TaskTracker,
     state: Mutex<State>,
@@ -135,7 +149,8 @@ impl BackgroundExec {
         #[cfg(feature = "testing")]
         testing::pause(&request.output_path).await;
         let _handover = self.tasks.token();
-        let hold = if self.state.lock().unwrap().closing {
+        let closing = self.unload.is_cancelled() || self.state.lock().unwrap().closing;
+        let hold = if closing {
             None
         } else {
             self.session.take_hold()
@@ -144,9 +159,9 @@ impl BackgroundExec {
             process.abandon().await.map_err(StartError::Termination)?;
             return Err(StartError::Closing);
         };
-        let cancel = self.lifecycle.child_token();
         let description = request.description.clone();
         let mut registered = None;
+        let mut task_cancel = None;
         let committed = self.timeline.append_registered(
             EventKind::ExecStarted(ExecStartedData {
                 turn_id: request.turn_id,
@@ -162,9 +177,10 @@ impl BackgroundExec {
                     unreachable!("exec/started kind is preserved")
                 };
                 let mut state = self.state.lock().unwrap();
-                if state.closing {
+                if state.closing || self.unload.is_cancelled() {
                     return Err(AgentError::Closed("BackgroundExec".into()));
                 }
+                let cancel = state.lifecycle.child_token();
                 state.tasks.insert(
                     data.task_id.clone(),
                     Task::new(
@@ -173,6 +189,7 @@ impl BackgroundExec {
                         Some(process.output.clone()),
                     ),
                 );
+                task_cancel = Some(cancel);
                 registered = Some(data.task_id.clone());
                 Ok(())
             },
@@ -184,13 +201,14 @@ impl BackgroundExec {
                     self.state.lock().unwrap().tasks.remove(&task_id);
                 }
                 process.abandon().await.map_err(StartError::Termination)?;
-                return Err(if self.state.lock().unwrap().closing {
+                return Err(if self.state.lock().unwrap().closing || self.unload.is_cancelled() {
                     StartError::Closing
                 } else {
                     StartError::Timeline(error)
                 });
             }
         };
+        let cancel = task_cancel.expect("registered callback created task cancellation token");
         let EventKind::ExecStarted(data) = &event.kind else {
             unreachable!("exec/started kind is preserved")
         };
@@ -347,8 +365,16 @@ impl BackgroundExec {
     ) -> BoxFuture<'static, lacus_agent_runtime::Result<()>> {
         match &event.kind {
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Branch => {
-                self.state.lock().unwrap().closing = true;
-                self.lifecycle.cancel();
+                let mut state = self.state.lock().unwrap();
+                state.closing = true;
+                state.lifecycle.cancel();
+            }
+            EventKind::BranchResume(_) => {
+                let mut state = self.state.lock().unwrap();
+                if !self.unload.is_cancelled() {
+                    state.closing = false;
+                    state.lifecycle = self.unload.child_token();
+                }
             }
             EventKind::ExecEnded(data) => {
                 let this = self.clone();
@@ -441,6 +467,12 @@ impl BackgroundExec {
                 _ => {}
             }
         }
+        state.closing = closing;
+        if closing {
+            state.lifecycle.cancel();
+        } else {
+            state.lifecycle = self.unload.child_token();
+        }
         let unposted = unposted
             .into_iter()
             .map(|(id, data)| {
@@ -482,7 +514,7 @@ impl BackgroundExec {
     /// trees are released.
     async fn unload(&self) {
         self.state.lock().unwrap().closing = true;
-        self.lifecycle.cancel();
+        self.unload.cancel();
         self.tasks.close();
         self.tasks.wait().await;
         let mut state = self.state.lock().unwrap();
@@ -600,12 +632,13 @@ impl DynPlugin for BackgroundExecPlugin {
                     text: EXEC_ENTRY.into(),
                 },
             )?;
+            let unload = CancellationToken::new();
             let service = Arc::new(BackgroundExec {
                 timeline,
                 session,
-                lifecycle: CancellationToken::new(),
+                state: Mutex::new(State::new(&unload)),
+                unload,
                 tasks: TaskTracker::new(),
-                state: Mutex::new(State::default()),
             });
             let owner = service.clone();
             ctx.effect(move || async move {
@@ -619,7 +652,9 @@ impl DynPlugin for BackgroundExecPlugin {
                 .consume(
                     ctx,
                     "BackgroundExec".into(),
-                    ["exec/ended", "stop/interrupt"].map(String::from).to_vec(),
+                    ["exec/ended", "stop/interrupt", "branch/resume"]
+                        .map(String::from)
+                        .to_vec(),
                     Arc::new(move || {
                         let read = read.clone();
                         let timeline = read_timeline.clone();

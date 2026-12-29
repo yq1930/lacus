@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const AUTH_FILE: &str = "auth.json";
+const REFRESH_LOCK_FILE: &str = "auth.lacusAccount.refresh";
 const FIELD: &str = "lacusAccount";
 /// An access token this close to its expiry is refreshed before use.
 const FRESH_MS: u64 = 60_000;
@@ -248,9 +249,7 @@ impl Store {
 
     pub async fn status(&self) -> Result<AccountSnapshot> {
         let file = self.open().await?;
-        let snapshot = file.record.snapshot(&self.issuer);
-        file.commit().await?;
-        Ok(snapshot)
+        Ok(file.record.snapshot(&self.issuer))
     }
 
     /// A completed login: a new credential epoch for the new session.
@@ -296,9 +295,12 @@ impl Store {
                 });
             }
         }
-        // Local refreshes serialize here, not on auth.json: another process
-        // can still use or sign in to its own fields while the HTTP runs.
+        // Serialize refreshes both within this process and across processes
+        // via a dedicated lock file, keeping `auth.json` free for other
+        // providers while the HTTP request runs and preventing double-spend of
+        // rotating refresh tokens.
         let _refresh = self.refresh_lock.lock().await;
+        let _cross_process_refresh = self.lock(REFRESH_LOCK_FILE).await?;
         let (credential_epoch, generation, session) = {
             let file = self.open().await?;
             let session = file
@@ -318,6 +320,9 @@ impl Store {
                 session,
             )
         };
+        if self.stopping.is_cancelled() {
+            return Err(ManagedError::ServiceReloading);
+        }
         let unchanged = |file: &AuthFile| {
             file.record.credential_epoch == credential_epoch
                 && file.record.generation == generation
@@ -326,8 +331,12 @@ impl Store {
                     .session(&self.issuer)
                     .is_some_and(|stored| stored.refresh_token == session.refresh_token)
         };
+        // Once the network refresh starts, do not abort it on daemon shutdown
+        // (it has its own 15s HTTP timeout) so a rotated refresh token is never
+        // discarded mid-flight before `open_to_persist` commits it.
+        let refresh_cancel = CancellationToken::new();
         match service
-            .refresh(&session.refresh_token, &self.stopping)
+            .refresh(&session.refresh_token, &refresh_cancel)
             .await?
         {
             Some(grant) => {

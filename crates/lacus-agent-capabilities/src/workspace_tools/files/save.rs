@@ -4,7 +4,7 @@
 //! and records nothing for FileReads or file rewind: a later `write` or `edit`
 //! of the model finds the file changed since it read it.
 
-use super::super::file_reads::TextEncoding;
+use super::super::file_reads::{Eol, TextEncoding};
 use super::{
     Cancelled, FileTools, NotRegular, codec, hex, open_regular, resolve_path, revision,
     write::write_target,
@@ -99,13 +99,13 @@ fn replace(
     let resolved = codec::resolve_encoding(&current, None)
         .map_err(|_| not_editable(format!("{display} is not UTF-8 text")))?;
     let bom = codec::bom_bytes(resolved.bom);
-    if !matches!(resolved.encoding, TextEncoding::Utf8)
-        || current.contains(&0)
-        || std::str::from_utf8(&current[bom.len()..]).is_err()
-    {
+    let current_str = if !matches!(resolved.encoding, TextEncoding::Utf8) || current.contains(&0) {
         return Err(not_editable(format!("{display} is not UTF-8 text")));
-    }
-    let crlf = !text.contains('\r') && current.windows(2).any(|pair| pair == b"\r\n");
+    } else {
+        std::str::from_utf8(&current[bom.len()..])
+            .map_err(|_| not_editable(format!("{display} is not UTF-8 text")))?
+    };
+    let crlf = !text.contains('\r') && codec::detect_eol(current_str) == Eol::Crlf;
     let body = if crlf {
         text.replace('\n', "\r\n")
     } else {

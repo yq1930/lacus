@@ -671,8 +671,29 @@ fn grant(app: &AppHandle, ssh: &Ssh, label: &str, origin: &str) -> Result<(), Fa
 }
 
 fn show(app: &AppHandle, host: &Host, label: &str, url: Url) -> Result<(), Failure> {
+    let title = format!("{} — Lacus", host.name);
     if let Some(window) = app.get_webview_window(label) {
-        window.navigate(url).map_err(|error| error.to_string())?;
+        let _ = window.set_title(&title);
+        let same_document = window.url().ok().is_some_and(|current| {
+            current.origin().ascii_serialization() == url.origin().ascii_serialization()
+                && current.path() == url.path()
+                && current.query() == url.query()
+        });
+        if same_document && let Some(fragment) = url.fragment() {
+            let hash = format!("#{fragment}");
+            if let Ok(hash_js) = serde_json::to_string(&hash) {
+                window
+                    .eval(format!(
+                        "window.location.hash = {hash_js}; window.location.reload();"
+                    ))
+                    .map_err(|error| error.to_string())?;
+            } else {
+                window.navigate(url).map_err(|error| error.to_string())?;
+            }
+        } else {
+            window.navigate(url).map_err(|error| error.to_string())?;
+        }
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
@@ -684,7 +705,7 @@ fn show(app: &AppHandle, host: &Host, label: &str, url: Url) -> Result<(), Failu
     window::open_remote(
         app,
         label,
-        &format!("{} — Lacus", host.name),
+        &title,
         url,
         store,
         &format!("window.__LACUS_REMOTE__ = Object.freeze({remote});"),

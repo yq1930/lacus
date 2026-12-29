@@ -265,6 +265,16 @@ impl EvaluateCandidatesHandler {
                 Ok(info) => info,
                 Err(error) => return err_result(error),
             };
+        let leader_rel = tokio::fs::canonicalize(&self.cwd)
+            .await
+            .ok()
+            .and_then(|canon_cwd| {
+                canon_cwd
+                    .strip_prefix(&repo_root)
+                    .ok()
+                    .filter(|rel| !rel.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
         let base_head = match git_rev_parse(&repo_root, "HEAD").await {
             Ok(commit) => commit,
             Err(error) => return err_result(format!("Cannot resolve HEAD: {error}")),
@@ -299,14 +309,36 @@ impl EvaluateCandidatesHandler {
                             "Candidate `{label}` path `{raw}` does not exist."
                         ));
                     };
-                    match worktrees_by_path.get(&canon) {
-                        Some(Some(wt_branch)) if wt_branch == &branch => Some(canon),
-                        Some(Some(other)) => {
+                    let matched_wt = if worktrees_by_path.contains_key(&canon) {
+                        Some(canon.clone())
+                    } else if let Some(rel) = leader_rel.as_ref()
+                        && canon.ends_with(rel)
+                    {
+                        let mut root_candidate = canon.clone();
+                        let depth = rel.components().count();
+                        let mut ok = true;
+                        for _ in 0..depth {
+                            if !root_candidate.pop() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        (ok && worktrees_by_path.contains_key(&root_candidate))
+                            .then_some(root_candidate)
+                    } else {
+                        None
+                    };
+                    match matched_wt
+                        .as_ref()
+                        .and_then(|wt| worktrees_by_path.get(wt).map(|b| (wt, b)))
+                    {
+                        Some((wt, Some(wt_branch))) if wt_branch == &branch => Some(wt.clone()),
+                        Some((_, Some(other))) => {
                             return err_result(format!(
                                 "Candidate `{label}` path `{raw}` is checked out on branch `{other}`, not `{branch}`."
                             ));
                         }
-                        Some(None) => {
+                        Some((_, None)) => {
                             return err_result(format!(
                                 "Candidate `{label}` path `{raw}` is on a detached HEAD, not branch `{branch}`."
                             ));
@@ -338,6 +370,7 @@ impl EvaluateCandidatesHandler {
         // Gather diffs & run verification commands across all candidates in parallel.
         let futures = validated.into_iter().map(|(label, branch, wt_path)| {
             let repo_root = repo_root.clone();
+            let leader_rel = leader_rel.clone();
             let base_head = base_head.clone();
             let verify_cmd = verify_cmd.clone();
             let cancel = cancel.clone();
@@ -352,7 +385,13 @@ impl EvaluateCandidatesHandler {
                 };
                 let verify = match (&verify_cmd, &wt_path) {
                     (Some(cmd), Some(path)) => {
-                        let mut outcome = run_verify_command(path, cmd, timeout, &cancel).await;
+                        let verify_cwd = leader_rel
+                            .as_ref()
+                            .map(|rel| path.join(rel))
+                            .filter(|sub| sub.is_dir())
+                            .unwrap_or_else(|| path.clone());
+                        let mut outcome =
+                            run_verify_command(&verify_cwd, cmd, timeout, &cancel).await;
                         // Candidates with uncommitted changes or zero committed
                         // changes cannot pass objective verification: merging
                         // their branch would lose uncommitted edits or be a no-op.
@@ -783,7 +822,29 @@ impl EvaluateCandidatesHandler {
                 .trim()
                 .to_owned()
         };
-        let merged_files = git_changed_files(&repo_root, "HEAD", &winner).await;
+        let leader_rel_prefix = tokio::fs::canonicalize(&self.cwd)
+            .await
+            .ok()
+            .and_then(|canon_cwd| {
+                canon_cwd
+                    .strip_prefix(&repo_root)
+                    .ok()
+                    .filter(|rel| !rel.as_os_str().is_empty())
+                    .map(|rel| format!("{}/", rel.to_string_lossy().replace('\\', "/")))
+            });
+        let merged_files: Vec<String> = git_changed_files(&repo_root, "HEAD", &winner)
+            .await
+            .into_iter()
+            .map(|file| {
+                if let Some(prefix) = leader_rel_prefix.as_deref()
+                    && let Some(stripped) = file.strip_prefix(prefix)
+                {
+                    stripped.to_owned()
+                } else {
+                    file
+                }
+            })
+            .collect();
         let mut merge_cmd = git_workspace::git(&repo_root);
         merge_cmd.args(["merge", "--no-edit", "--", &winner]);
         let merge_output = git_workspace::run_cancelled(merge_cmd, GIT_TIMEOUT, cancel).await;
@@ -904,6 +965,17 @@ fn err_result(message: impl Into<String>) -> ToolResult {
         context_messages: None,
         effects: None,
     }
+}
+
+fn parse_diff_git_b_path(line: &str) -> String {
+    let rest = line.strip_prefix("diff --git ").unwrap_or(line).trim();
+    if let Some((_, right)) = rest.rsplit_once(" \"b/") {
+        return right.trim_end_matches('"').trim().to_owned();
+    }
+    if let Some((_, right)) = rest.rsplit_once(" b/") {
+        return right.trim_matches('"').trim().to_owned();
+    }
+    String::new()
 }
 
 fn valid_branch_name(branch: &str) -> bool {
@@ -1078,12 +1150,7 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
                             std::mem::take(&mut current_buf),
                         ));
                     }
-                    current_path = line
-                        .rsplit(" b/")
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
+                    current_path = parse_diff_git_b_path(line);
                 }
                 current_buf.push_str(line);
                 current_buf.push('\n');

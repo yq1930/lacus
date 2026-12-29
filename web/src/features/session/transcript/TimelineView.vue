@@ -728,7 +728,7 @@ async function toggleGroup(key: string, index: number): Promise<void> {
   const current = expandedGroups.value[key]
   const open = current !== undefined ? current : isWorkGroupLive(entry, index)
   const start = virtualizer.value.measurementsCache[index]?.start
-  const scrolledPast = current === true && start !== undefined && startsAbove(start)
+  const scrolledPast = open && start !== undefined && startsAbove(start)
   expandedGroups.value[key] = !open
   find.release(key)
   if (!scrolledPast) return

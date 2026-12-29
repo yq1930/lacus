@@ -320,6 +320,8 @@ export class Workflow {
     })
     const history = new StageHistory(this.sessions, sessionId, inputId)
     let stopSent = false
+    let stopStartedAt: number | undefined
+    const STOP_GRACE_MS = 30_000
     for (;;) {
       if (this.fault) return
       const complete = await history.read()
@@ -342,6 +344,22 @@ export class Workflow {
           stage.state = 'lost'; stage.reason = 'owner_interrupted'
         })
         return
+      }
+      if (this.closing || run.state === 'stopping' || failed(run)) {
+        stopStartedAt ??= Date.now()
+        if (!this.closing && Date.now() - stopStartedAt >= STOP_GRACE_MS) {
+          await this.store.update(runs => {
+            const currentRun = need(runs, id)
+            const stage = currentRun.stages.find(stage => stage.id === stageId)!
+            if (currentRun.state === 'stopping') {
+              stage.state = 'stopped'
+            } else {
+              stage.state = 'failed'
+              stage.reason = 'stop_timeout'
+            }
+          })
+          return
+        }
       }
       if (complete && (this.closing || run.state === 'stopping' || failed(run))) {
         if (!history.consumed) {

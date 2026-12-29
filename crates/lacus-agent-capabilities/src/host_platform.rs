@@ -2287,21 +2287,55 @@ impl HostPlatform {
     /// directory counts as removed. The caller has decided with the
     /// ownership rows that no Session still needs it (ADR 013 D4).
     pub fn remove_exec_directory(&self, path: &Path) -> io::Result<()> {
-        let root = self.exec_root();
-        if path == root || !path.starts_with(&root) {
+        if path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a persistent shell output directory",
             ));
         }
-        match std::fs::remove_dir_all(path) {
+        let root = self.exec_root();
+        let raw_root = self.home.join(EXEC_DIRECTORY);
+        let lexically_under_root = (path != root && path.starts_with(&root))
+            || (path != raw_root && path.starts_with(&raw_root));
+        if !lexically_under_root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a persistent shell output directory",
+            ));
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to remove symlink persistent shell output directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if canonical == root || !canonical.starts_with(&root) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a persistent shell output directory",
+            ));
+        }
+        match std::fs::remove_dir_all(&canonical) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         // A parent that is gone too has nothing left to sync.
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = canonical.parent() {
             match std::fs::File::open(parent) {
                 Ok(parent) => parent.sync_all()?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}

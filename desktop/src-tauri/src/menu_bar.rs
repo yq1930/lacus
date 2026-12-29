@@ -384,7 +384,7 @@ fn mark(alert: bool) -> Image<'static> {
 pub fn handle(app: &AppHandle, id: &str) {
     match id {
         OPEN => window::show(app),
-        NEW_SESSION => window::page_command(app, "newSession"),
+        NEW_SESSION => window::main_page_command(app, "newSession"),
         QUICK_ENTRY => {
             let app = app.clone();
             tauri::async_runtime::spawn_blocking(move || quick::toggle(&app));

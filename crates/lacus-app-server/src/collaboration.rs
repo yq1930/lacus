@@ -3085,22 +3085,68 @@ fn close_request(open: &mut BTreeMap<String, BTreeSet<String>>, request: &str) {
 
 fn is_transient_member_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("529")
-        || lower.contains("overloaded")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests")
-        || lower.contains("error decoding response body")
-        || lower.contains("connection reset")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("stream closed")
-        || lower.contains("upstream_error")
-        || lower.contains("bad_gateway")
-        || lower.contains("gateway_timeout")
+    let permanent = [
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication",
+        "invalid_request",
+        "invalid request",
+        "bad request",
+        "context_length",
+        "context length",
+        "maximum context",
+        "insufficient_quota",
+        "billing",
+        "payment required",
+        "model_not_found",
+        "model not found",
+        "not_found",
+        "unsupported",
+        "permission denied",
+        "400 ",
+        "401 ",
+        "403 ",
+        "404 ",
+    ];
+    if permanent.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    [
+        "429",
+        "http 500",
+        "status 500",
+        "500 ",
+        "502",
+        "503",
+        "504",
+        "529",
+        "overloaded",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "internal server error",
+        "service unavailable",
+        "temporarily unavailable",
+        "error decoding response body",
+        "failed to read response body",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "socket hang up",
+        "without message_stop",
+        "delivered nothing for",
+        "timed out",
+        "timeout",
+        "stream closed",
+        "upstream_error",
+        "bad_gateway",
+        "gateway_timeout",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 async fn member_last_transient_error(
@@ -3516,7 +3562,12 @@ async fn outcome(
                                 })
                             {
                                 edited_files.insert(path.to_owned());
-                                last_edit_seq = event.sequence;
+                                if crate::intelligence_boost::is_code_or_config_path(path) {
+                                    last_edit_seq = event.sequence;
+                                    if crate::intelligence_boost::is_test_file_path(path) {
+                                        needs_test_run = true;
+                                    }
+                                }
                                 let diags = extract_post_edit_diagnostic_lines(&item.result);
                                 if diags.is_empty() {
                                     file_diagnostics.remove(path);
@@ -3574,8 +3625,14 @@ async fn outcome(
                                         &out_text,
                                     )
                                 {
+                                    if crate::intelligence_boost::is_code_or_config_path(&ext_path)
+                                    {
+                                        last_edit_seq = last_edit_seq.max(event.sequence);
+                                        if crate::intelligence_boost::is_test_file_path(&ext_path) {
+                                            needs_test_run = true;
+                                        }
+                                    }
                                     edited_files.insert(ext_path);
-                                    last_edit_seq = last_edit_seq.max(event.sequence);
                                 }
                                 let tier =
                                     crate::intelligence_boost::classify_verification_command(
@@ -3659,8 +3716,13 @@ async fn outcome(
                 for ext_path in
                     crate::intelligence_boost::extract_externally_modified_paths(&out_text)
                 {
+                    if crate::intelligence_boost::is_code_or_config_path(&ext_path) {
+                        last_edit_seq = last_edit_seq.max(event.sequence);
+                        if crate::intelligence_boost::is_test_file_path(&ext_path) {
+                            needs_test_run = true;
+                        }
+                    }
                     edited_files.insert(ext_path);
-                    last_edit_seq = last_edit_seq.max(event.sequence);
                 }
                 let tier = crate::intelligence_boost::classify_verification_command(
                     &full_cmd,
@@ -3741,7 +3803,7 @@ async fn outcome(
                     unresolved_diagnostics,
                     exec_runs: exec_runs.clone(),
                     verified_after_last_edit: !last_verify_failed
-                        && (edited_files.is_empty() || last_pass_exec_seq > last_edit_seq),
+                        && (last_edit_seq == 0 || last_pass_exec_seq > last_edit_seq),
                     shared_cwd: false,
                 };
                 last = Some((Some(data.turn_id.clone()), turn_text, outcome, summary));

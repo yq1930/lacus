@@ -2192,7 +2192,9 @@ struct LineView {
     roster: Option<(String, bool)>,
     /// The turn that steered the parent, when one did.
     steered: Option<String>,
-    steering: Option<(String, String)>,
+    /// In-flight parent-steering calls (`call_id -> turn_id`), supporting multiple
+    /// steer calls in the same tool batch without overwriting each other.
+    steering: BTreeMap<String, String>,
     /// The `nextCursor` of the latest successful read of each line, by line.
     cursors: BTreeMap<String, u64>,
     /// The line a pending `branch` read names, by its call id.
@@ -2517,7 +2519,8 @@ impl BranchLine {
                 if let Some(parent) = view.parent.clone()
                     && steered_parent(&data.call, &parent)
                 {
-                    view.steering = Some((data.turn_id.clone(), data.call.id.clone()));
+                    view.steering
+                        .insert(data.call.id.clone(), data.turn_id.clone());
                 }
                 if let Some(target) = read_target(&data.call) {
                     view.reads.insert(data.call.id.clone(), target);
@@ -2525,15 +2528,12 @@ impl BranchLine {
                 None
             }
             EventKind::ToolResult(data) => {
-                if let Some((turn, call)) = view.steering.clone()
-                    && let Some(result) = data.results.iter().find(|at| at.call_id == call)
-                {
-                    if result.result.is_error != Some(true) {
+                for result in &data.results {
+                    if let Some(turn) = view.steering.remove(&result.call_id)
+                        && result.result.is_error != Some(true)
+                    {
                         view.steered = Some(turn);
                     }
-                    view.steering = None;
-                }
-                for result in &data.results {
                     let Some(target) = view.reads.remove(&result.call_id) else {
                         continue;
                     };
@@ -3602,7 +3602,7 @@ mod tests {
         let steer = json!({"action":"message","to":"main","mode":"steer","content":"done"});
         let mut refused = line();
         BranchLine::fold(&mut refused, &call(1, "call", "branch", steer.clone()));
-        assert_eq!(refused.steering, Some(("turn".into(), "call".into())));
+        assert_eq!(refused.steering.get("call").map(String::as_str), Some("turn"));
         BranchLine::fold(&mut refused, &result(2, "call", true));
         assert_eq!(
             refused.steered, None,

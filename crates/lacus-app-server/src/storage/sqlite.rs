@@ -801,8 +801,14 @@ impl SqliteStorage {
 /// `foreign_keys = OFF`). Uses index-only `SELECT DISTINCT` probes so healthy
 /// startups return immediately without opening a write transaction.
 fn cleanup_orphaned_timeline_rows(connection: &mut Connection) {
+    const TABLES: [&str; 4] = [
+        "timeline_snapshots",
+        "timeline_events",
+        "timeline_content",
+        "timeline_branches",
+    ];
     let mut orphan_sessions: Vec<String> = Vec::new();
-    for table in ["timeline_snapshots", "timeline_events", "timeline_content"] {
+    for table in TABLES {
         let sql = format!(
             "SELECT DISTINCT t.session_id FROM {table} t \
              WHERE NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.session_id = t.session_id) \
@@ -823,8 +829,8 @@ fn cleanup_orphaned_timeline_rows(connection: &mut Connection) {
     }
     let _ = connection.pragma_update(None, "foreign_keys", false);
     for sid in &orphan_sessions {
-        for table in ["timeline_snapshots", "timeline_events", "timeline_content"] {
-            for _ in 0..32 {
+        for table in TABLES {
+            loop {
                 let deleted = connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .and_then(|tx| {

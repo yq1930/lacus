@@ -72,6 +72,30 @@ struct Open {
     task: JoinHandle<()>,
 }
 
+fn take_if_unused(state: &mut Lifecycle, hub: &Arc<ConnectionHub>) -> Option<Open> {
+    if state.enabled
+        || state
+            .open
+            .as_ref()
+            .is_some_and(|open| !open.holders.is_empty())
+    {
+        return None;
+    }
+    let open = state.open.take()?;
+    open.stop.cancel();
+    hub.close_entry(Entry::Web);
+    Some(open)
+}
+
+async fn finish_close(mut open: Open) {
+    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut open.task)
+        .await
+        .is_err()
+    {
+        open.task.abort();
+    }
+}
+
 impl WebEntry {
     pub fn new(assets: Option<PathBuf>) -> Self {
         Self {
@@ -115,8 +139,13 @@ impl WebEntry {
         let mut state = self.state.lock().await;
         if state.enabled {
             state.enabled = false;
-            self.close_if_unused(&mut state, hub).await;
-            return Ok(toggled(&state));
+            let closing = take_if_unused(&mut state, hub);
+            let reply = toggled(&state);
+            drop(state);
+            if let Some(open) = closing {
+                finish_close(open).await;
+            }
+            return Ok(reply);
         }
         state.enabled = true;
         if !state
@@ -141,8 +170,13 @@ impl WebEntry {
     pub async fn disable(&self, hub: &Arc<ConnectionHub>) -> WebStatus {
         let mut state = self.state.lock().await;
         state.enabled = false;
-        self.close_if_unused(&mut state, hub).await;
-        status(hub, &state)
+        let closing = take_if_unused(&mut state, hub);
+        let reply = status(hub, &state);
+        drop(state);
+        if let Some(open) = closing {
+            finish_close(open).await;
+        }
+        reply
     }
 
     pub async fn status(&self, hub: &Arc<ConnectionHub>) -> WebStatus {
@@ -160,24 +194,11 @@ impl WebEntry {
         if !open.holders.remove(holder) {
             return;
         }
-        self.close_if_unused(&mut state, hub).await;
-    }
-
-    async fn close_if_unused(&self, state: &mut Lifecycle, hub: &Arc<ConnectionHub>) {
-        if state.enabled
-            || state
-                .open
-                .as_ref()
-                .is_some_and(|open| !open.holders.is_empty())
-        {
-            return;
+        let closing = take_if_unused(&mut state, hub);
+        drop(state);
+        if let Some(open) = closing {
+            finish_close(open).await;
         }
-        let Some(open) = state.open.take() else {
-            return;
-        };
-        open.stop.cancel();
-        hub.close_entry(Entry::Web);
-        let _ = open.task.await;
     }
 
     async fn start(

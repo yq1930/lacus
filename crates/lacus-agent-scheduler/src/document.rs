@@ -1,7 +1,7 @@
 //! The `schedule` settings document: the jobs a user writes, and their
 //! validation at the document boundary ([design](../../../docs/design/plugins/Scheduler.md),
 //! A.1, A.4, §7.1).
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Local, SecondsFormat, Utc};
 use croner::Cron;
 use lacus_agent_types::{PermissionPolicy, PermissionPreset};
 use lacus_app_server::settings::{BusinessDocument, SettingsError};
@@ -10,6 +10,7 @@ use std::{collections::HashSet, str::FromStr};
 
 pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_RUN_MINUTES: u32 = 60;
+pub const MAX_SCHEDULE_MINUTES: u32 = 525_600;
 pub const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 4;
 
 /// The `schedule` document. `Default` is what Settings uses when no file
@@ -171,8 +172,10 @@ impl Job {
         if self.prompt.len() > MAX_PROMPT_BYTES {
             return Err(SettingsError::Invalid("a job prompt is at most 32 KiB"));
         }
-        if self.max_run_minutes < 1 {
-            return Err(SettingsError::Invalid("max_run_minutes must be at least 1"));
+        if self.max_run_minutes < 1 || self.max_run_minutes > MAX_SCHEDULE_MINUTES {
+            return Err(SettingsError::Invalid(
+                "max_run_minutes must be between 1 and 525600",
+            ));
         }
         if self.mode == Mode::Create && self.session_id.is_some() {
             return Err(SettingsError::Invalid("only reuse jobs bind a Session"));
@@ -199,11 +202,18 @@ impl Job {
                 if anchor > now {
                     return Ok(None);
                 }
-                let k = (now - anchor).num_minutes() / i64::from(every.every_minutes);
-                let step = chrono::Duration::minutes(i64::from(every.every_minutes));
-                Ok(Some(
-                    anchor + step * i32::try_from(k).map_err(|_| "window overflow")?,
-                ))
+                let interval = i64::from(every.every_minutes);
+                let k = (now - anchor)
+                    .num_minutes()
+                    .checked_div(interval)
+                    .ok_or("window overflow")?;
+                let offset_minutes = k.checked_mul(interval).ok_or("window overflow")?;
+                let delta = chrono::Duration::try_minutes(offset_minutes).ok_or("window overflow")?;
+                let window = anchor.checked_add_signed(delta).ok_or("window overflow")?;
+                if window.year() > 9999 {
+                    return Err("window overflow".into());
+                }
+                Ok(Some(window))
             }
             Schedule::Cron(cron) => {
                 let parsed = cron_for(cron)?;
@@ -250,8 +260,14 @@ impl Schedule {
             Self::Cron(cron) => cron_for(cron)
                 .map(|_| ())
                 .map_err(|_| SettingsError::Invalid("invalid cron expression or time zone")),
-            Self::Every(every) if every.every_minutes >= 1 => Ok(()),
-            Self::Every(_) => Err(SettingsError::Invalid("every_minutes must be at least 1")),
+            Self::Every(every)
+                if every.every_minutes >= 1 && every.every_minutes <= MAX_SCHEDULE_MINUTES =>
+            {
+                Ok(())
+            }
+            Self::Every(_) => Err(SettingsError::Invalid(
+                "every_minutes must be between 1 and 525600",
+            )),
             Self::At(_) => Ok(()),
         }
     }
@@ -267,14 +283,24 @@ impl Schedule {
             Self::At(at) => Ok((at.at > after).then_some(at.at)),
             Self::Every(every) => {
                 let anchor = anchor.ok_or("an every schedule needs enabled_at")?;
-                let step = chrono::Duration::minutes(i64::from(every.every_minutes));
+                let interval = i64::from(every.every_minutes);
                 let first = if anchor > after {
                     anchor
                 } else {
                     let elapsed = after - anchor;
-                    let k = elapsed.num_minutes() / i64::from(every.every_minutes) + 1;
-                    anchor + step * i32::try_from(k).map_err(|_| "window overflow")?
+                    let k = elapsed
+                        .num_minutes()
+                        .checked_div(interval)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or("window overflow")?;
+                    let offset_minutes = k.checked_mul(interval).ok_or("window overflow")?;
+                    let delta =
+                        chrono::Duration::try_minutes(offset_minutes).ok_or("window overflow")?;
+                    anchor.checked_add_signed(delta).ok_or("window overflow")?
                 };
+                if first.year() > 9999 {
+                    return Err("window overflow".into());
+                }
                 Ok(Some(first))
             }
             Self::Cron(cron) => {

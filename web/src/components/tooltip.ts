@@ -49,12 +49,34 @@ function tooltipText(value: TooltipValue): string {
   return typeof text === "string" ? text : ""
 }
 
+function addDescribedBy(el: HTMLElement, id: string): void {
+  const existing = (el.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
+  if (!existing.includes(id)) {
+    existing.push(id)
+    el.setAttribute("aria-describedby", existing.join(" "))
+  }
+}
+
+function removeDescribedBy(el: HTMLElement, id: string): void {
+  const existing = (el.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
+  const next = existing.filter((token) => token !== id)
+  if (next.length === existing.length) return
+  if (next.length === 0) el.removeAttribute("aria-describedby")
+  else el.setAttribute("aria-describedby", next.join(" "))
+}
+
 function show(target: Target): void {
   clearTimeout(timer)
   pendingTarget = undefined
   const value = target._tooltip
   const text = tooltipText(value)
-  if (!text || !target.isConnected) return
+  if (!text || !target.isConnected) {
+    if (active === target) hide()
+    return
+  }
+  if (active !== undefined && active !== target) {
+    removeDescribedBy(active, TOOLTIP_ID)
+  }
   const node = element()
   node.textContent = text
   if (text.includes("\n")) node.setAttribute("data-lines", "")
@@ -70,7 +92,8 @@ function show(target: Target): void {
   } catch {
   }
   active = target
-  if (target.getAttribute("aria-label") !== text) target.setAttribute("aria-describedby", TOOLTIP_ID)
+  if (target.getAttribute("aria-label") !== text) addDescribedBy(target, TOOLTIP_ID)
+  else removeDescribedBy(target, TOOLTIP_ID)
   place(target, node)
 }
 
@@ -112,7 +135,7 @@ function hide(): void {
   timer = undefined
   pendingTarget = undefined
   if (active === undefined) return
-  if (active.getAttribute("aria-describedby") === TOOLTIP_ID) active.removeAttribute("aria-describedby")
+  removeDescribedBy(active, TOOLTIP_ID)
   active = undefined
   try {
     if (tooltip?.matches(":popover-open")) tooltip.hidePopover()

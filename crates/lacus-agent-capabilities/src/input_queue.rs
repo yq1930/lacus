@@ -281,7 +281,29 @@ impl InputQueue {
             self.publish(&state);
             decisions
         };
-        let deleted = self.write(decisions)?;
+        let edit_rollback = decisions.iter().find_map(|decision| match decision {
+            Decision::Replace(edit, _) => {
+                Some((edit.replacement_id.clone(), edit.input_id.clone()))
+            }
+            _ => None,
+        });
+        let deleted = match self.write(decisions) {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                if let Some((replacement_id, original_id)) = edit_rollback {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(entry) = state
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.id == replacement_id)
+                    {
+                        entry.id = original_id;
+                    }
+                    self.publish(&state);
+                }
+                return Err(error);
+            }
+        };
         if matches!(event.kind, EventKind::InputWithdraw(_)) || event.kind.key() == EDIT_KEY {
             let answer = match deleted {
                 Some(sequence) => Withdrawal::Deleted { sequence },

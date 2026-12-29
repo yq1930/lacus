@@ -1071,6 +1071,11 @@ impl ArraySize {
     }
 }
 
+/// Independent cap on `skippedFiles` metadata so binary/large asset directories
+/// never exhaust the match byte budget or abort the search.
+const MAX_SKIPPED_FILES: usize = 100;
+const SKIPPED_FILES_BYTE_LIMIT: usize = 32 * 1024;
+
 /// Collected results with the TS preview limits and byte budget.
 struct Results {
     limit: usize,
@@ -1156,11 +1161,14 @@ impl Results {
         Ok(false)
     }
     fn add_skipped(&mut self, file: String, reason: &'static str) -> Result<bool, SearchError> {
+        if self.skipped.len() >= MAX_SKIPPED_FILES {
+            return Ok(false);
+        }
         let record = SkippedFile { file, reason };
         let mut sizes = self.sizes;
         sizes[2] = sizes[2].with(json_len(&record));
-        if !self.fits(sizes) {
-            return self.stop_for_budget();
+        if sizes[2].total() > SKIPPED_FILES_BYTE_LIMIT || !self.fits(sizes) {
+            return Ok(false);
         }
         self.sizes = sizes;
         self.skipped.push(record);
@@ -1276,6 +1284,7 @@ fn run_grep(
             let low_prio_cap = (files_cap / 2).max(100);
             let matched_files = AtomicUsize::new(0);
             let low_prio_matched = AtomicUsize::new(0);
+            let skipped_only_collected = AtomicUsize::new(0);
             builder.build_parallel().run(|| {
                 let mut worker = FileSearch {
                     request: &request,
@@ -1300,6 +1309,7 @@ fn run_grep(
                 let budget_truncated = &budget_truncated;
                 let matched_files = &matched_files;
                 let low_prio_matched = &low_prio_matched;
+                let skipped_only_collected = &skipped_only_collected;
                 let active = &active;
                 let root = &root;
                 let request = &request;
@@ -1347,6 +1357,17 @@ fn run_grep(
                                 return WalkState::Continue;
                             }
                             let matched = outcome.has_matches();
+                            if !matched && !outcome.truncated {
+                                // Skipped-only files are capped independently and must
+                                // never consume match byte budgets or stop walking.
+                                if skipped_only_collected.fetch_add(1, Ordering::Relaxed)
+                                    >= MAX_SKIPPED_FILES
+                                {
+                                    return WalkState::Continue;
+                                }
+                                thread_outcomes.outcomes.push(outcome);
+                                return WalkState::Continue;
+                            }
                             if matched && is_low_prio {
                                 let prev = low_prio_matched.fetch_add(1, Ordering::Relaxed);
                                 if prev >= low_prio_cap {
@@ -1594,7 +1615,6 @@ impl FileOutcome {
                         .sum::<usize>()
             })
             .chain(self.files.iter().map(|record| record.file.len()))
-            .chain(self.skipped.iter().map(|record| record.file.len()))
             .sum()
     }
 }

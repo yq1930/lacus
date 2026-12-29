@@ -158,8 +158,7 @@ pub(super) async fn run_tool_enabled_audit(
             cancel.clone(),
         )
         .await?;
-        if reply.stop_reason == ModelStopReason::MaxTokens
-            && reply.text.trim().is_empty()
+        if reply.text.trim().is_empty()
             && !params.reasoning_effort.eq_ignore_ascii_case("low")
             && deadline
                 .checked_duration_since(Instant::now())
@@ -282,7 +281,7 @@ pub(super) async fn run_tool_enabled_audit(
         // even when returning valid `tool_calls`; execute non-empty tool calls as
         // long as the response was not truncated by `MaxTokens`.
         if reply.tool_calls.is_empty() || reply.stop_reason == ModelStopReason::MaxTokens {
-            if reply.stop_reason == ModelStopReason::MaxTokens {
+            if reply.stop_reason == ModelStopReason::MaxTokens || reply.text.trim().is_empty() {
                 hit_max_tokens = true;
                 let note = reply.text.trim();
                 if !note.is_empty() {
@@ -404,8 +403,15 @@ pub(super) async fn run_tool_enabled_audit(
     // When the tool loop hit `MaxTokens`, step reasoning down to `"low"` so the
     // synthesis round spends its output budget on the final verdict instead of
     // exhausting thinking tokens again.
-    let synth_effort = if hit_max_tokens {
+    let synth_effort = if hit_max_tokens || synth_budget <= Duration::from_secs(20) {
         "low".to_owned()
+    } else if synth_budget <= Duration::from_secs(30)
+        && matches!(
+            params.reasoning_effort.to_ascii_lowercase().as_str(),
+            "max" | "xhigh" | "high" | "ultra"
+        )
+    {
+        "medium".to_owned()
     } else {
         params.reasoning_effort.clone()
     };
@@ -444,6 +450,30 @@ pub(super) async fn run_tool_enabled_audit(
         }
         Err(_) => {
             synth_cancel.cancel();
+            if tool_steps > 0 && !cancel.is_cancelled() {
+                let flat = flatten_messages_for_single_shot(&messages);
+                let fallback_deadline = Instant::now() + Duration::from_secs(15);
+                if let Ok(final_reply) = run_single_shot(
+                    auxiliary,
+                    &params.model,
+                    &params.system_prompt,
+                    flat,
+                    params.max_output_tokens,
+                    &params.session_id,
+                    "low",
+                    fallback_deadline,
+                    cancel,
+                )
+                .await
+                    && !final_reply.text.trim().is_empty()
+                {
+                    return Ok(ToolAuditOutcome {
+                        text: final_reply.text,
+                        stop_reason: final_reply.stop_reason,
+                        tool_steps,
+                    });
+                }
+            }
             return Err(AuxiliaryError {
                 code: AuxiliaryErrorCode::Cancelled,
                 message: "Audit synthesis timed out".into(),

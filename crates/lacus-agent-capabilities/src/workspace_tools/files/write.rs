@@ -712,6 +712,21 @@ fn preserve_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io:
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        let is_privileged_xattr = |name: &[u8]| {
+            name.starts_with(b"security.")
+                || name.starts_with(b"trusted.")
+                || name.starts_with(b"system.")
+        };
+        let is_ignorable_privileged_err = |name: &[u8], err: &std::io::Error| {
+            is_privileged_xattr(name)
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM)
+                        | Some(libc::EACCES)
+                        | Some(libc::ENOTSUP)
+                        | Some(libc::EOPNOTSUPP)
+                )
+        };
         let read = |file: &std::fs::File| -> std::io::Result<std::collections::BTreeMap<Vec<u8>, Vec<u8>>> {
             let fd = file.as_raw_fd();
             let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
@@ -734,12 +749,20 @@ fn preserve_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io:
             for name in names[..size as usize].split_inclusive(|b| *b == 0) {
                 let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0) };
                 if size < 0 {
-                    return Err(std::io::Error::last_os_error());
+                    let err = std::io::Error::last_os_error();
+                    if is_ignorable_privileged_err(name, &err) {
+                        continue;
+                    }
+                    return Err(err);
                 }
                 let mut value = vec![0u8; (size as usize).max(1)];
                 let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len()) };
                 if size < 0 {
-                    return Err(std::io::Error::last_os_error());
+                    let err = std::io::Error::last_os_error();
+                    if is_ignorable_privileged_err(name, &err) {
+                        continue;
+                    }
+                    return Err(err);
                 }
                 value.truncate(size as usize);
                 attributes.insert(name.to_vec(), value);
@@ -749,7 +772,11 @@ fn preserve_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io:
         let (wanted, inherited) = (read(source)?, read(target)?);
         for name in inherited.keys().filter(|name| !wanted.contains_key(*name)) {
             if unsafe { libc::fremovexattr(target.as_raw_fd(), name.as_ptr().cast()) } != 0 {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                if is_ignorable_privileged_err(name, &err) {
+                    continue;
+                }
+                return Err(err);
             }
         }
         for (name, value) in wanted {
@@ -766,7 +793,11 @@ fn preserve_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io:
                 )
             } != 0
             {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                if is_ignorable_privileged_err(&name, &err) {
+                    continue;
+                }
+                return Err(err);
             }
         }
     }

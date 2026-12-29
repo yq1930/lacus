@@ -113,6 +113,7 @@ const diffs = ref<Record<string, DiffState>>({})
 const pending = ref<string>()
 let treeGeneration = 0
 let diffGeneration = 0
+let copyAllSeq = 0
 let treeDirectory: string | undefined
 let loadedTreeRevision: number | undefined
 let panelActive = true
@@ -299,10 +300,14 @@ watch(() => props.sessionId, () => {
   treeStale = false
   ++treeGeneration
   ++diffGeneration
+  ++copyAllSeq
+  copyingAllPatch.value = false
 })
 watch(mode, () => {
   activeChangeKey.value = undefined
   lastJumpedKey = undefined
+  ++copyAllSeq
+  copyingAllPatch.value = false
 })
 watch(visibleChangeSelections, (list) => {
   if (activeChangeKey.value !== undefined && !list.some((item) => item.key === activeChangeKey.value)) activeChangeKey.value = undefined
@@ -1006,6 +1011,8 @@ watch(running, (now, before) => {
 onDeactivated(() => {
   panelActive = false
   ++diffGeneration
+  ++copyAllSeq
+  copyingAllPatch.value = false
   const next = { ...diffs.value }
   let pruned = false
   for (const [key, state] of Object.entries(next)) {
@@ -1201,12 +1208,20 @@ const canCopyAllPatch = computed(() => mode.value === "turn"
 
 async function copyAllPatch(): Promise<void> {
   if (copyingAllPatch.value) return
-  if (mode.value === "tree") {
+  const generation = diffGeneration
+  const seq = ++copyAllSeq
+  const startMode = mode.value
+  const stale = (): boolean =>
+    unmounted || !panelActive || generation !== diffGeneration || seq !== copyAllSeq || mode.value !== startMode
+  if (startMode === "tree") {
     const loads: Array<() => Promise<void>> = []
     for (const group of visibleTreeGroups.value) {
       for (const row of group.files) {
         if (row.file.binary || diffs.value[row.key]?.status === "loaded") continue
-        loads.push(() => loadDiff(row.key, group.staged, row.file.path))
+        loads.push(async () => {
+          if (stale()) return
+          await loadDiff(row.key, group.staged, row.file.path)
+        })
       }
     }
     if (loads.length > 0) {
@@ -1214,9 +1229,9 @@ async function copyAllPatch(): Promise<void> {
       try {
         await loadDiffsLimited(loads)
       } finally {
-        if (!unmounted) copyingAllPatch.value = false
+        if (!unmounted && seq === copyAllSeq) copyingAllPatch.value = false
       }
-      if (unmounted) return
+      if (stale()) return
     }
   }
   const patch = buildVisiblePatch()

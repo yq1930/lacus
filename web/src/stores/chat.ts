@@ -538,7 +538,20 @@ export const useChatStore = defineStore("chat", () => {
             channel.main.syncing = false
             channel.replayingAttach = !wasLive
             try {
+              const stateBranches = new Set<string>()
+              for (const notification of pending) {
+                if (notification.method === "session.state") stateBranches.add(notification.branchId)
+              }
               for (const notification of pending) receive(notification)
+              if (stateBranches.has(MAIN_BRANCH)) {
+                for (const branchId of [...channel.states.keys()]) {
+                  if (!stateBranches.has(branchId)) {
+                    channel.states.delete(branchId)
+                    channel.lines.setRunning(branchId, false)
+                  }
+                }
+                changed(channel)
+              }
               if (!isClosed()) flush(channel)
             } finally {
               channel.replayingAttach = false
@@ -1232,6 +1245,9 @@ export const useChatStore = defineStore("chat", () => {
       view.running = main.running
       view.stopping = main.stopping
       view.sessionRunning = anyRunning(channel)
+      if (!channel.syncing && view.status === "ready") {
+        useSessionsStore().setRunning?.(view.sessionId, view.sessionRunning)
+      }
       view.model = channel.main.projection.model ?? useSessionsStore().byId.get(view.sessionId)?.model
       view.reasoningEffort = channel.main.projection.reasoningEffort
       view.serviceTier = channel.main.projection.serviceTier

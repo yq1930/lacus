@@ -237,7 +237,9 @@ impl Client {
             }
             let end = buffer.iter().position(|byte| *byte == b'\n');
             let size = end.map_or(buffer.len(), |index| index + 1);
-            if self.frame.len() + size > FRAME_LIMIT {
+            // Allow up to 2 delimiter bytes (`\r\n`) during buffering, then check
+            // the stripped payload length against `FRAME_LIMIT` to match the server.
+            if self.frame.len() + size > FRAME_LIMIT + 2 {
                 return Err("App Server frame exceeds 16 MiB".into());
             }
             self.frame.extend_from_slice(&buffer[..size]);
@@ -245,6 +247,16 @@ impl Client {
             if end.is_some() {
                 break;
             }
+        }
+        let mut frame = std::mem::take(&mut self.frame);
+        if frame.last() == Some(&b'\n') {
+            frame.pop();
+        }
+        if frame.last() == Some(&b'\r') {
+            frame.pop();
+        }
+        if frame.len() > FRAME_LIMIT {
+            return Err("App Server frame exceeds 16 MiB".into());
         }
         #[derive(Deserialize)]
         struct Envelope {
@@ -255,7 +267,7 @@ impl Client {
             method: Option<String>,
             params: Option<Value>,
         }
-        let message: Envelope = serde_json::from_slice(&std::mem::take(&mut self.frame))
+        let message: Envelope = serde_json::from_slice(&frame)
             .map_err(|_| "Invalid App Server JSON-RPC frame")?;
         if message.jsonrpc != "2.0" {
             return Err("Unsupported App Server envelope".into());

@@ -355,6 +355,7 @@ fn prepare(
     if !network {
         args.push("--unshare-net".into());
     }
+    let chdir = resolve_bwrap_chdir(&spec.cwd, read_only, writable);
     args.extend(binds(read_only, read_only_files, writable));
     args.extend([
         "--proc".into(),
@@ -364,7 +365,7 @@ fn prepare(
         "--remount-ro".into(),
         "/".into(),
         "--chdir".into(),
-        spec.cwd.as_os_str().into(),
+        chdir.into_os_string(),
         "--".into(),
         spec.executable.into_os_string(),
     ]);
@@ -372,6 +373,40 @@ fn prepare(
     spec.executable = executable;
     spec.args = args;
     Ok(spec)
+}
+
+/// Maps `cwd` onto its bound destination inside the bubblewrap mount namespace
+/// so symlinked workspaces or canonicalized working directories still resolve.
+#[cfg(not(target_os = "macos"))]
+fn resolve_bwrap_chdir(
+    cwd: &Path,
+    read_only: &[(PathBuf, PathBuf)],
+    writable: &[(PathBuf, PathBuf)],
+) -> PathBuf {
+    let map_within = |mounts: &[(PathBuf, PathBuf)], canonical: Option<&Path>| -> Option<PathBuf> {
+        if mounts.iter().any(|(destination, _)| cwd.starts_with(destination)) {
+            return Some(cwd.to_path_buf());
+        }
+        let canonical = canonical?;
+        mounts
+            .iter()
+            .filter(|(_, source)| canonical.starts_with(source))
+            .max_by_key(|(_, source)| source.components().count())
+            .and_then(|(destination, source)| {
+                canonical
+                    .strip_prefix(source)
+                    .ok()
+                    .map(|relative| destination.join(relative))
+            })
+    };
+    let canonical = std::fs::canonicalize(cwd).ok();
+    if let Some(mapped) = map_within(writable, canonical.as_deref()) {
+        return mapped;
+    }
+    if let Some(mapped) = map_within(read_only, canonical.as_deref()) {
+        return mapped;
+    }
+    canonical.unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// bubblewrap's bind arguments, each from a root's canonical source at its

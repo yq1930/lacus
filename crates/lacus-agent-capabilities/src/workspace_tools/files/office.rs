@@ -11,6 +11,7 @@ use quick_xml::{
 use std::{
     collections::HashMap,
     io::{Cursor, Read},
+    sync::Arc,
 };
 
 /// A larger Word, Excel or PowerPoint file is refused before it is read into
@@ -20,6 +21,9 @@ pub(super) const OFFICE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 /// One XML part's inflated size limit.
 const PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Relationship XML (`*.rels`) inflated size limit: relationship manifests are
+/// small metadata files and are also read during extension sniffing.
+const RELS_MAX_BYTES: u64 = 1024 * 1024;
 /// The inflated bytes all parts of one file may take together.
 const TOTAL_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// The most text one file's lines hold. The empty cells between a sheet's
@@ -131,6 +135,10 @@ impl<'a> Package<'a> {
     /// A part's text by its name in the package, which ignores case as part
     /// names do; None when it is absent.
     fn part(&mut self, name: &str) -> Result<Option<String>, String> {
+        self.part_with_limit(name, PART_MAX_BYTES)
+    }
+
+    fn part_with_limit(&mut self, name: &str, max_bytes: u64) -> Result<Option<String>, String> {
         let index = self.archive.index_for_name(name).or_else(|| {
             self.archive
                 .file_names()
@@ -142,7 +150,7 @@ impl<'a> Package<'a> {
         let Ok(file) = self.archive.by_index(index) else {
             return Err(format!("its part {name} could not be read"));
         };
-        let budget = PART_MAX_BYTES.min(TOTAL_MAX_BYTES - self.inflated);
+        let budget = max_bytes.min(TOTAL_MAX_BYTES - self.inflated);
         let mut bytes = Vec::new();
         file.take(budget + 1)
             .read_to_end(&mut bytes)
@@ -166,7 +174,7 @@ impl<'a> Package<'a> {
             format!("{dir}/_rels/{file}.rels")
         };
         let mut found = Relationships::default();
-        let Some(xml) = self.part(&rels)? else {
+        let Some(xml) = self.part_with_limit(&rels, RELS_MAX_BYTES)? else {
             return Ok(found);
         };
         walk(&xml, |step| {
@@ -379,6 +387,14 @@ impl Lines {
     /// Whether the text reached [`TEXT_MAX_BYTES`]: what follows is left out.
     fn full(&self) -> bool {
         self.full
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        TEXT_MAX_BYTES.saturating_sub(self.bytes)
+    }
+
+    fn mark_full(&mut self) {
+        self.full = true;
     }
 
     fn finish(mut self) -> Vec<String> {
@@ -1177,18 +1193,29 @@ fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
         }
         let hidden = if *hidden { " (hidden)" } else { "" };
         let part = id.as_deref().and_then(|id| relationships.part(id));
-        let rows = match part {
+        let (rows, sheet_truncated) = match part {
             Some(part) => match package.part(&part)? {
-                Some(xml) => sheet_rows(&xml, &shared, &clocks, date1904)?,
-                None => Vec::new(),
+                Some(xml) => sheet_rows(
+                    &xml,
+                    &shared,
+                    &clocks,
+                    date1904,
+                    lines.remaining_bytes(),
+                )?,
+                None => (Vec::new(), false),
             },
-            None => Vec::new(),
+            None => (Vec::new(), false),
         };
         let first_column = rows
             .iter()
             .flat_map(|(_, cells)| cells.iter().map(|(column, _)| *column))
             .min();
         let Some(first_column) = first_column else {
+            if sheet_truncated {
+                has_text = true;
+                lines.mark_full();
+                break;
+            }
             lines.push(format!(
                 "--- Sheet {} of {count}: {name}{hidden} (empty) ---",
                 index + 1
@@ -1216,12 +1243,23 @@ fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
             let width = cells
                 .last()
                 .map_or(0, |(column, _)| column - first_column + 1);
+            let remaining = lines.remaining_bytes();
+            let min_row_bytes = width.saturating_sub(1);
+            if min_row_bytes > remaining {
+                has_text = true;
+                lines.mark_full();
+                break;
+            }
             let mut values = vec![String::new(); width];
             for (column, value) in cells {
                 values[column - first_column] = value.replace(['\t', '\n', '\r'], " ");
             }
             lines.push(format!("{row}: {}", values.join("\t")));
             has_text = true;
+        }
+        if sheet_truncated {
+            lines.mark_full();
+            break;
         }
     }
     Ok(OfficeText {
@@ -1233,16 +1271,18 @@ fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
 
 /// A sheet's non-empty rows by number, each with its cells by column
 /// (1-based) as shown.
-type Rows = Vec<(u64, Vec<(usize, String)>)>;
+type Rows = Vec<(u64, Vec<(usize, Arc<str>)>)>;
 
 /// A sheet's non-empty cells by row, each row's cells by column, both in
-/// order.
+/// order. Stops collecting once cumulative cell text reaches `remaining_bytes`
+/// so repeated references to large shared strings cannot amplify memory.
 fn sheet_rows(
     xml: &str,
-    shared: &[String],
+    shared: &[Arc<str>],
     clocks: &[Clock],
     date1904: bool,
-) -> Result<Rows, String> {
+    remaining_bytes: usize,
+) -> Result<(Rows, bool), String> {
     #[derive(Default)]
     struct Cell {
         column: usize,
@@ -1256,105 +1296,118 @@ fn sheet_rows(
     let (mut value, mut inline, mut text, mut phonetic) = (false, false, false, false);
     let mut formula = false;
     let mut next_row = 1u64;
-    walk(xml, |step| match step {
-        Step::Open(element) => match element.local_name().as_ref() {
-            "row" => {
-                let row = attr(element, "r")
-                    .and_then(|row| row.parse().ok())
-                    .unwrap_or(next_row);
-                next_row = row.saturating_add(1);
-                rows.push((row, Vec::new()));
-            }
-            "c" => {
-                let previous = rows
-                    .last()
-                    .and_then(|(_, cells)| cells.last())
-                    .map_or(0, |(column, _)| *column);
-                cell = Some(Cell {
-                    column: attr(element, "r")
-                        .and_then(|reference| column_index(&reference))
-                        .unwrap_or(previous + 1),
-                    kind: attr(element, "t").unwrap_or_else(|| "n".to_owned()),
-                    style: attr(element, "s")
-                        .and_then(|style| style.parse().ok())
-                        .unwrap_or(0),
-                    value: String::new(),
-                    formula: String::new(),
-                });
-            }
-            "v" => value = true,
-            "f" => formula = true,
-            "is" => inline = true,
-            "t" => text = true,
-            "rPh" => phonetic = true,
-            _ => {}
-        },
-        Step::Text(content) => {
-            if let Some(cell) = cell.as_mut() {
-                if value || (inline && text && !phonetic) {
-                    cell.value.push_str(content);
-                } else if formula {
-                    cell.formula.push_str(content);
-                }
-            }
+    let mut cell_bytes: usize = 0;
+    let mut truncated = false;
+    walk(xml, |step| {
+        if truncated {
+            return;
         }
-        Step::Close(name) => match name {
-            "v" => value = false,
-            "f" => formula = false,
-            "is" => inline = false,
-            "t" => text = false,
-            "rPh" => phonetic = false,
-            "c" => {
-                let Some(cell) = cell.take() else {
-                    return;
-                };
-                let shown = match cell.kind.as_str() {
-                    "s" => cell
-                        .value
-                        .trim()
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|index| shared.get(index).cloned())
-                        .unwrap_or_default(),
-                    "b" => match cell.value.trim() {
-                        "1" => "TRUE".to_owned(),
-                        "0" => "FALSE".to_owned(),
-                        other => other.to_owned(),
-                    },
-                    "n" => {
-                        let clock = clocks.get(cell.style).copied().unwrap_or_default();
-                        number(&cell.value, clock, date1904)
+        match step {
+            Step::Open(element) => match element.local_name().as_ref() {
+                "row" => {
+                    let row = attr(element, "r")
+                        .and_then(|row| row.parse().ok())
+                        .unwrap_or(next_row);
+                    next_row = row.saturating_add(1);
+                    rows.push((row, Vec::new()));
+                }
+                "c" => {
+                    let previous = rows
+                        .last()
+                        .and_then(|(_, cells)| cells.last())
+                        .map_or(0, |(column, _)| *column);
+                    cell = Some(Cell {
+                        column: attr(element, "r")
+                            .and_then(|reference| column_index(&reference))
+                            .unwrap_or(previous + 1),
+                        kind: attr(element, "t").unwrap_or_else(|| "n".to_owned()),
+                        style: attr(element, "s")
+                            .and_then(|style| style.parse().ok())
+                            .unwrap_or(0),
+                        value: String::new(),
+                        formula: String::new(),
+                    });
+                }
+                "v" => value = true,
+                "f" => formula = true,
+                "is" => inline = true,
+                "t" => text = true,
+                "rPh" => phonetic = true,
+                _ => {}
+            },
+            Step::Text(content) => {
+                if let Some(cell) = cell.as_mut() {
+                    if value || (inline && text && !phonetic) {
+                        cell.value.push_str(content);
+                    } else if formula {
+                        cell.formula.push_str(content);
                     }
-                    _ => cell.value,
-                };
-                // A formula a program wrote without computing it has no
-                // cached value; the formula is what there is to show.
-                let shown = if shown.trim().is_empty() && !cell.formula.trim().is_empty() {
-                    format!("={}", cell.formula.trim())
-                } else {
-                    shown
-                };
-                if !shown.trim().is_empty()
-                    && let Some((_, cells)) = rows.last_mut()
-                {
-                    cells.push((cell.column, shown));
                 }
             }
-            _ => {}
-        },
+            Step::Close(name) => match name {
+                "v" => value = false,
+                "f" => formula = false,
+                "is" => inline = false,
+                "t" => text = false,
+                "rPh" => phonetic = false,
+                "c" => {
+                    let Some(cell) = cell.take() else {
+                        return;
+                    };
+                    let shown: Arc<str> = match cell.kind.as_str() {
+                        "s" => cell
+                            .value
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|index| shared.get(index).cloned())
+                            .unwrap_or_else(|| Arc::from("")),
+                        "b" => Arc::from(match cell.value.trim() {
+                            "1" => "TRUE",
+                            "0" => "FALSE",
+                            other => other,
+                        }),
+                        "n" => {
+                            let clock = clocks.get(cell.style).copied().unwrap_or_default();
+                            Arc::from(number(&cell.value, clock, date1904))
+                        }
+                        _ => Arc::from(cell.value),
+                    };
+                    // A formula a program wrote without computing it has no
+                    // cached value; the formula is what there is to show.
+                    let shown = if shown.trim().is_empty() && !cell.formula.trim().is_empty() {
+                        Arc::from(format!("={}", cell.formula.trim()))
+                    } else {
+                        shown
+                    };
+                    if !shown.trim().is_empty()
+                        && let Some((_, cells)) = rows.last_mut()
+                    {
+                        let next_bytes = cell_bytes.saturating_add(shown.len()).saturating_add(1);
+                        if next_bytes > remaining_bytes {
+                            truncated = true;
+                            return;
+                        }
+                        cell_bytes = next_bytes;
+                        cells.push((cell.column, shown));
+                    }
+                }
+                _ => {}
+            },
+        }
     })?;
     rows.retain(|(_, cells)| !cells.is_empty());
     for (_, cells) in &mut rows {
         cells.sort_by_key(|(column, _)| *column);
     }
     rows.sort_by_key(|(row, _)| *row);
-    Ok(rows)
+    Ok((rows, truncated))
 }
 
-fn shared_strings(package: &mut Package<'_>, part: &str) -> Result<Vec<String>, String> {
-    let mut strings = Vec::new();
+fn shared_strings(package: &mut Package<'_>, part: &str) -> Result<Vec<Arc<str>>, String> {
+    let mut strings: Vec<String> = Vec::new();
     let Some(xml) = package.part(part)? else {
-        return Ok(strings);
+        return Ok(Vec::new());
     };
     let (mut text, mut phonetic) = (false, false);
     walk(&xml, |step| match step {
@@ -1376,7 +1429,7 @@ fn shared_strings(package: &mut Package<'_>, part: &str) -> Result<Vec<String>, 
         Step::Close("rPh") => phonetic = false,
         _ => {}
     })?;
-    Ok(strings)
+    Ok(strings.into_iter().map(Arc::from).collect())
 }
 
 /// How a cell style shows a number.
