@@ -309,6 +309,7 @@ impl Service {
                         if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
+                        self.stop_orphaned_daemon(app).await;
                         return Err(Failure::new(
                             Stage::LocalService,
                             "本地服务启动超时，请检查应用数据目录中的 rust/daemon.log。",
@@ -330,6 +331,7 @@ impl Service {
                         if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
+                        self.stop_orphaned_daemon(app).await;
                         return Err(Failure::new(Stage::WebInitialization, error.to_string()));
                     }
                 }
@@ -349,6 +351,7 @@ impl Service {
                         if let Some(child) = self.take_holder_for(run) {
                             let _ = child.kill();
                         }
+                        self.stop_orphaned_daemon(app).await;
                     }
                     return Err(Failure::new(
                         if connected {
@@ -581,6 +584,33 @@ impl Service {
             .open(&path)?
             .write_all(&bytes)?;
         Ok(path)
+    }
+
+    /// Best-effort bounded stop of a background daemon when startup timed out or failed
+    /// after `lacus-cli` had already spawned it.
+    async fn stop_orphaned_daemon(&self, app: &AppHandle) {
+        let Ok(command) = self.command(app) else {
+            return;
+        };
+        let Ok((mut events, child)) = command
+            .env("LACUS_DESKTOP_MANAGED", "1")
+            .args(["daemon", "stop"])
+            .spawn()
+        else {
+            return;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(
+                    event,
+                    CommandEvent::Terminated(_) | CommandEvent::Error(_)
+                ) {
+                    break;
+                }
+            }
+        })
+        .await;
+        let _ = child.kill();
     }
 
     /// Waits for the latest start to settle, so no daemon is left behind,

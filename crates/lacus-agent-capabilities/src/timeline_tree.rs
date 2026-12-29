@@ -1621,6 +1621,17 @@ impl TimelineTreeControl for TimelineTree {
         self.settle_cancelled(cancelled);
         self.cancel.cancel();
     }
+    fn is_busy_for_unload(&self) -> bool {
+        if !self.builds.is_empty() {
+            return true;
+        }
+        let state = self.state.lock().unwrap();
+        !state.pending.is_empty()
+            || state
+                .nodes
+                .values()
+                .any(|node| !node.started || node.context.is_none())
+    }
     fn create_main(&self) -> BoxFuture<'_, Result<Branch>> {
         Box::pin(async move {
             let ready = {

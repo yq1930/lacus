@@ -603,9 +603,20 @@ fn extract_commands(body: &str) -> (String, Vec<InjectedCommand>) {
     let mut output = String::with_capacity(body.len());
     let mut commands = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut in_fence: Option<(char, usize)> = None;
     let mut i = 0;
     while i < lines.len() {
         let (line, ending) = split_line_ending(lines[i]);
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, open_len)) = in_fence {
+            output.push_str(lines[i]);
+            let run_len = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run_len >= open_len && trimmed[run_len..].trim().is_empty() {
+                in_fence = None;
+            }
+            i += 1;
+            continue;
+        }
         if line.starts_with("```!") {
             let close = (i + 1..lines.len()).find(|&j| {
                 let (candidate, _) = split_line_ending(lines[j]);
@@ -626,6 +637,20 @@ fn extract_commands(body: &str) -> (String, Vec<InjectedCommand>) {
                     commands.push(InjectedCommand::Fence(content));
                 }
                 i = j + 1;
+                continue;
+            }
+        }
+        // Skip ordinary Markdown fenced code blocks (``` or ~~~) per CommonMark:
+        // a backtick fence info string cannot contain backticks, so inline code
+        // like ```` ```foo``` ```` at line start is not misread as an unclosed fence.
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run_len = trimmed.chars().take_while(|&c| c == first).count();
+            if run_len >= 3 && (first == '~' || !trimmed[run_len..].contains('`')) {
+                in_fence = Some((first, run_len));
+                output.push_str(lines[i]);
+                i += 1;
                 continue;
             }
         }
@@ -740,10 +765,16 @@ impl CheckSubmission for SkillSubmitCheck {
                 {
                     continue;
                 }
+                let body = crate::context_block::text(&skill_text(
+                    skill,
+                    arguments.as_deref(),
+                    false,
+                    &self.vars,
+                ));
                 blocks.push(crate::context_block::element(
                     "lacus-skill",
                     &[("name", skill.name.as_str())],
-                    &skill_text(skill, arguments.as_deref(), false, &self.vars),
+                    &body,
                 ));
             }
             Ok(SubmitCheckReply::Proceed { blocks })

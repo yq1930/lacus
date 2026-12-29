@@ -149,8 +149,15 @@ pub fn clear_attention(app: &AppHandle) {
 /// Closes the window (a Session's, or another) or hides the main window.
 #[tauri::command]
 pub fn close_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    if !in_local_workspace(&app, &window)? {
-        return Err("Closing windows is only available in the local workspace".into());
+    let local = in_local_workspace(&app, &window)?;
+    let remote = if local {
+        false
+    } else {
+        let url = window.url().map_err(|error| error.to_string())?;
+        app.state::<Arc<Desktop>>().ssh.allows(window.label(), &url)
+    };
+    if !local && !remote {
+        return Err("Closing windows is only available in workspace windows".into());
     }
     if window.label() == window::MAIN {
         window::hide(&app);

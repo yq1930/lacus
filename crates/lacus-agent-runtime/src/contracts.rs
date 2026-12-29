@@ -177,6 +177,11 @@ pub trait TimelineTreeControl: Send + Sync + 'static {
         admission: tokio_util::sync::CancellationToken,
     ) -> BoxFuture<'_, Result<Branch>>;
     fn get(&self, id: &str) -> Option<Branch>;
+    /// Whether the tree holds unpublished/in-flight builds or pending branch
+    /// endings that must block idle Session unloading.
+    fn is_busy_for_unload(&self) -> bool {
+        false
+    }
     /// Ends the line `id` with `source`; only the target is checked.
     fn end(&self, id: String, source: lacus_agent_types::BranchSource)
     -> BoxFuture<'_, Result<()>>;

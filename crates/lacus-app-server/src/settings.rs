@@ -384,8 +384,10 @@ impl SettingsService {
         }
         snapshot(&*format, self.files.read(&path, cancel).await)
     }
-    /// CAS on the revision. `check` sees the current and the new document
-    /// under the same lease (or native transaction) as the revision check.
+    /// CAS on the revision. `prepare` sees the current and mutable next
+    /// document under the same lease (or native transaction) as the revision
+    /// check, allowing atomic read-modify-write transforms such as write-only
+    /// secret preservation.
     #[allow(clippy::too_many_arguments)]
     async fn replace<F: Format>(
         self: &Arc<Self>,
@@ -393,8 +395,8 @@ impl SettingsService {
         path: FilePath,
         scope: SettingsScope,
         expected: &str,
-        document: F::Document,
-        check: impl FnOnce(&F::Document, &F::Document) -> Result<()> + Send + 'static,
+        mut document: F::Document,
+        prepare: impl FnOnce(&F::Document, &mut F::Document) -> Result<()> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<F::Document>> {
         let task = {
@@ -406,7 +408,7 @@ impl SettingsService {
             self.updates.spawn(async move {
                 if scope == SettingsScope::User && owner.database.is_some() {
                     return owner
-                        .native_replace(format, path, expected, document, check, &cancel)
+                        .native_replace(format, path, expected, document, prepare, &cancel)
                         .await;
                 }
                 let mut lease = owner.lease(&path, &cancel).await?;
@@ -414,7 +416,7 @@ impl SettingsService {
                 if current.revision != expected {
                     return Err(SettingsError::Conflict);
                 }
-                check(&current.document, &document)?;
+                prepare(&current.document, &mut document)?;
                 let mut bytes = serde_json::to_vec_pretty(&document)
                     .map_err(|_| SettingsError::Invalid("cannot encode settings"))?;
                 bytes.push(b'\n');

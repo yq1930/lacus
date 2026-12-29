@@ -133,7 +133,8 @@ impl MemberWorktrees {
     /// member sharing its leader's directory shares too.
     async fn root_of(&self, member: &Path, leader: &Path) -> Option<PathBuf> {
         let dir = self.dir().await;
-        let mut parts = member.strip_prefix(&dir).ok()?.components();
+        let canonical_member = canonicalize_existing(member).await;
+        let mut parts = canonical_member.strip_prefix(&dir).ok()?.components();
         let root = dir.join(parts.next()?).join(parts.next()?);
         let leader = tokio::fs::canonicalize(leader)
             .await
@@ -224,8 +225,9 @@ impl MemberWorktrees {
             true => head(&root).await.unwrap_or(base),
             false => base,
         };
+        let cwd = place_in(&root, &leader_root, leader).await;
         Ok(Some(Made {
-            cwd: member.to_path_buf(),
+            cwd,
             root,
             branch,
             base,
@@ -424,6 +426,31 @@ fn counted(count: u64, noun: &str) -> String {
         0 => format!("no {noun}"),
         1 => format!("1 {noun}"),
         count => format!("{count} {noun}s"),
+    }
+}
+
+/// Canonicalizes `path`, or its deepest existing ancestor plus remaining
+/// non-existent tail components, so symlinks such as macOS `/var` -> `/private/var`
+/// match even after a member worktree directory has been removed.
+async fn canonicalize_existing(path: &Path) -> PathBuf {
+    let mut cursor = path;
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canonical) = tokio::fs::canonicalize(cursor).await {
+            let mut result = canonical;
+            for segment in tail.into_iter().rev() {
+                result.push(segment);
+            }
+            return result;
+        }
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
     }
 }
 

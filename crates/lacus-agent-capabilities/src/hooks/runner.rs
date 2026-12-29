@@ -1401,7 +1401,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return;
         };
-        let mut blocks = Vec::new();
+        let mut tasks = Vec::new();
         for call in calls {
             let matching = handlers(
                 &snapshot,
@@ -1421,27 +1421,39 @@ impl Branch {
                 "tool_response".into(),
                 json!({"content": call.content, "is_error": call.is_error}),
             );
-            let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
-            let context: Vec<String> = runs
-                .iter()
-                .filter_map(|run| contribution_of(call.event, run))
-                .collect();
-            if context.is_empty() {
-                continue;
-            }
-            blocks.push(raw(
-                element(
-                    "lacus-hooks",
-                    &[
-                        ("kind", "post-tool"),
-                        ("call_id", &call.call_id),
-                        ("tool", &call.name),
-                    ],
-                    &escaped(&context),
-                ),
-                None,
-            ));
+            let runtime = self.runtime.clone();
+            let cancel = self.cancel.clone();
+            tasks.push(async move {
+                let runs = runtime.run(&matching, &payload, &cancel).await;
+                let context: Vec<String> = runs
+                    .iter()
+                    .filter_map(|run| contribution_of(call.event, run))
+                    .collect();
+                if context.is_empty() {
+                    return None;
+                }
+                Some(raw(
+                    element(
+                        "lacus-hooks",
+                        &[
+                            ("kind", "post-tool"),
+                            ("call_id", &call.call_id),
+                            ("tool", &call.name),
+                        ],
+                        &escaped(&context),
+                    ),
+                    None,
+                ))
+            });
         }
+        if tasks.is_empty() {
+            return;
+        }
+        let blocks: Vec<InputBlock> = futures_util::future::join_all(tasks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
         if blocks.is_empty() {
             return;
         }

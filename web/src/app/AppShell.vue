@@ -398,7 +398,7 @@ function onMenuCommand(event: Event): void {
   if (typeof command === "string" && (MENU_COMMANDS as readonly string[]).includes(command)) commands[command as ShortcutCommand]()
 }
 /** The pages the desktop app's menu bar item opens: a Session, or every Session. */
-const NAVIGABLE = /^\/(?:chat\/[A-Za-z0-9-]{1,64}|sessions)$/
+const NAVIGABLE = /^\/(?:chat\/[A-Za-z0-9-]{1,64}|sessions|schedules)$/
 function onNavigate(event: Event): void {
   const path = (event as CustomEvent<unknown>).detail
   if (typeof path === "string" && NAVIGABLE.test(path) && route.fullPath !== path) void router.push(path)

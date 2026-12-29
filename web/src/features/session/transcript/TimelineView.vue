@@ -344,19 +344,25 @@ const settledRows = computed(() => props.transcript?.settled ?? emptyRows)
 const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
-const filterStats = computed(() => {
+function countFilterStats(list: typeof settled.value): { edits: number; errors: number; audits: number } {
   let edits = 0
   let errors = 0
   let audits = 0
-  for (const list of [settled.value, active.value]) {
-    for (const entry of list) {
-      if (matchesContentFilter(entry, "edits")) edits++
-      if (matchesContentFilter(entry, "errors")) errors++
-      if (matchesContentFilter(entry, "audits")) audits++
-    }
+  for (const entry of list) {
+    if (matchesContentFilter(entry, "edits")) edits++
+    if (matchesContentFilter(entry, "errors")) errors++
+    if (matchesContentFilter(entry, "audits")) audits++
   }
-  return { total: settled.value.length + active.value.length, edits, errors, audits }
-})
+  return { edits, errors, audits }
+}
+const settledFilterStats = computed(() => countFilterStats(settled.value))
+const activeFilterStats = computed(() => countFilterStats(active.value))
+const filterStats = computed(() => ({
+  total: settled.value.length + active.value.length,
+  edits: settledFilterStats.value.edits + activeFilterStats.value.edits,
+  errors: settledFilterStats.value.errors + activeFilterStats.value.errors,
+  audits: settledFilterStats.value.audits + activeFilterStats.value.audits,
+}))
 const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
 const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))

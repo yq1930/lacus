@@ -165,6 +165,10 @@ type Channel = {
   runFinishedTimer: ReturnType<typeof setTimeout> | undefined
   /** Whether main's latest run ended live and still owes a debounced desktop completion alert. */
   pendingRunFinished: boolean
+  /** Marked after reconnect for inactive cached channels so they resync on demand when opened. */
+  stale: boolean
+  /** Last time this session was opened or actively updated, for inactive LRU eviction. */
+  lastAccessedAt: number
   history?: HistoryWindow
   olderRequest?: Promise<boolean>
   /** The main line's latest turn that completed live, published with the rest of the view. */
@@ -243,10 +247,67 @@ export const useChatStore = defineStore("chat", () => {
   })
   const { sessionMethods, sessionPermission, autoReviews } = calls
 
-  /** Attaches the session (once) and loads its main history; opening one whose load failed loads it again. */
+  const MAX_CACHED_CHANNELS = 16
+
+  function evictInactiveChannels(keepSessionId: string): void {
+    if (channels.size <= MAX_CACHED_CHANNELS) return
+    const ui = useUiStore()
+    const protectedIds = new Set<string>([keepSessionId])
+    if (ui.viewingSessionId !== undefined) protectedIds.add(ui.viewingSessionId)
+    if (ui.visibleSplitSessionId !== undefined) protectedIds.add(ui.visibleSplitSessionId)
+    const candidates: Array<[string, number]> = []
+    for (const [id, ch] of channels) {
+      if (protectedIds.has(id)) continue
+      if (
+        ch.syncing
+        || ch.historyRunning
+        || ch.view.running
+        || ch.view.sessionRunning
+        || ch.view.approvals.length > 0
+        || ch.view.questions.length > 0
+        || ch.view.reviews.length > 0
+        || ch.view.criticActive !== undefined
+      ) continue
+      candidates.push([id, ch.lastAccessedAt])
+    }
+    candidates.sort((a, b) => a[1] - b[1])
+    let excess = channels.size - MAX_CACHED_CHANNELS
+    const connection = useConnectionStore()
+    const canDetach = connection.phase === "connected" && connection.supports("session.detach")
+    for (const [id] of candidates) {
+      if (excess <= 0) break
+      const evicted = channels.get(id)
+      const shouldDetach = canDetach && evicted !== undefined && !evicted.stale && evicted.view.status !== "closed"
+      if (evicted !== undefined) {
+        evicted.syncSeq++
+        clearTimeout(evicted.publishTimer)
+        evicted.publishTimer = undefined
+        clearRunFinishedTimer(evicted)
+        evicted.history = undefined
+        evicted.historyQueue = []
+        evicted.branches.clear()
+        evicted.queued = []
+      }
+      channels.delete(id)
+      delete views[id]
+      if (shouldDetach) {
+        void client().call("session.detach", { sessionId: id }, readAck).catch(() => {})
+      }
+      excess--
+    }
+  }
+
+  /** Attaches the session (once) and loads its main history; opening one whose load failed or is stale loads it again. */
   function open(sessionId: string): void {
-    if (channels.has(sessionId)) {
-      reload(sessionId)
+    const existing = channels.get(sessionId)
+    if (existing !== undefined) {
+      existing.lastAccessedAt = Date.now()
+      if (existing.stale) {
+        existing.stale = false
+        void sync(existing)
+      } else {
+        reload(sessionId)
+      }
       return
     }
     const stored = useSessionsStore().byId.get(sessionId)
@@ -314,23 +375,40 @@ export const useChatStore = defineStore("chat", () => {
       publishTimer: undefined,
       runFinishedTimer: undefined,
       pendingRunFinished: false,
+      stale: false,
+      lastAccessedAt: Date.now(),
       throttleNoted: false,
     }
     channels.set(sessionId, channel)
     views[sessionId] = view
+    evictInactiveChannels(sessionId)
     void sync(channel)
   }
 
-  /** Loads a session whose load failed again, in place. */
+  /** Loads a session whose load failed or went stale again, in place. */
   function reload(sessionId: string): void {
     const channel = channels.get(sessionId)
-    if (channel?.view.status === "failed") void sync(channel)
+    if (channel !== undefined && (channel.view.status === "failed" || channel.stale)) {
+      channel.lastAccessedAt = Date.now()
+      channel.stale = false
+      void sync(channel)
+    }
   }
 
-  /** After a reconnect: attach again and fetch every line's history after its last applied event. */
+  /** After a reconnect: resync visible and active sessions immediately, and mark idle background caches stale for on-demand resync. */
   function resync(): void {
+    const ui = useUiStore()
     for (const channel of channels.values()) {
-      if (channel.view.status !== "closed") void sync(channel)
+      if (channel.view.status === "closed") continue
+      const isVisible = channel.view.sessionId === ui.viewingSessionId || channel.view.sessionId === ui.visibleSplitSessionId
+      const isActive = channel.view.running || channel.view.sessionRunning || channel.view.approvals.length > 0 || channel.view.questions.length > 0 || channel.view.reviews.length > 0 || channel.view.criticActive !== undefined
+      if (isVisible || isActive) {
+        channel.stale = false
+        void sync(channel)
+      } else {
+        channel.stale = true
+        clearRunFinishedTimer(channel)
+      }
     }
   }
 
@@ -475,10 +553,28 @@ export const useChatStore = defineStore("chat", () => {
     channel.dirty.transcript = false
     channel.dirty.meta = false
     channel.dirty.branches = false
+    channel.history = undefined
+    channel.olderRequest = undefined
+    channel.queued = []
+    channel.historyQueue = []
+    channel.main.queued = []
+    channel.main.projection = new Projection()
+    channel.branches.clear()
+    channel.lines = new Lines()
+    channel.states.clear()
+    channel.stale = false
     view.status = "closed"
     view.running = false
     view.stopping = false
     view.sessionRunning = false
+    view.transcript = { settled: [], active: [], rows: [] }
+    view.structuralRows = []
+    view.messageHistory = []
+    view.lines = []
+    view.branches = {}
+    view.todos = []
+    view.backgroundTasks = []
+    view.members = []
     view.approvals = []
     view.questions = []
     view.reviews = []
@@ -489,8 +585,14 @@ export const useChatStore = defineStore("chat", () => {
     view.retry = undefined
     clearRunFinishedTimer(channel)
     view.loadingOlder = false
+    const ui = useUiStore()
+    const isVisible = ui.viewingSessionId === view.sessionId || ui.visibleSplitSessionId === view.sessionId
     useSessionsStore().forget(view.sessionId)
-    useUiStore().resetSessionTabs(view.sessionId)
+    ui.resetSessionTabs(view.sessionId)
+    if (!isVisible) {
+      channels.delete(view.sessionId)
+      delete views[view.sessionId]
+    }
   }
 
   function clearRunFinishedTimer(channel: Channel, resetPending = true): void {
@@ -555,6 +657,7 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   function applyNotification(channel: Channel, notification: Notification): void {
+    channel.lastAccessedAt = Date.now()
     const view = channel.view
     switch (notification.method) {
       case "session.event": {
@@ -799,7 +902,6 @@ export const useChatStore = defineStore("chat", () => {
     channel.history = { before: latest.before, through: latest.through, state, events: latest.events }
     channel.main.projection.cursor = latest.through
     channel.main.done = true
-    channel.main.syncing = false
     channel.view.hasOlder = latest.before > 1
     return "ok"
   }
@@ -1192,11 +1294,18 @@ export const useChatStore = defineStore("chat", () => {
    */
   function submit(...args: Parameters<typeof calls.submit>): ReturnType<typeof calls.submit> {
     const [sessionId, branchId] = args
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) {
+      channel.lastAccessedAt = Date.now()
+      if (channel.stale) {
+        channel.stale = false
+        void sync(channel)
+      }
+    }
     const view = views[sessionId]
     if (view !== undefined && branchId === MAIN_BRANCH) {
       view.suggestion = undefined
       view.criticActive = undefined
-      const channel = channels.get(sessionId)
       if (channel !== undefined) clearRunFinishedTimer(channel)
     }
     return calls.submit(...args)

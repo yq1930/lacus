@@ -326,9 +326,11 @@ impl Ssh {
             .is_some_and(|link| link.origin == origin)
     }
 
-    /// Stops every link and waits for the remote services; Lacus is quitting.
+    /// Stops every link, waits briefly for in-flight connects, and drains pending
+    /// remote stops; Lacus is quitting or restarting for an update.
     pub fn quit(&self, app: &AppHandle) {
         self.quitting.store(true, Ordering::Release);
+        let deadline = std::time::Instant::now() + QUIT_STOP_TIMEOUT;
         let hosts = self.list(app);
         let links: Vec<(String, Link)> = self.links.lock().unwrap().drain().collect();
         let stops: Vec<_> = links
@@ -350,6 +352,37 @@ impl Ssh {
             .collect();
         for stop in stops {
             let _ = stop.join();
+        }
+        // Give any in-flight `connect_and_show` a bounded window to observe `quitting`
+        // and hand off its remote stop before the process exits.
+        while !self.connecting.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let extra_links: Vec<(String, Link)> = self.links.lock().unwrap().drain().collect();
+        for (_, link) in extra_links {
+            let Link {
+                mut holder,
+                mut forward,
+                ..
+            } = link;
+            stop_children([&mut forward, &mut holder]);
+        }
+        let pending: Vec<PendingStop> = {
+            let mut registry = self.pending_stops.lock().unwrap();
+            registry.entries.drain(..).collect()
+        };
+        while !pending.iter().all(|entry| entry.handle.is_finished())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for entry in &pending {
+            if !entry.handle.is_finished() {
+                entry.cancel.store(true, Ordering::Release);
+            }
+        }
+        for entry in pending {
+            let _ = entry.handle.join();
         }
     }
 }
@@ -607,6 +640,7 @@ fn grant(app: &AppHandle, ssh: &Ssh, label: &str, origin: &str) -> Result<(), Fa
             .local(false)
             .remote(format!("{origin}/*"))
             .permission("allow-quit-guard")
+            .permission("allow-close-window")
             .permission("core:window:allow-start-dragging")
             .permission("core:window:allow-internal-toggle-maximize"),
     )

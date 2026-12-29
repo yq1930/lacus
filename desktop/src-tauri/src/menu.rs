@@ -190,9 +190,14 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
             let Some(window) = front() else {
                 return;
             };
-            if window::shows_workspace(window.label())
-                && crate::commands::in_local_workspace(app, &window).unwrap_or(false)
-            {
+            let is_local_workspace = window::shows_workspace(window.label())
+                && crate::commands::in_local_workspace(app, &window).unwrap_or(false);
+            let is_ssh_workspace = window.label().starts_with(crate::ssh::PREFIX)
+                && window
+                    .url()
+                    .ok()
+                    .is_some_and(|url| app.state::<Arc<Desktop>>().ssh.allows(window.label(), &url));
+            if is_local_workspace || is_ssh_workspace {
                 if let Ok(detail) = serde_json::to_string("closeTabOrWindow") {
                     let _ = window.eval(format!(
                         "window.dispatchEvent(new CustomEvent(\"lacus:command\", {{ detail: {detail} }}))"

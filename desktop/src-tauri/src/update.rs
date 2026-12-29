@@ -348,9 +348,15 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update, mut guar
     {
         let _ = main.navigate(boot);
     }
+    window::remember_sync(&app);
+    let ssh_app = app.clone();
+    let ssh = desktop.ssh.clone();
+    let ssh_stop = tauri::async_runtime::spawn_blocking(move || ssh.quit(&ssh_app));
+    desktop.awake.shutdown().await;
     if let Err(error) = desktop.service.quit(&app).await {
         eprintln!("Lacus update: {error}");
     }
+    let _ = ssh_stop.await;
     let installer = update.clone();
     let installed =
         match tauri::async_runtime::spawn_blocking(move || installer.install(bytes)).await {

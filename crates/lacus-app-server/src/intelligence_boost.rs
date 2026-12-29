@@ -4276,7 +4276,13 @@ fn classify_verification_command(
         .flat_map(|part| part.split(';'))
         .flat_map(|part| part.split('\n'))
     {
-        let seg = strip_leading_command_wrappers(raw_seg);
+        // Strip outer subshell parentheses like `(cd web && pnpm test)` cleanly.
+        let ungrouped = raw_seg
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
+        let seg = strip_leading_command_wrappers(ungrouped);
         let lower = seg.to_ascii_lowercase();
         if lower.is_empty()
             || NON_VERIFY_PREFIXES
@@ -4288,58 +4294,102 @@ fn classify_verification_command(
         {
             continue;
         }
-        // Handle monorepo/workspace package managers (`pnpm --filter <pkg> <script>`,
-        // `npm --prefix <dir> run <script>`, `npm -w <pkg> <script>`, `yarn workspace <pkg> <script>`)
-        // by inspecting their actual subcommand token instead of blanket BuildOrLint.
-        if lower.starts_with("pnpm ")
-            || lower.starts_with("npm ")
-            || lower.starts_with("yarn ")
-            || lower.starts_with("bun ")
-        {
-            let tokens: Vec<&str> = lower.split_whitespace().collect();
-            let subcmd = tokens
-                .iter()
-                .skip(1)
-                .enumerate()
-                .find_map(|(idx, tok)| {
-                    if matches!(*tok, "run" | "exec" | "dlx") {
-                        return tokens
-                            .iter()
-                            .skip(idx + 2)
-                            .find(|t| !t.starts_with('-'))
-                            .copied();
+        let tokens: Vec<&str> = lower.split_whitespace().collect();
+        let compile_only_test = tokens.iter().any(|t| *t == "--no-run");
+        let listing_only_test = tokens
+            .iter()
+            .any(|t| matches!(*t, "--collect-only" | "--list" | "--list-tests" | "--dry-run"))
+            || (tokens.first().copied() == Some("vitest")
+                && tokens.get(1).copied() == Some("list"));
+
+        // Handle `cargo [+toolchain] [global-flags] <subcmd>` (e.g. `cargo +nightly test`,
+        // `cargo --manifest-path crates/foo/Cargo.toml test`).
+        if tokens.first().copied() == Some("cargo") {
+            let mut i = 1;
+            let mut cargo_sub: Option<&str> = None;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    tok,
+                    "--manifest-path"
+                        | "--target-dir"
+                        | "--config"
+                        | "--color"
+                        | "-c"
+                        | "-z"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                cargo_sub = Some(tok);
+                break;
+            }
+            if let Some(sub) = cargo_sub {
+                if matches!(sub, "test" | "nextest") {
+                    if listing_only_test {
+                        continue;
                     }
-                    if matches!(
-                        *tok,
-                        "--filter" | "-F" | "--prefix" | "-C" | "-w" | "--workspace" | "workspace"
-                    ) {
-                        return None;
+                    if compile_only_test {
+                        best = Some(VerifyTier::BuildOrLint);
+                        continue;
                     }
-                    if idx > 0
-                        && matches!(
-                            tokens[idx],
-                            "--filter"
-                                | "-F"
-                                | "--prefix"
-                                | "-C"
-                                | "-w"
-                                | "--workspace"
-                                | "workspace"
-                        )
-                    {
-                        return None;
-                    }
-                    if tok.starts_with('-') {
-                        return None;
-                    }
-                    Some(*tok)
-                });
+                    return Some(VerifyTier::TestRun);
+                }
+                if matches!(sub, "check" | "build" | "clippy" | "fmt" | "doc") {
+                    best = Some(VerifyTier::BuildOrLint);
+                    continue;
+                }
+            }
+        }
+
+        // Handle monorepo/workspace package managers (`pnpm -F <pkg> <script>`,
+        // `pnpm -C web build`, `npm --prefix <dir> run <script>`, `npm run --prefix web test`,
+        // `yarn workspace <pkg> <script>`, `bun run <script>`).
+        if let Some(mgr @ ("pnpm" | "npm" | "yarn" | "bun")) = tokens.first().copied() {
+            let mut i = 1;
+            let mut subcmd: Option<&str> = None;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if matches!(
+                    tok,
+                    "--filter" | "-f" | "--prefix" | "-c" | "--workspace" | "workspace" | "--dir" | "--cwd"
+                ) || (tok == "-w" && mgr == "npm")
+                {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok, "run" | "exec" | "dlx") {
+                    i += 1;
+                    continue;
+                }
+                subcmd = Some(tok);
+                break;
+            }
             if let Some(sub) = subcmd {
                 if sub == "test"
                     || sub.starts_with("test:")
                     || sub.ends_with(":test")
                     || matches!(sub, "vitest" | "jest" | "spec" | "e2e")
                 {
+                    if listing_only_test {
+                        continue;
+                    }
+                    if compile_only_test {
+                        best = Some(VerifyTier::BuildOrLint);
+                        continue;
+                    }
                     return Some(VerifyTier::TestRun);
                 }
                 if matches!(
@@ -4351,6 +4401,8 @@ fn classify_verification_command(
                         | "check"
                         | "tsc"
                         | "vue-tsc"
+                        | "eslint"
+                        | "biome"
                 ) || sub.starts_with("build:")
                     || sub.starts_with("lint:")
                     || sub.starts_with("check:")
@@ -4366,6 +4418,13 @@ fn classify_verification_command(
                     .strip_prefix(runner)
                     .is_some_and(|rest| rest.starts_with(char::is_whitespace))
         }) {
+            if listing_only_test {
+                continue;
+            }
+            if compile_only_test {
+                best = Some(VerifyTier::BuildOrLint);
+                continue;
+            }
             return Some(VerifyTier::TestRun);
         }
         if BUILD_OR_LINT.iter().any(|tool| {

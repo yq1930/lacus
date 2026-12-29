@@ -328,6 +328,12 @@ fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
         .and_then(|value| value.get("prompt_tokens_details"))
         .and_then(Value::as_object);
     let details_u64 = |key: &str| details.and_then(|obj| obj.get(key)).and_then(Value::as_u64);
+    let completion_details = raw
+        .and_then(|value| value.get("completion_tokens_details"))
+        .and_then(Value::as_object);
+    let output_details = raw
+        .and_then(|value| value.get("output_tokens_details"))
+        .and_then(Value::as_object);
     let cache_creation = raw
         .and_then(|value| value.get("cache_creation"))
         .and_then(Value::as_object);
@@ -338,47 +344,82 @@ fn usage_chunk(usage: NativeUsage) -> Option<Usage> {
         .and_then(|obj| obj.get("ephemeral_1h_input_tokens"))
         .and_then(Value::as_u64);
     // Multi-provider fallback for OpenAI-compatible gateways (DeepSeek, Moonshot/Kimi,
-    // Alibaba/Qwen, Anthropic-compatible routers).
-    let cache_read = usage
+    // Alibaba/Qwen, Anthropic-compatible routers). Prefer non-zero native values
+    // over raw fallbacks, while allowing a raw hit count to override a zero placeholder.
+    let raw_cache_read = raw_u64("prompt_cache_hit_tokens")
+        .or_else(|| raw_u64("cached_tokens"))
+        .or_else(|| raw_u64("cache_read_input_tokens"))
+        .or_else(|| details_u64("cached_tokens"));
+    let cache_read_u64 = usage
         .input_tokens
         .cache_read
-        .map(f64::from)
-        .or_else(|| {
-            raw_u64("prompt_cache_hit_tokens")
-                .or_else(|| raw_u64("cached_tokens"))
-                .or_else(|| raw_u64("cache_read_input_tokens"))
-                .or_else(|| details_u64("cached_tokens"))
-                .map(|tokens| tokens as f64)
+        .map(u64::from)
+        .filter(|&tokens| tokens > 0)
+        .or(raw_cache_read)
+        .or_else(|| usage.input_tokens.cache_read.map(u64::from));
+    let raw_cache_write = raw_u64("cache_creation_input_tokens")
+        .or_else(|| details_u64("cache_creation_input_tokens"))
+        .or_else(|| details_u64("cache_write_tokens"))
+        .or_else(|| match (ephemeral_5m, ephemeral_1h) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         });
-    let cache_write = usage
+    let cache_write_u64 = usage
         .input_tokens
         .cache_write
-        .map(f64::from)
-        .or_else(|| {
-            raw_u64("cache_creation_input_tokens")
-                .or_else(|| details_u64("cache_creation_input_tokens"))
-                .or_else(|| details_u64("cache_write_tokens"))
-                .or_else(|| match (ephemeral_5m, ephemeral_1h) {
-                    (None, None) => None,
-                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
-                })
-                .map(|tokens| tokens as f64)
-        });
+        .map(u64::from)
+        .filter(|&tokens| tokens > 0)
+        .or(raw_cache_write)
+        .or_else(|| usage.input_tokens.cache_write.map(u64::from));
+    let cache_read = cache_read_u64.map(|tokens| tokens as f64);
+    let cache_write = cache_write_u64.map(|tokens| tokens as f64);
     let cache_write_1h = ephemeral_1h
         .filter(|&tokens| tokens > 0)
         .map(|tokens| tokens as f64);
+    // Anthropic-via-OpenAI gateways sometimes forward Anthropic's uncached
+    // `input_tokens` directly into `prompt_tokens` without adding cache read
+    // and creation tokens. Normalize only when Anthropic-style raw cache fields
+    // are present and `prompt_tokens` is strictly smaller than their sum.
+    let raw_prompt = u64::from(prompt_tokens);
+    let anthropic_cache_fields = raw_u64("cache_read_input_tokens").is_some()
+        || raw_u64("cache_creation_input_tokens").is_some();
+    let cache_sum = cache_read_u64.unwrap_or(0) + cache_write_u64.unwrap_or(0);
+    let effective_prompt = if anthropic_cache_fields && raw_prompt < cache_sum {
+        raw_prompt.saturating_add(cache_sum)
+    } else {
+        raw_prompt
+    };
+    let reasoning_tokens = usage
+        .output_tokens
+        .reasoning
+        .map(u64::from)
+        .filter(|&tokens| tokens > 0)
+        .or_else(|| {
+            raw_u64("reasoning_tokens")
+                .or_else(|| {
+                    completion_details
+                        .and_then(|obj| obj.get("reasoning_tokens"))
+                        .and_then(Value::as_u64)
+                })
+                .or_else(|| {
+                    output_details
+                        .and_then(|obj| {
+                            obj.get("reasoning_tokens")
+                                .or_else(|| obj.get("thinking_tokens"))
+                        })
+                        .and_then(Value::as_u64)
+                })
+                .filter(|&tokens| tokens > 0)
+        })
+        .map(|tokens| tokens as f64);
     Some(Usage {
-        prompt_tokens: f64::from(prompt_tokens),
+        prompt_tokens: effective_prompt as f64,
         completion_tokens: f64::from(completion_tokens),
-        total_tokens: (u64::from(prompt_tokens) + u64::from(completion_tokens)) as f64,
+        total_tokens: effective_prompt.saturating_add(u64::from(completion_tokens)) as f64,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         cache_write_1h_tokens: cache_write_1h,
-        reasoning_tokens: usage
-            .output_tokens
-            .reasoning
-            .filter(|tokens| *tokens > 0)
-            .map(f64::from),
+        reasoning_tokens,
         cost: None,
         currency: None,
     })
@@ -722,10 +763,15 @@ fn is_downgraded_param_warning(feature: &str) -> bool {
             | "top_k"
             | "frequencyPenalty"
             | "presencePenalty"
+            | "reasoning"
             | "reasoningEffort"
+            | "promptCacheRetention"
+            | "promptCacheOptions"
             | "providerOptions.anthropic.thinking"
             | "providerOptions.anthropic.effort"
             | "providerOptions.openai.reasoningEffort"
+            | "providerOptions.openai.promptCacheRetention"
+            | "providerOptions.openai.promptCacheOptions"
     )
 }
 

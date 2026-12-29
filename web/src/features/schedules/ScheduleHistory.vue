@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, useId } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Copy, RefreshCw, X } from "lucide-vue-next"
@@ -28,7 +28,14 @@ type RunFilter = "all" | "succeeded" | "failed" | "running"
 const stateFilter = ref<RunFilter>("all")
 const FAILED_STATES = new Set<ScheduleRunState>(["failed", "timed_out", "lost"])
 const RUNNING_STATES = new Set<ScheduleRunState>(["launching", "submitted", "running"])
+const ACTIVE_REFRESH_MS = 3_000
 let generation = 0
+let refreshTimer: ReturnType<typeof setTimeout> | undefined
+
+function stopRefresh(): void {
+  clearTimeout(refreshTimer)
+  refreshTimer = undefined
+}
 
 const completedCount = computed(() => runs.value.filter((run) => run.state === "completed").length)
 const failedCount = computed(() => runs.value.filter((run) => FAILED_STATES.has(run.state)).length)
@@ -78,13 +85,19 @@ async function focusRun(runId: string): Promise<void> {
 
 async function load(): Promise<void> {
   const current = job.value
-  if (current === undefined) return
+  if (current === undefined || connection.phase !== "connected") return
+  stopRefresh()
   const request = ++generation
   loading.value = true
   error.value = ""
   try {
     const found = await connection.client.call("schedule.history", { job_id: current.id, limit: 50 }, readScheduleRuns)
-    if (request === generation) runs.value = found
+    if (request === generation) {
+      runs.value = found
+      if (!unmounted && dialog.value?.open && found.some((run) => RUNNING_STATES.has(run.state))) {
+        refreshTimer = setTimeout(() => { if (!unmounted && dialog.value?.open) void load() }, ACTIVE_REFRESH_MS)
+      }
+    }
   } catch (cause) {
     if (request === generation) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -92,7 +105,16 @@ async function load(): Promise<void> {
   }
 }
 
+watch(() => connection.phase, (phase) => {
+  if (phase !== "connected") {
+    stopRefresh()
+    return
+  }
+  if (!unmounted && dialog.value?.open && job.value !== undefined) void load()
+})
+
 async function open(target: ScheduleJob): Promise<void> {
+  stopRefresh()
   const req = ++generation
   job.value = target
   runs.value = []
@@ -105,6 +127,7 @@ async function open(target: ScheduleJob): Promise<void> {
 }
 
 function close(): void {
+  stopRefresh()
   ++generation
   loading.value = false
   highlightedRun.value = undefined

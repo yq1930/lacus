@@ -81,16 +81,41 @@ const editing = computed(() => props.file.editing === true && editable.value)
 const editorText = computed(() => props.file.draft ?? normalize(text.value ?? ""))
 const dirty = computed(() => props.file.draft !== undefined)
 const draftView = ref<"edit" | "diff">("edit")
-const draftDiff = computed<DiffLine[] | undefined>(() => {
-  if (!editing.value || props.file.draft === undefined || text.value === undefined) return undefined
-  return buildDiffLines({ oldText: normalize(text.value), newText: props.file.draft }, undefined)
-})
+const draftDiff = shallowRef<DiffLine[]>()
+let draftDiffTimer: ReturnType<typeof setTimeout> | undefined
+function recomputeDraftDiff(): void {
+  if (!editing.value || props.file.draft === undefined || text.value === undefined) {
+    draftDiff.value = undefined
+    return
+  }
+  draftDiff.value = buildDiffLines({ oldText: normalize(text.value), newText: props.file.draft }, undefined)
+}
+watch([editing, () => props.file.draft, text, draftView], ([isEditing, draft, baseText, viewMode], prev) => {
+  clearTimeout(draftDiffTimer)
+  draftDiffTimer = undefined
+  if (!isEditing || draft === undefined || baseText === undefined) {
+    draftDiff.value = undefined
+    return
+  }
+  // Compute immediately when opening diff view or switching files; debounce while typing in edit mode.
+  if (viewMode === "diff" || prev === undefined || prev[0] !== isEditing || prev[2] !== baseText) {
+    recomputeDraftDiff()
+    return
+  }
+  draftDiffTimer = setTimeout(() => {
+    draftDiffTimer = undefined
+    recomputeDraftDiff()
+  }, 260)
+}, { immediate: true })
 const draftStats = computed(() => {
   const lines = draftDiff.value ?? []
-  return {
-    added: lines.filter((line) => line.sign === "+").length,
-    removed: lines.filter((line) => line.sign === "-").length,
+  let added = 0
+  let removed = 0
+  for (const line of lines) {
+    if (line.sign === "+") added++
+    else if (line.sign === "-") removed++
   }
+  return { added, removed }
 })
 const mac = shortcutContext().mac
 const saveKey = keyText("cmd+s", mac)
@@ -329,8 +354,30 @@ const outlineRoot = ref<HTMLElement>()
 const outlineTrigger = ref<HTMLButtonElement>()
 const outlineId = useId()
 const activeText = computed(() => editing.value ? editorText.value : text.value)
-const searchLines = computed(() => editing.value ? editorText.value.split("\n") : lines.value)
-const symbols = computed(() => activeText.value === undefined ? [] : extractSymbols(activeText.value, props.file.path))
+const searchLines = computed(() => !findOpen.value ? lines.value : editing.value ? editorText.value.split("\n") : lines.value)
+const symbols = shallowRef<ReturnType<typeof extractSymbols>>([])
+let symbolsTimer: ReturnType<typeof setTimeout> | undefined
+watch([activeText, () => props.file.path, editing, outlineOpen], ([source, path, isEditing, isOutlineOpen], prev) => {
+  clearTimeout(symbolsTimer)
+  symbolsTimer = undefined
+  if (source === undefined) {
+    symbols.value = []
+    return
+  }
+  if (!isEditing || isOutlineOpen || prev === undefined || prev[1] !== path || prev[2] !== isEditing) {
+    symbols.value = extractSymbols(source, path)
+    return
+  }
+  symbolsTimer = setTimeout(() => {
+    symbolsTimer = undefined
+    const latest = activeText.value
+    symbols.value = latest === undefined ? [] : extractSymbols(latest, props.file.path)
+  }, 300)
+}, { immediate: true })
+onBeforeUnmount(() => {
+  clearTimeout(draftDiffTimer)
+  clearTimeout(symbolsTimer)
+})
 const outlineAvailable = computed(() => symbols.value.length >= 2 && (editing.value ? draftView.value === "edit" : fileMode.value === "code"))
 const filteredSymbols = computed(() => {
   const query = outlineQuery.value.trim().toLowerCase()

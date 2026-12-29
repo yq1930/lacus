@@ -777,14 +777,22 @@ impl SessionState {
                     continue;
                 }
                 if !(200..300).contains(&response.status) {
-                    return Err(WebError::new(
-                        "http_status",
-                        format!(
-                            "HTTP {} {}",
-                            response.status,
-                            status_reason(response.status)
-                        ),
-                    ));
+                    let mut detail = format!(
+                        "HTTP {} {}",
+                        response.status,
+                        status_reason(response.status)
+                    );
+                    if let Some(retry_ms) = response.retry_after_ms {
+                        let secs = retry_ms.div_ceil(1000);
+                        detail.push_str(&format!(" (retry after ~{secs}s)"));
+                    }
+                    let raw_body = String::from_utf8_lossy(&response.body);
+                    let snippet = redact(&summarize_error_body(&raw_body), key);
+                    if !snippet.is_empty() {
+                        detail.push_str(": ");
+                        detail.push_str(&snippet);
+                    }
+                    return Err(WebError::new("http_status", detail));
                 }
                 if cancel.is_cancelled() {
                     return Err(WebError::new("cancelled", "Call cancelled."));
@@ -1560,6 +1568,68 @@ fn query_terms(query: &str) -> Vec<String> {
     } else {
         filtered
     }
+}
+
+fn summarize_error_body(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(1024));
+    let mut in_tag = false;
+    let mut skip_block: Option<&[u8]> = None;
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && cleaned.len() < 1024 {
+        if let Some(end_tag) = skip_block {
+            if bytes[i..].len() >= end_tag.len()
+                && bytes[i..i + end_tag.len()].eq_ignore_ascii_case(end_tag)
+            {
+                i += end_tag.len();
+                skip_block = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            if bytes[i] == b'>' {
+                in_tag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            let rest = &bytes[i..];
+            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"<script") {
+                skip_block = Some(b"</script>");
+                i += 7;
+                continue;
+            }
+            if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case(b"<style") {
+                skip_block = Some(b"</style>");
+                i += 6;
+                continue;
+            }
+            in_tag = true;
+            if !cleaned.ends_with(' ') && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+        if ch.is_whitespace() {
+            if !cleaned.ends_with(' ') && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+        } else if !ch.is_control() {
+            cleaned.push(ch);
+        }
+        i += ch_len;
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    truncate_chars(trimmed, 512)
 }
 
 fn is_cjk(character: char) -> bool {

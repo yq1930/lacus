@@ -294,19 +294,15 @@ pub fn part_text(parts: &[MessagePart]) -> Option<String> {
 /// use the same recorded turn.
 pub fn last_user_text(request: &ModelRequest) -> Option<String> {
     request.messages.iter().rev().find_map(|message| {
-        if message.role != Role::User {
+        if message.role != Role::User || crate::context_model::is_runtime_injected_message(message)
+        {
             return None;
         }
         match &message.content {
-            MessageContent::Text(text) if is_runtime_state(text) => None,
             MessageContent::Text(text) => Some(text.clone()),
             MessageContent::Parts(parts) => part_text(parts),
         }
     })
-}
-
-fn is_runtime_state(text: &str) -> bool {
-    text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>")
 }
 
 fn message_text(message: &Message) -> Option<String> {
@@ -326,10 +322,14 @@ fn trailing_transcript(request: &ModelRequest, content: &[MessagePart]) -> Strin
         if !matches!(message.role, Role::User | Role::Assistant) {
             continue;
         }
+        if message.role == Role::User && crate::context_model::is_runtime_injected_message(message)
+        {
+            continue;
+        }
         let Some(text) = message_text(message) else {
             continue;
         };
-        if message.role == Role::User && is_runtime_state(&text) {
+        if message.role == Role::User && crate::context_model::is_runtime_tag(&text) {
             continue;
         }
         turns.push((message.role.clone(), text));

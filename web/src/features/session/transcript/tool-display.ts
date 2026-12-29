@@ -139,58 +139,89 @@ export type DiffLine = {
 const DIFF_LCS_MAX_CELLS = 40_000
 const DIFF_CONTEXT_LINES = 3
 
-/** An exact line-level LCS diff with three lines of context around each change and folded runs between. */
+/** An exact line-level LCS diff with O(N) common prefix/suffix trimming and three lines of context around each change. */
 export function lcsDiff(oldLines: readonly string[], newLines: readonly string[]): DiffLine[] {
-  const oldCount = oldLines.length
-  const newCount = newLines.length
-  const stride = newCount + 1
-  const lengths = new Uint32Array((oldCount + 1) * stride)
-  for (let i = oldCount - 1; i >= 0; i--) {
-    for (let j = newCount - 1; j >= 0; j--) {
-      lengths[i * stride + j] = oldLines[i] === newLines[j]
-        ? lengths[(i + 1) * stride + j + 1]! + 1
-        : Math.max(lengths[(i + 1) * stride + j]!, lengths[i * stride + j + 1]!)
-    }
-  }
+  const oldTotal = oldLines.length
+  const newTotal = newLines.length
+  let prefix = 0
+  const minTotal = Math.min(oldTotal, newTotal)
+  while (prefix < minTotal && oldLines[prefix] === newLines[prefix]) prefix++
+  let suffix = 0
+  while (
+    suffix < minTotal - prefix
+    && oldLines[oldTotal - 1 - suffix] === newLines[newTotal - 1 - suffix]
+  ) suffix++
+  const midOldCount = oldTotal - prefix - suffix
+  const midNewCount = newTotal - prefix - suffix
+  if (midOldCount === 0 && midNewCount === 0) return []
+
   const ops: DiffLine[] = []
-  let i = 0
-  let j = 0
-  let oldLine = 1
-  let newLine = 1
-  while (i < oldCount && j < newCount) {
-    if (oldLines[i] === newLines[j]) {
-      ops.push({ sign: " ", text: oldLines[i]!, line: newLine, oldLine })
-      i++; j++; oldLine++; newLine++
-    } else if (lengths[(i + 1) * stride + j]! >= lengths[i * stride + j + 1]!) {
-      ops.push({ sign: "-", text: oldLines[i]!, line: oldLine })
-      i++; oldLine++
-    } else {
-      ops.push({ sign: "+", text: newLines[j]!, line: newLine })
-      j++; newLine++
+  const prefixContextStart = Math.max(0, prefix - DIFF_CONTEXT_LINES)
+  if (prefixContextStart > 0) ops.push({ sign: " ", text: "…", omitted: prefixContextStart })
+  for (let idx = prefixContextStart; idx < prefix; idx++) {
+    ops.push({ sign: " ", text: oldLines[idx]!, line: idx + 1, oldLine: idx + 1 })
+  }
+
+  if (midOldCount * midNewCount <= DIFF_LCS_MAX_CELLS) {
+    const stride = midNewCount + 1
+    const lengths = new Uint32Array((midOldCount + 1) * stride)
+    for (let i = midOldCount - 1; i >= 0; i--) {
+      for (let j = midNewCount - 1; j >= 0; j--) {
+        lengths[i * stride + j] = oldLines[prefix + i] === newLines[prefix + j]
+          ? lengths[(i + 1) * stride + j + 1]! + 1
+          : Math.max(lengths[(i + 1) * stride + j]!, lengths[i * stride + j + 1]!)
+      }
     }
-  }
-  while (i < oldCount) { ops.push({ sign: "-", text: oldLines[i]!, line: oldLine }); i++; oldLine++ }
-  while (j < newCount) { ops.push({ sign: "+", text: newLines[j]!, line: newLine }); j++; newLine++ }
-  const keep = new Array<boolean>(ops.length).fill(false)
-  for (let index = 0; index < ops.length; index++) {
-    if (ops[index]!.sign === " ") continue
-    const from = Math.max(0, index - DIFF_CONTEXT_LINES)
-    const to = Math.min(ops.length - 1, index + DIFF_CONTEXT_LINES)
-    for (let around = from; around <= to; around++) keep[around] = true
-  }
-  const lines: DiffLine[] = []
-  for (let index = 0; index < ops.length;) {
-    if (keep[index] === true) {
-      lines.push(ops[index]!)
-      index++
-      continue
+    const midOps: DiffLine[] = []
+    let i = 0
+    let j = 0
+    while (i < midOldCount && j < midNewCount) {
+      if (oldLines[prefix + i] === newLines[prefix + j]) {
+        midOps.push({ sign: " ", text: oldLines[prefix + i]!, line: prefix + j + 1, oldLine: prefix + i + 1 })
+        i++; j++
+      } else if (lengths[(i + 1) * stride + j]! >= lengths[i * stride + j + 1]!) {
+        midOps.push({ sign: "-", text: oldLines[prefix + i]!, line: prefix + i + 1 })
+        i++
+      } else {
+        midOps.push({ sign: "+", text: newLines[prefix + j]!, line: prefix + j + 1 })
+        j++
+      }
     }
-    let end = index
-    while (end < ops.length && keep[end] !== true) end++
-    lines.push({ sign: " ", text: "…", omitted: end - index })
-    index = end
+    while (i < midOldCount) { midOps.push({ sign: "-", text: oldLines[prefix + i]!, line: prefix + i + 1 }); i++ }
+    while (j < midNewCount) { midOps.push({ sign: "+", text: newLines[prefix + j]!, line: prefix + j + 1 }); j++ }
+    const keep = new Array<boolean>(midOps.length).fill(false)
+    for (let index = 0; index < midOps.length; index++) {
+      if (midOps[index]!.sign === " ") continue
+      const from = Math.max(0, index - DIFF_CONTEXT_LINES)
+      const to = Math.min(midOps.length - 1, index + DIFF_CONTEXT_LINES)
+      for (let around = from; around <= to; around++) keep[around] = true
+    }
+    for (let index = 0; index < midOps.length;) {
+      if (keep[index] === true) {
+        ops.push(midOps[index]!)
+        index++
+        continue
+      }
+      let end = index
+      while (end < midOps.length && keep[end] !== true) end++
+      ops.push({ sign: " ", text: "…", omitted: end - index })
+      index = end
+    }
+  } else {
+    // Only mark the trimmed middle window when it exceeds the DP budget, never the unchanged whole file.
+    for (let i = 0; i < midOldCount; i++) ops.push({ sign: "-", text: oldLines[prefix + i]!, line: prefix + i + 1 })
+    for (let j = 0; j < midNewCount; j++) ops.push({ sign: "+", text: newLines[prefix + j]!, line: prefix + j + 1 })
   }
-  return lines
+
+  const suffixContextCount = Math.min(suffix, DIFF_CONTEXT_LINES)
+  const suffixOldStart = oldTotal - suffix
+  const suffixNewStart = newTotal - suffix
+  for (let offset = 0; offset < suffixContextCount; offset++) {
+    ops.push({ sign: " ", text: oldLines[suffixOldStart + offset]!, line: suffixNewStart + offset + 1, oldLine: suffixOldStart + offset + 1 })
+  }
+  const trailingOmitted = suffix - suffixContextCount
+  if (trailingOmitted > 0) ops.push({ sign: " ", text: "…", omitted: trailingOmitted })
+  return ops
 }
 
 /** Display lines of an edit or a write: the tool's unified diff when it reported one, else a line-level LCS diff. */
@@ -224,13 +255,7 @@ export function diffLines(input: Record<string, unknown>, diff: string | undefin
   const oldText = typeof input.oldText === "string" ? input.oldText : undefined
   const newText = typeof input.newText === "string" ? input.newText : undefined
   if (oldText !== undefined && newText !== undefined) {
-    const oldLines = oldText.split("\n")
-    const newLines = newText.split("\n")
-    if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) return lcsDiff(oldLines, newLines)
-    return [
-      ...oldLines.map((text) => ({ sign: "-" as const, text })),
-      ...newLines.map((text) => ({ sign: "+" as const, text })),
-    ]
+    return lcsDiff(oldText.split("\n"), newText.split("\n"))
   }
   if (Array.isArray(input.edits) && input.edits.length > 0) {
     const combined: DiffLine[] = []
@@ -241,16 +266,7 @@ export function diffLines(input: Record<string, unknown>, diff: string | undefin
       const hunkNew = typeof hunk.newText === "string" ? hunk.newText : undefined
       if (hunkOld === undefined || hunkNew === undefined) continue
       if (combined.length > 0) combined.push({ sign: " ", text: "…", omitted: 1 })
-      const oldLines = hunkOld.split("\n")
-      const newLines = hunkNew.split("\n")
-      if (oldLines.length * newLines.length <= DIFF_LCS_MAX_CELLS) {
-        combined.push(...lcsDiff(oldLines, newLines))
-      } else {
-        combined.push(
-          ...oldLines.map((text) => ({ sign: "-" as const, text })),
-          ...newLines.map((text) => ({ sign: "+" as const, text })),
-        )
-      }
+      combined.push(...lcsDiff(hunkOld.split("\n"), hunkNew.split("\n")))
     }
     return combined
   }

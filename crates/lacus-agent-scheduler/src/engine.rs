@@ -178,6 +178,7 @@ pub async fn tick(
     let history = runs::read(&shared.files).await?;
     let now = Utc::now();
     let mut wake: Option<DateTime<Utc>> = None;
+    let mut active_snapshot = snapshot.clone();
     for job in document.jobs.iter().filter(|job| job.enabled) {
         let Ok(next) = job.next_window(window_after(job, &history)) else {
             continue;
@@ -206,7 +207,9 @@ pub async fn tick(
                 .iter()
                 .any(|run| run.job_id == job.id && !run.state.is_terminal())
             {
-                disable(shared, snapshot, &job.id).await?;
+                if let Some(updated) = disable(shared, &active_snapshot, &job.id).await? {
+                    active_snapshot = updated;
+                }
             } else {
                 wake = earlier_wake(wake, now + Duration::seconds(1));
             }
@@ -258,7 +261,7 @@ async fn disable(
     shared: &Arc<Shared>,
     snapshot: &SettingsSnapshot<ScheduleDocument>,
     job_id: &str,
-) -> Result<(), SchedulerError> {
+) -> Result<Option<SettingsSnapshot<ScheduleDocument>>, SchedulerError> {
     let cancel = CancellationToken::new();
     let mut document = snapshot.document.clone();
     let Some(job) = document
@@ -266,7 +269,7 @@ async fn disable(
         .iter_mut()
         .find(|job| job.id == job_id && job.enabled)
     else {
-        return Ok(());
+        return Ok(None);
     };
     job.enabled = false;
     job.enabled_at = None;
@@ -276,9 +279,13 @@ async fn disable(
         .update(SettingsScope::User, &snapshot.revision, document, &cancel)
         .await
     {
-        Ok(_) | Err(SettingsError::Conflict) => {
+        Ok(updated) => {
             shared.schedule_changed();
-            Ok(())
+            Ok(Some(updated))
+        }
+        Err(SettingsError::Conflict) => {
+            shared.schedule_changed();
+            Ok(None)
         }
         Err(error) => Err(SchedulerError::new(
             "service_unavailable",
@@ -1090,11 +1097,13 @@ async fn track(
     deadline: DateTime<Utc>,
 ) -> Result<(), SchedulerError> {
     const TIMEOUT_REASON: &str = "scheduled run timed out";
+    const STOP_GRACE_SECONDS: i64 = 30;
     let mut after = start.map(|sequence| sequence.saturating_sub(1));
     let mut consumed = false;
     let mut applied = false;
     let mut interrupted = false;
     let mut stopped = false;
+    let mut stop_sent_at: Option<DateTime<Utc>> = None;
     let mut withdraw_for_timeout = false;
     loop {
         let mut cutoff: Option<u64> = None;
@@ -1182,6 +1191,14 @@ async fn track(
                 break;
             }
         }
+        if stopped
+            && stop_sent_at
+                .is_some_and(|sent| Utc::now() >= sent + Duration::seconds(STOP_GRACE_SECONDS))
+        {
+            // Bound wait after `stop` so an already-idle or dead session never leaks a
+            // global MAX_CONCURRENT_RUNS slot indefinitely.
+            return finish(shared, run_id, RunState::TimedOut, "timed_out".into()).await;
+        }
         if Utc::now() >= deadline && !stopped {
             if !consumed && interrupted {
                 return finish(shared, run_id, RunState::TimedOut, "timed_out".into()).await;
@@ -1205,16 +1222,24 @@ async fn track(
                     )
                     .await;
                 }
-            } else if matches!(
-                sessions(
+            } else {
+                match sessions(
                     shared.sessions.as_ref(),
                     "stop",
                     json!({"sessionId": session_id, "branchId": "main", "reason": TIMEOUT_REASON}),
                 )
-                .await,
-                Ok(Ok(_))
-            ) {
-                stopped = true;
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        stopped = true;
+                        stop_sent_at = Some(Utc::now());
+                    }
+                    Ok(Err(code)) if !is_reloading(&code) => {
+                        return finish(shared, run_id, RunState::TimedOut, "timed_out".into())
+                            .await;
+                    }
+                    Ok(Err(_)) | Err(_) => {}
+                }
             }
         }
         if !shared.pause(POLL).await {

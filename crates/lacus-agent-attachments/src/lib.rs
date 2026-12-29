@@ -70,6 +70,44 @@ fn too_large() -> RpcError {
     RpcError::app(-32000, "attachment_too_large", "Attachment exceeds 10 MiB")
 }
 
+/// Maximum filename byte length accepted by SessionStore.
+const MAX_NAME_BYTES: usize = 64;
+
+fn validate_attachment_name(name: &str) -> Result<(), RpcError> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_BYTES
+        || name.starts_with('.')
+        || name.contains(['/', '\\', '\0'])
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+        || name.eq_ignore_ascii_case("auth.json")
+    {
+        return Err(invalid("Attachment name is invalid"));
+    }
+    Ok(())
+}
+
+fn with_bounded_extension(given: String, extension: &str) -> String {
+    let has_ext = std::path::Path::new(&given)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
+    if has_ext {
+        return given;
+    }
+    let suffix = format!(".{extension}");
+    let max_stem = MAX_NAME_BYTES.saturating_sub(suffix.len());
+    let mut end = given.len().min(max_stem);
+    while end > 0 && !given.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = given[..end].trim_end_matches('.');
+    if stem.is_empty() {
+        format!("attachment{suffix}")
+    } else {
+        format!("{stem}{suffix}")
+    }
+}
+
 fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::app(-32000, "attachment_invalid", message)
 }
@@ -119,6 +157,9 @@ impl DynPlugin for AttachmentsPlugin {
                             office_base64,
                             ..
                         } = methods::params(value)?;
+                        if let Some(given) = name.as_deref() {
+                            validate_attachment_name(given)?;
+                        }
                         let (default_name, bytes) = match (text, pdf_base64, office_base64) {
                             (Some(text), None, None) if text.is_empty() => {
                                 return Err(invalid("Attachment text is empty"));
@@ -161,16 +202,7 @@ impl DynPlugin for AttachmentsPlugin {
                                     ));
                                 };
                                 let resolved_name = match name.take() {
-                                    Some(given) => {
-                                        let has_ext = std::path::Path::new(&given)
-                                            .extension()
-                                            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension));
-                                        if has_ext {
-                                            given
-                                        } else {
-                                            format!("{given}.{extension}")
-                                        }
-                                    }
+                                    Some(given) => with_bounded_extension(given, extension),
                                     None => format!("attachment.{extension}"),
                                 };
                                 (resolved_name, bytes)

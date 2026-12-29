@@ -1059,13 +1059,17 @@ async fn send_once(
             };
         }
         let resolved = resolve_addresses(&host, cancel).await;
+        // Preserve Fake-IP (`198.18.0.0/15`, e.g. Clash/Mihomo/Surge) and
+        // domain-routed proxy tunneling for resolved public hosts (Web.md A15),
+        // while refusing to blindly tunnel unresolvable (`dns_failed`) hostnames
+        // so private internal names cannot bypass local DNS SSRF validation.
         let use_host_tunnel = if proxy.is_some() && is_tunnel_hostname(&host) {
             match &resolved {
                 Ok(ips) => {
                     let all_benchmark = !ips.is_empty()
                         && ips.iter().all(|ip| BENCHMARK_V4.matches(effective_ip(*ip)));
-                    let all_public = !ips.is_empty()
-                        && ips.iter().all(|ip| is_public_ip(*ip));
+                    let all_public =
+                        !ips.is_empty() && ips.iter().all(|ip| is_public_ip(*ip));
                     if all_benchmark || all_public {
                         true
                     } else {
@@ -1073,7 +1077,6 @@ async fn send_once(
                         false
                     }
                 }
-                Err(err) if err.code == "dns_failed" => true,
                 Err(err) => return Err(err.clone()),
             }
         } else {

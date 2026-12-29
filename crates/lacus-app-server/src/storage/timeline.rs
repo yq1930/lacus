@@ -2464,7 +2464,10 @@ impl SqliteTimelineStore {
         let (source, fork) = (source.to_owned(), fork.to_owned());
         self.db
             .run_copy(move |connection| copy_fork(connection, &source, &fork, at, &content))
-            .await
+            .await?;
+        let db = self.db.clone();
+        let _ = tokio::task::spawn_blocking(move || db.checkpoint_if_wal_large()).await;
+        Ok(())
     }
 
     /// The `session.delete` row step ([S5c §3.2](../../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)).
@@ -2480,6 +2483,8 @@ impl SqliteTimelineStore {
             .db
             .run_copy(move |connection| drop_session(connection, &session))
             .await?;
+        let db = self.db.clone();
+        let _ = tokio::task::spawn_blocking(move || db.checkpoint_if_wal_large()).await;
         self.forget(session_id);
         self.forget_validated(session_id);
         self.admission

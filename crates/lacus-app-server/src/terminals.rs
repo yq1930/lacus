@@ -237,6 +237,7 @@ impl Terminal {
     async fn end(&self) {
         self.closed.cancel();
         let _ = self.pty.lock().await.terminate().await;
+        self.output.lock().unwrap().ended = true;
         self.finish(None);
     }
 }
@@ -422,7 +423,8 @@ impl Terminals {
             .map_err(failed)?
             .map_err(failed)?;
         let reader = pty.take_reader();
-        let input = spawn_writer(pty.take_writer());
+        let writer = pty.take_writer();
+        let (input, writer_rx) = mpsc::channel::<Vec<u8>>(256);
         let terminal = Arc::new(Terminal {
             owner: request.owner,
             cwd: request.cwd,
@@ -447,7 +449,13 @@ impl Terminals {
                 true
             } else {
                 state.terminals.insert(id.clone(), terminal.clone());
-                spawn_reader(reader, terminal.output.clone(), terminal.changed.clone());
+                spawn_writer(writer, writer_rx);
+                spawn_reader(
+                    reader,
+                    terminal.output.clone(),
+                    terminal.changed.clone(),
+                    terminal.closed.clone(),
+                );
                 self.tasks.spawn(reap(terminal.clone()));
                 state.pending_opens = state.pending_opens.saturating_sub(1);
                 if state.pending_opens == 0 {
@@ -620,10 +628,14 @@ fn spawn_reader(
     mut reader: Box<dyn std::io::Read + Send>,
     output: Arc<Mutex<Output>>,
     changed: Arc<watch::Sender<()>>,
+    closed: CancellationToken,
 ) {
     std::thread::spawn(move || {
         let mut buffer = [0u8; 16 * 1024];
         loop {
+            if closed.is_cancelled() {
+                break;
+            }
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => output.lock().unwrap().push(&buffer[..read]),
@@ -639,8 +651,10 @@ fn spawn_reader(
 
 /// Writes input in order on its own thread, so a shell that stops reading
 /// never blocks a call or the terminal's other operations.
-fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::Sender<Vec<u8>> {
-    let (input, mut received) = mpsc::channel::<Vec<u8>>(256);
+fn spawn_writer(
+    mut writer: Box<dyn std::io::Write + Send>,
+    mut received: mpsc::Receiver<Vec<u8>>,
+) {
     std::thread::spawn(move || {
         while let Some(bytes) = received.blocking_recv() {
             if writer
@@ -652,7 +666,6 @@ fn spawn_writer(mut writer: Box<dyn std::io::Write + Send>) -> mpsc::Sender<Vec<
             }
         }
     });
-    input
 }
 
 /// Records the shell's exit once it is reaped and its output has ended, or

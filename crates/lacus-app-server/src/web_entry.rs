@@ -6,7 +6,7 @@ use crate::{
     connection::{ConnectionHub, Entry},
     outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
-    transport::run_ws,
+    transport::run_ws_with_cancel,
 };
 use axum::{
     Router,
@@ -20,7 +20,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use lacus_agent_capabilities::methods::RpcError;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
@@ -217,7 +217,8 @@ impl WebEntry {
             assets,
             port: address.port(),
             bootstrap: digest(&bootstrap),
-            access: Mutex::new(HashSet::new()),
+            access: Mutex::new(HashMap::new()),
+            ws_tokens: Mutex::new(HashMap::new()),
             throttle: Mutex::new(Throttle::default()),
         });
         let router = Router::new()
@@ -394,13 +395,18 @@ impl Assets {
     }
 }
 
+const ACCESS_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_ACCESS_TOKENS: usize = 256;
+
 struct Site {
     hub: Arc<ConnectionHub>,
     assets: Assets,
     port: u16,
     bootstrap: [u8; 32],
-    /// Hashes of access tokens issued by `exchange`.
-    access: Mutex<HashSet<[u8; 32]>>,
+    /// Hashes of access tokens issued by `exchange`, with expiry instants.
+    access: Mutex<HashMap<[u8; 32], Instant>>,
+    /// Active WebSocket cancellation tokens grouped by access token hash.
+    ws_tokens: Mutex<HashMap<[u8; 32], Vec<CancellationToken>>>,
     throttle: Mutex<Throttle>,
 }
 
@@ -421,14 +427,51 @@ impl Site {
     fn host_allowed(&self, host: &str) -> bool {
         host == format!("127.0.0.1:{}", self.port) || host == format!("localhost:{}", self.port)
     }
+    fn authenticated_digest(&self, headers: &HeaderMap) -> Option<[u8; 32]> {
+        let token = cookie(headers)?;
+        let key = digest(token);
+        let now = Instant::now();
+        let mut access = self.access.lock().expect("web access tokens");
+        access.retain(|_, expires| *expires > now);
+        access.contains_key(&key).then_some(key)
+    }
     fn authenticated(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = cookie(headers) else {
-            return false;
-        };
-        self.access
+        self.authenticated_digest(headers).is_some()
+    }
+    fn register_ws_if_active(&self, key: [u8; 32]) -> Option<CancellationToken> {
+        let now = Instant::now();
+        let mut access = self.access.lock().expect("web access tokens");
+        access.retain(|_, expires| *expires > now);
+        if !access.contains_key(&key) {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
+        let list = ws_tokens.entry(key).or_default();
+        list.retain(|token| !token.is_cancelled());
+        list.push(cancel.clone());
+        Some(cancel)
+    }
+    fn prune_ws(&self, key: [u8; 32]) {
+        let mut ws_tokens = self.ws_tokens.lock().expect("web ws tokens");
+        if let Some(list) = ws_tokens.get_mut(&key) {
+            list.retain(|token| !token.is_cancelled());
+            if list.is_empty() {
+                ws_tokens.remove(&key);
+            }
+        }
+    }
+    fn revoke_token(&self, key: &[u8; 32]) {
+        let _access = self.access.lock().expect("web access tokens").remove(key);
+        let tokens = self
+            .ws_tokens
             .lock()
-            .expect("web access tokens")
-            .contains(&digest(token))
+            .expect("web ws tokens")
+            .remove(key)
+            .unwrap_or_default();
+        for token in tokens {
+            token.cancel();
+        }
     }
 }
 
@@ -546,10 +589,20 @@ async fn exchange(State(site): State<Arc<Site>>, headers: HeaderMap, body: Bytes
         *throttle = Throttle::default();
     }
     let access = new_token();
-    site.access
-        .lock()
-        .expect("web access tokens")
-        .insert(digest(&access));
+    let now = Instant::now();
+    {
+        let mut tokens = site.access.lock().expect("web access tokens");
+        tokens.retain(|_, expires| *expires > now);
+        if tokens.len() >= MAX_ACCESS_TOKENS
+            && let Some(oldest) = tokens
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(k, _)| *k)
+        {
+            tokens.remove(&oldest);
+        }
+        tokens.insert(digest(&access), now + ACCESS_TOKEN_TTL);
+    }
     let cookie = format!("{COOKIE}={access}; HttpOnly; SameSite=Strict; Path=/");
     (
         StatusCode::NO_CONTENT,
@@ -575,10 +628,7 @@ async fn logout(State(site): State<Arc<Site>>, headers: HeaderMap) -> Response {
         return error(StatusCode::FORBIDDEN, "forbidden", "Cross-origin request");
     }
     if let Some(token) = cookie(&headers) {
-        site.access
-            .lock()
-            .expect("web access tokens")
-            .remove(&digest(token));
+        site.revoke_token(&digest(token));
     }
     (
         StatusCode::NO_CONTENT,
@@ -598,19 +648,25 @@ async fn upgrade(
     if !site.origin_allowed(&headers) {
         return error(StatusCode::FORBIDDEN, "forbidden", "Cross-origin request");
     }
-    if !site.authenticated(&headers) {
+    let Some(token_key) = site.authenticated_digest(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthorized", "Sign in again");
-    }
+    };
     let hub = site.hub.clone();
     if hub.control.shutdown().is_cancelled() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let site_for_ws = site.clone();
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
+            let Some(ws_cancel) = site_for_ws.register_ws_if_active(token_key) else {
+                return;
+            };
             let tracker = hub.tasks.clone();
             let task = tracker.spawn(async move {
-                run_ws(hub, socket, Entry::Web).await;
+                run_ws_with_cancel(hub, socket, Entry::Web, ws_cancel.clone()).await;
+                ws_cancel.cancel();
+                site_for_ws.prune_ws(token_key);
             });
             let _ = task.await;
         })

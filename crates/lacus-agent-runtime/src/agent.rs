@@ -659,6 +659,9 @@ impl Session {
         if self.0.owner.lifecycle.held() {
             return Some(InUse::Held);
         }
+        if self.0.tree.is_busy_for_unload() {
+            return Some(InUse::Running);
+        }
         self.branches()
             .into_iter()
             .any(|info| {

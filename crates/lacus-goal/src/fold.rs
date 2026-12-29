@@ -128,20 +128,103 @@ pub fn truncate(text: &str) -> String {
 
 /// The conclusion an evaluator reply ends with: the reply's last line that
 /// begins `DONE:`, `CONTINUE:` or `BLOCKED:`, to the end.
-pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
-    let lines: Vec<&str> = reply.split('\n').collect();
-    for index in (0..lines.len()).rev() {
-        for kind in [
-            ConclusionKind::Done,
-            ConclusionKind::Continue,
-            ConclusionKind::Blocked,
-        ] {
-            if lines[index].starts_with(kind.prefix()) {
-                return Some((kind, truncate(&lines[index..].join("\n"))));
-            }
+fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)> {
+    let mut rest = line.trim();
+    loop {
+        if let Some(stripped) = rest.strip_prefix('>') {
+            rest = stripped.trim_start();
+            continue;
+        }
+        if let Some(stripped) = rest.strip_prefix('#') {
+            rest = stripped.trim_start_matches('#').trim_start();
+            continue;
+        }
+        if let Some(stripped) = rest
+            .strip_prefix("- ")
+            .or_else(|| rest.strip_prefix("* "))
+            .or_else(|| rest.strip_prefix("+ "))
+        {
+            rest = stripped.trim_start();
+            continue;
+        }
+        break;
+    }
+    let prefix_wrap = ["**", "__", "`"]
+        .into_iter()
+        .find(|wrap| rest.starts_with(wrap));
+    if let Some(wrap) = prefix_wrap {
+        rest = &rest[wrap.len()..];
+    }
+    for kind in [
+        ConclusionKind::Done,
+        ConclusionKind::Continue,
+        ConclusionKind::Blocked,
+    ] {
+        let bare = kind.prefix().trim_end_matches(':');
+        if let Some(after) = rest.strip_prefix(kind.prefix()) {
+            let canonical = match prefix_wrap {
+                Some(wrap) => {
+                    let cleaned = after.strip_prefix(wrap).unwrap_or(after).trim_start();
+                    if cleaned.is_empty() {
+                        kind.prefix().to_owned()
+                    } else {
+                        format!("{} {cleaned}", kind.prefix())
+                    }
+                }
+                None => format!("{}{after}", kind.prefix()),
+            };
+            return Some((kind, canonical));
+        }
+        if let Some(wrap) = prefix_wrap
+            && let Some(after_bare) = rest.strip_prefix(bare)
+            && let Some(after_wrap) = after_bare.strip_prefix(wrap)
+            && let Some(after_colon) = after_wrap.strip_prefix(':')
+        {
+            let cleaned = after_colon.trim_start();
+            let canonical = if cleaned.is_empty() {
+                kind.prefix().to_owned()
+            } else {
+                format!("{} {cleaned}", kind.prefix())
+            };
+            return Some((kind, canonical));
         }
     }
     None
+}
+
+pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
+    let lines: Vec<&str> = reply.split('\n').collect();
+    let mut fence: Option<(char, usize)> = None;
+    let mut last_match: Option<(usize, ConclusionKind, String)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((marker, open_len)) = fence {
+            let count = trimmed.chars().take_while(|&c| c == marker).count();
+            if count >= open_len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 && (first == '~' || !trimmed[count..].contains('`')) {
+                fence = Some((first, count));
+                continue;
+            }
+        }
+        if let Some((kind, canonical_first)) = strip_markdown_conclusion_line(line) {
+            last_match = Some((index, kind, canonical_first));
+        }
+    }
+    let (index, kind, canonical_first) = last_match?;
+    let mut combined = canonical_first;
+    if index + 1 < lines.len() {
+        combined.push('\n');
+        combined.push_str(&lines[index + 1..].join("\n"));
+    }
+    Some((kind, truncate(&combined)))
 }
 
 /// The conclusion a report block carries (§5). A report is a persisted

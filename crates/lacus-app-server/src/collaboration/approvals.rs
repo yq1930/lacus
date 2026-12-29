@@ -603,11 +603,13 @@ impl CollaborationSession {
                 }
                 EventKind::TurnEnd(data) => {
                     // When the leader's turn failed transiently (e.g. stream/API
-                    // error), keep pending approval routes alive across the retry
-                    // turn, but clear `turn_id` and mark them carried so either a
-                    // `StopInterrupt` or the next non-failed `TurnEnd` retires
-                    // them cleanly without leaking or freezing member watchdogs.
-                    if matches!(data.outcome, TurnOutcome::Failed { .. }) {
+                    // error that triggers an automatic retry), keep pending
+                    // approval routes alive across the retry turn. Permanent
+                    // failures (auth, invalid request, quota/context errors)
+                    // retire immediately so member watchdogs never freeze.
+                    if let TurnOutcome::Failed { error } = &data.outcome
+                        && is_transient_turn_error(error)
+                    {
                         for route in branch.approvals.values_mut() {
                             if route.turn_id.as_ref() == Some(&data.turn_id) {
                                 route.turn_id = None;
@@ -800,6 +802,68 @@ impl ToolHandler for DecisionTool {
             ))
         })
     }
+}
+
+/// Classifies a `TurnOutcome::Failed { error }` string as transient (likely
+/// retried automatically by the leader's turn loop) versus permanent (auth,
+/// invalid request, billing/quota, context overflow, etc.). Only transient
+/// failures carry pending member approval routes across the retry turn.
+fn is_transient_turn_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let permanent = [
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication",
+        "invalid_request",
+        "invalid request",
+        "bad request",
+        "context_length",
+        "context length",
+        "maximum context",
+        "insufficient_quota",
+        "billing",
+        "payment required",
+        "model_not_found",
+        "model not found",
+        "not_found",
+        "unsupported",
+        "permission denied",
+        "400 ",
+        "401 ",
+        "403 ",
+        "404 ",
+    ];
+    if permanent.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    let transient = [
+        "timeout",
+        "timed out",
+        "rate limit",
+        "rate_limit",
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "529",
+        "overloaded",
+        "temporarily unavailable",
+        "service unavailable",
+        "connection reset",
+        "connection closed",
+        "broken pipe",
+        "unexpected eof",
+        "error decoding response body",
+        "transport",
+        "stream",
+        "network",
+        "try again",
+        "retrying",
+    ];
+    transient.iter().any(|needle| lower.contains(needle))
 }
 
 pub(super) fn install(

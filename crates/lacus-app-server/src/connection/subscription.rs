@@ -168,13 +168,19 @@ impl Delivery {
                 return Err(subscription_changed());
             }
             *issued += 1;
-            let _ = self.ctx.emit(SessionBroadcast::new(
-                &self.session_id,
-                SessionBroadcastEvent::Fence {
-                    recipient: self.recipient.clone(),
-                    token: *issued,
-                },
-            ));
+            if self
+                .ctx
+                .emit(SessionBroadcast::new(
+                    &self.session_id,
+                    SessionBroadcastEvent::Fence {
+                        recipient: self.recipient.clone(),
+                        token: *issued,
+                    },
+                ))
+                .is_err()
+            {
+                return Err(subscription_changed());
+            }
             *issued
         };
         loop {
@@ -472,6 +478,9 @@ impl Connection {
         };
         let (availability, active) = availability.unzip();
         let ended = session.is_closing();
+        if ended {
+            delivery.reached.send_replace(u64::MAX);
+        }
         // The reply carries the count this attach produces. The hub reads every
         // connection's attachment map, including this one's, and the reply must
         // be sent under that same map so no notice precedes it.

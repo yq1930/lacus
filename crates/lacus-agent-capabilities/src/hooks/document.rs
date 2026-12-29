@@ -56,10 +56,10 @@ impl HookEvent {
     }
     /// The handler timeout when the document names none.
     pub fn default_timeout(self) -> Duration {
-        Duration::from_secs(if self == Self::UserPromptSubmit {
-            30
-        } else {
-            600
+        Duration::from_secs(match self {
+            Self::UserPromptSubmit | Self::PreToolUse | Self::PostToolUse | Self::PostToolUseFailure => 30,
+            Self::Stop => 60,
+            _ => 120,
         })
     }
     /// Whether the event ignores its matcher.

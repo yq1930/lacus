@@ -295,6 +295,53 @@ struct Evaluation {
     global: Option<ModelId>,
     adapter: Option<Arc<dyn ModalityAdapter>>,
 }
+/// Excludes dedicated image-generation models from `image.understand`
+/// vision-chat selection so they are never picked to analyze screenshots.
+fn is_image_generation_only(model: &ModalityModelDescriptor) -> bool {
+    if model
+        .model_kind
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+    {
+        return true;
+    }
+    if !model.output_modalities.is_empty()
+        && !model
+            .output_modalities
+            .iter()
+            .any(|modality| modality.eq_ignore_ascii_case("text"))
+    {
+        return true;
+    }
+    let tail = model
+        .target
+        .model_id
+        .trim()
+        .trim_start_matches('~')
+        .rsplit('/')
+        .next()
+        .unwrap_or(model.target.model_id.as_str())
+        .to_ascii_lowercase();
+    [
+        "chatgpt-image",
+        "gpt-image",
+        "dall-e",
+        "imagen",
+        "grok-imagine-image",
+        "grok-2-image",
+        "image-generation",
+        "muse-image",
+        "flux",
+        "seedream",
+        "midjourney",
+        "ideogram",
+        "recraft",
+        "stable-diffusion",
+    ]
+    .iter()
+    .any(|pattern| tail.contains(pattern))
+}
+
 impl Evaluation {
     fn adapter_available(&self) -> bool {
         self.adapter
@@ -323,7 +370,9 @@ impl Evaluation {
             .models
             .iter()
             .filter(|model| match operation {
-                ImageOperation::Understand => model.chat_selectable && model.vision,
+                ImageOperation::Understand => {
+                    model.chat_selectable && model.vision && !is_image_generation_only(model)
+                }
                 operation => self.serves(model, operation),
             })
             .map(|model| {
@@ -368,7 +417,9 @@ impl Evaluation {
             None => reason("provider", "Model is no longer selectable"),
             Some(model)
                 if operation == ImageOperation::Understand
-                    && (!model.chat_selectable || !model.vision) =>
+                    && (!model.chat_selectable
+                        || !model.vision
+                        || is_image_generation_only(model)) =>
             {
                 reason("configuration", "Model is not a selectable vision model")
             }
@@ -437,11 +488,18 @@ impl Evaluation {
                     .global
                     .as_ref()
                     .and_then(|global| {
-                        options.iter().find(|option| {
-                            option.available
-                                && option.model()
-                                    == (global.provider_id.as_str(), global.model_id.as_str())
-                        })
+                        options
+                            .iter()
+                            .find(|option| {
+                                option.available
+                                    && option.model()
+                                        == (global.provider_id.as_str(), global.model_id.as_str())
+                            })
+                            .or_else(|| {
+                                options.iter().find(|option| {
+                                    option.available && option.provider_id == global.provider_id
+                                })
+                            })
                     })
                     .or_else(|| options.iter().find(|option| option.available));
                 automatic.map(|option| Effective {

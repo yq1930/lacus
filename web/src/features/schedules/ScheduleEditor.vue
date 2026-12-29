@@ -37,6 +37,8 @@ const catchUp = ref(true)
 const enabled = ref(true)
 const saving = ref(false)
 const error = ref("")
+const initialPolicy = ref<PermissionPreset>()
+const conflictLatest = ref<ScheduleJob>()
 let generation = 0
 
 /**
@@ -54,7 +56,12 @@ const POLICY_LABELS: Record<PermissionPreset, string> = {
   auto: "composer.mode.auto",
   "full-access": "schedules.policies.fullAccess",
 }
-const policies = computed(() => OFFERED.includes(policy.value) ? OFFERED : [...OFFERED, policy.value])
+const policies = computed(() => {
+  const list: PermissionPreset[] = [...OFFERED]
+  if (initialPolicy.value !== undefined && !list.includes(initialPolicy.value)) list.push(initialPolicy.value)
+  if (!list.includes(policy.value)) list.push(policy.value)
+  return list
+})
 const policyOverCap = computed(() => OVER_CAP.includes(policy.value))
 const spec = computed(() => specFrom(form.value))
 const workspaces = computed(() => sessions.folders.flatMap((workspace) => workspace.cwd || []))
@@ -189,12 +196,14 @@ const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !==
 async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void> {
   ++generation
   editing.value = clone ? undefined : job
+  conflictLatest.value = undefined
   name.value = job === undefined ? "" : clone ? t("schedules.copyName", { name: job.name }) : job.name
   prompt.value = job?.prompt ?? ""
   cwd.value = job?.cwd ?? folder
   form.value = formFrom(job?.schedule)
   const rawPolicy = job?.policy ?? "read-only"
   policy.value = clone && OVER_CAP.includes(rawPolicy) ? "workspace-write" : rawPolicy
+  initialPolicy.value = clone ? undefined : policy.value
   model.value = job?.model === undefined ? "" : `${job.model.providerId}\n${job.model.modelId}`
   mode.value = job?.mode ?? "create"
   maxRunMinutes.value = job?.maxRunMinutes ?? 60
@@ -207,6 +216,12 @@ async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void
   await nextTick()
   nameField.value?.focus()
   if (models.available) void models.load().catch(() => undefined)
+}
+
+function loadLatestConflict(): void {
+  const latest = conflictLatest.value
+  if (latest === undefined) return
+  void open(latest, latest.cwd, false)
 }
 
 function close(force = false): void {
@@ -243,9 +258,10 @@ async function save(): Promise<void> {
         catch_up: catchUp.value,
         enabled: enabled.value,
       },
-      ...(editing.value === undefined ? {} : { revision: editing.value.revision }),
+      ...(editing.value === undefined ? {} : { revision: conflictLatest.value?.revision ?? editing.value.revision }),
     }, readSavedJob)
     if (request !== generation) return
+    conflictLatest.value = undefined
     saving.value = false
     emit("saved", job)
     close()
@@ -254,13 +270,12 @@ async function save(): Promise<void> {
     const conflict = cause instanceof RpcError && cause.appError === "schedule_conflict"
     error.value = conflict ? t("schedules.conflict") : cause instanceof Error ? cause.message : String(cause)
     if (conflict && editing.value !== undefined) {
-      // Take the job's new revision so a deliberate second save goes through.
       const jobId = editing.value.id
       try {
         const jobs = await connection.client.call("schedule.list", {}, readScheduleJobs)
         if (request === generation && editing.value?.id === jobId) {
           const latest = jobs.find((job) => job.id === jobId)
-          if (latest !== undefined) editing.value = latest
+          if (latest !== undefined) conflictLatest.value = latest
         }
       } catch {
         // The conflict message stands; saving again conflicts until the list can be read.
@@ -337,6 +352,7 @@ defineExpose({ open })
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
+        <button v-if="conflictLatest !== undefined" type="button" class="ui-button" data-variant="secondary" :disabled="saving" @click="loadLatestConflict">{{ t("schedules.loadLatest") }}</button>
         <button type="button" class="ui-button" data-variant="secondary" @click="close()">{{ t("common.cancel") }}</button>
         <button class="ui-button" data-variant="primary" :disabled="!valid || saving || connection.phase !== 'connected'">{{ t("common.save") }}</button>
       </footer>

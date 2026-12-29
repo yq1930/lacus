@@ -266,8 +266,13 @@ fn needs_empty_reasoning_replay(
         || tail.starts_with("deepseek-r1")
         || tail.contains("deepseek-v3.2")
         || tail.starts_with("kimi-k2.5")
+        || tail.starts_with("kimi-k2.6")
         || tail.starts_with("kimi-k2.7")
+        || tail.starts_with("kimi-k2-thinking")
         || tail.starts_with("kimi-k3")
+        || tail.starts_with("glm-4.7")
+        || tail.starts_with("glm-5")
+        || tail.starts_with("mimo-v2.5")
     {
         return true;
     }
@@ -624,6 +629,7 @@ impl ModelDriver for AimuxDriver {
                 mut options,
                 tool_names,
                 recording,
+                reasoning_disabled,
             } = request::convert(&request, &protocol, preset)?;
             if preset == Some(OPENAI_CODEX_PRESET) {
                 options.max_output_tokens = None;
@@ -666,7 +672,8 @@ impl ModelDriver for AimuxDriver {
             options.headers = Some(headers);
             let abort = AbortSignal::new();
             options.abort_signal = Some(abort.clone());
-            let replay_reasoning = protocol == ModelProtocol::OpenaiCompatible
+            let replay_reasoning = !reasoning_disabled
+                && protocol == ModelProtocol::OpenaiCompatible
                 && needs_empty_reasoning_replay(&request.model_id, options.provider_options.as_ref());
             let model = match build_model(
                 &connection,

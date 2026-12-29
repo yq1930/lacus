@@ -1137,7 +1137,7 @@ const reviewedUnstagedPaths = computed(() => {
   return [...paths]
 })
 
-const visiblePatch = computed(() => {
+function buildVisiblePatch(): string {
   const parts: string[] = []
   if (mode.value === "turn") {
     for (const file of visibleFiles.value) {
@@ -1160,7 +1160,7 @@ const visiblePatch = computed(() => {
     }
   }
   return parts.join("")
-})
+}
 
 async function stageReviewed(): Promise<void> {
   const sessionId = props.sessionId
@@ -1184,7 +1184,9 @@ async function stageReviewed(): Promise<void> {
 }
 
 const copyingAllPatch = ref(false)
-const canCopyAllPatch = computed(() => mode.value === "turn" ? visiblePatch.value !== "" : visibleTreeRows.value.length > 0)
+const canCopyAllPatch = computed(() => mode.value === "turn"
+  ? visibleFiles.value.some((file) => file.edits.some((edit) => edit.lines.length > 0))
+  : visibleTreeRows.value.length > 0)
 
 async function copyAllPatch(): Promise<void> {
   if (copyingAllPatch.value) return
@@ -1206,11 +1208,12 @@ async function copyAllPatch(): Promise<void> {
       if (unmounted) return
     }
   }
-  if (visiblePatch.value === "") {
+  const patch = buildVisiblePatch()
+  if (patch === "") {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
   }
-  await copyDiff(visiblePatch.value)
+  await copyDiff(patch)
 }
 
 function toggleShortcutLegend(): void {

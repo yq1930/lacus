@@ -181,11 +181,17 @@ impl Fold {
                         self.looped = None;
                     } else {
                         // A run removed from the queue is skipped: a timed
-                        // loop's next one comes an interval after it, and a
-                        // paced loop has no retry pending, for it never ran.
+                        // loop's next one comes an interval after it, while a
+                        // model-paced loop schedules a backoff retry rather
+                        // than ending immediately with `Unscheduled`.
                         looped.run = RunState::Done;
                         looped.last_run_at = event.create_at;
-                        looped.failed = 0;
+                        if looped.every.is_none() {
+                            looped.ended_at = event.create_at;
+                            looped.failed = looped.failed.saturating_add(1);
+                        } else {
+                            looped.failed = 0;
+                        }
                     }
                 }
             }

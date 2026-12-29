@@ -2852,6 +2852,7 @@ fn project(
     kept: &[HistoryEntry],
 ) -> Arc<ModelRequest> {
     let mut result = (**request).clone();
+    let new_head_len = replacement.len() + baseline.len() + kept.len();
     result.messages = replacement
         .iter()
         .cloned()
@@ -2860,6 +2861,23 @@ fn project(
         .chain(kept.iter().map(|entry| entry.message.clone()))
         .chain(request.messages[prefix_len..].iter().cloned())
         .collect();
+    if let Some(metadata) = result.metadata.as_mut()
+        && let Some(old_prefix) = metadata
+            .extensions
+            .get("cachePrefixMessages")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize)
+    {
+        let mapped = if old_prefix >= prefix_len {
+            new_head_len.saturating_add(old_prefix - prefix_len)
+        } else {
+            new_head_len
+        }
+        .min(result.messages.len());
+        metadata
+            .extensions
+            .insert("cachePrefixMessages".into(), serde_json::json!(mapped));
+    }
     Arc::new(result)
 }
 

@@ -1010,6 +1010,20 @@ impl SqliteStorage {
         if frames < self.next_checkpoint_frames.load(Ordering::Relaxed) {
             return;
         }
+        self.run_checkpoint(frames);
+    }
+
+    /// Best-effort checkpoint invoked after out-of-band `run_copy` bulk work
+    /// (`fork_session` / `delete_session_rows`) that bypasses `wal_frames`.
+    pub(super) fn checkpoint_if_wal_large(&self) {
+        if self.wal_bytes() <= CHECKPOINT_BYTES {
+            return;
+        }
+        let frames = self.wal_frames.load(Ordering::Relaxed);
+        self.run_checkpoint(frames);
+    }
+
+    fn run_checkpoint(&self, frames: usize) {
         let mut guard = self
             .connection
             .lock()

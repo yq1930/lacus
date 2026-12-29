@@ -597,13 +597,23 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
             }
             continue;
         }
+        if let Some(mode) = line
+            .strip_prefix("old mode ")
+            .or_else(|| line.strip_prefix("new mode "))
+            .or_else(|| line.strip_prefix("deleted file mode "))
+            .or_else(|| line.strip_prefix("new file mode "))
+        {
+            if !matches!(mode.trim(), "100644" | "100755") {
+                return Err(invalid(format!(
+                    "patch contains an unsupported file mode ({})",
+                    mode.trim()
+                )));
+            }
+            continue;
+        }
         if line.is_empty()
             || line.starts_with('\\')
             || line.starts_with("index ")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("new file mode ")
             || line.starts_with("similarity index ")
             || line.starts_with("dissimilarity index ")
         {

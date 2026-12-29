@@ -16,7 +16,7 @@ const SORT_BY: readonly SidebarSortBy[] = ["recency", "alpha", "created"]
 export type SidebarItem = "search" | "plugins" | "schedules"
 export const SIDEBAR_ITEMS: readonly SidebarItem[] = ["search", "plugins", "schedules"]
 /** The shortcuts shown at the top until the operator chooses: the rest wait under More. */
-export const DEFAULT_SIDEBAR_ITEMS: readonly SidebarItem[] = ["search", "plugins"]
+export const DEFAULT_SIDEBAR_ITEMS: readonly SidebarItem[] = ["search", "plugins", "schedules"]
 
 /** The pane a Session shows in: the routed one, or the one beside it in split view. */
 export type Pane = "main" | "split"
@@ -98,6 +98,8 @@ type Persisted = {
   sessionGroups: SessionGroupEntry[]
   /** The shortcuts at the top of the sidebar; the others are under its More menu. */
   sidebarItems: SidebarItem[]
+  /** True once the operator explicitly edited sidebar shortcuts, so hidden defaults stay hidden. */
+  sidebarItemsCustomized: boolean
   /** Folders and the operator's own groups that hold no Session to list, shown all the same. */
   sidebarShowEmpty: boolean
   /** Collaboration members listed among the Sessions, beside their leader's. */
@@ -106,7 +108,7 @@ type Persisted = {
 
 /** localStorage is outside the app: read it once, keeping only well-formed fields. */
 function readPersisted(): Persisted {
-  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, splitRatio: 50, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS], sidebarShowEmpty: true, sidebarShowMembers: false }
+  const fallback: Persisted = { sidebarCollapsed: false, collapsedWorkspaces: [], lastSessionId: undefined, detailWidth: DETAIL_MIN, splitRatio: 50, pinnedSessions: [], splitSessionId: undefined, sidebarGroupBy: "project", sidebarSortBy: "recency", workspaceOrder: [], sessionGroups: [], sidebarItems: [...DEFAULT_SIDEBAR_ITEMS], sidebarItemsCustomized: false, sidebarShowEmpty: true, sidebarShowMembers: false }
   try {
     const value: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null")
     if (value === null || typeof value !== "object") return fallback
@@ -117,6 +119,28 @@ function readPersisted(): Persisted {
     const ratio = typeof stored.splitRatio === "number" && Number.isFinite(stored.splitRatio)
       ? Math.min(70, Math.max(30, Math.round(stored.splitRatio)))
       : fallback.splitRatio
+    const storedSidebarItems = Array.isArray(stored.sidebarItems)
+      ? SIDEBAR_ITEMS.filter((item) => (stored.sidebarItems as unknown[]).includes(item))
+      : undefined
+    const isLegacyDefaultSidebarItems = storedSidebarItems !== undefined
+      && storedSidebarItems.length === 2
+      && storedSidebarItems[0] === "search"
+      && storedSidebarItems[1] === "plugins"
+    const isCurrentDefaultSidebarItems = storedSidebarItems !== undefined
+      && storedSidebarItems.length === DEFAULT_SIDEBAR_ITEMS.length
+      && DEFAULT_SIDEBAR_ITEMS.every((item, idx) => storedSidebarItems[idx] === item)
+    // Only auto-migrate pre-v2 snapshots that persisted the old default `["search", "plugins"]`
+    // without an explicit `sidebarItemsCustomized` flag; preserve any custom pre-v2 subset.
+    const sidebarItemsCustomized = stored.sidebarItemsCustomized === true
+      || (stored.sidebarItemsCustomized === undefined
+        && storedSidebarItems !== undefined
+        && !isLegacyDefaultSidebarItems
+        && !isCurrentDefaultSidebarItems)
+    const sidebarItems = storedSidebarItems === undefined
+      ? fallback.sidebarItems
+      : sidebarItemsCustomized
+        ? storedSidebarItems
+        : [...DEFAULT_SIDEBAR_ITEMS]
     return {
       sidebarCollapsed: stored.sidebarCollapsed === true,
       collapsedWorkspaces: Array.isArray(stored.collapsedWorkspaces) ? stored.collapsedWorkspaces.filter((item): item is string => typeof item === "string") : [],
@@ -129,9 +153,8 @@ function readPersisted(): Persisted {
       sidebarSortBy: SORT_BY.find((value) => value === stored.sidebarSortBy) ?? fallback.sidebarSortBy,
       workspaceOrder: Array.isArray(stored.workspaceOrder) ? [...new Set(stored.workspaceOrder.filter((item): item is string => typeof item === "string"))] : [],
       sessionGroups: readSessionGroups(stored.sessionGroups),
-      sidebarItems: Array.isArray(stored.sidebarItems)
-        ? SIDEBAR_ITEMS.filter((item) => (stored.sidebarItems as unknown[]).includes(item))
-        : fallback.sidebarItems,
+      sidebarItems,
+      sidebarItemsCustomized,
       sidebarShowEmpty: stored.sidebarShowEmpty !== false,
       sidebarShowMembers: stored.sidebarShowMembers === true,
     }
@@ -171,6 +194,7 @@ export const useUiStore = defineStore("ui", () => {
   const workspaceOrder = ref(persisted.workspaceOrder)
   const sessionGroups = ref(persisted.sessionGroups)
   const sidebarItems = ref(persisted.sidebarItems)
+  const sidebarItemsCustomized = ref(persisted.sidebarItemsCustomized)
   const sidebarShowEmpty = ref(persisted.sidebarShowEmpty)
   const sidebarShowMembers = ref(persisted.sidebarShowMembers)
   const newLine = ref<NewLineRequest | undefined>()
@@ -218,7 +242,7 @@ export const useUiStore = defineStore("ui", () => {
   /** This window's own place, as it was read or last written. */
   const ownPlace = () => ({ sidebarCollapsed: sidebarCollapsed.value, lastSessionId: lastSessionId.value, detailWidth: detailWidth.value, splitRatio: splitRatio.value, splitSessionId: splitSessionId.value })
   let placeWritten = JSON.stringify(ownPlace())
-  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, splitRatio, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarShowEmpty, sidebarShowMembers], () => {
+  watch([sidebarCollapsed, collapsedWorkspaces, lastSessionId, detailWidth, splitRatio, pinnedSessions, splitSessionId, sidebarGroupBy, sidebarSortBy, workspaceOrder, sessionGroups, sidebarItems, sidebarItemsCustomized, sidebarShowEmpty, sidebarShowMembers], () => {
     try {
       // A window writes its own place only when it changed it: one that only took up another
       // window's sidebar change leaves the place stored, the window used last, as it is.
@@ -236,6 +260,7 @@ export const useUiStore = defineStore("ui", () => {
         workspaceOrder: workspaceOrder.value,
         sessionGroups: sessionGroups.value,
         sidebarItems: sidebarItems.value,
+        sidebarItemsCustomized: sidebarItemsCustomized.value,
         sidebarShowEmpty: sidebarShowEmpty.value,
         sidebarShowMembers: sidebarShowMembers.value,
       }))
@@ -252,6 +277,7 @@ export const useUiStore = defineStore("ui", () => {
     adopt(sidebarSortBy, stored.sidebarSortBy)
     adopt(workspaceOrder, stored.workspaceOrder)
     adopt(sessionGroups, stored.sessionGroups)
+    adopt(sidebarItemsCustomized, stored.sidebarItemsCustomized)
     adopt(sidebarItems, stored.sidebarItems)
     adopt(sidebarShowEmpty, stored.sidebarShowEmpty)
     adopt(sidebarShowMembers, stored.sidebarShowMembers)
@@ -284,6 +310,7 @@ export const useUiStore = defineStore("ui", () => {
 
   /** Shows a shortcut at the top of the sidebar, or moves it under More; the top keeps a fixed order. */
   function setSidebarItem(item: SidebarItem, shown: boolean): void {
+    sidebarItemsCustomized.value = true
     sidebarItems.value = SIDEBAR_ITEMS.filter((each) => each === item ? shown : sidebarItems.value.includes(each))
   }
 

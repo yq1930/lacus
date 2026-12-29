@@ -424,7 +424,7 @@ onBeforeUnmount(() => {
     </header>
 
     <nav class="sidebar-nav" :aria-label="t('a11y.primaryNavigation')">
-      <RouterLink class="sidebar-new" :data-active="route.name === 'chat-new'" :to="newSessionTo" @click="$emit('navigate')">
+      <RouterLink class="sidebar-new" :data-active="route.name === 'chat-new'" :aria-current="route.name === 'chat-new' ? 'page' : undefined" :to="newSessionTo" @click="$emit('navigate')">
         <Plus aria-hidden="true" /><span>{{ t("sidebar.new") }}</span>
       </RouterLink>
       <button v-if="attentionCounts.total > 0" class="sidebar-item sidebar-attention-trigger" type="button" aria-haspopup="dialog" @click="openAttentionDock">
@@ -433,14 +433,14 @@ onBeforeUnmount(() => {
       <button v-if="atTop('search')" class="sidebar-item" type="button" aria-haspopup="dialog" @click="openSearch">
         <Search aria-hidden="true" /><span>{{ t("common.search") }}</span><kbd class="ui-kbd">{{ shortcutText("searchSessions") }}</kbd>
       </button>
-      <RouterLink v-if="atTop('plugins')" class="sidebar-item" :to="{ name: 'settings-plugins' }" @click="$emit('navigate')">
+      <RouterLink v-if="atTop('plugins')" class="sidebar-item" :data-active="route.name === 'settings-plugins'" :aria-current="route.name === 'settings-plugins' ? 'page' : undefined" :to="{ name: 'settings-plugins' }" @click="$emit('navigate')">
         <Puzzle aria-hidden="true" /><span>{{ t("sidebar.plugins") }}</span>
       </RouterLink>
-      <RouterLink v-if="atTop('schedules')" class="sidebar-item" :to="{ name: 'schedules' }" @click="$emit('navigate')">
+      <RouterLink v-if="atTop('schedules')" class="sidebar-item" :data-active="route.name === 'schedules'" :aria-current="route.name === 'schedules' ? 'page' : undefined" :to="{ name: 'schedules' }" @click="$emit('navigate')">
         <CalendarClock aria-hidden="true" /><span>{{ t("schedules.title") }}</span>
       </RouterLink>
       <!-- As Claude Code's: the shortcuts not shown above, and the choice of which are. -->
-      <RowActionMenu :label="t('sidebar.more')" side="right">
+      <RowActionMenu v-if="underMore.length > 0" :label="t('sidebar.more')" side="right">
         <template #trigger="{ open, expanded }">
           <button class="sidebar-item" type="button" aria-haspopup="dialog" :aria-expanded="expanded" @click.stop="open($event.currentTarget as HTMLElement)">
             <Ellipsis aria-hidden="true" /><span>{{ t("sidebar.more") }}</span>
@@ -449,9 +449,12 @@ onBeforeUnmount(() => {
         <button v-for="item in underMore" :key="item" type="button" class="ui-menu-item" @click="openItem(item)">
           <component :is="SIDEBAR_ITEM_META[item].icon" aria-hidden="true" /><span>{{ t(SIDEBAR_ITEM_META[item].label) }}</span><kbd v-if="item === 'search'" class="ui-menu-meta">{{ shortcutText("searchSessions") }}</kbd>
         </button>
-        <hr v-if="underMore.length" class="ui-menu-separator">
+        <hr class="ui-menu-separator">
         <button type="button" class="ui-menu-item" @click="editDialog?.open()"><SlidersHorizontal aria-hidden="true" /><span>{{ t("sidebar.edit") }}</span></button>
       </RowActionMenu>
+      <button v-else class="sidebar-item" type="button" aria-haspopup="dialog" @click="editDialog?.open()">
+        <SlidersHorizontal aria-hidden="true" /><span>{{ t("sidebar.edit") }}</span>
+      </button>
     </nav>
 
     <!-- The Sessions heading, as Claude Code's: how the list is grouped, sorted and filtered, and a folder to open. -->

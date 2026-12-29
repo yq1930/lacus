@@ -1605,16 +1605,41 @@ struct DocumentCacheKey {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
     kind: &'static str,
+}
+
+impl DocumentCacheKey {
+    fn from_metadata(path: PathBuf, metadata: &std::fs::Metadata, kind: &'static str) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            path,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            kind,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct CachedDocument {
     units: usize,
+    bytes: usize,
     lines: Arc<Vec<String>>,
 }
 
 const DOCUMENT_CACHE_CAPACITY: usize = 8;
+const DOCUMENT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PDF_MAX_PAGES: u32 = 2_000;
+const PDF_MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 static DOCUMENT_CACHE: LazyLock<Mutex<Vec<(DocumentCacheKey, CachedDocument)>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
@@ -1631,16 +1656,28 @@ fn cache_get(key: &DocumentCacheKey) -> Option<CachedDocument> {
 }
 
 fn cache_put(key: DocumentCacheKey, value: CachedDocument) {
+    if value.bytes > DOCUMENT_CACHE_MAX_BYTES {
+        return;
+    }
     let mut cache = DOCUMENT_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
         cache.remove(pos);
     }
-    if cache.len() >= DOCUMENT_CACHE_CAPACITY {
-        cache.remove(0);
+    let mut total_bytes: usize = cache.iter().map(|(_, doc)| doc.bytes).sum();
+    while !cache.is_empty()
+        && (cache.len() >= DOCUMENT_CACHE_CAPACITY
+            || total_bytes.saturating_add(value.bytes) > DOCUMENT_CACHE_MAX_BYTES)
+    {
+        let removed = cache.remove(0);
+        total_bytes = total_bytes.saturating_sub(removed.1.bytes);
     }
     cache.push((key, value));
+}
+
+fn lines_byte_len(lines: &[String]) -> usize {
+    lines.iter().map(String::len).sum()
 }
 
 /// page. It binds nothing: `write` and `edit` cannot produce a PDF from text.
@@ -1661,12 +1698,7 @@ fn read_pdf(
             json!({ "code": "pdf_too_large", "bytes": size, "limit": PDF_MAX_BYTES }),
         ));
     }
-    let cache_key = DocumentCacheKey {
-        path: path.to_path_buf(),
-        size,
-        modified: metadata.modified().ok(),
-        kind: "pdf",
-    };
+    let cache_key = DocumentCacheKey::from_metadata(path.to_path_buf(), metadata, "pdf");
     let (count, lines) = if let Some(cached) = cache_get(&cache_key) {
         (cached.units, cached.lines)
     } else {
@@ -1710,11 +1742,13 @@ fn read_pdf(
                 blank = line.is_empty();
             }
         }
+        let bytes = lines_byte_len(&lines);
         let lines = Arc::new(lines);
         cache_put(
             cache_key,
             CachedDocument {
                 units: count,
+                bytes,
                 lines: Arc::clone(&lines),
             },
         );
@@ -1860,19 +1894,36 @@ fn parse_pdf(bytes: &[u8]) -> Result<Vec<Option<String>>, String> {
     if document.is_encrypted() && document.decrypt("").is_err() {
         return Err("it is protected by a password".to_owned());
     }
-    let pages = document.get_pages().len() as u32;
-    Ok((1..=pages)
-        .map(|page| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut text = String::new();
-                let mut output = pdf_extract::PlainTextOutput::new(&mut text);
-                pdf_extract::output_doc_page(&document, &mut output, page).ok()?;
-                Some(text)
-            }))
-            .ok()
-            .flatten()
-        })
-        .collect())
+    let pages = document.get_pages().len();
+    if pages > PDF_MAX_PAGES as usize {
+        return Err(format!(
+            "it has {pages} pages, exceeding the {PDF_MAX_PAGES}-page limit"
+        ));
+    }
+    let pages = pages as u32;
+    let mut cumulative_bytes = 0usize;
+    let mut extracted = Vec::with_capacity(pages as usize);
+    for page in 1..=pages {
+        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut text = String::new();
+            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&document, &mut output, page).ok()?;
+            Some(text)
+        }))
+        .ok()
+        .flatten();
+        if let Some(ref content) = text {
+            cumulative_bytes = cumulative_bytes.saturating_add(content.len());
+            if cumulative_bytes > PDF_MAX_TEXT_BYTES {
+                return Err(format!(
+                    "extracted text exceeds the {} MiB limit",
+                    PDF_MAX_TEXT_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+        extracted.push(text);
+    }
+    Ok(extracted)
 }
 
 /// An OLE compound file: an encrypted Office file, or a `.doc`, `.xls` or `.ppt`.
@@ -1902,12 +1953,7 @@ fn read_office(
             json!({ "code": "office_too_large", "bytes": size, "limit": OFFICE_MAX_BYTES }),
         ));
     }
-    let cache_key = DocumentCacheKey {
-        path: path.to_path_buf(),
-        size,
-        modified: metadata.modified().ok(),
-        kind: office.kind(),
-    };
+    let cache_key = DocumentCacheKey::from_metadata(path.to_path_buf(), metadata, office.kind());
     let (units, lines) = if let Some(cached) = cache_get(&cache_key) {
         (cached.units, cached.lines)
     } else {
@@ -1937,11 +1983,13 @@ fn read_office(
                 json!({ "code": "office_no_text", office.unit(): text.units }),
             ));
         }
+        let bytes = lines_byte_len(&text.lines);
         let lines = Arc::new(text.lines);
         cache_put(
             cache_key,
             CachedDocument {
                 units: text.units,
+                bytes,
                 lines: Arc::clone(&lines),
             },
         );

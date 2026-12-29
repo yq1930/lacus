@@ -367,9 +367,30 @@ function fitSize(): void {
   void connection.client.call("terminal.resize", { terminalId: props.terminalId, cols: terminal.cols, rows: terminal.rows }, readAck).catch(() => { sentSize = "" })
 }
 
+const WRITE_TIMEOUT_MS = 8_000
+let pendingWrite = ""
+let writeFlushScheduled = false
+
 function send(data: string): void {
-  const terminalId = props.terminalId
-  writes = writes.then(() => connection.client.call("terminal.write", { terminalId, data }, readAck)).catch(() => undefined)
+  if (disposed || exited || connection.phase !== "connected") return
+  pendingWrite += data
+  if (writeFlushScheduled) return
+  writeFlushScheduled = true
+  queueMicrotask(() => {
+    writeFlushScheduled = false
+    const chunk = pendingWrite
+    pendingWrite = ""
+    if (chunk === "" || disposed || exited || connection.phase !== "connected") return
+    const terminalId = props.terminalId
+    writes = writes
+      .then(() => {
+        if (disposed || exited || connection.phase !== "connected") return
+        return connection.client.call("terminal.write", { terminalId, data: chunk }, readAck, WRITE_TIMEOUT_MS)
+      })
+      .catch(() => {
+        // Drop failed write cleanly without blocking subsequent input for 30s.
+      })
+  })
 }
 
 async function pump(): Promise<void> {

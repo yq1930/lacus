@@ -1,7 +1,7 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, type RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Bell, BellRing, Brain, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
+import { AppWindow, ArrowLeftRight, Bell, BellRing, Brain, CalendarClock, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
 import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
@@ -295,11 +295,19 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
       })
     })
 
-    const pages = SETTINGS_PAGES.map((page): PaletteAction => ({
-      key: `page:${page.id}`, icon: page.icon, label: settingsText(page.id),
-      aliases: `${settingsMessages.en[page.id]} ${settingsMessages["zh-CN"][page.id]}`, keywords: both(page.keywords),
-      to: `/settings/${page.id}`,
-    }))
+    const pages: PaletteAction[] = [
+      ...(connection.supports("schedule.list") ? [{
+        key: "page:schedules", icon: CalendarClock, label: t("schedules.title"),
+        aliases: `${en["schedules.title"]} scheduled tasks cron 定时任务`,
+        keywords: "schedule schedules cron timer recurring automation 定时任务 调度",
+        to: { name: "schedules" },
+      }] : []),
+      ...SETTINGS_PAGES.map((page): PaletteAction => ({
+        key: `page:${page.id}`, icon: page.icon, label: settingsText(page.id),
+        aliases: `${settingsMessages.en[page.id]} ${settingsMessages["zh-CN"][page.id]}`, keywords: both(page.keywords),
+        to: `/settings/${page.id}`,
+      })),
+    ]
 
     const groups: ActionGroup[] = [
       { id: "shell", label: t("switcher.quickActions"), rows: shell },

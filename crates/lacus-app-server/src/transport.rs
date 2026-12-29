@@ -617,22 +617,50 @@ async fn run_local(hub: Arc<ConnectionHub>, stream: LocalStream) {
         Reader::Local(BufReader::new(read), Vec::new()),
         Writer::Local(write),
         Entry::Local,
+        None,
     )
     .await;
 }
 pub(crate) async fn run_ws(hub: Arc<ConnectionHub>, socket: WebSocket, entry: Entry) {
     let (write, read) = socket.split();
-    run_connection(hub, Reader::Ws(read), Writer::Ws(write), entry).await;
+    run_connection(hub, Reader::Ws(read), Writer::Ws(write), entry, None).await;
+}
+pub(crate) async fn run_ws_with_cancel(
+    hub: Arc<ConnectionHub>,
+    socket: WebSocket,
+    entry: Entry,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let (write, read) = socket.split();
+    run_connection(
+        hub,
+        Reader::Ws(read),
+        Writer::Ws(write),
+        entry,
+        Some(cancel),
+    )
+    .await;
 }
 async fn run_connection(
     hub: Arc<ConnectionHub>,
     mut reader: Reader,
     mut writer: Writer,
     entry: Entry,
+    external_cancel: Option<tokio_util::sync::CancellationToken>,
 ) {
     let local = entry == Entry::Local;
     let (connection, mut outbound) = Connection::new(hub.clone(), entry);
     let closed = connection.closed.clone();
+    let cancel_bridge = external_cancel.map(|token| {
+        let closed = closed.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => closed.cancel(),
+                _ = closed.cancelled() => {}
+            }
+        })
+    });
     let timeout = hub.config().write_timeout;
     let writer_task = tokio::spawn(async move {
         loop {
@@ -853,6 +881,9 @@ async fn run_connection(
         }
     }
     connection.finish().await;
+    if let Some(bridge) = cancel_bridge {
+        bridge.abort();
+    }
     if let Ok(Some(mut writer)) = writer_task.await
         && let Some(id) = connection
             .shutdown_reply

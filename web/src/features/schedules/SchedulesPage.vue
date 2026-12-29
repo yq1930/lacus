@@ -48,9 +48,40 @@ const ACTIVE_REFRESH_MS = 3_000
 let generation = 0
 let unmounted = false
 let timer: ReturnType<typeof setInterval> | undefined
+let countdownTimer: ReturnType<typeof setInterval> | undefined
 let soon: ReturnType<typeof setTimeout> | undefined
+let dueReload: ReturnType<typeof setTimeout> | undefined
 /** The latest runs last read; a change means a run made or used a Session the sidebar should show. */
 let seenRuns: string | undefined
+
+function scheduleCountdown(): void {
+  clearInterval(countdownTimer)
+  countdownTimer = undefined
+  clearTimeout(dueReload)
+  dueReload = undefined
+  if (unmounted) return
+  const target = nextTrigger.value?.at
+  if (target === undefined) return
+  const remaining = target - Date.now()
+  if (remaining <= 60_000 && remaining > 0) {
+    countdownTimer = setInterval(() => {
+      if (unmounted) return
+      now.value = Date.now()
+      if (now.value >= target) {
+        clearInterval(countdownTimer)
+        countdownTimer = undefined
+        void load()
+      }
+    }, 1_000)
+  } else if (remaining > 60_000 && remaining <= REFRESH_MS + 60_000) {
+    dueReload = setTimeout(() => {
+      if (!unmounted) {
+        now.value = Date.now()
+        scheduleCountdown()
+      }
+    }, Math.max(1_000, remaining - 60_000))
+  }
+}
 
 function message(cause: unknown): string {
   return cause instanceof Error && cause.message ? cause.message : String(cause)
@@ -66,6 +97,7 @@ async function load(): Promise<void> {
   try {
     const found = await connection.client.call("schedule.list", {}, readScheduleJobs)
     if (unmounted || request !== generation) return
+    now.value = Date.now()
     jobs.value = found
     error.value = ""
     const runs = found.map((job) => `${job.lastRun?.runId}:${job.lastRun?.state}`).join()
@@ -74,6 +106,7 @@ async function load(): Promise<void> {
     if (found.some((job) => job.lastRun !== undefined && ["launching", "submitted", "running"].includes(job.lastRun.state))) {
       soon = setTimeout(() => { if (!unmounted) void load() }, ACTIVE_REFRESH_MS)
     }
+    scheduleCountdown()
   } catch (cause) {
     if (!unmounted && request === generation) error.value = message(cause)
   } finally {
@@ -191,7 +224,9 @@ onMounted(() => { timer = setInterval(() => { now.value = Date.now(); void load(
 onBeforeUnmount(() => {
   unmounted = true
   clearInterval(timer)
+  clearInterval(countdownTimer)
   clearTimeout(soon)
+  clearTimeout(dueReload)
   ++generation
 })
 </script>

@@ -293,7 +293,22 @@ impl Collaboration {
                 }
             };
         }
+        if let Some(leader_tools) = &leader.config().tools {
+            match &mut config.tools {
+                Some(member_tools) => {
+                    member_tools.retain(|tool| leader_tools.contains(tool));
+                }
+                None => {
+                    config.tools = Some(leader_tools.clone());
+                }
+            }
+        }
         if let Some(tools) = &mut config.tools
+            && leader
+                .config()
+                .tools
+                .as_ref()
+                .is_none_or(|leader_tools| leader_tools.iter().any(|tool| tool == AGENT_TOOL))
             && !tools.iter().any(|tool| tool == AGENT_TOOL)
         {
             tools.push(AGENT_TOOL.into());
@@ -411,12 +426,14 @@ impl Collaboration {
                 let _ = write!(&mut hex, "{byte:02x}");
             }
             let extensions = &mut config.model.metadata.get_or_insert_default().extensions;
-            extensions
-                .entry("promptCacheRetention")
-                .or_insert_with(|| serde_json::json!("default"));
-            extensions
-                .entry("promptCacheKey")
-                .or_insert_with(|| serde_json::json!(format!("lacus-m-{hex}")));
+            extensions.insert(
+                "promptCacheRetention".into(),
+                serde_json::json!("default"),
+            );
+            extensions.insert(
+                "promptCacheKey".into(),
+                serde_json::json!(format!("lacus-m-{hex}")),
+            );
         }
         let version = match self.index.version_of(leader_id) {
             Some(version) => version,
@@ -2741,10 +2758,12 @@ impl CollaborationSession {
             (suppressed, summary, overlapping, active_siblings)
         };
         if suppressed {
+            let _ = self.settle_worktree(&data.session_id).await;
             return Ok(());
         }
         let branch = self.tree.get(branch_id)?;
         if branch.is_closing() {
+            let _ = self.settle_worktree(&data.session_id).await;
             return Ok(());
         }
         let status = match &data.outcome {
@@ -2916,6 +2935,9 @@ impl CollaborationSession {
                 let _ = session.interrupt("main", INTERRUPTED.into());
             }
             self.settle(branch_id, &member, None).await;
+            if closing {
+                let _ = self.settle_worktree(&member).await;
+            }
         }
         self.state.lock().unwrap().branches.remove(branch_id);
     }

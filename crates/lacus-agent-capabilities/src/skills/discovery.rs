@@ -46,8 +46,12 @@ pub(crate) fn scan_root(root: &Path, kind: RootKind) -> Result<RootSnapshot, Ski
         Ok(_) => {}
     }
     std::fs::read_dir(root).map_err(unreadable)?;
+    let canonical_root = (kind == RootKind::Project)
+        .then(|| root.canonicalize().ok())
+        .flatten();
     let mut scan = Scan {
         root,
+        canonical_root,
         kind,
         count: 0,
         visited: HashSet::new(),
@@ -64,12 +68,22 @@ pub(crate) fn scan_root(root: &Path, kind: RootKind) -> Result<RootSnapshot, Ski
 
 struct Scan<'a> {
     root: &'a Path,
+    canonical_root: Option<PathBuf>,
     kind: RootKind,
     count: usize,
     visited: HashSet<PathBuf>,
     snapshot: RootSnapshot,
 }
 impl Scan<'_> {
+    fn within_project_root(&self, canonical: &Path) -> bool {
+        if self.kind != RootKind::Project {
+            return true;
+        }
+        self.canonical_root
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root))
+    }
+
     fn walk(&mut self, dir: &Path, depth: usize) {
         if self.count >= MAX_SCAN_FILES || depth > MAX_DEPTH {
             return;
@@ -77,6 +91,9 @@ impl Scan<'_> {
         let Ok(real) = dir.canonicalize() else {
             return;
         };
+        if !self.within_project_root(&real) {
+            return;
+        }
         if !self.visited.insert(real) {
             return;
         }
@@ -98,6 +115,13 @@ impl Scan<'_> {
             let manifest = path.join(SKILL_FILENAME);
             match std::fs::metadata(&manifest) {
                 Ok(meta) if meta.is_file() => {
+                    if self.kind == RootKind::Project
+                        && !manifest
+                            .canonicalize()
+                            .is_ok_and(|real_manifest| self.within_project_root(&real_manifest))
+                    {
+                        continue;
+                    }
                     self.count += 1;
                     match parse_skill(&manifest, &path, self.root, &self.kind) {
                         Ok(skill) => self.snapshot.skills.push(Arc::new(skill)),
@@ -128,8 +152,12 @@ pub(crate) fn scan_claude(claude: &Path, kind: &RootKind, snapshot: &mut RootSna
                 .unwrap_or_else(|_| skill.file_path.clone())
         })
         .collect();
+    let canonical_claude = (*kind == RootKind::Project)
+        .then(|| claude.canonicalize().ok())
+        .flatten();
     let mut scan = ClaudeScan {
         claude,
+        canonical_claude,
         kind,
         count: 0,
         seen,
@@ -147,6 +175,7 @@ pub(crate) fn scan_claude(claude: &Path, kind: &RootKind, snapshot: &mut RootSna
 
 struct ClaudeScan<'a> {
     claude: &'a Path,
+    canonical_claude: Option<PathBuf>,
     kind: &'a RootKind,
     count: usize,
     seen: HashSet<PathBuf>,
@@ -155,6 +184,15 @@ struct ClaudeScan<'a> {
 }
 
 impl ClaudeScan<'_> {
+    fn within_project_root(&self, canonical: &Path) -> bool {
+        if *self.kind != RootKind::Project {
+            return true;
+        }
+        self.canonical_claude
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root))
+    }
+
     fn limit_reached(&self) -> bool {
         self.count >= MAX_SCAN_FILES
     }
@@ -200,6 +238,9 @@ impl ClaudeScan<'_> {
         let Ok(real) = dir.canonicalize() else {
             return;
         };
+        if !self.within_project_root(&real) {
+            return;
+        }
         if !self.visited.insert(real) {
             return;
         }
@@ -240,9 +281,14 @@ impl ClaudeScan<'_> {
         if self.limit_reached() {
             return;
         }
-        let canonical = manifest
-            .canonicalize()
-            .unwrap_or_else(|_| manifest.to_owned());
+        let canonical = match manifest.canonicalize() {
+            Ok(path) => path,
+            Err(_) if *self.kind == RootKind::Project => return,
+            Err(_) => manifest.to_owned(),
+        };
+        if !self.within_project_root(&canonical) {
+            return;
+        }
         if !self.seen.insert(canonical) {
             return;
         }
@@ -286,6 +332,9 @@ impl ClaudeScan<'_> {
         let Ok(real) = dir.canonicalize() else {
             return;
         };
+        if !self.within_project_root(&real) {
+            return;
+        }
         if !self.visited.insert(real) {
             return;
         }
@@ -322,7 +371,14 @@ impl ClaudeScan<'_> {
         if self.limit_reached() {
             return;
         }
-        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+        let canonical = match file.canonicalize() {
+            Ok(path) => path,
+            Err(_) if *self.kind == RootKind::Project => return,
+            Err(_) => file.to_owned(),
+        };
+        if !self.within_project_root(&canonical) {
+            return;
+        }
         if !self.seen.insert(canonical) {
             return;
         }

@@ -344,7 +344,15 @@ fn project(
     if let Some(value) = output.iter().find(|value| value.as_u64() != Some(0)) {
         descriptor.insert("maxOutputTokens".into(), (*value).clone());
     }
-    if let Some(modalities) = item.get("modalities").and_then(|value| value.get("input")) {
+    if let Some(modalities) = item
+        .get("modalities")
+        .and_then(|value| value.get("input"))
+        .or_else(|| {
+            item.get("architecture")
+                .and_then(|value| value.get("input_modalities"))
+        })
+        .or_else(|| item.get("input_modalities"))
+    {
         descriptor.insert("modalities".into(), modalities.clone());
         descriptor.insert(
             "vision".into(),

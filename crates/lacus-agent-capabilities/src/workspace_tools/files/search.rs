@@ -1269,7 +1269,9 @@ fn run_grep(
             let collected_bytes = AtomicUsize::new(0);
             let budget_truncated = AtomicBool::new(false);
             let files_cap = request.limit.saturating_mul(10).clamp(500, 5_000);
+            let low_prio_cap = (files_cap / 2).max(100);
             let matched_files = AtomicUsize::new(0);
+            let low_prio_matched = AtomicUsize::new(0);
             builder.build_parallel().run(|| {
                 let mut worker = FileSearch {
                     request: &request,
@@ -1292,6 +1294,7 @@ fn run_grep(
                 let collected_bytes = &collected_bytes;
                 let budget_truncated = &budget_truncated;
                 let matched_files = &matched_files;
+                let low_prio_matched = &low_prio_matched;
                 let active = &active;
                 let root = &root;
                 let request = &request;
@@ -1307,6 +1310,14 @@ fn run_grep(
                         return WalkState::Continue;
                     };
                     if !is_file(&entry) {
+                        return WalkState::Continue;
+                    }
+                    // Reserve half of `files_cap` for production source files so large
+                    // tests/docs/fixtures directories never exhaust the cap before `src/`.
+                    let rel_path = relative(root, entry.path());
+                    let is_low_prio = path_priority(&rel_path) >= 2;
+                    if is_low_prio && low_prio_matched.load(Ordering::Relaxed) >= low_prio_cap {
+                        budget_truncated.store(true, Ordering::Relaxed);
                         return WalkState::Continue;
                     }
                     let mut local = Results::new(request.limit, base_bytes);
@@ -1327,6 +1338,13 @@ fn run_grep(
                                 return WalkState::Continue;
                             }
                             let matched = outcome.has_matches();
+                            if matched && is_low_prio {
+                                let prev = low_prio_matched.fetch_add(1, Ordering::Relaxed);
+                                if prev >= low_prio_cap {
+                                    budget_truncated.store(true, Ordering::Relaxed);
+                                    return WalkState::Continue;
+                                }
+                            }
                             let bytes = outcome.bytes();
                             let collected = collected_bytes.fetch_add(bytes, Ordering::Relaxed);
                             if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
@@ -1335,7 +1353,9 @@ fn run_grep(
                                 return WalkState::Quit;
                             }
                             thread_outcomes.outcomes.push(outcome);
-                            if matched && matched_files.fetch_add(1, Ordering::Relaxed) >= files_cap
+                            if matched
+                                && !is_low_prio
+                                && matched_files.fetch_add(1, Ordering::Relaxed) >= files_cap
                             {
                                 budget_truncated.store(true, Ordering::Relaxed);
                                 stopped.store(true, Ordering::Relaxed);

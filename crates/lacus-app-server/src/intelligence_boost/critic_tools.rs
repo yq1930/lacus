@@ -244,6 +244,13 @@ pub(super) async fn run_tool_enabled_audit(
         };
 
         if reply.tool_calls.is_empty() || reply.stop_reason != ModelStopReason::ToolUse {
+            if reply.stop_reason == ModelStopReason::MaxTokens && tool_steps > 0 {
+                let note = reply.text.trim();
+                if !note.is_empty() {
+                    analysis_notes.push(format!("Round {} (truncated): {}", round + 1, clip_chars(note, 600)));
+                }
+                break;
+            }
             return Ok(ToolAuditOutcome {
                 text: reply.text,
                 stop_reason: reply.stop_reason,
@@ -260,30 +267,35 @@ pub(super) async fn run_tool_enabled_audit(
             content: MessageContent::Parts(reply.parts),
         });
 
-        let mut result_parts = Vec::with_capacity(reply.tool_calls.len());
-        for (idx, call) in reply.tool_calls.into_iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(AuxiliaryError {
-                    code: AuxiliaryErrorCode::Cancelled,
-                    message: "Audit cancelled".into(),
-                });
+        if cancel.is_cancelled() {
+            return Err(AuxiliaryError {
+                code: AuxiliaryErrorCode::Cancelled,
+                message: "Audit cancelled".into(),
+            });
+        }
+        let calls = reply.tool_calls;
+        let executed_count = calls.len().min(MAX_CALLS_PER_ROUND);
+        tool_steps += executed_count;
+        let futs = calls.into_iter().enumerate().map(|(idx, call)| {
+            let cwd = &params.cwd;
+            let base_head = params.task_base_head.as_deref();
+            let focus_files = &params.focus_files;
+            let cancel_ref = &cancel;
+            async move {
+                let (output, is_error) = if idx >= MAX_CALLS_PER_ROUND {
+                    (
+                        format!("Skipped: max {MAX_CALLS_PER_ROUND} read-only tool calls per round."),
+                        true,
+                    )
+                } else {
+                    execute_read_only_tool(cwd, &call, base_head, focus_files, cancel_ref).await
+                };
+                (call, output, is_error)
             }
-            let (output, is_error) = if idx >= MAX_CALLS_PER_ROUND {
-                (
-                    format!("Skipped: max {MAX_CALLS_PER_ROUND} read-only tool calls per round."),
-                    true,
-                )
-            } else {
-                tool_steps += 1;
-                execute_read_only_tool(
-                    &params.cwd,
-                    &call,
-                    params.task_base_head.as_deref(),
-                    &params.focus_files,
-                    &cancel,
-                )
-                .await
-            };
+        });
+        let outcomes = futures_util::future::join_all(futs).await;
+        let mut result_parts = Vec::with_capacity(outcomes.len());
+        for (call, output, is_error) in outcomes {
             let args_summary = serde_json::to_string(&call.input).unwrap_or_default();
             inspection_log.push(format!(
                 "### Tool `{}` ({})\n{}",
@@ -312,9 +324,32 @@ pub(super) async fn run_tool_enabled_audit(
             clip_chars(&analysis_notes.join("\n"), 3_000)
         )
     };
+    // Preserve the most recent inspection evidence first when trimming to the
+    // 18K synthesis budget so late-round root-cause findings are never dropped.
+    let mut kept_entries: Vec<&str> = Vec::new();
+    let mut evidence_chars = 0usize;
+    let mut dropped_earlier = 0usize;
+    for entry in inspection_log.iter().rev() {
+        let len = entry.chars().count() + 2;
+        if evidence_chars + len > 18_000 && !kept_entries.is_empty() {
+            dropped_earlier += 1;
+            continue;
+        }
+        evidence_chars += len;
+        kept_entries.push(entry.as_str());
+    }
+    kept_entries.reverse();
+    let evidence_body = if dropped_earlier > 0 {
+        format!(
+            "[{dropped_earlier} earlier tool result(s) omitted to preserve latest evidence]\n\n{}",
+            kept_entries.join("\n\n")
+        )
+    } else {
+        kept_entries.join("\n\n")
+    };
     let synthesis_prompt = format!(
         "{initial_prompt_text}{prior_notes}\n\n## Additional Evidence Collected via Read-Only Inspection Tools\n{}\n\nInspection budget reached. Deliver your final response now strictly following the required format with no further tool calls.",
-        clip_chars(&inspection_log.join("\n\n"), 18_000)
+        clip_chars(&evidence_body, 18_500)
     );
     let synthesis_deadline = deadline.max(Instant::now() + Duration::from_secs(20));
     let synthesis_messages = vec![Message {
@@ -642,12 +677,67 @@ fn tool_read_file(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<S
     Ok(out)
 }
 
+struct CollectedFiles {
+    files: Vec<PathBuf>,
+    total_candidates: usize,
+    truncated_by_cap: bool,
+    truncated_by_time: bool,
+}
+
+fn is_non_text_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "svgz"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "wasm"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "wav"
+            | "ogg"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "a"
+            | "o"
+            | "rlib"
+            | "pyc"
+            | "class"
+            | "jar"
+            | "sqlite"
+            | "db"
+    )
+}
+
 fn collect_workspace_files(
     root: &Path,
     start: &Path,
     focus_files: &[String],
     deadline: Instant,
-) -> Vec<PathBuf> {
+) -> CollectedFiles {
     if start.is_file() {
         if let Ok(meta) = std::fs::symlink_metadata(start)
             && !meta.file_type().is_symlink()
@@ -656,21 +746,42 @@ fn collect_workspace_files(
             && !is_sensitive_path(start)
             && start.starts_with(root)
         {
-            return vec![start.to_path_buf()];
+            return CollectedFiles {
+                files: vec![start.to_path_buf()],
+                total_candidates: 1,
+                truncated_by_cap: false,
+                truncated_by_time: false,
+            };
         }
-        return Vec::new();
+        return CollectedFiles {
+            files: Vec::new(),
+            total_candidates: 0,
+            truncated_by_cap: false,
+            truncated_by_time: false,
+        };
     }
 
-    if let Some(mut git_files) = collect_git_ls_files(root, start) {
-        prioritize_focus_files(root, &mut git_files, focus_files);
-        git_files.truncate(MAX_WALK_FILES);
-        return git_files;
+    if let Some((git_files, total_candidates)) = collect_git_ls_files(root, start, focus_files) {
+        let truncated_by_cap = total_candidates > git_files.len();
+        return CollectedFiles {
+            files: git_files,
+            total_candidates,
+            truncated_by_cap,
+            truncated_by_time: false,
+        };
     }
 
     let mut files = Vec::new();
+    let mut truncated_by_cap = false;
+    let mut truncated_by_time = false;
     let mut queue = std::collections::VecDeque::from([start.to_path_buf()]);
     while let Some(dir) = queue.pop_front() {
-        if files.len() >= MAX_WALK_FILES || Instant::now() >= deadline {
+        if files.len() >= MAX_WALK_FILES {
+            truncated_by_cap = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            truncated_by_time = true;
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -679,7 +790,12 @@ fn collect_workspace_files(
         let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
         children.sort();
         for child in children {
-            if files.len() >= MAX_WALK_FILES || Instant::now() >= deadline {
+            if files.len() >= MAX_WALK_FILES {
+                truncated_by_cap = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                truncated_by_time = true;
                 break;
             }
             let Ok(meta) = std::fs::symlink_metadata(&child) else {
@@ -696,6 +812,7 @@ fn collect_workspace_files(
                     queue.push_back(child);
                 }
             } else if meta.is_file()
+                && !is_non_text_extension(&child)
                 && meta.len() <= MAX_SCAN_FILE_BYTES
                 && !is_sensitive_path(&child)
                 && child.starts_with(root)
@@ -705,10 +822,20 @@ fn collect_workspace_files(
         }
     }
     prioritize_focus_files(root, &mut files, focus_files);
-    files
+    let total_candidates = files.len();
+    CollectedFiles {
+        files,
+        total_candidates,
+        truncated_by_cap,
+        truncated_by_time,
+    }
 }
 
-fn collect_git_ls_files(root: &Path, start: &Path) -> Option<Vec<PathBuf>> {
+fn collect_git_ls_files(
+    root: &Path,
+    start: &Path,
+    focus_files: &[String],
+) -> Option<(Vec<PathBuf>, usize)> {
     let rel = start.strip_prefix(root).ok()?;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(root)
@@ -731,7 +858,9 @@ fn collect_git_ls_files(root: &Path, start: &Path) -> Option<Vec<PathBuf>> {
     if !output.status.success() {
         return None;
     }
-    let mut files = Vec::new();
+    // Prioritize focus-file directories before statting and capping so large
+    // monorepos never truncate away relevant sibling files.
+    let mut candidates = Vec::new();
     for raw in output.stdout.split(|b| *b == 0) {
         if raw.is_empty() {
             continue;
@@ -740,8 +869,17 @@ fn collect_git_ls_files(root: &Path, start: &Path) -> Option<Vec<PathBuf>> {
             continue;
         };
         let full = root.join(rel_str);
-        if is_sensitive_path(&full) {
+        if is_sensitive_path(&full) || is_non_text_extension(&full) {
             continue;
+        }
+        candidates.push(full);
+    }
+    prioritize_focus_files(root, &mut candidates, focus_files);
+    let total_candidates = candidates.len();
+    let mut files = Vec::with_capacity(total_candidates.min(MAX_WALK_FILES));
+    for full in candidates {
+        if files.len() >= MAX_WALK_FILES {
+            break;
         }
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
@@ -750,7 +888,7 @@ fn collect_git_ls_files(root: &Path, start: &Path) -> Option<Vec<PathBuf>> {
             files.push(full);
         }
     }
-    Some(files)
+    Some((files, total_candidates))
 }
 
 fn prioritize_focus_files(root: &Path, files: &mut [PathBuf], focus_files: &[String]) {
@@ -841,14 +979,19 @@ fn tool_search_code(
         .map_err(|err| format!("Invalid search pattern: {err}"))?;
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let files = collect_workspace_files(&root, &start, focus_files, deadline);
+    let collected = collect_workspace_files(&root, &start, focus_files, deadline);
     let mut matches = Vec::new();
     let mut total_chars = 0usize;
-    'outer: for file in files {
+    let mut scanned = 0usize;
+    let mut timed_out = collected.truncated_by_time;
+    let mut hit_result_limit = false;
+    'outer: for file in &collected.files {
         if Instant::now() >= deadline {
+            timed_out = true;
             break;
         }
-        let Ok(bytes) = std::fs::read(&file) else {
+        scanned += 1;
+        let Ok(bytes) = std::fs::read(file) else {
             continue;
         };
         if bytes[..bytes.len().min(2_048)].contains(&0) {
@@ -859,7 +1002,7 @@ fn tool_search_code(
         };
         let rel = file
             .strip_prefix(&root)
-            .unwrap_or(&file)
+            .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");
         for (idx, line) in text.lines().enumerate() {
@@ -869,15 +1012,33 @@ fn tool_search_code(
                 total_chars += formatted.len() + 1;
                 matches.push(formatted);
                 if matches.len() >= max_results || total_chars >= MAX_SEARCH_CHARS {
+                    hit_result_limit = true;
                     break 'outer;
                 }
             }
         }
     }
-    if matches.is_empty() {
-        Ok(format!("No matches for `{pattern}`."))
+    let incomplete_note = if !hit_result_limit && (timed_out || collected.truncated_by_cap) {
+        let total = collected.total_candidates.max(collected.files.len());
+        let reason = if timed_out { "time budget" } else { "file cap" };
+        Some(format!(
+            "[INCOMPLETE SEARCH: scanned {scanned}/{total} files before {reason}; narrow `path` or `pattern` before concluding no callers exist]"
+        ))
     } else {
-        Ok(matches.join("\n"))
+        None
+    };
+    if matches.is_empty() {
+        match incomplete_note {
+            Some(note) => Ok(format!("No matches for `{pattern}` in scanned files.\n{note}")),
+            None => Ok(format!("No matches for `{pattern}`.")),
+        }
+    } else {
+        let mut out = matches.join("\n");
+        if let Some(note) = incomplete_note {
+            out.push('\n');
+            out.push_str(&note);
+        }
+        Ok(out)
     }
 }
 
@@ -908,9 +1069,9 @@ fn tool_list_files(
         .unwrap_or(50);
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let files = collect_workspace_files(&root, &start, focus_files, deadline);
+    let collected = collect_workspace_files(&root, &start, focus_files, deadline);
     let mut listed = Vec::new();
-    for file in files {
+    for file in collected.files {
         let rel = file
             .strip_prefix(&root)
             .unwrap_or(&file)
@@ -933,6 +1094,60 @@ fn tool_list_files(
     }
 }
 
+/// Validates a relative path for `git diff -- <path>` even when the file was
+/// deleted or renamed in the current working tree, while still blocking path
+/// traversal, symlink escapes, and sensitive paths.
+fn resolve_git_diff_path(root: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
+    if raw.starts_with('-') || raw.contains('\0') {
+        return Err("Invalid diff path".into());
+    }
+    if let Ok(target) = resolve_contained_path(root, raw) {
+        if is_sensitive_path(&target) {
+            return Err(format!("`{raw}` is blocked from critic diff inspection"));
+        }
+        let rel = target.strip_prefix(root).unwrap_or(&target).to_path_buf();
+        return Ok((!rel.as_os_str().is_empty()).then_some(rel));
+    }
+    // Lexical fallback for deleted/renamed files that no longer exist on disk.
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        return Err(format!("`{raw}` is outside the workspace"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => clean.push(part),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("`{raw}` escapes the workspace"));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let full = root.join(&clean);
+    if is_sensitive_path(&full) {
+        return Err(format!("`{raw}` is blocked from critic diff inspection"));
+    }
+    // Verify the nearest existing ancestor does not symlink outside `root`.
+    let mut ancestor = full.parent();
+    while let Some(dir) = ancestor {
+        if dir.exists() {
+            let canon = std::fs::canonicalize(dir)
+                .map_err(|_| format!("Cannot resolve parent of `{raw}`"))?;
+            if !canon.starts_with(root) {
+                return Err(format!("`{raw}` escapes the workspace"));
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    Ok(Some(clean))
+}
+
 async fn tool_git_diff(
     cwd: &Path,
     input: &lacus_agent_types::JsonObject,
@@ -949,31 +1164,10 @@ async fn tool_git_diff(
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        Some(raw) => {
-            if raw.starts_with('-') {
-                return ("Path must not start with '-'".into(), true);
-            }
-            match resolve_contained_path(&root, raw) {
-                Ok(target) => {
-                    if is_sensitive_path(&target) {
-                        return (
-                            format!("`{raw}` is blocked from critic diff inspection"),
-                            true,
-                        );
-                    }
-                    let rel = target
-                        .strip_prefix(&root)
-                        .unwrap_or(&target)
-                        .to_path_buf();
-                    if rel.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some(rel)
-                    }
-                }
-                Err(err) => return (err, true),
-            }
-        }
+        Some(raw) => match resolve_git_diff_path(&root, raw) {
+            Ok(rel) => rel,
+            Err(err) => return (err, true),
+        },
         None => None,
     };
 

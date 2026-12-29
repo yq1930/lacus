@@ -98,8 +98,16 @@ pub(super) async fn adapt_with_vision_fallback(
     if !needs_vision_fallback(request) {
         return adapt(request);
     }
-    let Ok(Some(understand_model)) = resolver.0.resolve(cancel.clone()).await else {
-        return adapt(request);
+    let understand_model = match resolver.0.resolve(cancel.clone()).await {
+        Ok(Some(model)) => model,
+        Ok(None) => return adapt(request),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Failed to resolve image.understand model for automatic vision fallback; keeping omitted placeholder"
+            );
+            return adapt(request);
+        }
     };
     if understand_model.provider_id == request.provider_id
         && understand_model.model_id == request.model_id
@@ -107,7 +115,42 @@ pub(super) async fn adapt_with_vision_fallback(
         return adapt(request);
     }
 
+    let answered = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+        .map_or(0, |index| index + 1);
+    let mut tool_images = 0usize;
+    let mut removable_tool_images = 0usize;
+    for (index, message) in request.messages.iter().enumerate() {
+        let MessageContent::Parts(parts) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            if let MessagePart::ToolResult {
+                content: ToolContent::Blocks(blocks),
+                ..
+            } = part
+            {
+                for block in blocks {
+                    if let ContentBlock::Image { source } = block
+                        && sendable(source)
+                    {
+                        tool_images += 1;
+                        if index < answered {
+                            removable_tool_images += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const BATCH: usize = MAX_TOOL_IMAGES + 1 - KEPT_TOOL_IMAGES;
+    let evict_total = (tool_images.saturating_sub(KEPT_TOOL_IMAGES) / BATCH * BATCH)
+        .min(removable_tool_images);
+
     let mut unique: Vec<(String, ImageSource)> = Vec::new();
+    let mut skip_tool_images = evict_total;
     for message in &request.messages {
         let MessageContent::Parts(parts) = &message.content else {
             continue;
@@ -128,6 +171,10 @@ pub(super) async fn adapt_with_vision_fallback(
                         if let ContentBlock::Image { source } = block
                             && sendable(source)
                         {
+                            if skip_tool_images > 0 {
+                                skip_tool_images -= 1;
+                                continue;
+                            }
                             let key = cache_key(&understand_model, source);
                             if !unique.iter().any(|(existing, _)| existing == &key) {
                                 unique.push((key, source.clone()));
@@ -201,10 +248,13 @@ pub(super) async fn adapt_with_vision_fallback(
         return adapt(request);
     }
 
+    let mut evict_remaining = evict_total;
     let replaced: Vec<Option<Message>> = request
         .messages
         .iter()
-        .map(|message| replace_with_descriptions(message, &understand_model, &descriptions))
+        .map(|message| {
+            replace_with_descriptions(message, &understand_model, &descriptions, &mut evict_remaining)
+        })
         .collect();
     if replaced.iter().all(Option::is_none) {
         return adapt(request);
@@ -240,6 +290,7 @@ fn replace_with_descriptions(
     message: &Message,
     model: &ModelId,
     descriptions: &HashMap<String, String>,
+    evict_remaining: &mut usize,
 ) -> Option<Message> {
     let MessageContent::Parts(parts) = &message.content else {
         return None;
@@ -281,10 +332,15 @@ fn replace_with_descriptions(
                         ContentBlock::Image { source } => {
                             replaced = true;
                             let text = if sendable(source) {
-                                descriptions
-                                    .get(&cache_key(model, source))
-                                    .cloned()
-                                    .unwrap_or_else(|| NO_IMAGE_INPUT.to_owned())
+                                if *evict_remaining > 0 {
+                                    *evict_remaining -= 1;
+                                    EVICTED.to_owned()
+                                } else {
+                                    descriptions
+                                        .get(&cache_key(model, source))
+                                        .cloned()
+                                        .unwrap_or_else(|| NO_IMAGE_INPUT.to_owned())
+                                }
                             } else {
                                 UNSENDABLE.to_owned()
                             };

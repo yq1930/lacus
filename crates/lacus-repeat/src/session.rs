@@ -129,7 +129,7 @@ struct Methods {
 impl Methods {
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let branch = branch_of(&params)?;
-        let input = match method {
+        match method {
             "session.repeat.set" => {
                 let prompt = params
                     .get("prompt")
@@ -153,7 +153,39 @@ impl Methods {
                             })?,
                     ),
                 };
-                text::set(&branch, prompt, every)
+                let repeat = self
+                    .tree
+                    .get(&branch)
+                    .and_then(|branch| branch.service::<RepeatLoop>())
+                    .map_err(RpcError::from)?;
+                let _held = repeat.hold().await;
+                if let Some(queued) = repeat.current().and_then(|current| current.queued) {
+                    let queue = self
+                        .tree
+                        .get(&branch)
+                        .and_then(|branch| branch.service::<InputQueue>())
+                        .map_err(RpcError::from)?;
+                    let (answer, _) = queue
+                        .withdraw(
+                            InputWithdrawData {
+                                input_id: queued.input_id,
+                                reason: Some("Replaced by a new loop".into()),
+                            },
+                            None,
+                        )
+                        .await
+                        .map_err(RpcError::from)?;
+                    if let Withdrawal::Deleted { sequence } = answer {
+                        repeat.wrote(sequence);
+                    }
+                }
+                let event = self
+                    .tree
+                    .input(branch.clone(), text::set(&branch, prompt, every))
+                    .await
+                    .map_err(RpcError::from)?;
+                repeat.wrote(event.sequence);
+                reply(json!({ "sequence": event.sequence }))
             }
             "session.repeat.clear" => {
                 let repeat = self
@@ -203,16 +235,10 @@ impl Methods {
                     .await
                     .map_err(RpcError::from)?;
                 repeat.wrote(event.sequence);
-                return reply(json!({ "sequence": event.sequence }));
+                reply(json!({ "sequence": event.sequence }))
             }
-            _ => return Err(RpcError::invalid(format!("unknown method {method}"))),
-        };
-        let event = self
-            .tree
-            .input(branch, input)
-            .await
-            .map_err(RpcError::from)?;
-        reply(json!({ "sequence": event.sequence }))
+            _ => Err(RpcError::invalid(format!("unknown method {method}"))),
+        }
     }
 }
 
@@ -286,8 +312,15 @@ impl ScheduleWakeup {
                 text::scheduled(delay),
             )
         };
-        match self.tree.input(branch, input).await {
-            Ok(_) => Ok(ToolResult::text(result)),
+        match self.tree.input(branch.clone(), input).await {
+            Ok(event) => {
+                if let Ok(handle) = self.tree.get(&branch)
+                    && let Ok(repeat) = handle.service::<RepeatLoop>()
+                {
+                    repeat.wrote(event.sequence);
+                }
+                Ok(ToolResult::text(result))
+            }
             Err(error) => Ok(ToolResult::error(error.to_string())),
         }
     }

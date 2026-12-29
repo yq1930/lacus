@@ -306,15 +306,45 @@ impl Draft {
     }
 
     fn file(&self) -> String {
+        let desc = encode_yaml_scalar(&self.description);
         format!(
             "---\nname: {}\ndescription: {}\ntype: {}\nupdated: {}\n---\n\n{}\n",
             self.name,
-            self.description,
+            desc,
             self.kind.as_str(),
             self.updated,
             self.content
         )
     }
+}
+
+fn encode_yaml_scalar(value: &str) -> String {
+    let single_line = value.replace(['\r', '\n'], " ");
+    let trimmed = single_line.trim();
+    let needs_quotes = trimmed.is_empty()
+        || trimmed.starts_with(['"', '\'', '-', ':', '?', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '%', '@', '`'])
+        || trimmed.ends_with(['"', '\''])
+        || trimmed.contains(": ");
+    if needs_quotes {
+        serde_json::to_string(trimmed).unwrap_or_else(|_| trimmed.to_owned())
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn decode_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && trimmed.len() >= 2
+        && let Ok(parsed) = serde_json::from_str::<String>(trimmed)
+    {
+        return parsed;
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
 }
 
 /// `memory` is refused because `MEMORY.md` takes that file name on a
@@ -358,11 +388,11 @@ fn parse_file(name: &str, text: &str) -> (Entry, String) {
         let Some((key, value)) = line.trim().split_once(':') else {
             continue;
         };
-        let value = value.trim().trim_matches(['"', '\'']);
+        let value = decode_yaml_scalar(value);
         match key.trim() {
-            "description" => entry.description = value.to_owned(),
-            "type" => entry.kind = Kind::parse(value),
-            "updated" if !value.is_empty() => entry.updated = Some(value.to_owned()),
+            "description" => entry.description = value,
+            "type" => entry.kind = Kind::parse(&value),
+            "updated" if !value.is_empty() => entry.updated = Some(value),
             _ => {}
         }
     }
@@ -473,11 +503,25 @@ impl Folder {
         }
         let total_bytes: usize = entries.iter().map(|e| e.line().len() + 1).sum();
         if entries.len() > INDEX_LINES || total_bytes > INDEX_BYTES {
+            // Prioritize high-leverage `feedback` (user corrections) and `project`
+            // (architecture constraints) ahead of bulk `reference` memories when
+            // truncating, keeping recency order within each bucket.
+            let priority = |kind: Option<Kind>| match kind {
+                Some(Kind::Feedback) => 0u8,
+                Some(Kind::Project) => 1u8,
+                Some(Kind::User) => 2u8,
+                Some(Kind::Reference) => 3u8,
+                None => 4u8,
+            };
             entries.sort_by(|a, b| {
-                b.updated
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(a.updated.as_deref().unwrap_or(""))
+                priority(a.kind)
+                    .cmp(&priority(b.kind))
+                    .then_with(|| {
+                        b.updated
+                            .as_deref()
+                            .unwrap_or("")
+                            .cmp(a.updated.as_deref().unwrap_or(""))
+                    })
                     .then_with(|| a.name.cmp(&b.name))
             });
         }
@@ -1017,7 +1061,7 @@ impl SessionMemory {
             })
         });
         let mut lines = Vec::new();
-        for (_, idx) in scored.into_iter().take(10) {
+        for (rank, (_, idx)) in scored.into_iter().take(10).enumerate() {
             let (entry_scope, entry, body) = &docs[idx];
             let mut meta = vec![entry_scope.as_str().to_owned()];
             if let Some(kind) = entry.kind {
@@ -1026,18 +1070,45 @@ impl SessionMemory {
             if let Some(date) = &entry.updated {
                 meta.push(date.clone());
             }
-            let excerpt: String = body
-                .lines()
-                .find(|line| {
+            let excerpt_limit = if rank < 3 { 480 } else { 160 };
+            let trimmed_body = body.trim();
+            let excerpt: String = if rank < 3 && trimmed_body.chars().count() <= excerpt_limit {
+                trimmed_body.replace('\n', " / ")
+            } else {
+                let matched_idx = body.lines().position(|line| {
                     let lower = line.to_lowercase();
                     terms.iter().any(|term| lower.contains(term.as_str()))
-                })
-                .or_else(|| body.lines().find(|line| !line.trim().is_empty()))
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(140)
-                .collect();
+                });
+                match matched_idx {
+                    Some(hit) if rank < 3 => body
+                        .lines()
+                        .skip(hit.saturating_sub(1))
+                        .take(5)
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                        .chars()
+                        .take(excerpt_limit)
+                        .collect(),
+                    Some(hit) => body
+                        .lines()
+                        .nth(hit)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(excerpt_limit)
+                        .collect(),
+                    None => body
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(excerpt_limit)
+                        .collect(),
+                }
+            };
             let mut line = format!(
                 "- {} [{}] — {}",
                 entry.name,
@@ -1113,12 +1184,20 @@ struct Input {
     content: Option<String>,
 }
 
+fn is_memory_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an" | "the" | "and" | "or" | "of" | "to" | "in" | "on" | "for" | "with" | "by"
+            | "is" | "are" | "was" | "were" | "be" | "this" | "that" | "from" | "as" | "at"
+    )
+}
+
 fn memory_query_terms(query: &str) -> Vec<String> {
     let chars: Vec<char> = query.chars().collect();
     let mut terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut push = |term: String| {
-        if !term.is_empty() && seen.insert(term.clone()) {
+        if !term.is_empty() && !is_memory_stopword(&term) && seen.insert(term.clone()) {
             terms.push(term);
         }
     };
@@ -1136,7 +1215,31 @@ fn memory_query_terms(query: &str) -> Vec<String> {
             while i < chars.len() && chars[i].is_ascii_alphanumeric() {
                 i += 1;
             }
-            push(chars[start..i].iter().collect::<String>().to_lowercase());
+            let raw = &chars[start..i];
+            let full: String = raw.iter().collect::<String>().to_lowercase();
+            push(full);
+            // Split camelCase / PascalCase identifiers so `cachePrefix` matches `cache_prefix`.
+            let mut seg_start = 0;
+            for idx in 1..raw.len() {
+                let prev = raw[idx - 1];
+                let curr = raw[idx];
+                let boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                    || (prev.is_ascii_alphabetic() && curr.is_ascii_digit())
+                    || (prev.is_ascii_digit() && curr.is_ascii_alphabetic());
+                if boundary {
+                    let part: String = raw[seg_start..idx].iter().collect::<String>().to_lowercase();
+                    if part.len() >= 2 {
+                        push(part);
+                    }
+                    seg_start = idx;
+                }
+            }
+            if seg_start > 0 {
+                let part: String = raw[seg_start..].iter().collect::<String>().to_lowercase();
+                if part.len() >= 2 {
+                    push(part);
+                }
+            }
         } else if is_cjk(ch) {
             let start = i;
             while i < chars.len() && is_cjk(chars[i]) {

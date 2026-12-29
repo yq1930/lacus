@@ -82,23 +82,22 @@ pub(super) fn apply(
         {
             if effort == "none" && *kind == ProviderKind::Anthropic {
                 thinking.insert("type".into(), json!("disabled"));
-            } else if effort == "none" && *kind == ProviderKind::Gemini {
-                thinking.insert("thinkingBudget".into(), json!(0));
+            } else if *kind == ProviderKind::Gemini {
+                if let Some(parsed) = parse_gemini_reasoning_effort(effort) {
+                    options.reasoning = Some(parsed);
+                } else {
+                    thinking.insert("thinkingLevel".into(), json!(effort));
+                }
             } else {
                 let field = match kind {
                     ProviderKind::OpenaiResponses
                     | ProviderKind::Xai
                     | ProviderKind::XaiResponses => "reasoningEffort",
                     ProviderKind::Anthropic => "effort",
-                    ProviderKind::Gemini => "thinkingLevel",
-                    ProviderKind::Bedrock => unreachable!(),
+                    ProviderKind::Gemini | ProviderKind::Bedrock => unreachable!(),
                     _ => unreachable!(),
                 };
-                if *kind == ProviderKind::Gemini {
-                    thinking.insert(field.into(), json!(effort));
-                } else {
-                    fields.insert(field.into(), json!(effort));
-                }
+                fields.insert(field.into(), json!(effort));
             }
         }
         let budget_overridden = match kind {
@@ -296,6 +295,15 @@ pub(super) fn apply(
                     }
                 }
             }
+            if fields
+                .get("effort")
+                .and_then(Value::as_str)
+                .is_some_and(|effort| effort != "none")
+                && !thinking.contains_key("type")
+                && anthropic_supports_adaptive_thinking(&request.model_id)
+            {
+                thinking.insert("type".into(), json!("adaptive"));
+            }
             if !thinking.is_empty() {
                 fields.insert("thinking".into(), Value::Object(thinking));
             }
@@ -307,6 +315,7 @@ pub(super) fn apply(
             {
                 if let Some(budget) = native.thinking_budget {
                     thinking.remove("thinkingLevel");
+                    options.reasoning = None;
                     thinking.insert(
                         "thinkingBudget".into(),
                         json!(budget_integer(
@@ -321,8 +330,11 @@ pub(super) fn apply(
                     thinking.insert("includeThoughts".into(), json!(include));
                 }
             }
+            let gemini_disabled = thinking.get("thinkingBudget").and_then(Value::as_i64)
+                == Some(0)
+                || options.reasoning == Some(aimux_core::types::ReasoningEffort::None);
             if generic.is_some_and(|reasoning| reasoning.enabled.is_some())
-                && thinking.get("thinkingBudget").and_then(Value::as_i64) == Some(0)
+                && gemini_disabled
                 && providers
                     .and_then(|p| p.gemini.as_ref())
                     .and_then(|p| p.thinking_config.as_ref())
@@ -334,7 +346,16 @@ pub(super) fn apply(
                     "conflicting reasoning enable and disable settings",
                 ));
             }
-            if thinking.contains_key("thinkingBudget") && thinking.contains_key("thinkingLevel") {
+            if thinking.contains_key("thinkingBudget")
+                && options.reasoning == Some(aimux_core::types::ReasoningEffort::None)
+            {
+                options.reasoning = None;
+            }
+            let has_level = thinking.contains_key("thinkingLevel")
+                || options
+                    .reasoning
+                    .is_some_and(|effort| effort != aimux_core::types::ReasoningEffort::None);
+            if thinking.contains_key("thinkingBudget") && has_level {
                 return Err(error(
                     request,
                     "config.reasoning",
@@ -343,7 +364,7 @@ pub(super) fn apply(
             }
             if generic.is_some_and(|r| r.enabled.is_some())
                 && !thinking.contains_key("thinkingBudget")
-                && !thinking.contains_key("thinkingLevel")
+                && !has_level
             {
                 return Err(error(
                     request,
@@ -402,6 +423,52 @@ pub(super) fn apply(
         );
     }
     Ok(())
+}
+
+/// Mirrors vendored `aimux_providers::anthropic` capability table: only Claude
+/// 4.6+ / 5.x (and future unknown `claude-*` models) accept `thinking.type =
+/// "adaptive"`. Claude 4.5 / 4.1 / 4.0 / 3.x / legacy models reject it with 400.
+fn anthropic_supports_adaptive_thinking(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    if lower.contains("claude-opus-5")
+        || lower.contains("claude-fable-5")
+        || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-opus-4-8")
+        || lower.contains("claude-opus-4-7")
+        || lower.contains("claude-sonnet-4-6")
+        || lower.contains("claude-opus-4-6")
+    {
+        return true;
+    }
+    if lower.contains("claude-sonnet-4-5")
+        || lower.contains("claude-opus-4-5")
+        || lower.contains("claude-haiku-4-5")
+        || lower.contains("claude-opus-4-1")
+        || lower.contains("claude-sonnet-4-")
+        || lower.contains("claude-sonnet-4@")
+        || lower.contains("claude-opus-4-")
+        || lower.contains("claude-opus-4@")
+        || lower.contains("claude-3")
+        || lower.contains("claude-2")
+        || lower.contains("claude-v2")
+        || lower.contains("claude-instant")
+    {
+        return false;
+    }
+    lower.contains("claude-")
+}
+
+fn parse_gemini_reasoning_effort(effort: &str) -> Option<aimux_core::types::ReasoningEffort> {
+    use aimux_core::types::ReasoningEffort as R;
+    match effort.to_ascii_lowercase().as_str() {
+        "none" => Some(R::None),
+        "minimal" => Some(R::Minimal),
+        "low" => Some(R::Low),
+        "medium" => Some(R::Medium),
+        "high" => Some(R::High),
+        "xhigh" | "max" => Some(R::Xhigh),
+        _ => None,
+    }
 }
 
 fn budget_integer(

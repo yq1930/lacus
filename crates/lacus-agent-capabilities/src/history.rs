@@ -605,6 +605,9 @@ impl HistoryRenderer {
             None => (None, None),
         };
         let mut read = FoldRead::timeline(timeline, begin, through);
+        if through > timeline.sequence() {
+            read = read.tail();
+        }
         loop {
             let Some(page) = read.next(batch).await? else {
                 break;
@@ -929,6 +932,9 @@ impl HistoryRenderer {
             cut_in_effect: None,
         };
         let mut read = FoldRead::timeline(timeline, begin, through);
+        if through > timeline.sequence() {
+            read = read.tail();
+        }
         loop {
             let Some(page) = read.next(batch).await? else {
                 break;

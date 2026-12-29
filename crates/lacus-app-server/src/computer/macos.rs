@@ -24,7 +24,6 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -434,30 +433,31 @@ pub(super) fn window(app: &AppInfo) -> Result<Window, String> {
 
 /// The window as JPEG, scaled so one pixel is one window point.
 pub(super) fn screenshot(window: &Window) -> Result<Vec<u8>, String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    use std::os::unix::fs::DirBuilderExt;
     let id = window
         .id
         .ok_or("macOS does not list this window on screen.")?;
-    let stem = format!(
+    let directory = std::env::temp_dir().join(format!(
         "lacus-computer-{}-{}",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let directory = std::env::temp_dir();
-    let raw = directory.join(format!("{stem}.png"));
-    let jpeg = directory.join(format!("{stem}.jpg"));
-    let files = TempFiles(vec![raw.clone(), jpeg.clone()]);
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|error| format!("Could not create private screenshot temp directory: {error}"))?;
+    let guard = TempDir(directory.clone());
+    let raw = directory.join("raw.png");
+    let jpeg = directory.join("scaled.jpg");
     let captured = capture(id, &raw, &jpeg, window.size.0);
-    drop(files);
+    drop(guard);
     captured
 }
 
-struct TempFiles(Vec<PathBuf>);
-impl Drop for TempFiles {
+struct TempDir(PathBuf);
+impl Drop for TempDir {
     fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

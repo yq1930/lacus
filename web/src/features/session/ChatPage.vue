@@ -383,6 +383,7 @@ onMounted(() => {
 })
 onActivated(() => {
   active.value = true
+  chat.open(props.sessionId)
   attachNativeDrop()
   attachComposer()
   applyComposerInsert(ui.composerInsert)

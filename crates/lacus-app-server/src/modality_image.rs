@@ -14,7 +14,7 @@ use lacus_agent_aimux::image::{
 };
 use lacus_agent_capabilities::{
     host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, ToolExecutionContext},
-    images::{TOOL_IMAGE_BASE64_BYTES, scale_image},
+    images::scale_image,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use lacus_agent_runtime::{Names, PartRegistry, PartScope, SessionConfig, SessionIdentity};
@@ -1346,9 +1346,13 @@ fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// Dedicated one-shot `image_understand` calls use a higher payload budget than
+/// recurring inline tool images so retina screenshots and small code text stay legible.
+const UNDERSTAND_IMAGE_BASE64_BYTES: u64 = 2 * 1024 * 1024;
+
 async fn scale_for_model(bytes: Vec<u8>) -> Result<(String, String), String> {
     tokio::task::spawn_blocking(move || {
-        let scaled = scale_image(Cursor::new(&bytes), TOOL_IMAGE_BASE64_BYTES)
+        let scaled = scale_image(Cursor::new(&bytes), UNDERSTAND_IMAGE_BASE64_BYTES)
             .map_err(|error| format!("Image could not be prepared for model preview: {error:?}"))?;
         Ok((
             scaled.media_type.to_owned(),

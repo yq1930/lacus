@@ -274,15 +274,32 @@ impl SettingsService {
         source: &str,
         scope: SettingsScope,
         expected: &str,
-        mut document: Value,
+        document: Value,
         clear: &[String],
         cancel: &CancellationToken,
     ) -> Result<(SettingsSnapshot<Value>, Vec<String>)> {
-        let current = self.read_declared(source, scope, cancel).await?;
-        let schema = self.declared(source, scope)?.0.declaration.schema.clone();
-        keep_write_only(&schema, &current.document, &mut document, clear);
+        self.check_open(cancel)?;
+        let (declared, path) = self.declared(source, scope)?;
+        let schema = declared.declaration.schema.clone();
+        let prepare_schema = schema.clone();
+        let prepare_declared = declared.clone();
+        let clear = clear.to_vec();
         let updated = self
-            .update_declared(source, scope, expected, document, Writer::Client, cancel)
+            .replace(
+                declared,
+                path,
+                scope,
+                expected,
+                document,
+                move |current, next| {
+                    keep_write_only(&prepare_schema, current, next, &clear);
+                    *next = prepare_declared
+                        .prepare(std::mem::take(next))
+                        .map_err(SettingsError::Document)?;
+                    Ok(())
+                },
+                cancel,
+            )
             .await?;
         let (document, set) = without_write_only(&schema, updated.document);
         Ok((

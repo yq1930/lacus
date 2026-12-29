@@ -75,7 +75,7 @@ pub fn convert(
         ));
     }
     let meta_charset = if html {
-        let prefix_len = body.len().min(1024);
+        let prefix_len = body.len().min(16 * 1024);
         let latin1: String = body[..prefix_len].iter().map(|&b| b as char).collect();
         meta_charset_regex()
             .captures(&latin1)
@@ -252,7 +252,21 @@ fn convert_html(html: &str, url: &Url) -> Converted {
         base = target;
     }
     let cleaned = strip_noise_elements(html);
-    let root = extract_tag_inner(&cleaned, "main")
+    let body_fragment = extract_tag_inner(&cleaned, "body");
+    let main_fragment = extract_tag_inner(&cleaned, "main").filter(|inner| {
+        let main_len = plain_text(inner).chars().count();
+        if main_len >= 80 {
+            return true;
+        }
+        // Fall back to <article>/<body> if <main> is an empty shell or nav stub
+        // while the page body holds significantly more readable text.
+        let body_len = body_fragment
+            .as_deref()
+            .map(|b| plain_text(b).chars().count())
+            .unwrap_or(0);
+        body_len <= main_len.saturating_mul(3) + 80
+    });
+    let root = main_fragment
         .or_else(|| {
             let articles = extract_tag_inners(&cleaned, "article");
             match articles.len() {
@@ -261,7 +275,7 @@ fn convert_html(html: &str, url: &Url) -> Converted {
                 _ => Some(articles.join("\n\n")),
             }
         })
-        .or_else(|| extract_tag_inner(&cleaned, "body"))
+        .or(body_fragment)
         .unwrap_or(cleaned);
     let markdown = html_fragment_to_markdown(&root, &base);
     Converted {

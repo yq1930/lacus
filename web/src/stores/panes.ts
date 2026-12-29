@@ -218,11 +218,31 @@ export const usePanesStore = defineStore("panes", () => {
     if (activeLine.value[sessionId] === branchId) activeLine.value = { ...activeLine.value, [sessionId]: tabs.at(-1) }
   }
 
-  /** A closed Session keeps no line tabs and no open panel. */
+  /** A closed Session keeps no line tabs, panel layout, or persisted view state. */
   function reset(sessionId: string): void {
-    lineTabs.value = { ...lineTabs.value, [sessionId]: [] }
-    activeLine.value = { ...activeLine.value, [sessionId]: undefined }
-    if (of(sessionId).open) close(sessionId)
+    const nextTabs = { ...lineTabs.value }
+    delete nextTabs[sessionId]
+    lineTabs.value = nextTabs
+    const nextLine = { ...activeLine.value }
+    delete nextLine[sessionId]
+    activeLine.value = nextLine
+    const nextMember = { ...activeMember.value }
+    delete nextMember[sessionId]
+    activeMember.value = nextMember
+    if (layouts.value[sessionId] !== undefined) {
+      if (layouts.value[sessionId].open) focused.value = false
+      const nextLayouts = { ...layouts.value }
+      delete nextLayouts[sessionId]
+      layouts.value = nextLayouts
+    }
+    if (transcripts.value[sessionId] !== undefined) {
+      transcripts.value = remember(transcripts.value, sessionId, undefined)
+    }
+    if (chapters.value[sessionId] !== undefined) {
+      chapters.value = remember(chapters.value, sessionId, undefined)
+    }
+    if (request.value?.sessionId === sessionId) request.value = undefined
+    if (changesTarget.value?.sessionId === sessionId) changesTarget.value = undefined
   }
 
   function setFiles(sessionId: string, paths: string[], active: string | undefined): void {

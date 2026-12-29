@@ -32,7 +32,7 @@ pub(super) const TOOL_NAME: &str = "evaluate_candidates";
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 120;
 const MAX_VERIFY_TIMEOUT_SECS: u64 = 300;
-const MAX_CANDIDATE_DIFF_CHARS: usize = 6_000;
+const MAX_CANDIDATE_DIFF_CHARS: usize = 12_000;
 const MAX_VERIFY_OUTPUT_CHARS: usize = 4_000;
 const JUDGE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -885,7 +885,58 @@ async fn git_shortstat(root: &Path, base: &str, branch: &str) -> String {
         .unwrap_or_default()
 }
 
+fn is_noisy_diff_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "go.sum"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+        || lower.ends_with(".snap")
+}
+
+fn diff_section_priority(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    if is_noisy_diff_file(&lower) {
+        return 4;
+    }
+    let is_doc_or_style = lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".css")
+        || lower.ends_with(".scss")
+        || lower.ends_with(".svg");
+    if is_doc_or_style {
+        return 3;
+    }
+    let is_test = lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.go");
+    if is_test { 2 } else { 1 }
+}
+
 async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
+    let mut stat_cmd = git_workspace::git(root);
+    stat_cmd.args(["diff", "--stat", &format!("{base}...{branch}"), "--", "."]);
+    let stat_summary = git_workspace::run(stat_cmd, GIT_TIMEOUT)
+        .await
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+
     let mut cmd = git_workspace::git(root);
     cmd.args([
         "diff",
@@ -897,11 +948,81 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
     match git_workspace::run(cmd, GIT_TIMEOUT).await {
         Ok(diff) => {
             let safe = filter_sensitive_diff_hunks(&diff);
-            if !safe.trim().is_empty() {
-                clip_chars(safe.trim(), MAX_CANDIDATE_DIFF_CHARS)
-            } else {
-                "(no committed diff)".into()
+            let trimmed = safe.trim();
+            if trimmed.is_empty() {
+                return "(no committed diff)".into();
             }
+            // Split into per-file sections, skip noisy lock/generated files, and
+            // prioritize production source diffs so lockfiles never blind the judge.
+            let mut sections: Vec<(u8, String, String)> = Vec::new();
+            let mut current_path = String::new();
+            let mut current_buf = String::new();
+            for line in trimmed.lines() {
+                if line.starts_with("diff --git ") {
+                    if !current_buf.is_empty() {
+                        sections.push((
+                            diff_section_priority(&current_path),
+                            current_path.clone(),
+                            std::mem::take(&mut current_buf),
+                        ));
+                    }
+                    current_path = line
+                        .rsplit(" b/")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                }
+                current_buf.push_str(line);
+                current_buf.push('\n');
+            }
+            if !current_buf.is_empty() {
+                sections.push((
+                    diff_section_priority(&current_path),
+                    current_path,
+                    current_buf,
+                ));
+            }
+            let mut skipped_noisy = Vec::new();
+            sections.retain(|(prio, path, _)| {
+                if *prio >= 4 {
+                    skipped_noisy.push(path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            sections.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut out = String::new();
+            if !stat_summary.is_empty() {
+                out.push_str("Diff stat:\n");
+                out.push_str(&clip_chars(&stat_summary, 1_500));
+                out.push_str("\n\n");
+            }
+            if !skipped_noisy.is_empty() {
+                out.push_str(&format!(
+                    "[Skipped lock/generated diffs: {}]\n\n",
+                    skipped_noisy.join(", ")
+                ));
+            }
+            let remaining = MAX_CANDIDATE_DIFF_CHARS.saturating_sub(out.chars().count());
+            let per_section_cap = if sections.is_empty() {
+                remaining
+            } else {
+                (remaining / sections.len()).max(1_600)
+            };
+            let mut used = 0usize;
+            for (_, _, body) in sections {
+                if used >= remaining {
+                    break;
+                }
+                let budget = (remaining - used).min(per_section_cap);
+                let chunk = clip_chars(body.trim(), budget);
+                used += chunk.chars().count() + 2;
+                out.push_str(&chunk);
+                out.push_str("\n\n");
+            }
+            clip_chars(out.trim(), MAX_CANDIDATE_DIFF_CHARS)
         }
         _ => "(no committed diff)".into(),
     }

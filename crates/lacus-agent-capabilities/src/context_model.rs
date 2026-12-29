@@ -18,7 +18,8 @@ const HEADROOM_TOKENS: f64 = 16_000.;
 const OUTPUT_FLOOR_TOKENS: f64 = 8_192.;
 /// Serialized ASCII bytes per estimated token.
 const BYTES_PER_TOKEN: f64 = 4.;
-/// Serialized non-ASCII UTF-8 bytes per estimated token.
+/// Serialized non-ASCII UTF-8 bytes per estimated token (~1.5-1.7 tokens per
+/// CJK char on modern tokenizers, keeping CJK compaction budgets safe).
 const NON_ASCII_BYTES_PER_TOKEN: f64 = 1.8;
 /// Estimated tokens of one image part.
 const IMAGE_TOKENS: f64 = 1_600.;
@@ -195,11 +196,10 @@ impl ContextModel for WindowFacts {
             None => tally.add(&request.tools),
         }
         let mut images = 0.;
-        let last_user = request.messages.iter().rposition(|message| {
-            message.role == Role::User
-                && !matches!(&message.content, MessageContent::Text(text)
-                        if text.starts_with("<lacus-state ") && text.ends_with("</lacus-state>"))
-        });
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User && !is_runtime_injected_message(message));
         for (index, message) in request.messages.iter().enumerate() {
             let (ascii, non_ascii, msg_images, thinking_ascii, thinking_non_ascii) =
                 cached_message_bytes(message);
@@ -214,6 +214,42 @@ impl ContextModel for WindowFacts {
         tally.ascii as f64 / BYTES_PER_TOKEN
             + tally.non_ascii as f64 / NON_ASCII_BYTES_PER_TOKEN
             + images * IMAGE_TOKENS
+    }
+}
+
+/// True when `text` is a closed `<lacus-*>...</lacus-*>` runtime control block.
+pub fn is_runtime_tag(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("<lacus-") else {
+        return false;
+    };
+    let tag_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        .count();
+    if tag_len == 0 {
+        return false;
+    }
+    let after = rest.as_bytes().get(tag_len).copied();
+    if !matches!(after, Some(b' ' | b'>' | b'\n' | b'\t')) {
+        return false;
+    }
+    let tag = &rest[..tag_len];
+    trimmed.ends_with(&format!("</lacus-{tag}>"))
+}
+
+/// True when `message` consists solely of runtime-injected `<lacus-*>` blocks
+/// rather than a real user turn (aligned with `aimux::request`).
+pub fn is_runtime_injected_message(message: &Message) -> bool {
+    match &message.content {
+        MessageContent::Text(text) => is_runtime_tag(text),
+        MessageContent::Parts(parts) => {
+            !parts.is_empty()
+                && parts.iter().all(|part| match part {
+                    MessagePart::Text { text, .. } => is_runtime_tag(text),
+                    _ => false,
+                })
+        }
     }
 }
 

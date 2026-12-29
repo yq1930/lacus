@@ -33,6 +33,7 @@ pub(crate) struct PreparedRequest {
     pub options: CallOptions,
     pub tool_names: ToolNames,
     pub recording: Option<crate::recording::Capture>,
+    pub reasoning_disabled: bool,
 }
 
 /// The tool result's text where an image moved to the following user message.
@@ -725,15 +726,16 @@ pub(crate) fn convert(
                 && extended_cache_retention
                 && preset != Some("openai-codex")
             {
+                let normalized_id = crate::driver::normalize_model_id_tail(&request.model_id);
                 let caps =
                     aimux_providers::openai::language_model_capabilities::get_model_capabilities(
-                        &request.model_id,
+                        &normalized_id,
                     );
                 if caps.supports_configuration_update {
                     values
                         .entry("promptCacheOptions")
                         .or_insert_with(|| json!({ "mode": "implicit", "ttl": "30m" }));
-                } else if supports_openai_24h_cache_retention(&request.model_id) {
+                } else if supports_openai_24h_cache_retention(&normalized_id) {
                     values
                         .entry("promptCacheRetention")
                         .or_insert_with(|| json!("24h"));
@@ -813,7 +815,7 @@ pub(crate) fn convert(
             .and_then(|p| p.get("thinking"))
             .and_then(|p| p.get("type"))
             .and_then(Value::as_str)
-            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive"));
+            .is_some_and(|kind| matches!(kind, "enabled" | "adaptive" | "between_tools"));
         if thinking_enabled {
             options.temperature = None;
             options.top_p = None;
@@ -845,13 +847,14 @@ pub(crate) fn convert(
             kind,
         );
     }
+    let reasoning_disabled = reasoning_explicitly_disabled(kind, preset, &options);
     if matches!(
         kind,
         ProviderKind::OpenaiCompatible
             | ProviderKind::OpenaiChat
             | ProviderKind::Xai
             | ProviderKind::Gemini
-    ) && reasoning_explicitly_disabled(kind, preset, &options)
+    ) && reasoning_disabled
     {
         strip_reasoning(
             &mut options.prompt,
@@ -863,7 +866,7 @@ pub(crate) fn convert(
     if matches!(
         kind,
         ProviderKind::OpenaiCompatible | ProviderKind::OpenaiChat
-    ) && !reasoning_explicitly_disabled(kind, preset, &options)
+    ) && !reasoning_disabled
     {
         strip_prior_turn_reasoning(
             &mut options.prompt,
@@ -983,6 +986,7 @@ pub(crate) fn convert(
         options,
         tool_names,
         recording,
+        reasoning_disabled,
     })
 }
 
@@ -1619,6 +1623,11 @@ fn reasoning_explicitly_disabled(
     preset: Option<&str>,
     options: &CallOptions,
 ) -> bool {
+    if *kind == ProviderKind::Gemini
+        && options.reasoning == Some(aimux_core::types::ReasoningEffort::None)
+    {
+        return true;
+    }
     let namespace = match kind {
         ProviderKind::OpenaiChat => "openai",
         ProviderKind::OpenaiCompatible => preset.unwrap_or("openai"),

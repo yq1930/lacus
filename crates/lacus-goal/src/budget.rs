@@ -128,9 +128,56 @@ fn trailing(text: &str) -> Option<f64> {
     rest.trim().is_empty().then_some(value)
 }
 
+/// Masks fenced code blocks, inline backtick spans, and quoted string literals
+/// with spaces (preserving byte length) so verbose `use/spend N tokens` checks
+/// ignore code snippets and quoted examples.
+fn mask_code_and_quotes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            out.extend(std::iter::repeat_n(b' ', ticks));
+            i += ticks;
+            while i < bytes.len() {
+                if bytes[i] == b'`'
+                    && bytes[i..].len() >= ticks
+                    && bytes[i..i + ticks].iter().all(|&b| b == b'`')
+                {
+                    out.extend(std::iter::repeat_n(b' ', ticks));
+                    i += ticks;
+                    break;
+                }
+                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' || (bytes[i] == b'\'' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())) {
+            let quote = bytes[i];
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == quote || b == b'\n')
+                && bytes[i + 1 + rel_end] == quote
+            {
+                let span = rel_end + 2;
+                out.extend(std::iter::repeat_n(b' ', span));
+                i += span;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 fn verbose(text: &str) -> Option<f64> {
+    let masked = mask_code_and_quotes(text);
     // ASCII lowercasing keeps every byte offset.
-    let lower = text.to_ascii_lowercase();
+    let lower = masked.to_ascii_lowercase();
     for verb in ["use", "spend"] {
         let mut from = 0;
         while let Some(found) = lower[from..].find(verb) {
@@ -139,7 +186,7 @@ fn verbose(text: &str) -> Option<f64> {
             if lower[..at].chars().next_back().is_some_and(word_char) {
                 continue;
             }
-            let rest = &text[from..];
+            let rest = &masked[from..];
             let gap = spaces(rest);
             if gap == 0 {
                 continue;
@@ -198,6 +245,8 @@ pub struct Run {
     pub target: u64,
     /// Output tokens of the branch's requests after `from`.
     pub spent: u64,
+    /// Non-reasoning visible output tokens after `from` (used for stall detection).
+    pub visible_spent: u64,
     /// Its `kind="start"` block is on the branch. A run without one, such as
     /// one a message written before token targets existed sets, is inert.
     pub started: bool,
@@ -232,7 +281,7 @@ pub struct Budget {
     /// Operator messages not applied yet, and the target each sets.
     written: HashMap<String, Option<u64>>,
     pub run: Option<Run>,
-    /// The run's spend when the open turn started.
+    /// The run's visible spend when the open turn started.
     turn_base: Option<u64>,
     pub turn_end: Option<(u64, TurnStatus)>,
     interrupts: Vec<u64>,
@@ -255,15 +304,20 @@ impl Budget {
             }
             EventKind::ModelUsage(data) => {
                 if let Some(run) = self.open_after(sequence) {
-                    run.spent += tokens(data.usage.completion_tokens);
+                    let completion = tokens(data.usage.completion_tokens);
+                    let reasoning = data.usage.reasoning_tokens.map(tokens).unwrap_or(0);
+                    run.spent += completion;
+                    run.visible_spent += completion.saturating_sub(reasoning);
                 }
             }
-            EventKind::TurnStart(_) => self.turn_base = self.run.as_ref().map(|run| run.spent),
+            EventKind::TurnStart(_) => {
+                self.turn_base = self.run.as_ref().map(|run| run.visible_spent);
+            }
             EventKind::TurnEnd(data) => {
                 self.turn_end = Some((sequence, TurnStatus::of(&data.outcome)));
                 let base = self.turn_base.take().unwrap_or(0);
                 if let Some(run) = self.open_after(sequence) {
-                    run.outputs.push(run.spent.saturating_sub(base));
+                    run.outputs.push(run.visible_spent.saturating_sub(base));
                 }
             }
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Turn => {
@@ -327,6 +381,7 @@ impl Budget {
                     from: sequence,
                     target,
                     spent: 0,
+                    visible_spent: 0,
                     started: false,
                     continuations: 0,
                     outputs: Vec::new(),

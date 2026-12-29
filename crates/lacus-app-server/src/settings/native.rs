@@ -92,8 +92,8 @@ impl SettingsService {
         format: Arc<F>,
         path: FilePath,
         expected: String,
-        document: F::Document,
-        check: impl FnOnce(&F::Document, &F::Document) -> Result<()> + Send + 'static,
+        mut document: F::Document,
+        prepare: impl FnOnce(&F::Document, &mut F::Document) -> Result<()> + Send + 'static,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<F::Document>> {
         self.native_read(format.clone(), path, cancel).await?;
@@ -115,7 +115,7 @@ impl SettingsService {
                     if current.revision != expected {
                         return Err(SettingsError::Conflict);
                     }
-                    check(&current.document, &document)?;
+                    prepare(&current.document, &mut document)?;
                     let body = serde_json::to_string(&document)
                         .map_err(|_| SettingsError::Invalid("cannot encode settings"))?;
                     let version = version
