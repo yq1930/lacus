@@ -15,10 +15,16 @@ use std::{
 
 /// The read that selects one event and returns its chain position.
 pub(crate) fn chain_by_id(id: &str) -> TimelineQuery {
+    chain_by_id_tail(id, false)
+}
+
+/// The read that selects one event and returns its chain position, optionally
+/// including this branch's unpublished committed tail (`ADR 020 D3`).
+pub(crate) fn chain_by_id_tail(id: &str, include_publishing: bool) -> TimelineQuery {
     TimelineQuery {
         omit_request_bodies: false,
         scope: TimelineQueryScope::Chain,
-        include_publishing: false,
+        include_publishing,
         from_event: None,
         from_sequence: None,
         order_by: TimelineQueryOrderBy::Sequence,
@@ -561,8 +567,9 @@ impl HistoryRenderer {
             ));
         }
         let segments = timeline.segments(through)?;
+        let include_tail = through > timeline.sequence();
         let Some(cut) = timeline
-            .query(chain_by_id(retain_from))
+            .query(chain_by_id_tail(retain_from, include_tail))
             .await?
             .positions
             .into_iter()
@@ -871,7 +878,7 @@ impl HistoryRenderer {
                         if matches!(data.outcome, ContextCompactionResult::Completed { .. })
                 )
             });
-            fold.fold_page(timeline, segments, &page).await?;
+            fold.fold_page(timeline, segments, &page, false).await?;
             if short {
                 break;
             }
@@ -931,8 +938,9 @@ impl HistoryRenderer {
             compaction_cut: None,
             cut_in_effect: None,
         };
+        let include_tail = through > timeline.sequence();
         let mut read = FoldRead::timeline(timeline, begin, through);
-        if through > timeline.sequence() {
+        if include_tail {
             read = read.tail();
         }
         loop {
@@ -940,7 +948,8 @@ impl HistoryRenderer {
                 break;
             };
             let short = (page.events.len() as u64) < batch;
-            fold.fold_page(timeline, &segments, &page).await?;
+            fold.fold_page(timeline, &segments, &page, include_tail)
+                .await?;
             if short {
                 break;
             }
@@ -977,6 +986,7 @@ impl StreamFold {
         timeline: &Timeline,
         segments: &[(String, u64)],
         page: &ContextPage,
+        include_tail: bool,
     ) -> lacus_agent_runtime::Result<()> {
         let projected = project_page(&page.events, &page.positions, self.state.as_ref())
             .map_err(|error| AgentError::fault("History", error))?;
@@ -990,7 +1000,7 @@ impl StreamFold {
                 continue;
             };
             let cut = timeline
-                .query(chain_by_id(retain_from))
+                .query(chain_by_id_tail(retain_from, include_tail))
                 .await?
                 .positions
                 .into_iter()

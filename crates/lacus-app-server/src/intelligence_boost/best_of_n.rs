@@ -5,17 +5,16 @@
 //! merge + loser cleanup.
 use super::{
     ActiveBoostModel, clip_chars, configured, critic_tools::filter_sensitive_diff_hunks,
-    is_zero_test_false_pass, resolve_critic_model, shell_hides_failure,
+    is_zero_test_false_pass, resolve_critic_model,
 };
 use crate::{git_workspace, provider::ProviderService, settings::SettingsService};
 use futures_util::future::join_all;
 use lacus_agent_capabilities::{
-    host::{AuxiliaryModelHost, AuxiliaryRequest, HostFuture, ToolExecutionContext},
+    host::{AuxiliaryModelHost, HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler},
 };
 use lacus_agent_types::{
-    ContentBlock, Message, MessageContent, MessagePart, ModelId, Role, ToolCall, ToolContent,
-    ToolDefinition, ToolResult, ToolSource,
+    ContentBlock, ModelId, ToolCall, ToolContent, ToolDefinition, ToolResult, ToolSource,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -404,6 +403,8 @@ impl EvaluateCandidatesHandler {
 
         let judge_summary = if should_judge {
             self.run_comparative_judge(
+                &repo_root,
+                &base_head,
                 input.goal.as_deref().unwrap_or(""),
                 &reports,
                 &context.branch_id,
@@ -416,8 +417,13 @@ impl EvaluateCandidatesHandler {
         if cancel.is_cancelled() {
             return err_result("Candidate evaluation cancelled.");
         }
+        let candidate_is_actionable = |r: &CandidateReport| {
+            !r.uncommitted && (r.commits > 0 || !r.files_changed.is_empty())
+        };
+        let all_candidates_unactionable = !reports.iter().any(candidate_is_actionable);
         // Promote the Comparative Judge's chosen WINNER to rank #1 when allowed
-        // (never overriding an objectively verified passing candidate with a failed one).
+        // (never overriding an objectively verified passing candidate with a failed
+        // one, and never recommending an empty or uncommitted candidate branch).
         let mut judge_rejected_all = false;
         if let Some((_, verdict)) = &judge_summary
             && let Some(winner_label) = parse_judge_winner(verdict)
@@ -429,9 +435,10 @@ impl EvaluateCandidatesHandler {
                 .position(|&idx| reports[idx].label.eq_ignore_ascii_case(winner_label))
             {
                 let chosen_idx = ranked_indices[pos];
-                let eligible = !run_verify
-                    || passing_count == 0
-                    || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed);
+                let eligible = candidate_is_actionable(&reports[chosen_idx])
+                    && (!run_verify
+                        || passing_count == 0
+                        || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed));
                 if eligible {
                     ranked_indices.remove(pos);
                     ranked_indices.insert(0, chosen_idx);
@@ -536,6 +543,12 @@ impl EvaluateCandidatesHandler {
                 "WARNING: All candidates failed verification (no branch is recommended for merge; fix or regenerate before calling `apply`)."
                     .to_owned(),
             );
+        } else if all_candidates_unactionable {
+            lines.push(String::new());
+            lines.push(
+                "WARNING: No candidate branch has clean committed changes (all candidates are empty or have uncommitted files; no branch is recommended for merge)."
+                    .to_owned(),
+            );
         } else if judge_rejected_all {
             lines.push(String::new());
             lines.push(
@@ -543,16 +556,21 @@ impl EvaluateCandidatesHandler {
                     .to_owned(),
             );
         }
-        let top_branch = if all_candidates_failed || judge_rejected_all {
+        let top_branch = if all_candidates_failed || all_candidates_unactionable || judge_rejected_all
+        {
             None
         } else {
-            ranked_indices.first().map(|&i| reports[i].branch.as_str())
+            ranked_indices
+                .iter()
+                .copied()
+                .find(|&i| candidate_is_actionable(&reports[i]))
+                .map(|i| reports[i].branch.as_str())
         };
         let mut structured = serde_json::Map::new();
         structured.insert("recommendedBranch".into(), json!(top_branch));
         structured.insert(
             "allCandidatesFailed".into(),
-            json!(all_candidates_failed || judge_rejected_all),
+            json!(all_candidates_failed || all_candidates_unactionable || judge_rejected_all),
         );
         structured.insert("candidates".into(), json!(structured_candidates));
         if let Some((judge_model, verdict)) = judge_summary {
@@ -575,6 +593,8 @@ impl EvaluateCandidatesHandler {
 
     async fn run_comparative_judge(
         &self,
+        repo_root: &Path,
+        base_head: &str,
         goal: &str,
         reports: &[CandidateReport],
         branch_id: &str,
@@ -601,7 +621,13 @@ impl EvaluateCandidatesHandler {
             .saturating_sub(header_chars)
             / reports.len().max(1);
         let per_candidate_diff_budget = per_candidate_budget.saturating_sub(1_600).max(2_400);
+        let mut focus_files: Vec<String> = Vec::new();
         for report in reports {
+            for path in &report.files_changed {
+                if !focus_files.contains(path) && focus_files.len() < 24 {
+                    focus_files.push(path.clone());
+                }
+            }
             let verify_line = match &report.verify {
                 Some(v) => format!(
                     "passed={}, exit={:?}, duration_ms={}, zero_test={}, hides_failure={}, timed_out={}\nOutput excerpt:\n{}",
@@ -627,35 +653,41 @@ impl EvaluateCandidatesHandler {
                 clip_chars(&report.diff_excerpt, per_candidate_diff_budget)
             ));
         }
-        let request = AuxiliaryRequest {
-            system: Some(JUDGE_SYSTEM_PROMPT.to_owned()),
-            messages: vec![Message {
-                role: Role::User,
-                content: MessageContent::Parts(vec![MessagePart::Text {
-                    provider_metadata: None,
-                    text: clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET),
-                    start_time: None,
-                    end_time: None,
-                }]),
-            }],
-            max_output_tokens: Some(2_048),
-            session_id: Some(self.session_id.clone()),
-            reasoning_effort: Some("high".to_owned()),
+        let enable_tools = config.effective_tool_enabled_critic();
+        let judge_system = if enable_tools {
+            format!(
+                "{JUDGE_SYSTEM_PROMPT}\n\nYou have read-only workspace inspection tools on the base repository (up to 3 rounds). Use them when needed to inspect untouched callers, type contracts, or test assertions before choosing WINNER."
+            )
+        } else {
+            JUDGE_SYSTEM_PROMPT.to_owned()
         };
-        let step_cancel = cancel.child_token();
-        let reply = match tokio::time::timeout(
-            JUDGE_TIMEOUT,
-            auxiliary
-                .0
-                .complete(judge_model.clone(), request, step_cancel.clone()),
+        let judge_timeout = if enable_tools {
+            JUDGE_TIMEOUT.max(Duration::from_secs(90))
+        } else {
+            JUDGE_TIMEOUT
+        };
+        let outcome = super::critic_tools::run_tool_enabled_audit(
+            auxiliary,
+            super::critic_tools::ToolAuditParams {
+                cwd: repo_root.to_path_buf(),
+                session_id: self.session_id.clone(),
+                model: judge_model.clone(),
+                system_prompt: judge_system,
+                initial_prompt: clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET),
+                reasoning_effort: "high".to_owned(),
+                max_output_tokens: 2_048,
+                max_tool_rounds: if enable_tools { 3 } else { 0 },
+                total_timeout: judge_timeout,
+                enable_tools,
+                task_base_head: Some(base_head.to_owned()),
+                focus_files,
+            },
+            cancel.child_token(),
         )
-        .await
-        {
-            Ok(Ok(reply)) if !reply.text.trim().is_empty() => reply.text.trim().to_owned(),
-            _ => {
-                step_cancel.cancel();
-                return None;
-            }
+        .await;
+        let reply = match outcome {
+            Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_owned(),
+            _ => return None,
         };
         Some((
             format!("{}/{}", judge_model.provider_id, judge_model.model_id),
@@ -1029,22 +1061,45 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
                     skipped_noisy.join(", ")
                 ));
             }
-            let remaining = MAX_CANDIDATE_DIFF_CHARS.saturating_sub(out.chars().count());
+            let reserve_footer = 300usize;
+            let remaining = MAX_CANDIDATE_DIFF_CHARS
+                .saturating_sub(out.chars().count())
+                .saturating_sub(reserve_footer);
             let per_section_cap = if sections.is_empty() {
                 remaining
             } else {
                 (remaining / sections.len()).max(1_600)
             };
             let mut used = 0usize;
-            for (_, _, body) in sections {
+            let mut omitted_files = Vec::new();
+            for (_, path, body) in sections {
                 if used >= remaining {
-                    break;
+                    omitted_files.push(path);
+                    continue;
                 }
                 let budget = (remaining - used).min(per_section_cap);
                 let chunk = clip_chars(body.trim(), budget);
                 used += chunk.chars().count() + 2;
                 out.push_str(&chunk);
                 out.push_str("\n\n");
+            }
+            if !omitted_files.is_empty() {
+                let preview: Vec<&str> = omitted_files.iter().take(12).map(String::as_str).collect();
+                let extra = omitted_files.len().saturating_sub(preview.len());
+                if extra > 0 {
+                    out.push_str(&format!(
+                        "[Omitted diffs for {} file(s) due to budget: {}, ... +{} more]\n",
+                        omitted_files.len(),
+                        preview.join(", "),
+                        extra
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "[Omitted diffs for {} file(s) due to budget: {}]\n",
+                        omitted_files.len(),
+                        preview.join(", ")
+                    ));
+                }
             }
             clip_chars(out.trim(), MAX_CANDIDATE_DIFF_CHARS)
         }
@@ -1151,7 +1206,12 @@ async fn run_verify_command(
             }
             let exit_code = status.code();
             let zero_test = status.success() && is_zero_test_false_pass(command, &combined);
-            let hides_failure = status.success() && shell_hides_failure(command, &combined);
+            let hides_failure = status.success()
+                && super::shell_hides_failure_with_files(
+                    command,
+                    &std::collections::BTreeSet::new(),
+                    true,
+                );
             let passed = status.success() && !zero_test && !hides_failure;
             // Keep the tail of output (where test summaries & errors live).
             let excerpt = tail_chars(combined.trim(), MAX_VERIFY_OUTPUT_CHARS);

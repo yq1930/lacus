@@ -6,7 +6,7 @@
 //! operation is still in the model's context (#524).
 
 use super::files::{requested_encoding_matches, resolve_path};
-use crate::{history::chain_by_id, host::HostError};
+use crate::{history::chain_by_id_tail, host::HostError};
 use lacus_agent_runtime::{
     Names, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryOrderBy,
     TimelineQueryPredicate, TimelineQueryScope,
@@ -351,12 +351,16 @@ impl FileReads {
     async fn scan_hydration(
         &self,
     ) -> Result<(Vec<HydratedRecord>, Option<(u64, Option<u64>)>, u64), HostError> {
+        // Snapshot committed before querying with `include_publishing: true` so
+        // every event at or below `committed` is visible to the queries below
+        // and `compaction_checked_seq` never skips an unpublished compaction.
+        let committed = self.timeline.committed();
         let compaction = self
             .timeline
             .query(TimelineQuery {
                 omit_request_bodies: true,
                 scope: TimelineQueryScope::Branch,
-                include_publishing: false,
+                include_publishing: true,
                 from_event: None,
                 from_sequence: None,
                 order_by: TimelineQueryOrderBy::Sequence,
@@ -394,7 +398,7 @@ impl FileReads {
                 .query(TimelineQuery {
                     omit_request_bodies: true,
                     scope: TimelineQueryScope::Branch,
-                    include_publishing: false,
+                    include_publishing: true,
                     from_event: None,
                     from_sequence: from_sequence.filter(|sequence| *sequence > 0),
                     order_by: TimelineQueryOrderBy::Sequence,
@@ -439,7 +443,7 @@ impl FileReads {
             };
             from_sequence = Some(next);
         }
-        Ok((records, latest_compaction, self.timeline.committed()))
+        Ok((records, latest_compaction, committed))
     }
     /// The binding `edit` may use: it checks the model's `oldText` against the
     /// file itself, so a compaction does not take it away (#524).
@@ -925,7 +929,7 @@ impl FileReads {
     async fn compaction_cut(&self, retain_from: &str) -> Result<Option<u64>, HostError> {
         let cut = self
             .timeline
-            .query(chain_by_id(retain_from))
+            .query(chain_by_id_tail(retain_from, true))
             .await
             .map_err(|error| {
                 HostError::failed(format!("Failed to read the branch timeline: {error}"))
@@ -949,7 +953,7 @@ impl FileReads {
                 .query(TimelineQuery {
                     omit_request_bodies: false,
                     scope: TimelineQueryScope::Branch,
-                    include_publishing: false,
+                    include_publishing: true,
                     from_event: None,
                     from_sequence: before,
                     order_by: TimelineQueryOrderBy::Sequence,

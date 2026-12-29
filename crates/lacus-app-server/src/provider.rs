@@ -1509,7 +1509,9 @@ impl ProviderService {
         self.owned(&CancellationToken::new(), move |_| {
             Box::pin(async move {
                 db.run(move |connection| {
-                    let tx = connection.transaction().map_err(storage)?;
+                    let tx = connection
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(storage)?;
                     let rows = {
                         let mut query = tx
                             .prepare("SELECT provider_id,version,record FROM providers ")
@@ -2094,7 +2096,8 @@ impl ProviderService {
             Box::pin(async move {
                 db.run(move |connection| {
                     Ok((|| -> Result<_, ProviderError> {
-                        let tx = connection.transaction()?;
+                        let tx = connection
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                         let mut record =
                             read_static(&tx, &provider_id)?.ok_or(ProviderError::NotFound)?;
                         if record.version != expected_version {
@@ -2254,7 +2257,9 @@ impl ProviderService {
                 Box::pin(async move {
                     db.run(move |connection| {
                         Ok((|| -> Result<_, ProviderError> {
-                            let tx = connection.transaction()?;
+                            let tx = connection.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
                             let old = read_catalog(&tx, &provider_id)?;
                             if old.as_ref().map(|record| record.version) != expected_version {
                                 return Err(ProviderError::Conflict(
@@ -2370,7 +2375,8 @@ impl ProviderService {
         let db = self.db.clone();
         self.owned(cancel, move |_| Box::pin(async move {
             db.run(move |connection| Ok((|| -> Result<_, ProviderError> {
-                let tx = connection.transaction()?;
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let version: Option<u32> = tx.query_row("SELECT version FROM provider_selections WHERE scope=?1", [&scope], |row| row.get(0)).optional()?;
                 if version != expected_version { return Err(ProviderError::Conflict("Selection version changed".into())); }
                 let version = version.unwrap_or(0).checked_add(1).ok_or(ProviderError::Failed)?;

@@ -1104,6 +1104,7 @@ async fn track(
     let mut interrupted = false;
     let mut stopped = false;
     let mut stop_sent_at: Option<DateTime<Utc>> = None;
+    let mut withdraw_started_at: Option<DateTime<Utc>> = None;
     let mut withdraw_for_timeout = false;
     loop {
         let mut cutoff: Option<u64> = None;
@@ -1133,6 +1134,7 @@ async fn track(
             };
             let events: Vec<AgentEvent> = serde_json::from_value(page["events"].clone())
                 .map_err(|error| SchedulerError::invalid_data(error.to_string()))?;
+            let page_empty = events.is_empty();
             let through = page["through"].as_u64();
             cutoff = cutoff.or(through);
             if let Some(last) = events.last() {
@@ -1187,7 +1189,9 @@ async fn track(
                     _ => {}
                 }
             }
-            if !(through.is_some_and(|through| after.is_some_and(|after| after < through))) {
+            if page_empty
+                || !(through.is_some_and(|through| after.is_some_and(|after| after < through)))
+            {
                 break;
             }
         }
@@ -1204,6 +1208,7 @@ async fn track(
                 return finish(shared, run_id, RunState::TimedOut, "timed_out".into()).await;
             }
             if !consumed {
+                let started = *withdraw_started_at.get_or_insert_with(Utc::now);
                 let withdrawn = sessions(
                     shared.sessions.as_ref(),
                     "withdraw",
@@ -1211,16 +1216,27 @@ async fn track(
                         "reason": TIMEOUT_REASON}),
                 )
                 .await;
-                if let Ok(Ok(value)) = &withdrawn
-                    && value["status"] == json!("deleted")
-                {
-                    return finish(
-                        shared,
-                        run_id,
-                        RunState::TimedOut,
-                        "withdrawn_at_deadline".into(),
-                    )
-                    .await;
+                match &withdrawn {
+                    Ok(Ok(value)) if value["status"] == json!("deleted") => {
+                        return finish(
+                            shared,
+                            run_id,
+                            RunState::TimedOut,
+                            "withdrawn_at_deadline".into(),
+                        )
+                        .await;
+                    }
+                    Ok(Err(code)) if !is_reloading(code) => {
+                        return finish(shared, run_id, RunState::TimedOut, "timed_out".into())
+                            .await;
+                    }
+                    _ if Utc::now() >= started + Duration::seconds(STOP_GRACE_SECONDS) => {
+                        // Bound retries when withdraw keeps returning `notHeld` or transient
+                        // errors so an unconsumed input never leaks a concurrency slot.
+                        return finish(shared, run_id, RunState::TimedOut, "timed_out".into())
+                            .await;
+                    }
+                    _ => {}
                 }
             } else {
                 match sessions(

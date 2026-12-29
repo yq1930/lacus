@@ -903,7 +903,7 @@ impl Owner {
                             {
                                 return Ok(());
                             }
-                            fold::decide_evaluated_continuation(&state.fold, limit)
+                            fold::decide_evaluated_continuation(&state.fold, evaluation, limit)
                         };
                         let Some(decision) = decision else {
                             return Ok(());

@@ -166,58 +166,146 @@ export function thoughtLine(content: string): string {
   return line.length <= PREVIEW_CHARS ? line : `${line.slice(0, PREVIEW_CHARS - 1)}…`
 }
 
-function scanThoughtHeading(text: string, position: "first" | "last"): string {
-  let found = ""
-  let inFence = false
-  for (const rawLine of text.split("\n")) {
-    const trimmed = rawLine.trim()
-    if (/^(```|~~~)/.test(trimmed)) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence || trimmed === "") continue
-    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed)
-    const boldMatch = headingMatch === null ? /^\*\*([^*\n]{2,90})\*\*[:：]?$/.exec(trimmed) : null
-    const raw = headingMatch?.[1] ?? boldMatch?.[1]
-    if (raw === undefined) continue
-    const clean = raw
-      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-      .replace(/[*_`~]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (clean === "") continue
-    if (position === "first") return clipSummary(clean)
-    found = clean
-  }
-  return found === "" ? "" : clipSummary(found)
+function extractHeadingFromLine(rawLine: string): string | undefined {
+  const trimmed = rawLine.trim()
+  if (trimmed === "") return undefined
+  const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed)
+  const boldMatch = headingMatch === null ? /^\*\*([^*\n]{2,90})\*\*[:：]?$/.exec(trimmed) : null
+  const raw = headingMatch?.[1] ?? boldMatch?.[1]
+  if (raw === undefined) return undefined
+  const clean = raw
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[*_`~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  return clean === "" ? undefined : clean
 }
 
-/** How many fenced code blocks `text` opens or closes, one per line that starts with a fence. */
-function fenceCount(text: string): number {
-  return text.match(/^\s*(?:```|~~~)/gm)?.length ?? 0
+function scanThoughtHeadingFirst(text: string): string {
+  let inFence = false
+  let pos = 0
+  while (pos <= text.length) {
+    const nl = text.indexOf("\n", pos)
+    const end = nl === -1 ? text.length : nl
+    const line = text.slice(pos, end)
+    const trimmed = line.trim()
+    if (/^(```|~~~)/.test(trimmed)) {
+      inFence = !inFence
+    } else if (!inFence) {
+      const hit = extractHeadingFromLine(trimmed)
+      if (hit !== undefined) return clipSummary(hit)
+    }
+    if (nl === -1) break
+    pos = nl + 1
+  }
+  return ""
+}
+
+type ThoughtHeadingScanCache = {
+  /** Exact input string of the most recent query (for O(1) duplicate hits per frame). */
+  lastContent: string
+  lastResult: string
+  /** Committed complete-line prefix (`text.slice(0, committedLen)` ends with `\n` or is empty). */
+  committedPrefix: string
+  committedLen: number
+  committedInFence: boolean
+  committedHeading: string
+}
+
+const HEADING_CACHE_LIMIT = 8
+const headingCache: ThoughtHeadingScanCache[] = []
+
+function scanThoughtHeadingLastIncremental(content: string): string {
+  for (let i = headingCache.length - 1; i >= 0; i--) {
+    const entry = headingCache[i]!
+    if (entry.lastContent === content) {
+      if (i !== headingCache.length - 1) {
+        headingCache.splice(i, 1)
+        headingCache.push(entry)
+      }
+      return entry.lastResult
+    }
+  }
+
+  let matchedIndex = -1
+  for (let i = headingCache.length - 1; i >= 0; i--) {
+    const entry = headingCache[i]!
+    if (
+      entry.committedLen > 0
+      && content.length >= entry.committedLen
+      && content.startsWith(entry.committedPrefix)
+    ) {
+      matchedIndex = i
+      break
+    }
+  }
+
+  let pos = 0
+  let inFence = false
+  let committedHeading = ""
+  if (matchedIndex >= 0) {
+    const entry = headingCache[matchedIndex]!
+    pos = entry.committedLen
+    inFence = entry.committedInFence
+    committedHeading = entry.committedHeading
+  }
+
+  let committedLen = pos
+  let committedInFence = inFence
+  let tailHeading = committedHeading
+
+  while (pos <= content.length) {
+    const nl = content.indexOf("\n", pos)
+    const isCompleteLine = nl !== -1
+    const end = isCompleteLine ? nl : content.length
+    const line = content.slice(pos, end)
+    const trimmed = line.trim()
+    if (/^(```|~~~)/.test(trimmed)) {
+      inFence = !inFence
+    } else if (!inFence) {
+      const hit = extractHeadingFromLine(trimmed)
+      if (hit !== undefined) tailHeading = hit
+    }
+    if (isCompleteLine) {
+      committedLen = nl + 1
+      committedInFence = inFence
+      committedHeading = tailHeading
+      pos = nl + 1
+    } else {
+      break
+    }
+  }
+
+  const lastResult = tailHeading === "" ? "" : clipSummary(tailHeading)
+  const nextEntry: ThoughtHeadingScanCache = {
+    lastContent: content,
+    lastResult,
+    committedPrefix: committedLen > 0 ? content.slice(0, committedLen) : "",
+    committedLen,
+    committedInFence,
+    committedHeading,
+  }
+  if (matchedIndex >= 0) {
+    headingCache.splice(matchedIndex, 1)
+  } else if (headingCache.length >= HEADING_CACHE_LIMIT) {
+    headingCache.shift()
+  }
+  headingCache.push(nextEntry)
+  return lastResult
 }
 
 /** A Markdown heading or standalone bold section title inside a thought, first or latest. */
 export function thoughtHeading(content: string, position: "first" | "last" = "last"): string {
-  if (content.length > THOUGHT_SCAN_WINDOW) {
-    if (position === "last") {
-      const start = content.indexOf("\n", content.length - THOUGHT_SCAN_WINDOW)
-      if (start >= 0) {
-        const tail = content.slice(start + 1)
-        // The tail scan starts outside a fence only when neither it nor the text before it leaves one open.
-        if (fenceCount(tail) % 2 === 0 && fenceCount(content.slice(0, start + 1)) % 2 === 0) {
-          const hit = scanThoughtHeading(tail, "last")
-          if (hit !== "") return hit
-        }
-      }
-    } else {
-      const end = content.lastIndexOf("\n", THOUGHT_SCAN_WINDOW)
-      const head = end > 0 ? content.slice(0, end) : content.slice(0, THOUGHT_SCAN_WINDOW)
-      const hit = scanThoughtHeading(head, "first")
-      if (hit !== "") return hit
-    }
+  if (position === "last") {
+    return scanThoughtHeadingLastIncremental(content)
   }
-  return scanThoughtHeading(content, position)
+  if (content.length > THOUGHT_SCAN_WINDOW) {
+    const end = content.lastIndexOf("\n", THOUGHT_SCAN_WINDOW)
+    const head = end > 0 ? content.slice(0, end) : content.slice(0, THOUGHT_SCAN_WINDOW)
+    const hit = scanThoughtHeadingFirst(head)
+    if (hit !== "") return hit
+  }
+  return scanThoughtHeadingFirst(content)
 }
 
 function summaryLines(text: string): string[] {

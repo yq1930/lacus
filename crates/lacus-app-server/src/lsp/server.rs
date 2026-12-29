@@ -655,6 +655,12 @@ impl Server {
                 .map(|(uri, doc)| (uri.clone(), doc.disk_len, doc.disk_mtime, doc.hash, doc.version))
                 .collect()
         };
+        // Snapshot diagnostics baseline for `query.uri` BEFORE syncing other
+        // documents so a fast LSP that publishes updated diagnostics while
+        // `other_uri`'s didChange/didSave is in flight is still treated as fresh.
+        let pre_workspace_rev = self.cached_diagnostics_rev(&key);
+        let pre_workspace_time = Instant::now();
+        let mut workspace_changed = false;
         for (other_uri, prev_len, prev_mtime, prev_hash, prev_version) in other_uris {
             let Some(other_path) = Url::parse(&other_uri).ok().and_then(|u| u.to_file_path().ok())
             else {
@@ -674,6 +680,7 @@ impl Server {
                             Some(deadline),
                         )
                         .await;
+                    workspace_changed = true;
                 }
                 Ok(meta) => {
                     let cur_len = Some(meta.len());
@@ -699,14 +706,28 @@ impl Server {
                                     )
                                     .await
                                     .is_ok()
-                                    && let Some(doc) = documents.get_mut(&other_uri)
                                 {
-                                    doc.version = next_version;
-                                    doc.hash = new_hash;
-                                    doc.synced_at_rev = rev;
-                                    doc.synced_at_time = sync_time;
-                                    doc.disk_len = cur_len;
-                                    doc.disk_mtime = cur_mtime;
+                                    // Notify didSave too so checkOnSave servers
+                                    // (e.g. rust-analyzer) re-run cross-file checks.
+                                    let _ = self
+                                        .notify_before(
+                                            "textDocument/didSave",
+                                            json!({
+                                                "textDocument": { "uri": other_uri },
+                                                "text": text,
+                                            }),
+                                            Some(deadline),
+                                        )
+                                        .await;
+                                    if let Some(doc) = documents.get_mut(&other_uri) {
+                                        doc.version = next_version;
+                                        doc.hash = new_hash;
+                                        doc.synced_at_rev = rev;
+                                        doc.synced_at_time = sync_time;
+                                        doc.disk_len = cur_len;
+                                        doc.disk_mtime = cur_mtime;
+                                    }
+                                    workspace_changed = true;
                                 }
                             } else if let Some(doc) = documents.get_mut(&other_uri) {
                                 doc.disk_len = cur_len;
@@ -731,6 +752,17 @@ impl Server {
             document.disk_len = disk_len;
             document.disk_mtime = disk_mtime;
             if document.hash == hash {
+                if workspace_changed {
+                    document.synced_at_rev = pre_workspace_rev;
+                    document.synced_at_time = pre_workspace_time;
+                    return Ok((
+                        guard,
+                        true,
+                        u64::try_from(document.version).unwrap_or(0),
+                        pre_workspace_rev,
+                        pre_workspace_time,
+                    ));
+                }
                 return Ok((
                     guard,
                     false,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { codeToTokens } from "../../../vendor/shiki-web"
 
 /**
@@ -13,6 +14,7 @@ type CaretInfo = { line: number; column: number; selectedChars: number; selected
 const props = defineProps<{ text: string; lang?: string; wrap: boolean; label?: string; findMatches?: readonly number[]; currentFindLine?: number }>()
 const emit = defineEmits<{ "update:text": [text: string]; save: []; select: []; cancel: []; caret: [caret: CaretInfo] }>()
 const { t } = useI18n()
+const ime = useDialogImeGuard()
 const layer = ref<HTMLElement>()
 const field = ref<HTMLTextAreaElement>()
 /** The last highlighting: each line's HTML by its index, and by its text where the text is unique. */
@@ -158,29 +160,33 @@ function insert(text: string): void {
 }
 
 function onKey(event: KeyboardEvent): void {
-  // WebKit sends the Enter that commits an input method's text after
-  // compositionend, with keyCode 229.
-  if (event.isComposing || event.keyCode === 229) return
-  if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+  const composing = ime.composing.value || event.isComposing || event.keyCode === 229
+  const mod = event.metaKey || event.ctrlKey
+  if (mod && !event.altKey && event.key.toLowerCase() === "s") {
+    event.preventDefault()
+    if (!composing) emit("save")
+    return
+  }
+  // Guard unmodified Escape/Enter against active IME composition and WebKit's
+  // out-of-order post-compositionend keydown events (WebKit bug 165004) without
+  // letting the 50ms grace window drop Cmd+S or Tab.
+  if (event.key === "Escape" && !mod && !event.altKey && !event.shiftKey) {
+    if (ime.active(event)) return
     event.preventDefault()
     event.stopPropagation()
     emit("cancel")
     return
   }
-  const mod = event.metaKey || event.ctrlKey
-  if (mod && !event.altKey && event.key.toLowerCase() === "s") {
-    event.preventDefault()
-    emit("save")
-    return
-  }
   const element = field.value
   if (element === undefined || mod || event.altKey) return
   if (event.key === "Tab") {
+    if (composing) return
     event.preventDefault()
     if (event.shiftKey) outdent()
     else if (element.selectionStart !== element.selectionEnd) indentSelection()
     else insert(indent.value)
   } else if (event.key === "Enter" && !event.shiftKey) {
+    if (ime.active(event)) return
     // A new line keeps the indent of the one it breaks.
     const start = element.value.lastIndexOf("\n", element.selectionStart - 1) + 1
     const leading = /^[ \t]*/.exec(element.value.slice(start, element.selectionStart))?.[0] ?? ""
@@ -367,6 +373,9 @@ onMounted(() => { reportCaret() })
       :aria-label="label || t('files.edit')"
       @input="onInput"
       @keydown="onKey"
+      @compositionstart="ime.onCompositionStart"
+      @compositionend="ime.onCompositionEnd"
+      @blur="ime.composing.value = false"
       @select="onSelectionEvent"
       @keyup="onSelectionEvent"
       @mouseup="onSelectionEvent"

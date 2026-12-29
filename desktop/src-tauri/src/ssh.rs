@@ -113,6 +113,10 @@ pub struct Ssh {
     hosts: Mutex<Option<Vec<Host>>>,
     links: Mutex<HashMap<String, Link>>,
     connecting: Mutex<HashSet<String>>,
+    /// PIDs of in-flight `holder`/`forward` SSH children started inside
+    /// `connect()` before moving into `links`, so `quit()` can terminate them
+    /// immediately and prevent orphan SSH tunnels.
+    in_flight_children: Mutex<HashSet<u32>>,
     /// Origins the window permissions are already granted to.
     granted: Mutex<HashSet<String>>,
     /// Active background `daemon stop` threads tracked by target address, cancelled before reconnecting.
@@ -326,11 +330,12 @@ impl Ssh {
             .is_some_and(|link| link.origin == origin)
     }
 
-    /// Stops every link, waits briefly for in-flight connects, and drains pending
-    /// remote stops; Lacus is quitting or restarting for an update.
+    /// Stops every link, kills any in-flight SSH tunnel children, waits briefly
+    /// for in-flight connects, and drains pending remote stops; Lacus is
+    /// quitting or restarting for an update.
     pub fn quit(&self, app: &AppHandle) {
         self.quitting.store(true, Ordering::Release);
-        let deadline = std::time::Instant::now() + QUIT_STOP_TIMEOUT;
+        kill_in_flight_children(&self.in_flight_children);
         let hosts = self.list(app);
         let links: Vec<(String, Link)> = self.links.lock().unwrap().drain().collect();
         let stops: Vec<_> = links
@@ -350,14 +355,29 @@ impl Ssh {
                 }))
             })
             .collect();
-        for stop in stops {
-            let _ = stop.join();
-        }
-        // Give any in-flight `connect_and_show` a bounded window to observe `quitting`
-        // and hand off its remote stop before the process exits.
-        while !self.connecting.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        // Wait for remote stops up to QUIT_STOP_TIMEOUT without starving the
+        // local cleanup budget for in-flight connects and pending stops.
+        let stops_deadline = std::time::Instant::now() + QUIT_STOP_TIMEOUT;
+        while !stops.iter().all(|handle| handle.is_finished())
+            && std::time::Instant::now() < stops_deadline
+        {
             std::thread::sleep(Duration::from_millis(50));
         }
+        for stop in stops {
+            if stop.is_finished() {
+                let _ = stop.join();
+            }
+        }
+        // Give any in-flight `connect_and_show` a dedicated bounded window to
+        // observe `quitting` and finish local/remote cleanup.
+        let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !self.connecting.lock().unwrap().is_empty()
+            && std::time::Instant::now() < cleanup_deadline
+        {
+            kill_in_flight_children(&self.in_flight_children);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        kill_in_flight_children(&self.in_flight_children);
         let extra_links: Vec<(String, Link)> = self.links.lock().unwrap().drain().collect();
         for (_, link) in extra_links {
             let Link {
@@ -371,8 +391,9 @@ impl Ssh {
             let mut registry = self.pending_stops.lock().unwrap();
             registry.entries.drain(..).collect()
         };
+        let pending_deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !pending.iter().all(|entry| entry.handle.is_finished())
-            && std::time::Instant::now() < deadline
+            && std::time::Instant::now() < pending_deadline
         {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1279,15 +1300,23 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
     }
     let requested = free_port().map_err(|error| format!("本机没有空闲端口：{error}"))?;
     let mut holder = hold(host, &payload.build, requested)?;
-    let url = match started(&mut holder, quitting) {
+    let mut holder_guard = InFlightPidGuard::track(&ssh.in_flight_children, holder.id());
+    if quitting.load(Ordering::Acquire) {
+        holder_guard.disarm();
+        stop_children([&mut holder]);
+        return Err("应用正在退出。".into());
+    }
+    let url = match started(&mut holder, &mut holder_guard, quitting) {
         Ok(url) => url,
         Err(error) => {
+            holder_guard.disarm();
             stop_children([&mut holder]);
             ssh.end_remote(host, payload.build.clone());
             return Err(format!("{} 上的服务没有启动：{error}", host.name));
         }
     };
     if quitting.load(Ordering::Acquire) {
+        holder_guard.disarm();
         stop_children([&mut holder]);
         ssh.end_remote(host, payload.build.clone());
         return Err("应用正在退出。".into());
@@ -1299,11 +1328,21 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
             host.name
         ))
     } else {
-        forward(host, port).and_then(|mut forward| match answering(&mut forward, port, quitting) {
-            Ok(()) => Ok(forward),
-            Err(error) => {
+        forward(host, port).and_then(|mut forward| {
+            let mut forward_guard =
+                InFlightPidGuard::track(&ssh.in_flight_children, forward.id());
+            if quitting.load(Ordering::Acquire) {
+                forward_guard.disarm();
                 stop_children([&mut forward]);
-                Err(format!("无法转发 {} 的端口：{error}", host.name))
+                return Err("应用正在退出。".into());
+            }
+            match answering(&mut forward, &mut forward_guard, port, quitting) {
+                Ok(()) => Ok(forward),
+                Err(error) => {
+                    forward_guard.disarm();
+                    stop_children([&mut forward]);
+                    Err(format!("无法转发 {} 的端口：{error}", host.name))
+                }
             }
         })
     };
@@ -1319,6 +1358,7 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
             url,
         )),
         Err(error) => {
+            holder_guard.disarm();
             stop_children([&mut holder]);
             ssh.end_remote(host, payload.build.clone());
             Err(error)
@@ -1328,7 +1368,11 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
 
 /// The workspace URL the holder prints; its stdout is drained afterwards so
 /// it never blocks on a full pipe.
-fn started(holder: &mut Child, quitting: &std::sync::atomic::AtomicBool) -> Result<Url, String> {
+fn started(
+    holder: &mut Child,
+    holder_guard: &mut InFlightPidGuard<'_>,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<Url, String> {
     let stdout = holder.stdout.take().expect("piped stdout");
     let stderr = holder.stderr.take().expect("piped stderr");
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -1368,6 +1412,7 @@ fn started(holder: &mut Child, quitting: &std::sync::atomic::AtomicBool) -> Resu
             return Ok(url);
         }
         if let Ok(Some(_)) = holder.try_wait() {
+            holder_guard.disarm();
             std::thread::sleep(Duration::from_millis(200));
             if let Ok(url) = receiver.try_recv() {
                 return Ok(url);
@@ -1383,6 +1428,7 @@ fn started(holder: &mut Child, quitting: &std::sync::atomic::AtomicBool) -> Resu
 /// Waits until the forwarded port answers HTTP, or the forward gives up.
 fn answering(
     forward: &mut Child,
+    forward_guard: &mut InFlightPidGuard<'_>,
     port: u16,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
@@ -1392,6 +1438,7 @@ fn answering(
             return Err("应用正在退出".into());
         }
         if let Ok(Some(_)) = forward.try_wait() {
+            forward_guard.disarm();
             let mut stderr = Vec::new();
             if let Some(mut pipe) = forward.stderr.take() {
                 let _ = pipe.read_to_end(&mut stderr);
@@ -1411,15 +1458,58 @@ fn answering(
     Err("超时".into())
 }
 
+struct InFlightPidGuard<'a> {
+    registry: &'a Mutex<HashSet<u32>>,
+    pid: Option<u32>,
+}
+
+impl<'a> InFlightPidGuard<'a> {
+    fn track(registry: &'a Mutex<HashSet<u32>>, pid: u32) -> Self {
+        registry.lock().unwrap().insert(pid);
+        Self {
+            registry,
+            pid: Some(pid),
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            self.registry.lock().unwrap().remove(&pid);
+        }
+    }
+}
+
+impl Drop for InFlightPidGuard<'_> {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+fn kill_in_flight_children(registry: &Mutex<HashSet<u32>>) {
+    let pids: Vec<u32> = registry.lock().unwrap().iter().copied().collect();
+    #[cfg(unix)]
+    for pid in pids {
+        if let Ok(raw) = libc::pid_t::try_from(pid)
+            && raw > 0
+        {
+            unsafe {
+                libc::kill(raw, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pids;
+}
+
 fn http_answers(port: u16) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_secs(2),
+        Duration::from_millis(500),
     ) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
     if stream
         .write_all(format!("HEAD / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
         .is_err()

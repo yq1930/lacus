@@ -760,14 +760,17 @@ async fn offload(
 }
 
 /// Fast, dependency-free symbol outline for offloaded source files so the
-/// model can jump directly to the target function/type with `offset`/`limit`.
+/// model can jump directly to any function/type across the full file with
+/// `offset`/`limit`.
 fn compact_source_outline(content: &str) -> Option<String> {
-    const MAX_OUTLINE_ITEMS: usize = 40;
+    const MAX_OUTLINE_ITEMS: usize = 50;
+    const MAX_TOP_LEVEL_RESERVED: usize = 30;
     const MAX_LINE_CHARS: usize = 100;
-    let mut items = Vec::new();
-    let mut total = 0usize;
-    let mut md_headings = Vec::new();
-    let mut md_total = 0usize;
+
+    let mut items: Vec<(bool, String)> = Vec::new();
+    let mut md_headings: Vec<String> = Vec::new();
+    let mut current_scope: Option<String> = None;
+
     for raw_line in content.split('\n') {
         let (line_no, code) = match raw_line.split_once('\t') {
             Some((num, rest)) if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) => {
@@ -785,11 +788,8 @@ fn compact_source_outline(content: &str) -> Option<String> {
                 || trimmed.starts_with("## ")
                 || trimmed.starts_with("### "))
         {
-            md_total += 1;
-            if md_headings.len() < MAX_OUTLINE_ITEMS {
-                let clipped: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
-                md_headings.push(format!("L{line_no}: {clipped}"));
-            }
+            let clipped: String = trimmed.chars().take(MAX_LINE_CHARS).collect();
+            md_headings.push(format!("L{line_no}: {clipped}"));
             continue;
         }
         if indent > 8 || trimmed.starts_with('#') {
@@ -798,26 +798,165 @@ fn compact_source_outline(content: &str) -> Option<String> {
         if !looks_like_symbol_declaration(trimmed) {
             continue;
         }
-        total += 1;
-        if items.len() < MAX_OUTLINE_ITEMS {
-            let summary = trimmed.split('{').next().unwrap_or(trimmed).trim_end();
-            let clipped: String = summary.chars().take(MAX_LINE_CHARS).collect();
-            items.push(format!("L{line_no}: {clipped}"));
+        let is_top_level = indent == 0;
+        if is_top_level {
+            current_scope = extract_scope_label(trimmed);
         }
+        let summary = trimmed.split('{').next().unwrap_or(trimmed).trim_end();
+        let clipped: String = summary.chars().take(MAX_LINE_CHARS).collect();
+        let formatted = if !is_top_level {
+            if let Some(scope) = current_scope.as_deref() {
+                format!("L{line_no}:   [{scope}] {clipped}")
+            } else {
+                format!("L{line_no}:   {clipped}")
+            }
+        } else {
+            format!("L{line_no}: {clipped}")
+        };
+        items.push((is_top_level, formatted));
     }
+
     if items.len() < 3 {
         if md_headings.len() >= 3 {
-            if md_total > md_headings.len() {
-                md_headings.push(format!("… ({} more headings)", md_total - md_headings.len()));
+            let total = md_headings.len();
+            let mut selected = select_evenly_spaced(md_headings, MAX_OUTLINE_ITEMS);
+            if total > selected.len() {
+                selected.push(format!(
+                    "… ({} more headings across file; use offset/limit to read any section)",
+                    total - selected.len()
+                ));
             }
-            return Some(md_headings.join("\n"));
+            return Some(selected.join("\n"));
         }
         return None;
     }
-    if total > items.len() {
-        items.push(format!("… ({} more declarations)", total - items.len()));
+
+    let total = items.len();
+    let mut selected = select_outline_items(items, MAX_OUTLINE_ITEMS, MAX_TOP_LEVEL_RESERVED);
+    if total > selected.len() {
+        selected.push(format!(
+            "… ({} more declarations across file; use offset/limit to read any section)",
+            total - selected.len()
+        ));
     }
-    Some(items.join("\n"))
+    Some(selected.join("\n"))
+}
+
+fn extract_scope_label(trimmed: &str) -> Option<String> {
+    const CONTAINER_PREFIXES: &[&str] = &[
+        "impl ",
+        "impl<",
+        "pub struct ",
+        "pub(crate) struct ",
+        "struct ",
+        "pub enum ",
+        "pub(crate) enum ",
+        "enum ",
+        "pub trait ",
+        "pub(crate) trait ",
+        "trait ",
+        "pub mod ",
+        "mod ",
+        "export class ",
+        "export default class ",
+        "export abstract class ",
+        "class ",
+        "export interface ",
+        "interface ",
+    ];
+    if !CONTAINER_PREFIXES
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return None;
+    }
+    let header = trimmed
+        .split('{')
+        .next()
+        .unwrap_or(trimmed)
+        .split(" where ")
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ';');
+    let label: String = header.chars().take(36).collect();
+    (!label.is_empty()).then_some(label)
+}
+
+fn pick_evenly(indices: &[usize], quota: usize, chosen: &mut [bool]) -> usize {
+    if quota == 0 || indices.is_empty() {
+        return 0;
+    }
+    if indices.len() <= quota {
+        for &idx in indices {
+            chosen[idx] = true;
+        }
+        return indices.len();
+    }
+    if quota == 1 {
+        chosen[indices[0]] = true;
+        return 1;
+    }
+    let last = indices.len() - 1;
+    let mut picked = 0;
+    for slot in 0..quota {
+        let pos = slot * last / (quota - 1);
+        let idx = indices[pos];
+        if !chosen[idx] {
+            chosen[idx] = true;
+            picked += 1;
+        }
+    }
+    picked
+}
+
+fn select_evenly_spaced(items: Vec<String>, limit: usize) -> Vec<String> {
+    if items.len() <= limit {
+        return items;
+    }
+    let mut chosen = vec![false; items.len()];
+    let all: Vec<usize> = (0..items.len()).collect();
+    pick_evenly(&all, limit, &mut chosen);
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, line)| chosen[idx].then_some(line))
+        .collect()
+}
+
+fn select_outline_items(
+    items: Vec<(bool, String)>,
+    limit: usize,
+    top_level_reserved: usize,
+) -> Vec<String> {
+    if items.len() <= limit {
+        return items.into_iter().map(|(_, line)| line).collect();
+    }
+    let len = items.len();
+    let mut chosen = vec![false; len];
+    // Always anchor the very first and last declarations in the file.
+    chosen[0] = true;
+    chosen[len - 1] = true;
+    let mut count = 2usize;
+
+    let top_level: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (is_top, _))| (*is_top && !chosen[idx]).then_some(idx))
+        .collect();
+    let top_quota = top_level_reserved.min(limit.saturating_sub(count));
+    count += pick_evenly(&top_level, top_quota, &mut chosen);
+
+    let remaining_slots = limit.saturating_sub(count);
+    if remaining_slots > 0 {
+        let rest: Vec<usize> = (0..len).filter(|&idx| !chosen[idx]).collect();
+        pick_evenly(&rest, remaining_slots, &mut chosen);
+    }
+
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (_, line))| chosen[idx].then_some(line))
+        .collect()
 }
 
 fn looks_like_symbol_declaration(trimmed: &str) -> bool {

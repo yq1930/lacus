@@ -205,7 +205,9 @@ impl ProviderService {
                     .db
                     .run(move |db| {
                         Ok((|| -> Result<_, ProviderError> {
-                            let tx = db.transaction()?;
+                            let tx = db.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
                             let current = read_static(&tx, &provider_id)?
                                 .map(serde_json::to_value)
                                 .transpose()?;

@@ -292,14 +292,21 @@ impl Output {
             && self.committed_thinking.is_empty()
             && self.started.is_empty()
     }
-    /// Clears ephemeral uncommitted thinking progress so a clean transport
-    /// retry begins without stale partial thinking fragments.
+    /// Clears ephemeral uncommitted thinking and buffered whitespace/text
+    /// progress so a clean transport or empty-reply retry begins cleanly.
     fn reset_uncommitted_progress(&mut self) {
+        self.text.clear();
+        self.text_part_id = None;
+        self.text_part_committed = false;
+        self.text_since = None;
         self.thinking_part_id = None;
         self.thinking_part_committed = false;
         self.gate.reset_received();
         self.progress.update(|progress| {
             if progress.request_id.as_deref() == Some(self.scope.request_id.as_str()) {
+                progress.text.clear();
+                progress.text_part_id = None;
+                progress.text_offset = 0;
                 progress.thinking.clear();
                 progress.thinking_part_id = None;
                 progress.thinking_offset = 0;
@@ -581,7 +588,13 @@ pub(crate) async fn consume_output(
     let mut result = parse_output(&mut stream, output, cancel.clone(), replay_safe).await;
     if result.is_err() {
         cancel.cancel();
-        let _ = output.flush_text();
+        // Do not commit pure-whitespace buffered text when nothing has been
+        // committed yet: doing so pollutes the timeline with a blank
+        // `step/text` and breaks transparent retry for `EMPTY_REPLY` /
+        // truncated / transient failures.
+        if !(output.committed_nothing() && output.text.trim().is_empty()) {
+            let _ = output.flush_text();
+        }
         while stream.next().await.is_some() {}
     }
     // A reply cut off before any committed timeline event (including during
@@ -593,7 +606,7 @@ pub(crate) async fn consume_output(
     }) = &mut result
     {
         let uncommitted_only =
-            output.committed_nothing() && !output.committed_usage && output.text.is_empty();
+            output.committed_nothing() && !output.committed_usage && output.text.trim().is_empty();
         if (*replay_safe || uncommitted_only) && facts.truncated() {
             facts.transient = true;
             *replay_safe = true;
@@ -811,10 +824,13 @@ async fn parse_output(
                         "Provider stop reason does not match tool output",
                     ));
                 }
-                output.flush_text()?;
-                if output.started.is_empty() && output.committed_text.trim().is_empty() {
+                if output.started.is_empty()
+                    && output.committed_text.trim().is_empty()
+                    && output.text.trim().is_empty()
+                {
                     return Err(empty_reply());
                 }
+                output.flush_text()?;
                 finish = Some(match reason {
                     ModelStopReason::EndTurn => FinishReason::EndTurn,
                     ModelStopReason::ToolUse => FinishReason::ToolUse,

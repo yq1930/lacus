@@ -446,6 +446,7 @@ export const useChatStore = defineStore("chat", () => {
     const seq = ++channel.syncSeq
     const wasLive = channel.live
     channel.syncing = true
+    channel.stale = false
     channel.olderRequest = undefined
     const { view } = channel
     view.syncing = true
@@ -480,7 +481,7 @@ export const useChatStore = defineStore("chat", () => {
       const mainRequest = channel.main.projection.cursor === 0 && channel.history === undefined
         && useConnectionStore().supports("session.history.latestTurn")
         && useConnectionStore().supports("session.history.stateBefore")
-        ? openWindow(channel)
+        ? openWindow(channel, seq)
         : loadHistory(channel, MAIN_BRANCH, seq)
       const [methods, main, permission] = await Promise.all([
         sessionMethods(view.sessionId),
@@ -493,6 +494,8 @@ export const useChatStore = defineStore("chat", () => {
         if (main === "failed" && view.status !== "closed") {
           view.status = "failed"
           view.error = channel.main.error
+        } else if (main === "lost" && view.status !== "closed") {
+          channel.stale = true
         }
         return
       }
@@ -614,6 +617,7 @@ export const useChatStore = defineStore("chat", () => {
     view.lastAuditOutcome = undefined
     view.retry = undefined
     clearRunFinishedTimer(channel)
+    view.hasOlder = false
     view.loadingOlder = false
     const ui = useUiStore()
     const isVisible = ui.viewingSessionId === view.sessionId || ui.visibleSplitSessionId === view.sessionId
@@ -904,9 +908,12 @@ export const useChatStore = defineStore("chat", () => {
     }
   }
 
-  async function openWindow(channel: Channel): Promise<"ok"> {
+  async function openWindow(channel: Channel, seq: number): Promise<"ok" | "lost"> {
     const sessionId = channel.view.sessionId
+    const current = (): boolean =>
+      seq === channel.syncSeq && channels.get(sessionId) === channel && channel.view.status !== "closed"
     const latest = await turnWindow(sessionId)
+    if (!current()) return "lost"
     const state: SessionEvent[] = []
     let after = 0
     while (after < latest.before - 1) {
@@ -914,6 +921,7 @@ export const useChatStore = defineStore("chat", () => {
         sessionId, branchId: MAIN_BRANCH, stateBefore: latest.before,
         through: latest.through, after, limit: HISTORY_PAGE,
       }, readHistory, HISTORY_TIMEOUT_MS)
+      if (!current()) return "lost"
       if (page.through !== latest.through || page.nextAfter <= after || page.nextAfter >= latest.before) {
         throw new ProtocolError("Invalid workspace state cursor")
       }
@@ -921,6 +929,7 @@ export const useChatStore = defineStore("chat", () => {
       after = page.nextAfter
       if (page.done) break
     }
+    if (!current()) return "lost"
     for (const event of state) {
       channel.lines.apply(MAIN_BRANCH, event)
       applyFact(channel, MAIN_BRANCH, channel.main, event, false)

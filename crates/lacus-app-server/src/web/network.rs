@@ -1059,18 +1059,18 @@ async fn send_once(
             };
         }
         let resolved = resolve_addresses(&host, cancel).await;
-        // Preserve Fake-IP (`198.18.0.0/15`, e.g. Clash/Mihomo/Surge) and
-        // domain-routed proxy tunneling for resolved public hosts (Web.md A15),
-        // while refusing to blindly tunnel unresolvable (`dns_failed`) hostnames
-        // so private internal names cannot bypass local DNS SSRF validation.
+        // Only Fake-IP synthetic DNS (`198.18.0.0/15`, e.g. Clash/Mihomo/Surge)
+        // must tunnel by hostname because a proxy cannot connect to a local
+        // Fake-IP literal. Normal public domains pin the locally validated IP
+        // via `open_tunnel(proxy, ip, port)` (while keeping HTTP `Host` and TLS
+        // SNI as `&host`) so DNS rebinding / split-horizon cannot bypass SSRF
+        // validation through a proxy.
         let use_host_tunnel = if proxy.is_some() && is_tunnel_hostname(&host) {
             match &resolved {
                 Ok(ips) => {
                     let all_benchmark = !ips.is_empty()
                         && ips.iter().all(|ip| BENCHMARK_V4.matches(effective_ip(*ip)));
-                    let all_public =
-                        !ips.is_empty() && ips.iter().all(|ip| is_public_ip(*ip));
-                    if all_benchmark || all_public {
+                    if all_benchmark {
                         true
                     } else {
                         policy.check(ips)?;

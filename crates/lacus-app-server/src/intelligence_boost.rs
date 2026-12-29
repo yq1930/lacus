@@ -1251,14 +1251,14 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     let cwd = Path::new(&head_owner.cwd);
                                     let (sha, dirty) = tokio::join!(
                                         resolve_git_head(cwd, &head_owner.stop),
-                                        resolve_git_dirty_files(cwd, &head_owner.stop)
+                                        resolve_git_dirty_fingerprints(cwd, &head_owner.stop)
                                     );
                                     let mut state = head_owner.state.lock().unwrap();
                                     if state.task_base_head.is_none() {
                                         state.task_base_head = sha;
                                     }
                                     if state.task_baseline_dirty.is_none() {
-                                        state.task_baseline_dirty = dirty;
+                                        state.task_baseline_dirty = dirty.map(|(fp, _)| fp);
                                     }
                                 });
                             }
@@ -1328,7 +1328,7 @@ struct BranchFold {
     cwd: String,
     is_member: bool,
     task_base_head: Option<String>,
-    task_baseline_dirty: Option<BTreeSet<String>>,
+    task_baseline_dirty: Option<BTreeMap<String, [u8; 32]>>,
     last_seq: u64,
     turn_start_seq: u64,
     interrupted_seq: u64,
@@ -1345,10 +1345,15 @@ struct BranchFold {
     gate_follow_ups: u8,
     critic_follow_ups: u8,
     last_critic_seq: u64,
+    last_critic_issues: Option<String>,
     post_critic_hard_gate_used: bool,
     escalation_follow_ups: u8,
     last_escalation_fingerprint: Option<String>,
     spec_probe_follow_ups: u8,
+    /// `EventKind::CollaborationResult` event ids already processed so the
+    /// companion `<lacus-agent-report>` input never double-counts or overrides
+    /// isolated-worktree filtering.
+    collaboration_result_ids: HashSet<String>,
     /// Pending tool calls by `call_id` for the current turn.
     pending_calls: HashMap<String, ToolCall>,
     /// Running background `exec` tasks keyed by `task_id` -> `(command, started_seq)`.
@@ -1399,10 +1404,12 @@ impl BranchFold {
             gate_follow_ups: 0,
             critic_follow_ups: 0,
             last_critic_seq: 0,
+            last_critic_issues: None,
             post_critic_hard_gate_used: false,
             escalation_follow_ups: 0,
             last_escalation_fingerprint: None,
             spec_probe_follow_ups: 0,
+            collaboration_result_ids: HashSet::new(),
             pending_calls: HashMap::new(),
             pending_bg_execs: HashMap::new(),
             ended_bg_execs: HashSet::new(),
@@ -1525,7 +1532,8 @@ impl BranchFold {
             return;
         }
         let zero_test = is_zero_test_false_pass(command, text);
-        let hides_failure = shell_hides_failure(command, text);
+        let hides_failure =
+            shell_hides_failure_with_files(command, &self.turn.task_code_files, false);
         let requires_test_run =
             self.turn.task_last_failed_was_test || self.turn.task_edited_test_file;
         let satisfies_gate = !zero_test
@@ -1690,6 +1698,7 @@ struct TurnAuditSnapshot {
     reply_text: String,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
+    last_critic_issues: Option<String>,
     post_critic_edit: bool,
     post_critic_hard_gate_used: bool,
     escalation_follow_ups: u8,
@@ -1747,15 +1756,47 @@ impl BranchFold {
                         } else {
                             extract_approved_plan_body(text)
                         };
-                    } else if key.as_deref() == Some("goal:objective")
-                        || key.as_deref() == Some("goal:status")
+                    } else if key.as_deref() == Some("goal:objective") {
+                        if *retire || text.contains("op=\"clear\"") {
+                            self.goal_active = false;
+                        } else if text.contains("op=\"set\"") || text.contains("op=\"start\"") {
+                            self.goal_active = true;
+                        }
+                        // `op="edit"` updates the objective without changing paused/active status.
+                    } else if key.as_deref() == Some("goal:status") {
+                        if *retire
+                            || text.contains("op=\"pause\"")
+                            || text.contains("op=\"completed\"")
+                            || text.contains("op=\"blocked\"")
+                            || text.contains("op=\"clear\"")
+                            || text.contains("status=\"paused\"")
+                            || text.contains("status=\"completed\"")
+                            || text.contains("status=\"stopped\"")
+                        {
+                            self.goal_active = false;
+                        } else if text.contains("status=\"active\"")
+                            || text.contains("op=\"resume\"")
+                        {
+                            self.goal_active = true;
+                        }
+                    } else if text.starts_with("<lacus-goal ")
+                        && text.contains("kind=\"continuation\"")
                     {
-                        self.goal_active = !*retire
-                            && !text.contains("status=\"completed\"")
-                            && !text.contains("status=\"stopped\"")
-                            && !text.contains("status=\"paused\"");
+                        // In Evaluator-judged Pursuit mode, a `CONTINUE` writes
+                        // a keyless continuation block after `op="completed"`;
+                        // re-activate `goal_active` so Boost yields to Pursuit.
+                        self.goal_active = true;
                     } else if text.starts_with("<lacus-budget") {
-                        self.budget_active = !*retire && !text.contains("status=\"done\"");
+                        if *retire
+                            || text.contains("kind=\"end\"")
+                            || text.contains("status=\"done\"")
+                        {
+                            self.budget_active = false;
+                        } else if text.contains("kind=\"start\"")
+                            || text.contains("kind=\"continuation\"")
+                        {
+                            self.budget_active = true;
+                        }
                     } else if key.as_deref() == Some("todo:list") {
                         self.todo_updated_seq = event.sequence;
                         self.incomplete_todos = if *retire {
@@ -1793,6 +1834,7 @@ impl BranchFold {
                                     // budgets so redirected work still gets verified.
                                     self.gate_follow_ups = 0;
                                     self.critic_follow_ups = 0;
+                                    self.last_critic_issues = None;
                                     self.post_critic_hard_gate_used = false;
                                     self.spec_probe_follow_ups = 0;
                                     self.last_escalation_fingerprint = None;
@@ -1821,6 +1863,7 @@ impl BranchFold {
                             own_boost_msg = true;
                             self.critic_follow_ups = self.critic_follow_ups.saturating_add(1);
                             self.last_critic_seq = event.sequence;
+                            self.last_critic_issues = extract_critic_review_issues(text);
                         } else if text.starts_with(ESCALATION_RESCUE_OPEN) {
                             own_boost_msg = true;
                             self.escalation_follow_ups =
@@ -1851,6 +1894,10 @@ impl BranchFold {
                     }
                     let mode = data.mode.unwrap_or(InputMode::Queue);
                     if mode == InputMode::Queue {
+                        // Matches lacus-goal budget semantics: a new non-steer
+                        // operator message ends any prior budget run unless a
+                        // new `<lacus-budget kind="start">` follows.
+                        self.budget_active = false;
                         self.operator_input_seq = event.sequence;
                         self.reset_task_on_next_turn = true;
                     }
@@ -1867,10 +1914,12 @@ impl BranchFold {
                     self.gate_follow_ups = 0;
                     self.critic_follow_ups = 0;
                     self.last_critic_seq = 0;
+                    self.last_critic_issues = None;
                     self.post_critic_hard_gate_used = false;
                     self.escalation_follow_ups = 0;
                     self.last_escalation_fingerprint = None;
                     self.spec_probe_follow_ups = 0;
+                    self.collaboration_result_ids.clear();
                     self.turn = TurnTelemetry {
                         active: true,
                         ..TurnTelemetry::default()
@@ -2150,6 +2199,7 @@ impl BranchFold {
                 }
             }
             EventKind::CollaborationResult(data) => {
+                self.collaboration_result_ids.insert(event.id.clone());
                 if let Some(activity) = &data.activity {
                     if activity.shared_cwd {
                         let invalidate_verify = !activity.verified_after_last_edit;
@@ -2200,6 +2250,21 @@ impl BranchFold {
     }
 
     fn ingest_agent_report(&mut self, text: &str, seq: u64) {
+        // Structured `EventKind::CollaborationResult` is authoritative for
+        // shared-cwd vs isolated-worktree activity. Skip reports already
+        // processed via `CollaborationResult` and never let an isolated
+        // worktree member's unmerged edits/diagnostics pollute the leader gate.
+        if let Some(result_id) = extract_agent_report_result_id(text)
+            && self.collaboration_result_ids.contains(result_id)
+        {
+            return;
+        }
+        if text
+            .lines()
+            .any(|line| line.trim().starts_with("Worktree:"))
+        {
+            return;
+        }
         let mut unverified = false;
         let mut paths = Vec::new();
         for line in text.lines() {
@@ -2322,6 +2387,7 @@ impl BranchFold {
             reply_text: self.turn.reply_text.clone(),
             gate_follow_ups: self.gate_follow_ups,
             critic_follow_ups: self.critic_follow_ups,
+            last_critic_issues: self.last_critic_issues.clone(),
             post_critic_edit,
             post_critic_hard_gate_used: self.post_critic_hard_gate_used,
             escalation_follow_ups: self.escalation_follow_ups,
@@ -2900,9 +2966,18 @@ impl BranchOwner {
                 !snapshot.task_code_files.is_empty() || snapshot.total_tool_calls >= 4
             }
         };
+        let is_balanced_confirmation = config.level == BoostLevel::Balanced
+            && snapshot.critic_follow_ups == 1
+            && snapshot.post_critic_edit
+            && snapshot.last_critic_issues.is_some();
+        let max_critic = if is_balanced_confirmation {
+            2
+        } else {
+            config.max_critic_follow_ups()
+        };
         if !config.effective_critic_review()
             || !critic_triggered
-            || snapshot.critic_follow_ups >= config.max_critic_follow_ups()
+            || snapshot.critic_follow_ups >= max_critic
         {
             return;
         }
@@ -2929,28 +3004,41 @@ impl BranchOwner {
         let enable_tools = config.effective_tool_enabled_critic();
         let audit_prompt =
             build_critic_prompt(&snapshot, config.effective_spec_verification_gate());
-        let (critic_effort, critic_max_tokens, critic_timeout, level_name) = match config.level {
-            BoostLevel::Max => (
-                "max",
-                4_096,
-                if enable_tools {
-                    CRITIC_TOOL_TIMEOUT_MAX
-                } else {
-                    CRITIC_TIMEOUT_MAX
-                },
-                "max",
-            ),
-            _ => (
-                "high",
-                3_072,
-                if enable_tools {
-                    CRITIC_TOOL_TIMEOUT_BALANCED
-                } else {
-                    CRITIC_TIMEOUT_BALANCED
-                },
-                "balanced",
-            ),
-        };
+        let (critic_effort, critic_max_tokens, critic_timeout, critic_tool_rounds, level_name) =
+            if is_balanced_confirmation {
+                (
+                    "high",
+                    2_048,
+                    Duration::from_secs(60),
+                    config.max_critic_tool_rounds().min(2),
+                    "balanced-confirm",
+                )
+            } else {
+                match config.level {
+                    BoostLevel::Max => (
+                        "max",
+                        4_096,
+                        if enable_tools {
+                            CRITIC_TOOL_TIMEOUT_MAX
+                        } else {
+                            CRITIC_TIMEOUT_MAX
+                        },
+                        config.max_critic_tool_rounds(),
+                        "max",
+                    ),
+                    _ => (
+                        "high",
+                        3_072,
+                        if enable_tools {
+                            CRITIC_TOOL_TIMEOUT_BALANCED
+                        } else {
+                            CRITIC_TIMEOUT_BALANCED
+                        },
+                        config.max_critic_tool_rounds(),
+                        "balanced",
+                    ),
+                }
+            };
 
         let critic_started = Instant::now();
         self.emit_notice(
@@ -2969,12 +3057,12 @@ impl BranchOwner {
             critic_tools::ToolAuditParams {
                 cwd: PathBuf::from(&self.cwd),
                 session_id: self.session_id.clone(),
-                model: critic_model,
+                model: critic_model.clone(),
                 system_prompt: CRITIC_SYSTEM_PROMPT.to_owned(),
                 initial_prompt: audit_prompt,
                 reasoning_effort: critic_effort.to_owned(),
                 max_output_tokens: critic_max_tokens,
-                max_tool_rounds: config.max_critic_tool_rounds(),
+                max_tool_rounds: critic_tool_rounds,
                 total_timeout: critic_timeout,
                 enable_tools,
                 task_base_head: snapshot.task_base_head.clone(),
@@ -2985,9 +3073,8 @@ impl BranchOwner {
         .await
         {
             Ok(outcome) => {
-                let superseded = self.is_audit_superseded(audit_id);
-                self.finish_audit(audit_id);
-                if superseded {
+                if self.is_audit_superseded(audit_id) {
+                    self.finish_audit(audit_id);
                     return;
                 }
                 outcome
@@ -3019,6 +3106,7 @@ impl BranchOwner {
         if audit_cancel.is_cancelled()
             || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
         {
+            self.finish_audit(audit_id);
             self.emit_critic_finished(
                 snapshot.turn_start_seq,
                 "skipped",
@@ -3028,7 +3116,60 @@ impl BranchOwner {
             );
             return;
         }
-        let issues = match parse_critic_verdict(&outcome.text) {
+        let mut parsed_verdict = parse_critic_verdict(&outcome.text);
+        // Recover real findings when Critic hit MaxTokens or forgot the strict
+        // `VERDICT: PASS` / `VERDICT: REVISE` prefix rather than failing open.
+        // Keep `audit_id` registered during this call so user input/stop can
+        // cancel it cleanly.
+        if matches!(parsed_verdict, CriticVerdict::Unparsed)
+            && !outcome.text.trim().is_empty()
+            && !audit_cancel.is_cancelled()
+            && !self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
+        {
+            let norm_req = lacus_agent_capabilities::host::AuxiliaryRequest {
+                system: Some(
+                    "Convert the provided code-audit text into the strict verdict format without inventing any new issues. Output EITHER `VERDICT: PASS` alone (if no concrete bug/missing requirement was found) OR `VERDICT: REVISE` followed by numbered concrete findings preserved verbatim from the audit text.".to_owned(),
+                ),
+                messages: vec![lacus_agent_types::Message::text(
+                    lacus_agent_types::Role::User,
+                    clip_chars(outcome.text.trim(), 8_000),
+                )],
+                max_output_tokens: Some(1_024),
+                session_id: Some(self.session_id.clone()),
+                reasoning_effort: Some("low".to_owned()),
+            };
+            let norm_cancel = audit_cancel.child_token();
+            if let Ok(Ok(norm_reply)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                auxiliary
+                    .0
+                    .complete(critic_model, norm_req, norm_cancel.clone()),
+            )
+            .await
+            {
+                parsed_verdict = parse_critic_verdict(&norm_reply.text);
+            } else {
+                norm_cancel.cancel();
+            }
+        }
+        let superseded = self.is_audit_superseded(audit_id);
+        self.finish_audit(audit_id);
+        if superseded {
+            return;
+        }
+        if audit_cancel.is_cancelled()
+            || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
+        {
+            self.emit_critic_finished(
+                snapshot.turn_start_seq,
+                "skipped",
+                &model_label,
+                outcome.tool_steps,
+                critic_started,
+            );
+            return;
+        }
+        let issues = match parsed_verdict {
             CriticVerdict::Pass => {
                 self.emit_critic_finished(
                     snapshot.turn_start_seq,
@@ -3230,6 +3371,12 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot, include_spec_checklist: boo
         prefix_sections.push(format!(
             "## Edited Code Files\n- {}",
             snapshot.task_code_files.join("\n- ")
+        ));
+    }
+    if let Some(prior_issues) = &snapshot.last_critic_issues {
+        prefix_sections.push(format!(
+            "## Prior Critic Findings To Verify Closed (Confirm every item is resolved with no regression)\n{}",
+            clip_chars(prior_issues, 2_500)
         ));
     }
 
@@ -3780,52 +3927,275 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         || lower.contains("0 examples, 0 failures")
 }
 
-pub(crate) fn shell_hides_failure(command: &str, _output: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    if lower.contains("|| true")
-        || lower.contains("|| :")
-        || lower.contains("; true")
-        || lower.contains("|| echo")
-        || lower.contains("; echo ")
-    {
-        return true;
-    }
-    // Check pipelines only within command segments whose left-hand side is an
-    // actual verification command (so `cargo test && git diff | head` is not
-    // falsely rejected), and handle both `|` and bash `|&`.
-    if lower.contains('|') && !lower.contains("pipefail") {
-        const PIPE_FILTERS: &[&str] = &[
-            "head", "tail", "grep", "rg", "sed", "awk", "tee", "wc", "cut", "tr", "sort", "uniq",
-            "cat",
-        ];
-        let empty = BTreeSet::new();
-        for seg in lower
-            .split("&&")
-            .flat_map(|part| part.split("||"))
-            .flat_map(|part| part.split(';'))
-            .flat_map(|part| part.split('\n'))
-        {
-            let Some((lhs, mut rhs_rest)) = seg.split_once('|') else {
-                continue;
-            };
-            if classify_verification_command(lhs.trim(), &empty).is_none() {
-                continue;
-            }
-            loop {
-                let trimmed_rhs = rhs_rest.trim_start();
-                let after_amp = trimmed_rhs.strip_prefix('&').unwrap_or(trimmed_rhs);
-                let rhs = strip_leading_command_wrappers(after_amp.trim_start());
-                let cmd_tok = rhs.split_whitespace().next().unwrap_or("");
-                let cmd_base = cmd_tok.rsplit('/').next().unwrap_or(cmd_tok);
-                if PIPE_FILTERS.contains(&cmd_base) {
-                    return true;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellConn {
+    None,
+    And,
+    Or,
+    Seq,
+}
+
+fn split_shell_segments_with_connectors(command: &str) -> Vec<(String, ShellConn)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            match ch {
+                '&' if chars.peek() == Some(&'&') => {
+                    chars.next();
+                    out.push((std::mem::take(&mut cur), ShellConn::And));
+                    continue;
                 }
-                match rhs_rest.split_once('|') {
-                    Some((_, next)) => rhs_rest = next,
-                    None => break,
+                '|' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    out.push((std::mem::take(&mut cur), ShellConn::Or));
+                    continue;
+                }
+                ';' | '\n' => {
+                    out.push((std::mem::take(&mut cur), ShellConn::Seq));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        out.push((cur, ShellConn::None));
+    }
+    out
+}
+
+fn split_unquoted_pipes(segment: &str) -> Vec<String> {
+    let mut stages = Vec::new();
+    let mut cur = String::new();
+    let mut chars = segment.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && ch == '|' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+            }
+            stages.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
+    }
+    stages.push(cur);
+    stages
+}
+
+fn update_shell_flags(seg_lower: &str, has_errexit: &mut bool, has_pipefail: &mut bool) {
+    let tokens: Vec<&str> = seg_lower.split_whitespace().collect();
+    if tokens.first().copied() != Some("set") {
+        return;
+    }
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(flags) = tok.strip_prefix('-')
+            && !flags.is_empty()
+            && !flags.starts_with('-')
+        {
+            if flags.contains('e') {
+                *has_errexit = true;
+            }
+            // Handle both `set -o pipefail` and bundled short flags such as
+            // `set -euo pipefail`.
+            if flags.contains('o') {
+                if let Some(&opt) = tokens.get(i + 1) {
+                    if opt == "errexit" {
+                        *has_errexit = true;
+                    } else if opt == "pipefail" {
+                        *has_pipefail = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if let Some(flags) = tok.strip_prefix('+')
+            && !flags.is_empty()
+        {
+            if flags.contains('e') {
+                *has_errexit = false;
+            }
+            if flags.contains('o') {
+                if let Some(&opt) = tokens.get(i + 1) {
+                    if opt == "errexit" {
+                        *has_errexit = false;
+                    } else if opt == "pipefail" {
+                        *has_pipefail = false;
+                    }
+                    i += 2;
+                    continue;
                 }
             }
         }
+        i += 1;
+    }
+}
+
+fn is_shell_setup_or_cleanup_command(stage: &str) -> bool {
+    let stripped = strip_leading_command_wrappers(stage.trim());
+    let tok = stripped.split_whitespace().next().unwrap_or("");
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    matches!(
+        base,
+        "set"
+            | "cd"
+            | "export"
+            | "unset"
+            | "local"
+            | "source"
+            | "."
+            | "ulimit"
+            | "umask"
+            | "pkill"
+            | "kill"
+            | "killall"
+            | "rm"
+            | "mkdir"
+            | "rmdir"
+            | "unlink"
+            | "true"
+            | ":"
+            | "echo"
+            | "printf"
+    )
+}
+
+fn is_swallowing_fallback(stage: &str) -> bool {
+    let stripped = strip_leading_command_wrappers(stage.trim());
+    let tok = stripped.split_whitespace().next().unwrap_or("");
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    if matches!(base, "true" | ":" | "echo" | "printf") {
+        return true;
+    }
+    if base == "exit" {
+        let arg = stripped.split_whitespace().nth(1).unwrap_or("0");
+        return arg == "0";
+    }
+    false
+}
+
+pub(crate) fn shell_hides_failure_with_files(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    assume_verify: bool,
+) -> bool {
+    let segments = split_shell_segments_with_connectors(command);
+    let mut has_errexit = false;
+    let mut has_pipefail = false;
+    // Propagate verification presence across `&&` chains because in POSIX shell
+    // `&&` and `||` have equal precedence left-to-right:
+    //   `cargo test && echo ok || true` executes `|| true` when `cargo test` fails.
+    let mut chain_has_verify = false;
+    for (idx, (raw_seg, conn)) in segments.iter().enumerate() {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let seg_lower = seg.to_ascii_lowercase();
+        update_shell_flags(&seg_lower, &mut has_errexit, &mut has_pipefail);
+
+        let stages = split_unquoted_pipes(seg);
+        let mut seg_has_verify = false;
+        let mut seg_has_non_cleanup = false;
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            let trimmed_stage = stage.trim();
+            if trimmed_stage.is_empty() {
+                continue;
+            }
+            let is_non_cleanup = !is_shell_setup_or_cleanup_command(trimmed_stage);
+            seg_has_non_cleanup |= is_non_cleanup;
+            let is_verify = classify_verification_command(trimmed_stage, edited_files).is_some()
+                || (assume_verify && is_non_cleanup);
+            if is_verify {
+                seg_has_verify = true;
+                // Any downstream pipe stage overwrites a verification command's
+                // non-zero exit code unless `set -o pipefail` is active.
+                if stage_idx + 1 < stages.len() && !has_pipefail {
+                    return true;
+                }
+            }
+        }
+        let effective_verify = chain_has_verify || seg_has_verify;
+        let next_non_empty = segments[idx + 1..]
+            .iter()
+            .find(|(s, _)| !s.trim().is_empty())
+            .map(|(s, _)| s.trim());
+        if effective_verify {
+            // `verify_cmd || fallback` or `verify_cmd && next || fallback`
+            // always masks failure regardless of fallback.
+            if *conn == ShellConn::Or {
+                return true;
+            }
+            // `verify_cmd; next_cmd` or `verify_cmd && next; cmd` masks failure
+            // unless `set -e` / `errexit` is active.
+            if *conn == ShellConn::Seq && !has_errexit && next_non_empty.is_some() {
+                return true;
+            }
+        } else if seg_has_non_cleanup
+            && matches!(*conn, ShellConn::Or | ShellConn::Seq)
+            && next_non_empty.is_some_and(is_swallowing_fallback)
+        {
+            // Catch custom verification scripts (`./verify.sh || true`,
+            // `python3 app.py; echo ok`) whose LHS is not a harmless cleanup
+            // command (`pkill`/`rm`/`mkdir`) even when `edited_files` is empty.
+            if *conn == ShellConn::Or || !has_errexit {
+                return true;
+            }
+        }
+        chain_has_verify = match *conn {
+            ShellConn::And => effective_verify,
+            ShellConn::Or | ShellConn::Seq | ShellConn::None => false,
+        };
     }
     false
 }
@@ -4262,14 +4632,100 @@ fn repo_rel_to_cwd_rel(repo_rel: &str, prefix: &str) -> Option<String> {
     }
 }
 
-async fn resolve_git_dirty_files(cwd: &Path, cancel: &CancellationToken) -> Option<BTreeSet<String>> {
+fn extract_agent_report_result_id(text: &str) -> Option<&str> {
+    if let Some(id) = extract_xml_attr(text, "result") {
+        return Some(id);
+    }
+    // Match `collaboration.rs` footer:
+    // `Full result: agent tool, action "result", resultId "<id>".`
+    const NEEDLE: &str = "resultId \"";
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(pos) = trimmed.find(NEEDLE) {
+            let rest = &trimmed[pos + NEEDLE.len()..];
+            if let Some(end) = rest.find('"') {
+                let id = &rest[..end];
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_xml_attr<'a>(text: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let first_line = text.lines().next().unwrap_or(text);
+    let start = first_line.find(&needle)? + needle.len();
+    let rest = &first_line[start..];
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    (!val.is_empty()).then_some(val)
+}
+
+fn extract_critic_review_issues(text: &str) -> Option<String> {
+    let body = text
+        .strip_prefix(CRITIC_REVIEW_OPEN)
+        .unwrap_or(text)
+        .trim();
+    let body = body
+        .strip_suffix("</lacus-critic-review>")
+        .unwrap_or(body)
+        .trim();
+    // Skip the leading intro sentence and trailing closing instruction.
+    let without_intro = body
+        .split_once("\n\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or(body);
+    let core = without_intro
+        .rsplit_once("\n\nInspect the actual files")
+        .map(|(head, _)| head)
+        .unwrap_or(without_intro)
+        .trim();
+    (!core.is_empty()).then(|| clip_chars(core, 2_500))
+}
+
+fn fingerprint_worktree_file(full: &Path) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    match std::fs::symlink_metadata(full) {
+        Ok(meta) if meta.is_file() && meta.len() <= 512 * 1024 => {
+            if let Ok(bytes) = std::fs::read(full) {
+                hasher.update(b"file:");
+                hasher.update(&bytes);
+                return hasher.finalize().into();
+            }
+            hasher.update(b"unreadable:");
+            hasher.update(meta.len().to_le_bytes());
+        }
+        Ok(meta) => {
+            hasher.update(b"meta:");
+            hasher.update(meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(dur.as_nanos().to_le_bytes());
+            }
+        }
+        Err(_) => {
+            hasher.update(b"missing");
+        }
+    }
+    hasher.finalize().into()
+}
+
+async fn resolve_git_dirty_fingerprints(
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Option<(BTreeMap<String, [u8; 32]>, BTreeSet<String>)> {
     let prefix = resolve_git_prefix(cwd, cancel).await?;
     let mut cmd = crate::git_workspace::git(cwd);
     cmd.args(["status", "--porcelain", "-z", "--", "."]);
     let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
         .await
         .ok()?;
-    let mut dirty = BTreeSet::new();
+    let mut dirty = BTreeMap::new();
+    let mut untracked = BTreeSet::new();
     let mut parts = out.split('\0');
     while let Some(entry) = parts.next() {
         if entry.len() < 4 {
@@ -4277,14 +4733,18 @@ async fn resolve_git_dirty_files(cwd: &Path, cancel: &CancellationToken) -> Opti
         }
         let status = &entry[..2];
         if let Some(rel) = repo_rel_to_cwd_rel(&entry[3..], &prefix) {
-            dirty.insert(rel);
+            let hash = fingerprint_worktree_file(&cwd.join(&rel));
+            if status == "??" {
+                untracked.insert(rel.clone());
+            }
+            dirty.insert(rel, hash);
         }
         // Renames/copies in `-z` format emit a second NUL-delimited path.
         if status.starts_with('R') || status.starts_with('C') {
             let _ = parts.next();
         }
     }
-    Some(dirty)
+    Some((dirty, untracked))
 }
 
 async fn is_learning_handoff(
@@ -4315,18 +4775,24 @@ async fn is_learning_handoff(
 
 async fn discover_and_backfill_git_edits(
     cwd: &Path,
-    baseline_dirty: Option<&BTreeSet<String>>,
+    baseline_dirty: Option<&BTreeMap<String, [u8; 32]>>,
     snapshot: &mut TurnAuditSnapshot,
     cancel: &CancellationToken,
 ) {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
-    if let Some(current_dirty) = resolve_git_dirty_files(cwd, cancel).await {
-        for path in current_dirty {
-            if baseline_dirty.is_some_and(|base| base.contains(&path)) {
+    let current_status = resolve_git_dirty_fingerprints(cwd, cancel).await;
+    let current_dirty = current_status.as_ref().map(|(fp, _)| fp);
+    let current_untracked = current_status.as_ref().map(|(_, u)| u);
+    if let Some(current_dirty) = current_dirty {
+        for (path, hash) in current_dirty {
+            // Skip files whose pre-task WIP fingerprint is completely unchanged;
+            // still discover files that were already dirty before the task if
+            // their content changed during this task.
+            if baseline_dirty.is_some_and(|base| base.get(path) == Some(hash)) {
                 continue;
             }
-            if is_code_or_config_path(&path) && !critic_tools::is_sensitive_path(Path::new(&path)) {
-                discovered.insert(path);
+            if is_code_or_config_path(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
+                discovered.insert(path.clone());
             }
         }
     }
@@ -4341,7 +4807,14 @@ async fn discover_and_backfill_git_edits(
         if let Ok(out) = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel).await {
             for raw in out.split('\0') {
                 if let Some(path) = repo_rel_to_cwd_rel(raw, &prefix)
-                    && baseline_dirty.is_none_or(|base| !base.contains(&path))
+                    && baseline_dirty.is_none_or(|base| {
+                        let unchanged = base.get(&path).is_some_and(|old| {
+                            current_dirty
+                                .and_then(|cur| cur.get(&path))
+                                .is_some_and(|cur| cur == old)
+                        });
+                        !unchanged
+                    })
                     && is_code_or_config_path(&path)
                     && !critic_tools::is_sensitive_path(Path::new(&path))
                 {
@@ -4365,7 +4838,8 @@ async fn discover_and_backfill_git_edits(
     }
 
     // Backfill missing diffs for files modified via `exec`, `evaluate_candidates`,
-    // or a shared-cwd subagent so Critic sees actual changes.
+    // or a shared-cwd subagent so Critic sees actual changes (including new
+    // untracked files that `git diff` alone does not print).
     let existing_diffs: BTreeSet<String> =
         snapshot.file_diffs.iter().map(|(p, _)| p.clone()).collect();
     let missing_paths: Vec<String> = snapshot
@@ -4395,7 +4869,34 @@ async fn discover_and_backfill_git_edits(
                 snapshot
                     .file_diffs
                     .push((rel, clip_chars(trimmed, MAX_PER_FILE_DIFF_CHARS)));
+                continue;
             }
+        }
+        // Fallback only for genuinely untracked new files (`??` in git status):
+        // read a bounded excerpt so Critic inspects new files without mislabeling
+        // tracked files on a timed-out `git diff`.
+        if !current_untracked.is_some_and(|u| u.contains(&rel)) {
+            continue;
+        }
+        let full = cwd.join(&rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= 256 * 1024
+            && let Ok(bytes) = std::fs::read(&full)
+            && !bytes[..bytes.len().min(2_048)].contains(&0)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let mut excerpt = format!("=== UNTRACKED NEW FILE: {rel} ===\n");
+            for (idx, line) in text.lines().take(100).enumerate() {
+                excerpt.push_str(&format!("{:>4} | {}\n", idx + 1, clip_chars(line, 180)));
+            }
+            if text.lines().count() > 100 {
+                excerpt.push_str("... (use critic_read_file for remaining lines)\n");
+            }
+            snapshot
+                .file_diffs
+                .push((rel, clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS)));
         }
     }
 }

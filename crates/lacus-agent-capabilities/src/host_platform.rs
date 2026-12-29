@@ -2057,6 +2057,16 @@ impl Drop for PtyProcessTree {
                 native::signal(fg as u32, libc::SIGKILL);
             }
             native::signal(self.pid, libc::SIGKILL);
+            // Reap the killed root process briefly so cancelled `terminal.open`
+            // paths do not leave zombie shells behind.
+            if !self.reaped {
+                for _ in 0..10 {
+                    if self.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
         }
     }
 }

@@ -549,6 +549,14 @@ export class Projection {
       }
     }
     if (progress.text !== "") {
+      const thought = this.thoughts.get(requestId)
+      if (
+        progress.thinking === ""
+        && thought !== undefined
+        && thought.writtenChars >= progress.thinkingOffset
+      ) {
+        this.closeThinking(requestId)
+      }
       const answer = this.openAnswer(requestId)
       answer.progress = { text: progress.text, offset: progress.textOffset }
       this.update(answer.index, { text: shown(answer) }, true)

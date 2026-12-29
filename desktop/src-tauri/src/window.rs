@@ -493,15 +493,34 @@ pub fn remember(app: &AppHandle) {
 /// Saves the window's current state synchronously, for application exit: it
 /// invalidates queued background saves, waits for any in-flight one and
 /// completes before the process leaves so no temporary file is left behind.
+/// Captures window properties before acquiring `SAVE_LOCK` so cross-thread
+/// macOS main-thread window getters can never AB-BA deadlock with exit hooks.
 pub fn remember_sync(app: &AppHandle) {
-    SAVE_ORDER.fetch_add(1, Ordering::AcqRel);
-    let _serial = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let Some((state, home)) = capture_state(app) else {
         return;
     };
+    SAVE_ORDER.fetch_add(1, Ordering::AcqRel);
+    let _serial = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if let Err(error) = state.save(&home) {
         eprintln!("Lacus: cannot save the window state: {error}");
     }
+}
+
+/// Async counterpart of [`remember_sync`] for update restart flows: captures
+/// window properties without holding `SAVE_LOCK` and runs the blocking fsync
+/// write on Tokio's blocking pool.
+pub async fn remember_sync_async(app: &AppHandle) {
+    let Some((state, home)) = capture_state(app) else {
+        return;
+    };
+    SAVE_ORDER.fetch_add(1, Ordering::AcqRel);
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _serial = SAVE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = state.save(&home) {
+            eprintln!("Lacus: cannot save the window state: {error}");
+        }
+    })
+    .await;
 }
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);

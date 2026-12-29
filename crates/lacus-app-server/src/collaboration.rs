@@ -167,6 +167,10 @@ struct Peer {
     /// The worktree made for this request: a new member's, or a member's
     /// again after it was removed.
     worktree: Option<worktree::Made>,
+    /// Leader's working directory captured during `establish()`, preserved so
+    /// rollback can still discard `worktree` even if the leader leaves
+    /// `AgentIndex` while closing.
+    leader_cwd: Option<PathBuf>,
 }
 enum NewMember {
     Agent(String),
@@ -205,6 +209,9 @@ impl Collaboration {
         hints: Option<RequestHints>,
     ) -> Result<Peer, Failure> {
         let (leader_host, leader) = self.index.session(leader_id).ok_or(Refusal::Closed)?;
+        if leader.is_closing() {
+            return Err(Refusal::Closed.into());
+        }
         let startup = adopted
             .as_ref()
             .and_then(|model| model.metadata.as_ref())
@@ -535,6 +542,7 @@ impl Collaboration {
             session,
             usage,
             worktree: made,
+            leader_cwd: Some(leader_cwd),
         })
     }
     /// Removes a worktree made for a member that never started (§8).
@@ -718,6 +726,7 @@ impl Collaboration {
             session: usage.session.clone(),
             usage,
             worktree: None,
+            leader_cwd: None,
         })
     }
     /// Every participant of the caller's Team; empty outside a Team.
@@ -2261,15 +2270,20 @@ impl CollaborationSession {
             .flatten();
         let Some(hold) = hold else {
             if new {
-                let worktree = {
-                    let Peer { worktree, .. } = peer;
-                    worktree
+                let (worktree, leader_cwd) = {
+                    let Peer {
+                        worktree,
+                        leader_cwd,
+                        ..
+                    } = peer;
+                    (worktree, leader_cwd)
                 };
                 self.collaboration.remove(&member);
                 if let Err(cleanup) = self.collaboration.index.delete(&member).await {
                     tracing::error!(%cleanup, "Member Session cleanup failed");
                 }
-                self.discard_worktree(worktree.as_ref()).await;
+                self.discard_worktree(worktree.as_ref(), leader_cwd.as_deref())
+                    .await;
             }
             return Err(covered.unwrap_or(Refusal::Closed).into());
         };
@@ -2316,15 +2330,20 @@ impl CollaborationSession {
             Err(error) => {
                 self.state.lock().unwrap().requests.remove(&member);
                 if new {
-                    let worktree = {
-                        let Peer { worktree, .. } = peer;
-                        worktree
+                    let (worktree, leader_cwd) = {
+                        let Peer {
+                            worktree,
+                            leader_cwd,
+                            ..
+                        } = peer;
+                        (worktree, leader_cwd)
                     };
                     self.collaboration.remove(&member);
                     if let Err(cleanup) = self.collaboration.index.delete(&member).await {
                         tracing::error!(%cleanup, "Member Session cleanup failed");
                     }
-                    self.discard_worktree(worktree.as_ref()).await;
+                    self.discard_worktree(worktree.as_ref(), leader_cwd.as_deref())
+                        .await;
                     return Err(member_create_failed(error.to_string()));
                 }
                 if peer.worktree.is_some()
@@ -2391,8 +2410,15 @@ impl CollaborationSession {
     }
 
     /// Removes the worktree made for a new member its request never reached.
-    async fn discard_worktree(&self, worktree: Option<&worktree::Made>) {
-        if let Some(leader) = self.cwd() {
+    async fn discard_worktree(
+        &self,
+        worktree: Option<&worktree::Made>,
+        fallback_leader_cwd: Option<&Path>,
+    ) {
+        if let Some(leader) = fallback_leader_cwd
+            .map(Path::to_path_buf)
+            .or_else(|| self.cwd())
+        {
             self.collaboration.discard(worktree, &leader).await;
         }
     }
@@ -2717,7 +2743,18 @@ impl CollaborationSession {
                 .ops
                 .remove(&data.request_event_id)
                 .is_none_or(|op| op.suppressed || branch.closing);
-            let summary = branch.activity_summaries.remove(&data.request_event_id);
+            let summary = branch
+                .activity_summaries
+                .remove(&data.request_event_id)
+                .or_else(|| {
+                    data.activity.as_ref().map(|activity| ActivitySummary {
+                        edited_files: activity.edited_files.clone(),
+                        unresolved_diagnostics: activity.unresolved_diagnostics.clone(),
+                        exec_runs: activity.exec_runs.clone(),
+                        verified_after_last_edit: activity.verified_after_last_edit,
+                        shared_cwd: activity.shared_cwd,
+                    })
+                });
             let mut overlapping = BTreeSet::new();
             if let Some(ref summary) = summary
                 && summary.shared_cwd
@@ -3404,7 +3441,7 @@ async fn outcome(
     let mut last_non_empty_text = String::new();
     let mut pending_calls: HashMap<String, ToolCall> = HashMap::new();
     let mut exec_cmds_by_call: HashMap<String, String> = HashMap::new();
-    let mut bg_exec_cmds: HashMap<String, String> = HashMap::new();
+    let mut bg_exec_cmds: HashMap<String, (String, u64)> = HashMap::new();
     let mut edited_files: BTreeSet<String> = BTreeSet::new();
     let mut file_diagnostics: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exec_runs: Vec<String> = Vec::new();
@@ -3531,12 +3568,14 @@ async fn outcome(
                                                 full_cmd,
                                                 &out_text,
                                             )
-                                            && !crate::intelligence_boost::shell_hides_failure(
+                                            && !crate::intelligence_boost::shell_hides_failure_with_files(
                                                 full_cmd,
-                                                &out_text,
+                                                &edited_files,
+                                                false,
                                             );
                                     if is_real_verify {
-                                        last_pass_exec_seq = event.sequence;
+                                        last_pass_exec_seq =
+                                            last_pass_exec_seq.max(event.sequence);
                                     }
                                     "PASS".to_owned()
                                 };
@@ -3553,13 +3592,13 @@ async fn outcome(
                     .cloned()
                     .unwrap_or_else(|| data.description.trim().to_owned());
                 if !cmd.is_empty() {
-                    bg_exec_cmds.insert(data.task_id.clone(), cmd);
+                    bg_exec_cmds.insert(data.task_id.clone(), (cmd, event.sequence));
                 }
             }
             EventKind::ExecEnded(data) => {
-                let full_cmd = bg_exec_cmds
+                let (full_cmd, started_seq) = bg_exec_cmds
                     .remove(&data.task_id)
-                    .unwrap_or_else(|| format!("task:{}", data.task_id));
+                    .unwrap_or_else(|| (format!("task:{}", data.task_id), 0));
                 let cmd: String = full_cmd.chars().take(100).collect();
                 let exit = data
                     .result
@@ -3586,9 +3625,15 @@ async fn outcome(
                             &full_cmd,
                             &out_text,
                         )
-                        && !crate::intelligence_boost::shell_hides_failure(&full_cmd, &out_text);
-                    if is_real_verify {
-                        last_pass_exec_seq = event.sequence;
+                        && !crate::intelligence_boost::shell_hides_failure_with_files(
+                            &full_cmd,
+                            &edited_files,
+                            false,
+                        );
+                    // Use `started_seq` (not `ExecEnded` seq) so a background test
+                    // launched before a later edit cannot falsely satisfy post-edit verification.
+                    if is_real_verify && started_seq > 0 {
+                        last_pass_exec_seq = last_pass_exec_seq.max(started_seq);
                     }
                     "PASS bg".to_owned()
                 };

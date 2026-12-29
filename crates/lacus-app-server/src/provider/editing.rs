@@ -355,7 +355,8 @@ impl ProviderService {
         let db = self.db.clone();
         let record = self.owned(cancel, move |_| Box::pin(async move {
             db.run(move |connection| Ok((|| -> Result<_, ProviderError> {
-                let tx = connection.transaction()?;
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 if tx.query_row("SELECT 1 FROM providers WHERE provider_id=?1", [&id], |_| Ok(())).optional()?.is_some() {
                     return Err(ProviderError::Conflict("Provider ID already exists".into()));
                 }
@@ -479,7 +480,9 @@ impl ProviderService {
                     .db
                     .run(move |db| {
                         Ok((|| -> Result<_, ProviderError> {
-                            let tx = db.transaction()?;
+                            let tx = db.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
                             let current = read_static(&tx, &provider_id)?
                                 .map(serde_json::to_value)
                                 .transpose()?;

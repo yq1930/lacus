@@ -312,7 +312,10 @@ impl SessionSearchIndex {
     }
 
     fn forget_session(&mut self, id: &str) -> Result<()> {
-        let tx = self.db.transaction().map_err(error)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(error)?;
         delete_session_rows(&tx, id)?;
         tx.commit().map_err(error)?;
         self.scanned.remove(id);
@@ -477,7 +480,9 @@ fn commit_search_batch(
     cancel: &CancellationToken,
 ) -> Result<()> {
     check(cancel)?;
-    let tx = db.transaction().map_err(error)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(error)?;
     {
         let mut insert = tx
             .prepare_cached("INSERT INTO transcript VALUES (?1, ?2, ?3, ?4, ?5)")
@@ -566,7 +571,10 @@ async fn sync_sessions(
         path.map(Path::to_path_buf),
         cancel.clone(),
         move |index| {
-            let tx = index.db.transaction().map_err(error)?;
+            let tx = index
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(error)?;
             let mut removed = Vec::new();
             if prune {
                 let obsolete: Vec<String> = index

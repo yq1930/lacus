@@ -3385,6 +3385,7 @@ async fn launch_gated(gate: Arc<DispatchGate>, config: ServerConfig) -> (Running
 #[derive(Default)]
 struct MemberHold {
     leader: OnceLock<String>,
+    created_member: OnceLock<String>,
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -3423,6 +3424,7 @@ impl rutis::host::DynPlugin for MemberHoldPlugin {
                 .is_some_and(|leader| *leader != session)
                 && self.hold.armed.swap(false, Ordering::SeqCst)
             {
+                let _ = self.hold.created_member.set(session);
                 self.hold.entered.notify_one();
                 self.hold.release.notified().await;
             }
@@ -4748,16 +4750,16 @@ async fn a_closing_leader_gives_no_hold_and_refuses_the_request() {
         }
     );
     assert_pairing(&closed);
-    let member = agent
-        .sessions()
-        .into_iter()
-        .find(|session| session.id() != lead)
-        .expect("the member Session was created");
+    // The member Session was created during the hold window, received no
+    // message, and was cleaned up by rollback once the closing leader refused
+    // the hold so no orphan Session leaks.
     assert!(
-        !events(&member)
-            .await
-            .iter()
-            .any(|event| matches!(&event.kind, EventKind::InputMessage(data) if agent_message(data).is_some()))
+        hold.created_member.get().is_some(),
+        "the member Session was created before the closing leader refused the hold"
+    );
+    assert!(
+        agent.sessions().into_iter().all(|session| session.id() == lead),
+        "rolled-back member Session must be cleaned up"
     );
     server.shutdown();
     server.join().await.unwrap();

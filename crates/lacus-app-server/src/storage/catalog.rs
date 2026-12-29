@@ -617,7 +617,9 @@ mod tests {
         let database = server.root.get::<SqliteStorage>().unwrap();
         let hub = server.root.get::<ConnectionHub>().unwrap();
         database.run(move |connection| {
-            let tx = connection.transaction().map_err(error)?;
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(error)?;
             for index in 0..2300 {
                 let id = format!("catalog-{index:04}");
                 tx.execute("INSERT INTO agent_sessions (session_id, config, created_at_ms, leader_session_id) SELECT ?1, config, created_at_ms, leader_session_id FROM agent_sessions WHERE session_id=?2", params![id,seed]).map_err(error)?;

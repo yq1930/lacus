@@ -113,7 +113,12 @@ impl Inner {
     async fn begin_device(self: Arc<Self>, login: LoginBegin) -> Result<DeviceLogin> {
         input(&login.provider_id)?;
         let authorization = self.service.authorize(&self.store.stopping).await?;
-        let expires_at = now() + authorization.expires_in * 1000;
+        let expires_at = now().saturating_add(
+            authorization
+                .expires_in
+                .min(store::MAX_EXPIRES_IN_SECS)
+                .saturating_mul(1000),
+        );
         let id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
         {

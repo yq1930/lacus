@@ -1241,7 +1241,8 @@ fn run_grep(
                         .map_err(|error| input_error(format!("Invalid glob: {error}")))?
                         .compile_matcher();
                     if include.contains('/') {
-                        matcher.is_match(relative(&root, path))
+                        matcher.is_match(relative(cwd, path))
+                            || matcher.is_match(relative(&root, path))
                     } else {
                         matcher.is_match(file_name(path))
                     }
@@ -1266,7 +1267,8 @@ fn run_grep(
             let outcomes = Mutex::new(Vec::<FileOutcome>::new());
             let failure = Mutex::new(None);
             let stopped = AtomicBool::new(false);
-            let collected_bytes = AtomicUsize::new(0);
+            let high_prio_bytes = AtomicUsize::new(0);
+            let low_prio_bytes = AtomicUsize::new(0);
             let budget_truncated = AtomicBool::new(false);
             let files_cap = request.limit.saturating_mul(10).clamp(500, 5_000);
             let low_prio_cap = (files_cap / 2).max(100);
@@ -1291,7 +1293,8 @@ fn run_grep(
                 };
                 let failure = &failure;
                 let stopped = &stopped;
-                let collected_bytes = &collected_bytes;
+                let high_prio_bytes = &high_prio_bytes;
+                let low_prio_bytes = &low_prio_bytes;
                 let budget_truncated = &budget_truncated;
                 let matched_files = &matched_files;
                 let low_prio_matched = &low_prio_matched;
@@ -1312,11 +1315,15 @@ fn run_grep(
                     if !is_file(&entry) {
                         return WalkState::Continue;
                     }
-                    // Reserve half of `files_cap` for production source files so large
-                    // tests/docs/fixtures directories never exhaust the cap before `src/`.
+                    // Reserve half of `files_cap` and a dedicated byte budget for
+                    // production source files so large tests/docs/fixtures never
+                    // exhaust the cap or trigger `WalkState::Quit` before `src/`.
                     let rel_path = relative(root, entry.path());
                     let is_low_prio = path_priority(&rel_path) >= 2;
-                    if is_low_prio && low_prio_matched.load(Ordering::Relaxed) >= low_prio_cap {
+                    if is_low_prio
+                        && (low_prio_matched.load(Ordering::Relaxed) >= low_prio_cap
+                            || low_prio_bytes.load(Ordering::Relaxed) >= SEARCH_RESULT_BYTE_LIMIT)
+                    {
                         budget_truncated.store(true, Ordering::Relaxed);
                         return WalkState::Continue;
                     }
@@ -1346,11 +1353,19 @@ fn run_grep(
                                 }
                             }
                             let bytes = outcome.bytes();
-                            let collected = collected_bytes.fetch_add(bytes, Ordering::Relaxed);
-                            if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
-                                budget_truncated.store(true, Ordering::Relaxed);
-                                stopped.store(true, Ordering::Relaxed);
-                                return WalkState::Quit;
+                            if is_low_prio {
+                                let collected = low_prio_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT {
+                                    budget_truncated.store(true, Ordering::Relaxed);
+                                    return WalkState::Continue;
+                                }
+                            } else {
+                                let collected = high_prio_bytes.fetch_add(bytes, Ordering::Relaxed);
+                                if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
+                                    budget_truncated.store(true, Ordering::Relaxed);
+                                    stopped.store(true, Ordering::Relaxed);
+                                    return WalkState::Quit;
+                                }
                             }
                             thread_outcomes.outcomes.push(outcome);
                             if matched
@@ -1616,7 +1631,6 @@ impl FileSearch<'_> {
             eligible: 0,
             current: Vec::new(),
             prefix_committed: false,
-            pending_after_until: None,
             before: VecDeque::new(),
             last: None,
             binary: false,
@@ -1741,11 +1755,15 @@ impl FileSearch<'_> {
         let haystack = text.as_bytes();
         let mut found = Vec::new();
         let mut at = 0;
-        while at <= haystack.len() && found.len() < self.max_per_file {
+        while at <= haystack.len() {
             self.active.check()?;
             let Ok(Some(found_match)) = self.matcher.find_at(haystack, at) else {
                 break;
             };
+            if found.len() >= self.max_per_file {
+                results.truncated = true;
+                break;
+            }
             let start = text.floor_char_boundary(found_match.start());
             let end = if found_match.is_empty() {
                 start
@@ -1773,9 +1791,6 @@ impl FileSearch<'_> {
             } else {
                 found_match.end()
             };
-        }
-        if found.len() >= self.max_per_file {
-            results.truncated = true;
         }
         if self.request.mode == OutputMode::Files {
             if !found.is_empty() {
@@ -1852,9 +1867,6 @@ struct FileSink<'a, 'p> {
     eligible: usize,
     current: Vec<ContentMatch>,
     prefix_committed: bool,
-    /// When the per-file ceiling is hit with `after > 0`, allow trailing
-    /// context lines up to this line number before stopping the file scan.
-    pending_after_until: Option<u64>,
     before: VecDeque<(u64, String)>,
     last: Option<usize>,
     binary: bool,
@@ -1930,8 +1942,9 @@ impl FileSink<'_, '_> {
         })
     }
     fn on_match(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
-        if self.pending_after_until.is_some() {
-            self.pending_after_until = None;
+        // Only mark per-file truncation when match #(max_per_file + 1) actually
+        // exists; an exact `max_per_file` match count is complete, not truncated.
+        if self.raw >= self.max_per_file {
             self.commit_prefix()?;
             return Ok(true);
         }
@@ -1978,14 +1991,6 @@ impl FileSink<'_, '_> {
                 return self.commit_current();
             }
         }
-        if self.raw >= self.max_per_file {
-            if self.request.mode == OutputMode::Content && self.request.after > 0 {
-                self.pending_after_until = Some(line.saturating_add(self.request.after as u64));
-                return Ok(false);
-            }
-            self.commit_prefix()?;
-            return Ok(true);
-        }
         Ok(false)
     }
     fn on_context(&mut self, line: u64, bytes: &[u8]) -> Result<bool, SearchError> {
@@ -1999,18 +2004,11 @@ impl FileSink<'_, '_> {
                 .get_or_insert_with(MatchContext::default)
                 .after
                 .push(text);
-        } else if self.pending_after_until.is_none() {
+        } else if self.raw < self.max_per_file {
             self.before.push_back((line, text));
             if self.before.len() > self.request.before {
                 self.before.pop_front();
             }
-        }
-        if let Some(until) = self.pending_after_until
-            && line >= until
-        {
-            self.pending_after_until = None;
-            self.commit_prefix()?;
-            return Ok(true);
         }
         Ok(false)
     }

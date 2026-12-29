@@ -72,7 +72,8 @@ impl ProviderService {
             Box::pin(async move {
                 db.run(move |connection| {
                     Ok((|| -> Result<_, ProviderError> {
-                        let tx = connection.transaction()?;
+                        let tx = connection
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                         let mut record =
                             read_static(&tx, &provider_id)?.ok_or(ProviderError::NotFound)?;
                         if record.version != expected_version {
@@ -169,7 +170,9 @@ impl ProviderService {
                         .db
                         .run(move |connection| {
                             Ok((|| -> Result<_, ProviderError> {
-                                let tx = connection.transaction()?;
+                                let tx = connection.transaction_with_behavior(
+                                    rusqlite::TransactionBehavior::Immediate,
+                                )?;
                                 let mut record = read_catalog(&tx, &provider_id)?
                                     .ok_or(ProviderError::NotFound)?;
                                 if record.version != expected_version
@@ -501,7 +504,9 @@ impl ProviderService {
                     .db
                     .run(move |connection| {
                         Ok((|| -> Result<_, ProviderError> {
-                            let tx = connection.transaction()?;
+                            let tx = connection.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
                             let mut record =
                                 read_catalog(&tx, &provider_id)?.ok_or(ProviderError::NotFound)?;
                             if !same_account(&record.account, &account)
@@ -613,7 +618,9 @@ impl ProviderService {
                     .db
                     .run(move |connection| {
                         Ok((|| -> Result<_, ProviderError> {
-                            let tx = connection.transaction()?;
+                            let tx = connection.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
                             let mut record =
                                 read_catalog(&tx, &provider_id)?.ok_or(ProviderError::NotFound)?;
                             if !same_account(&record.account, &account)

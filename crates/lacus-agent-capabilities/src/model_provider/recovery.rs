@@ -254,7 +254,8 @@ impl RecoveryState {
             if self.phase == CredentialRecoveryPhase::Recovered {
                 return FailureAction::Stop;
             }
-        } else if !facts.is_some_and(|facts| facts.transient) {
+        } else if !facts.is_some_and(|facts| facts.transient || (replay_safe && facts.truncated()))
+        {
             return FailureAction::Stop;
         }
         let delay = facts

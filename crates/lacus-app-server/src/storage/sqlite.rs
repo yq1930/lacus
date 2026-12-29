@@ -770,6 +770,7 @@ impl SqliteStorage {
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(storage)?;
+        Self::cleanup_orphaned_timeline_rows(&mut connection);
         let _ = std::fs::remove_file(startup_note_path(&path));
         let readers = Readers::open(&path)?;
         let wal_frames = Arc::new(AtomicUsize::new(0));
@@ -795,6 +796,58 @@ impl SqliteStorage {
             next_checkpoint_frames: AtomicUsize::new(CHECKPOINT_FRAMES),
         }))
     }
+/// Reclaims orphaned rows left in large Timeline tables if an earlier
+/// `drop_session` crashed after removing `agent_sessions` (under
+/// `foreign_keys = OFF`). Uses index-only `SELECT DISTINCT` probes so healthy
+/// startups return immediately without opening a write transaction.
+fn cleanup_orphaned_timeline_rows(connection: &mut Connection) {
+    let mut orphan_sessions: Vec<String> = Vec::new();
+    for table in ["timeline_snapshots", "timeline_events", "timeline_content"] {
+        let sql = format!(
+            "SELECT DISTINCT t.session_id FROM {table} t \
+             WHERE NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.session_id = t.session_id) \
+             LIMIT 64"
+        );
+        if let Ok(mut stmt) = connection.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for sid in rows.flatten() {
+                if !orphan_sessions.contains(&sid) {
+                    orphan_sessions.push(sid);
+                }
+            }
+        }
+    }
+    if orphan_sessions.is_empty() {
+        return;
+    }
+    let _ = connection.pragma_update(None, "foreign_keys", false);
+    for sid in &orphan_sessions {
+        for table in ["timeline_snapshots", "timeline_events", "timeline_content"] {
+            for _ in 0..32 {
+                let deleted = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .and_then(|tx| {
+                        let n = tx.execute(
+                            &format!(
+                                "DELETE FROM {table} WHERE rowid IN \
+                                 (SELECT rowid FROM {table} WHERE session_id = ?1 LIMIT 512)"
+                            ),
+                            [sid],
+                        )?;
+                        tx.commit()?;
+                        Ok(n)
+                    });
+                match deleted {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    let _ = connection.pragma_update(None, "foreign_keys", true);
+}
+
     /// Opens an existing database for one read pass of the Timeline export
     /// (ADR 005 D3), with the format it is in. It takes no lease and runs no
     /// schema statement or upgrade: a daemon may own the database meanwhile.

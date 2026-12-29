@@ -51,7 +51,12 @@ const cancelledTurnEnds = new Set<string>()
 const handledTurnEnds = new Set<string>()
 
 function branchKey(sessionId: string, branchId: string): string {
-  return `${sessionId}:${branchId}`
+  return `${sessionId}\0${branchId}`
+}
+
+function sessionOfBranchKey(key: string): string {
+  const sep = key.indexOf("\0")
+  return sep === -1 ? key : key.slice(0, sep)
 }
 
 function turnKey(sessionId: string, branchId: string, turnEnd: number): string {
@@ -63,6 +68,15 @@ function rememberBounded(set: Set<string>, value: string): void {
   if (set.size > MAX_TRACKED_KEYS) {
     const first = set.values().next().value
     if (first !== undefined) set.delete(first)
+  }
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key)
+  map.set(key, value)
+  if (map.size > MAX_TRACKED_KEYS) {
+    const first = map.keys().next().value
+    if (first !== undefined) map.delete(first)
   }
 }
 
@@ -140,7 +154,7 @@ export function clearAutoRecovery(sessionId: string, branchId: string = MAIN_BRA
   }
   if (turnEnd !== undefined) {
     rememberBounded(cancelledTurnEnds, turnKey(sessionId, branchId, turnEnd))
-    baselineTurnEnd.set(key, Math.max(baselineTurnEnd.get(key) ?? 0, turnEnd))
+    setBounded(baselineTurnEnd, key, Math.max(baselineTurnEnd.get(key) ?? 0, turnEnd))
   }
   selfTriggeredBranches.delete(key)
   stopJob(key)
@@ -192,7 +206,7 @@ export function useAutoRecoverErrors(): void {
       // while a live turn is already in progress: anchor baseline at the
       // current finished turn (or 0) so the active turn can auto-recover if
       // it fails or is interrupted by a daemon restart.
-      baselineTurnEnd.set(key, lastTurnEnd ?? 0)
+      setBounded(baselineTurnEnd, key, lastTurnEnd ?? 0)
     }
     const wasRunning = wasRunningByBranch.has(key)
     if (running) wasRunningByBranch.add(key)
@@ -217,7 +231,7 @@ export function useAutoRecoverErrors(): void {
       // First time observing this ready branch: record its existing turnEnd as
       // baseline so stale historical errors from past days are never auto-re-run,
       // unless `chat.ts` already marked a live failure on this attached tab.
-      baselineTurnEnd.set(key, isLiveFailureSignal ? Math.max(0, lastTurnEnd - 1) : lastTurnEnd)
+      setBounded(baselineTurnEnd, key, isLiveFailureSignal ? Math.max(0, lastTurnEnd - 1) : lastTurnEnd)
     }
     if (hasPendingPrompts(view, branchId)) {
       stopJob(key)
@@ -240,7 +254,7 @@ export function useAutoRecoverErrors(): void {
     if (row === undefined) {
       // Turn ended without a recoverable error row (e.g. normal completion or user stop):
       // advance baseline and reset consecutive auto-recovery attempts.
-      baselineTurnEnd.set(key, lastTurnEnd)
+      setBounded(baselineTurnEnd, key, lastTurnEnd)
       attemptsByBranch.delete(key)
       return
     }
@@ -253,7 +267,7 @@ export function useAutoRecoverErrors(): void {
     } else {
       const classified = classifyError(row.text)
       if (!isAutoRecoverableError(classified)) {
-        baselineTurnEnd.set(key, lastTurnEnd)
+        setBounded(baselineTurnEnd, key, lastTurnEnd)
         return
       }
       if (classified.kind === "context-limit") {
@@ -266,7 +280,10 @@ export function useAutoRecoverErrors(): void {
 
     const schedule = DELAYS_BY_REASON[reason]
     const prevAttempts = attemptsByBranch.get(key) ?? 0
-    if (schedule.length === 0 || prevAttempts >= schedule.length) return
+    if (schedule.length === 0 || prevAttempts >= schedule.length) {
+      setBounded(baselineTurnEnd, key, lastTurnEnd)
+      return
+    }
 
     const delaySec = schedule[prevAttempts]!
     const state: AutoRecoveryState = reactive({
@@ -312,15 +329,16 @@ export function useAutoRecoverErrors(): void {
         return
       }
       rememberBounded(handledTurnEnds, tKey)
-      baselineTurnEnd.set(key, lastTurnEnd)
       if (!claimCrossWindow(tKey)) {
+        setBounded(baselineTurnEnd, key, lastTurnEnd)
         stopJob(key)
         return
       }
       state.running = true
       state.remainingSec = 0
-      attemptsByBranch.set(key, prevAttempts + 1)
+      setBounded(attemptsByBranch, key, prevAttempts + 1)
       selfTriggeredBranches.add(key)
+      let failed = false
       try {
         if (kind === "compact-and-retry") {
           await chat.compact(view.sessionId)
@@ -334,13 +352,25 @@ export function useAutoRecoverErrors(): void {
           selfTriggeredBranches.add(key)
         }
         await chat.retry(view.sessionId, branchId)
+        setBounded(baselineTurnEnd, key, lastTurnEnd)
       } catch {
         selfTriggeredBranches.delete(key)
         handledTurnEnds.delete(tKey)
         releaseCrossWindowClaim(tKey)
-        // If retry itself fails (e.g. transient RPC blip), leave manual Retry and interrupted-runs recovery available.
+        if (prevAttempts + 1 < schedule.length) {
+          failed = true
+        } else {
+          // Quota exhausted on the final attempt: advance baseline so a later
+          // manual `/compact` does not reset attempts and re-fire this turn.
+          setBounded(baselineTurnEnd, key, lastTurnEnd)
+        }
       } finally {
         if (jobs.get(key) === job) stopJob(key)
+        if (failed && !unmounted) {
+          queueMicrotask(() => {
+            if (!unmounted) scanAll()
+          })
+        }
       }
     }
 
@@ -362,13 +392,20 @@ export function useAutoRecoverErrors(): void {
     if (unmounted) return
     const openSessions = new Set(Object.keys(chat.views))
     for (const key of [...jobs.keys()]) {
-      const sessionId = key.slice(0, key.indexOf(":"))
-      if (!openSessions.has(sessionId)) stopJob(key)
+      if (!openSessions.has(sessionOfBranchKey(key))) stopJob(key)
+    }
+    for (const map of [attemptsByBranch, baselineTurnEnd] as const) {
+      for (const key of [...map.keys()]) {
+        if (!openSessions.has(sessionOfBranchKey(key)) && !jobs.has(key)) map.delete(key)
+      }
+    }
+    for (const sessionId of [...lastCompletedTurn.keys()]) {
+      if (!openSessions.has(sessionId)) lastCompletedTurn.delete(sessionId)
     }
     for (const view of Object.values(chat.views)) {
       if (view === undefined) continue
       if (view.status !== "ready") {
-        const prefix = `${view.sessionId}:`
+        const prefix = `${view.sessionId}\0`
         for (const key of [...jobs.keys()]) {
           if (key.startsWith(prefix)) stopJob(key)
         }
@@ -376,7 +413,7 @@ export function useAutoRecoverErrors(): void {
       }
       const completed = view.completedTurn
       if (completed !== undefined && lastCompletedTurn.get(view.sessionId) !== completed) {
-        lastCompletedTurn.set(view.sessionId, completed)
+        setBounded(lastCompletedTurn, view.sessionId, completed)
         attemptsByBranch.delete(branchKey(view.sessionId, MAIN_BRANCH))
       }
       evaluateBranch(

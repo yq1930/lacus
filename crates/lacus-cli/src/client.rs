@@ -140,18 +140,76 @@ fn server_link(native_home: &Path, exe: &Path) -> PathBuf {
     if same_file(&link, exe) {
         return link;
     }
-    let _ = std::fs::remove_file(&link);
-    if std::fs::hard_link(exe, &link).is_ok() {
-        return link;
+    // Create a unique temporary link in the same directory and rename it into
+    // place atomically so concurrent CLI launches never race on ENOENT/EEXIST.
+    let tmp = native_home.join(format!(
+        ".{SERVER_NAME}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let linked = if std::fs::hard_link(exe, &tmp).is_ok() {
+        true
+    } else {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(exe, &tmp);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(exe, &tmp);
+        made.is_ok()
+    };
+    if linked {
+        if std::fs::rename(&tmp, &link).is_ok() {
+            return link;
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
-    #[cfg(unix)]
-    let made = std::os::unix::fs::symlink(exe, &link);
-    #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_file(exe, &link);
-    match made {
-        Ok(()) => link,
-        Err(_) => exe.to_path_buf(),
+    if same_file(&link, exe) {
+        link
+    } else {
+        exe.to_path_buf()
     }
+}
+
+#[cfg(unix)]
+struct StartLock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for StartLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn acquire_start_lock(native_home: &Path) -> Option<StartLock> {
+    let path = native_home.join("daemon-start.lock");
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 { Some(StartLock(file)) } else { None }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn spawn_child_reaper(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("lacus-daemon-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 fn desktop_managed() -> bool {
@@ -325,6 +383,26 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
     if !start {
         return Ok(None);
     }
+    // Serialize concurrent daemon launches across CLI processes and re-check
+    // whether a winner daemon is already serving before spawning another one.
+    #[cfg(unix)]
+    let _start_lock = acquire_start_lock(&native_home).await;
+    match Client::open(&connection, false).await {
+        Ok(mut client) => {
+            let version = client.hello().await?;
+            let different_version = server.embedded && version != env!("CARGO_PKG_VERSION");
+            let different_executable = server.embedded
+                && desktop_managed
+                && !executable_matches(binary, client.executable(), client.executable_identity());
+            if !different_version && !different_executable {
+                let _ = std::fs::remove_file(&startup_note);
+                return Ok(Some(client));
+            }
+            shutdown(client).await?;
+        }
+        Err(error) if missing(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
     if !binary.is_file() {
         return Err(if server.embedded {
             format!(
@@ -422,15 +500,33 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
     loop {
         match Client::open(&connection, true).await {
             Ok(mut client) => {
+                if child.try_wait().ok().flatten().is_none() {
+                    spawn_child_reaper(child);
+                }
                 client.hello().await?;
                 let _ = std::fs::remove_file(&startup_note);
                 return Ok(Some(client));
             }
             Err(error)
                 if missing(&error) || cfg!(unix) && error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if child.try_wait().ok().flatten().is_none() {
+                    spawn_child_reaper(child);
+                }
+                return Err(error.into());
+            }
         }
         if let Some(status) = child.try_wait()? {
+            // Another daemon launched concurrently may have won the lock and
+            // finished binding right as our duplicate exited.
+            for _ in 0..10 {
+                if let Ok(mut client) = Client::open(&connection, true).await {
+                    client.hello().await?;
+                    let _ = std::fs::remove_file(&startup_note);
+                    return Ok(Some(client));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let cause = startup_failure(&startup_note, child.id());
             let _ = std::fs::remove_file(&startup_note);
             return Err(match cause {
@@ -446,6 +542,9 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
             });
         }
         if tokio::time::Instant::now() >= deadline {
+            if child.try_wait().ok().flatten().is_none() {
+                spawn_child_reaper(child);
+            }
             return Err(if server.embedded {
                 format!("App Server startup timed out; see {}", log_path.display())
             } else {

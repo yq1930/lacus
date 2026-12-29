@@ -255,22 +255,28 @@ impl SummaryStrategy {
         if self.cache_safe_fork
             && self.system_prompt.is_none()
             && !input.request.messages.is_empty()
-            && let Some(summary) = self
+        {
+            if let Some(summary) = self
                 .fork_summary(&input, cut.entry, target, stats, cancel)
                 .await?
-        {
-            let replacement = summary_message(&summary);
-            stats.summary_chars = summary.chars().count();
-            stats.summary_tokens = input.model.count_tokens(&ModelRequest::new(
-                &input.request.provider_id,
-                &input.request.model_id,
-                vec![replacement.clone()],
-            ));
-            return Ok(StrategyOutcome::Completed {
-                retain_from: cut.retain_from,
-                replacement: vec![replacement],
-                diagnostics: diagnostics(stats),
-            });
+            {
+                let replacement = summary_message(&summary);
+                stats.summary_chars = summary.chars().count();
+                stats.summary_tokens = input.model.count_tokens(&ModelRequest::new(
+                    &input.request.provider_id,
+                    &input.request.model_id,
+                    vec![replacement.clone()],
+                ));
+                return Ok(StrategyOutcome::Completed {
+                    retain_from: cut.retain_from,
+                    replacement: vec![replacement],
+                    diagnostics: diagnostics(stats),
+                });
+            }
+            // Restore the requested reasoning configuration before falling back
+            // to standalone `fold()` in case `fork_summary` switched it to
+            // `Inherit` for an Anthropic/Bedrock KV-cache-preserving fork.
+            stats.reasoning = requested;
         }
         // The previous replacement holds the summary, the digest and the
         // pinned inputs; only the summary is carried and only the pins
@@ -489,7 +495,9 @@ impl SummaryStrategy {
     }
 
     /// The cache-safe fork request: the line's own request verbatim, with one
-    /// trailing instruction message and a fresh recording identity.
+    /// trailing instruction message and a fresh recording identity. Reasoning
+    /// and `max_tokens` capping are applied after resolving the connection so
+    /// protocol-specific factory defaults and KV cache prefix rules both apply.
     fn fork_request(
         &self,
         input: &CompactionInput,
@@ -497,15 +505,6 @@ impl SummaryStrategy {
         target: Option<f64>,
     ) -> Arc<ModelRequest> {
         let mut request = (*input.request).clone();
-        // High/Max reasoning sessions keep their reasoning config for KV cache
-        // prefix match; give them 16K output headroom so internal thinking does
-        // not hit `MaxTokens` at 8K and fall back to an uncached `fold()`.
-        let fork_cap = if fork_uses_heavy_reasoning(&request) {
-            16_384.0
-        } else {
-            8192.0
-        };
-        cap_side_max_tokens(&mut request, fork_cap);
         let prefix_len = request.messages.len();
         let retain_hint = retain_boundary_hint(&input.history, retain_idx);
         let supplement = build_pruned_compaction_supplement(&input.history, retain_idx, &request);
@@ -547,28 +546,18 @@ impl SummaryStrategy {
         stats: &mut Stats,
         cancel: &CancellationToken,
     ) -> Result<Option<String>, HostError> {
-        let request = self.fork_request(input, retain_idx, target);
-        // Check against the fork's actual bounded output budget (<= 8192) rather
-        // than the full conversation output allowance so recovery compactions
-        // still reuse the warm KV prefix instead of falling back to uncached fold().
-        let fork_output = request
-            .config
+        if input
+            .provider_budget
             .as_ref()
-            .and_then(|config| config.max_tokens)
-            .unwrap_or(8192.0)
-            .min(input.model.output_tokens());
-        if input.provider_budget.as_ref().is_some_and(|b| {
-            b.allowed_max_tokens < fork_output || b.input_tokens >= b.context_window
-        }) {
+            .is_some_and(|b| b.input_tokens >= b.context_window)
+        {
             return Ok(None);
         }
-        if input.model.count_tokens(&request) > input.model.context_window() - fork_output {
-            return Ok(None);
-        }
+        let base_request = self.fork_request(input, retain_idx, target);
         let resolved = match self
             .resolver
             .0
-            .resolve(request.clone(), cancel.clone())
+            .resolve(base_request.clone(), cancel.clone())
             .await
         {
             Ok(resolved) => resolved,
@@ -577,6 +566,45 @@ impl SummaryStrategy {
                 return Ok(None);
             }
         };
+        // Turning thinking off on Anthropic/Bedrock strips stored thinking
+        // blocks and invalidates the KV cache prefix, so keep the session's
+        // thinking config and record `Inherit` truthfully. On all other
+        // protocols (OpenAI, OpenAI-compatible, Gemini, xAI) prior-turn
+        // reasoning is already stripped before the trailing user message, so
+        // apply the factory reasoning config to save latency, tokens and 8K
+        // output headroom while preserving KV cache sharing.
+        let mut request = if fork_preserves_provider_thinking(&base_request, &resolved.connection) {
+            stats.reasoning = SummaryReasoning::Inherit;
+            (*base_request).clone()
+        } else {
+            (*stats.apply_reasoning(base_request, &resolved.connection)).clone()
+        };
+        let fork_cap = if fork_uses_heavy_reasoning(&request) {
+            16_384.0
+        } else {
+            8192.0
+        };
+        cap_side_max_tokens(&mut request, fork_cap);
+        let request = Arc::new(request);
+        // Check against the fork's actual bounded output budget rather than
+        // the full conversation output allowance so recovery compactions
+        // still reuse the warm KV prefix instead of falling back to uncached fold().
+        let fork_output = request
+            .config
+            .as_ref()
+            .and_then(|config| config.max_tokens)
+            .unwrap_or(fork_cap)
+            .min(input.model.output_tokens());
+        if input
+            .provider_budget
+            .as_ref()
+            .is_some_and(|b| b.allowed_max_tokens < fork_output)
+        {
+            return Ok(None);
+        }
+        if input.model.count_tokens(&request) > input.model.context_window() - fork_output {
+            return Ok(None);
+        }
         let sent_before = stats.budget.sent.load(Ordering::SeqCst);
         let max_allowed = (stats.calls + 1 + SUMMARY_RETRY_LIMIT).saturating_sub(stats.carried);
         if sent_before >= max_allowed {
@@ -1179,6 +1207,56 @@ fn split_half(chunk: &str) -> (&str, &str) {
                 .unwrap_or(0);
             chunk.split_at(index)
         }
+    }
+}
+
+fn fork_preserves_provider_thinking(
+    request: &ModelRequest,
+    connection: &ModelConnection,
+) -> bool {
+    match connection {
+        ModelConnection::Bedrock(_) => true,
+        ModelConnection::Http(http) if http.protocol == ModelProtocol::Anthropic => {
+            let Some(config) = request.config.as_ref() else {
+                return false;
+            };
+            let anthropic = config
+                .provider_options
+                .as_ref()
+                .and_then(|o| o.anthropic.as_ref());
+            if anthropic
+                .and_then(|a| a.thinking.as_ref())
+                .and_then(|t| t.thinking_type)
+                == Some(AnthropicThinkingType::Disabled)
+            {
+                return false;
+            }
+            let explicit_anthropic = anthropic
+                .and_then(|a| a.thinking.as_ref())
+                .and_then(|t| t.thinking_type)
+                .is_some_and(|kind| {
+                    matches!(
+                        kind,
+                        AnthropicThinkingType::Enabled | AnthropicThinkingType::Adaptive
+                    )
+                });
+            let anthropic_effort = anthropic
+                .and_then(|a| a.effort.as_deref())
+                .is_some_and(|effort| {
+                    !effort.eq_ignore_ascii_case("none")
+                        && !effort.eq_ignore_ascii_case("off")
+                        && !effort.eq_ignore_ascii_case("provider-default")
+                });
+            let generic_reasoning = config.reasoning.as_ref().is_some_and(|r| {
+                r.enabled.is_some()
+                    || r.budget_tokens.is_some()
+                    || r.effort.as_deref().is_some_and(|e| {
+                        !e.eq_ignore_ascii_case("none") && !e.eq_ignore_ascii_case("off")
+                    })
+            });
+            explicit_anthropic || anthropic_effort || generic_reasoning
+        }
+        ModelConnection::Http(_) | ModelConnection::Local => false,
     }
 }
 

@@ -855,8 +855,21 @@ pub fn decide_conclusion(
 }
 
 /// Goal's continuation for a `continue` conclusion: C1, C5 and C6.
-pub fn decide_evaluated_continuation(fold: &Fold, limit: u64) -> Option<Decision> {
-    if !fold.running() || fold.pending_driving() {
+/// Mirrors `recover_evaluations` so a live `CONTINUE` never enqueues a stale
+/// continuation after an active turn, an interrupt, or a newer turn past
+/// `evaluation`.
+pub fn decide_evaluated_continuation(
+    fold: &Fold,
+    evaluation: u64,
+    limit: u64,
+) -> Option<Decision> {
+    if !fold.running()
+        || fold.pending_driving()
+        || fold.turn_open()
+        || fold.interrupted()
+        || fold.turn_start > evaluation
+        || fold.turn_end.is_some_and(|end| end.sequence > evaluation)
+    {
         return None;
     }
     if fold.count() as u64 >= limit {

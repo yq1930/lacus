@@ -77,10 +77,12 @@ fn validate_attachment_name(name: &str) -> Result<(), RpcError> {
     if name.is_empty()
         || name.len() > MAX_NAME_BYTES
         || name.starts_with('.')
-        || name.contains(['/', '\\', '\0'])
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || name.contains("..")
-        || name.chars().any(char::is_control)
         || name.eq_ignore_ascii_case("auth.json")
+        || name.eq_ignore_ascii_case("auth.json.lock")
     {
         return Err(invalid("Attachment name is invalid"));
     }

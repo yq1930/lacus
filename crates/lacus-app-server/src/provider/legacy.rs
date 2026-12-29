@@ -616,7 +616,9 @@ impl ProviderService {
             let bundled = owner.bundled.clone();
             owner.db.run(move |connection| {
                 if cancel.is_cancelled() { return Err(storage("Provider import cancelled")); }
-                let tx = connection.transaction().map_err(storage)?;
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(storage)?;
                 let mut items = Vec::new();
                 let mut imported: HashMap<String, StaticProviderRecord> = HashMap::new();
                 let mut unreadable: HashMap<String, String> = HashMap::new();

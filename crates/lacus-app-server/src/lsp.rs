@@ -1944,7 +1944,7 @@ fn render(answer: Answer, root: &Path, health: Option<String>) -> String {
         Answer::Diagnostics(diagnostics) if diagnostics.is_empty() => {
             ("No diagnostics.".to_owned(), true)
         }
-        Answer::Diagnostics(diagnostics) => (diagnostic_listing(&diagnostics), false),
+        Answer::Diagnostics(diagnostics) => (diagnostic_listing(&diagnostics, root), false),
         Answer::DiagnosticsPending => (
             "Diagnostics pending — language server is still analyzing the updated file; retry shortly."
                 .to_owned(),
@@ -2141,14 +2141,13 @@ fn format_diagnostic_line(diagnostic: &Diagnostic, root: &Path) -> String {
     line
 }
 
-fn diagnostic_listing(diagnostics: &[Diagnostic]) -> String {
+fn diagnostic_listing(diagnostics: &[Diagnostic], root: &Path) -> String {
     let mut ordered: Vec<&Diagnostic> = diagnostics.iter().collect();
     ordered.sort_by_key(|d| (diagnostic_severity_rank(&d.severity), d.line, d.character));
-    let empty_root = Path::new("");
     let mut lines: Vec<String> = ordered
         .into_iter()
         .take(MAX_DIAGNOSTICS)
-        .map(|diagnostic| format_diagnostic_line(diagnostic, empty_root))
+        .map(|diagnostic| format_diagnostic_line(diagnostic, root))
         .collect();
     let omitted = diagnostics.len().saturating_sub(MAX_DIAGNOSTICS);
     if omitted > 0 {

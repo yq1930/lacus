@@ -30,6 +30,36 @@ const EVENT_FACTS: &str = "SELECT kind, event_id, at,
         LIMIT -1)
     WHERE at IS NOT NULL";
 
+/// Same stats query with an `agent_sessions` anti-orphan filter, used only
+/// when the fast index-only orphan probe detects leftover rows from a crashed
+/// `drop_session` so normal databases keep the covering `timeline_stats_facts`
+/// index scan with zero table lookups.
+const EVENT_FACTS_FILTERED: &str = "SELECT kind, event_id, at,
+        CASE WHEN kind IN ('turn/start', 'turn/end') THEN NULL
+             ELSE date(at / 1000, 'unixepoch', 'localtime') END,
+        CASE WHEN kind IN ('turn/start', 'turn/end') THEN NULL
+             ELSE CAST(strftime('%H', at / 1000, 'unixepoch', 'localtime') AS INTEGER) END,
+        id, val, model_id
+    FROM (SELECT kind, event_id,
+            CASE WHEN json_valid(body) THEN json_extract(body, '$.record.event.create_at') END AS at,
+            CASE WHEN json_valid(body) THEN CASE kind WHEN 'turn/start' THEN json_extract(body, '$.record.event.data.turn_id')
+                      WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.turn_id')
+                      ELSE json_extract(body, '$.record.event.data.request_id') END END AS id,
+            CASE WHEN json_valid(body) THEN CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.providerId')
+                      WHEN 'model/usage' THEN json_extract(body, '$.record.event.data.usage')
+                      WHEN 'step/model-output-end' THEN json_extract(body, '$.record.event.data.status')
+                      WHEN 'turn/end' THEN json_extract(body, '$.record.event.data.status') END END AS val,
+            CASE WHEN json_valid(body) THEN CASE kind WHEN 'model/call' THEN json_extract(body, '$.record.event.data.request.modelId') END END AS model_id
+        FROM timeline_events
+        WHERE kind IN ('model/call', 'model/usage', 'step/model-output-end', 'turn/start', 'turn/end')
+          AND EXISTS (SELECT 1 FROM agent_sessions s WHERE s.session_id = timeline_events.session_id)
+        LIMIT -1)
+    WHERE at IS NOT NULL";
+
+const ORPHAN_EVENTS_PROBE: &str = "SELECT 1 FROM (SELECT DISTINCT session_id FROM timeline_events) t
+    WHERE NOT EXISTS (SELECT 1 FROM agent_sessions s WHERE s.session_id = t.session_id)
+    LIMIT 1";
+
 struct Fact {
     kind: String,
     event_id: Option<String>,
@@ -140,7 +170,15 @@ fn stats_facts(
     let mut requests = HashMap::<String, Request>::new();
     let mut usages = HashSet::new();
     let mut turns = HashMap::<String, (Option<i64>, Option<i64>)>::new();
-    let mut query = connection.prepare(EVENT_FACTS).map_err(error)?;
+    let has_orphans = connection
+        .query_row(ORPHAN_EVENTS_PROBE, [], |_| Ok(()))
+        .is_ok();
+    let sql = if has_orphans {
+        EVENT_FACTS_FILTERED
+    } else {
+        EVENT_FACTS
+    };
+    let mut query = connection.prepare(sql).map_err(error)?;
     let facts = query
         .query_map([], |row| {
             Ok(Fact {

@@ -76,7 +76,8 @@ impl Record {
             name: grant.account.name,
             access_token: grant.access_token,
             refresh_token: grant.refresh_token,
-            access_expires_at: now() + grant.expires_in * 1000,
+            access_expires_at: now()
+                .saturating_add(grant.expires_in.min(MAX_EXPIRES_IN_SECS).saturating_mul(1000)),
         });
     }
     fn sign_out(&mut self) {
@@ -85,6 +86,14 @@ impl Record {
         }
     }
 }
+
+/// Upper bound (10 years) on server-supplied `expires_in` seconds to prevent
+/// `expires_in * 1000` overflow / wraparound.
+pub(crate) const MAX_EXPIRES_IN_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+/// Timeout for acquiring `auth.json.lock` during post-refresh persistence so a
+/// stuck lock held by another process cannot hang graceful daemon shutdown.
+const PERSIST_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn file_error(error: FileStorageError) -> ManagedError {
     match error {
@@ -208,10 +217,24 @@ impl Store {
         AuthFile::open(self.lock(AUTH_FILE).await?).await
     }
 
-    /// Opens `auth.json` with a fresh token, so a shutdown that arrives after
-    /// a refresh already rotated the tokens still persists them.
+    /// Opens `auth.json` with a bounded grace token so a shutdown arriving after
+    /// token rotation still persists them without hanging forever if another
+    /// process holds `auth.json.lock`.
     async fn open_to_persist(&self) -> Result<AuthFile> {
-        AuthFile::open(self.lock_with(AUTH_FILE, &CancellationToken::new()).await?).await
+        let cancel = CancellationToken::new();
+        let lease = match tokio::time::timeout(
+            PERSIST_LOCK_TIMEOUT,
+            self.lock_with(AUTH_FILE, &cancel),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => {
+                cancel.cancel();
+                return Err(ManagedError::ServiceReloading);
+            }
+        };
+        AuthFile::open(lease).await
     }
 
     /// The signed-in account, if any.

@@ -197,10 +197,13 @@ fn complete(bytes: &[u8]) -> usize {
         if byte & 0xC0 == 0x80 {
             continue;
         }
+        // Only hold back RFC 3629 valid UTF-8 leading bytes (0xC2..=0xF4);
+        // invalid bytes such as 0xC0..=0xC1 or 0xF5..=0xFF can never complete
+        // and must be flushed immediately for lossy decoding.
         let width = match byte {
-            0xF0.. => 4,
-            0xE0.. => 3,
-            0xC0.. => 2,
+            0xF0..=0xF4 => 4,
+            0xE0..=0xEF => 3,
+            0xC2..=0xDF => 2,
             _ => 1,
         };
         return if back < width {
@@ -388,6 +391,21 @@ impl Terminals {
             return Err(RpcError::invalid("title must be 1 to 100 characters"));
         }
         let mut reservation = self.reserve()?;
+        struct SpawnCancelGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
+        impl SpawnCancelGuard {
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+        impl Drop for SpawnCancelGuard {
+            fn drop(&mut self) {
+                if let Some(flag) = &self.0 {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+        let spawn_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut spawn_cancel_guard = SpawnCancelGuard(Some(spawn_cancelled.clone()));
         let platform = platform.clone();
         let spawn_cwd = cwd.clone();
         let command = request.command.clone();
@@ -417,11 +435,20 @@ impl Terminals {
                     },
                     size,
                 )?;
+                if spawn_cancelled.load(Ordering::Acquire) {
+                    // Caller future was cancelled while spawning; Drop kills and reaps.
+                    drop(pty);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "terminal open cancelled",
+                    ));
+                }
                 Ok((title, pty))
             })
             .await
             .map_err(failed)?
             .map_err(failed)?;
+        spawn_cancel_guard.disarm();
         let reader = pty.take_reader();
         let writer = pty.take_writer();
         let (input, writer_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -572,6 +599,7 @@ impl Terminals {
         let terminal = self.get(&request.terminal_id)?;
         terminal.pty.lock().await.resize(size).map_err(failed)?;
         terminal.output.lock().unwrap().resize(size);
+        *terminal.render_cache.lock().unwrap() = None;
         reply(json!({}))
     }
 

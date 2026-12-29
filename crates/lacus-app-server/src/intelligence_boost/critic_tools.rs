@@ -167,9 +167,8 @@ pub(super) async fn run_tool_enabled_audit(
 
     let tools = read_only_tool_definitions();
     let mut messages = vec![initial_user];
-    let mut inspection_log: Vec<String> = Vec::new();
-    let mut analysis_notes: Vec<String> = Vec::new();
     let mut tool_steps = 0usize;
+    let mut hit_max_tokens = false;
 
     for round in 0..params.max_tool_rounds {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -244,10 +243,19 @@ pub(super) async fn run_tool_enabled_audit(
         };
 
         if reply.tool_calls.is_empty() || reply.stop_reason != ModelStopReason::ToolUse {
-            if reply.stop_reason == ModelStopReason::MaxTokens && tool_steps > 0 {
+            if reply.stop_reason == ModelStopReason::MaxTokens {
+                hit_max_tokens = true;
                 let note = reply.text.trim();
                 if !note.is_empty() {
-                    analysis_notes.push(format!("Round {} (truncated): {}", round + 1, clip_chars(note, 600)));
+                    messages.push(Message {
+                        role: Role::Assistant,
+                        content: MessageContent::Parts(vec![MessagePart::Text {
+                            provider_metadata: None,
+                            text: clip_chars(note, 6_000),
+                            start_time: None,
+                            end_time: None,
+                        }]),
+                    });
                 }
                 break;
             }
@@ -256,10 +264,6 @@ pub(super) async fn run_tool_enabled_audit(
                 stop_reason: reply.stop_reason,
                 tool_steps,
             });
-        }
-        let note = reply.text.trim();
-        if !note.is_empty() {
-            analysis_notes.push(format!("Round {}: {}", round + 1, clip_chars(note, 600)));
         }
 
         messages.push(Message {
@@ -301,13 +305,6 @@ pub(super) async fn run_tool_enabled_audit(
                 .is_some_and(|rem| rem <= SYNTHESIS_RESERVE + Duration::from_secs(20));
         let mut result_parts = Vec::with_capacity(outcomes.len());
         for (idx, (call, mut output, is_error)) in outcomes.into_iter().enumerate() {
-            let args_summary = serde_json::to_string(&call.input).unwrap_or_default();
-            inspection_log.push(format!(
-                "### Tool `{}` ({})\n{}",
-                call.name,
-                clip_chars(&args_summary, 200),
-                clip_chars(&output, 7_500)
-            ));
             if approaching_final && idx == last_idx {
                 output.push_str(
                     "\n\n[Audit budget notice: This is your final response turn. Do NOT call any more tools; deliver your final verdict directly now using the required format.]",
@@ -326,68 +323,230 @@ pub(super) async fn run_tool_enabled_audit(
         });
     }
 
-    let prior_notes = if analysis_notes.is_empty() {
-        String::new()
+    // Preserve the full multi-turn conversation prefix so prompt KV cache stays
+    // warm and earlier reasoning chains are never lost; only trim oldest tool
+    // outputs if the accumulated context grows very large.
+    trim_oldest_tool_results_if_needed(&mut messages, 64_000);
+    let synthesis_instruction = if hit_max_tokens {
+        "Your previous response reached max_tokens before finishing the verdict. Do NOT call any tools; output ONLY the concise final verdict now strictly following the required format."
     } else {
-        format!(
-            "\n\n## Prior Analysis Notes From Inspection Rounds\n{}",
-            clip_chars(&analysis_notes.join("\n"), 3_000)
-        )
+        "Inspection budget reached. Do NOT call any more tools; deliver your final verdict now strictly following the required format based on all evidence gathered above."
     };
-    // Preserve the most recent inspection evidence first when trimming to the
-    // 28K synthesis budget so late-round root-cause findings are never dropped.
-    let mut kept_entries: Vec<&str> = Vec::new();
-    let mut evidence_chars = 0usize;
-    let mut dropped_earlier = 0usize;
-    for entry in inspection_log.iter().rev() {
-        let len = entry.chars().count() + 2;
-        if evidence_chars + len > 28_000 && !kept_entries.is_empty() {
-            dropped_earlier += 1;
-            continue;
+    if matches!(messages.last().map(|m| m.role), Some(Role::User)) {
+        if let Some(last) = messages.last_mut()
+            && let MessageContent::Parts(parts) = &mut last.content
+        {
+            parts.push(MessagePart::Text {
+                provider_metadata: None,
+                text: format!("\n\n{synthesis_instruction}"),
+                start_time: None,
+                end_time: None,
+            });
         }
-        evidence_chars += len;
-        kept_entries.push(entry.as_str());
-    }
-    kept_entries.reverse();
-    let evidence_body = if dropped_earlier > 0 {
-        format!(
-            "[{dropped_earlier} earlier tool result(s) omitted to preserve latest evidence]\n\n{}",
-            kept_entries.join("\n\n")
-        )
     } else {
-        kept_entries.join("\n\n")
-    };
-    let synthesis_prompt = format!(
-        "{initial_prompt_text}{prior_notes}\n\n## Additional Evidence Collected via Read-Only Inspection Tools\n{}\n\nInspection budget reached. Deliver your final response now strictly following the required format with no further tool calls.",
-        clip_chars(&evidence_body, 28_500)
-    );
+        messages.push(Message {
+            role: Role::User,
+            content: MessageContent::Parts(vec![MessagePart::Text {
+                provider_metadata: None,
+                text: synthesis_instruction.to_owned(),
+                start_time: None,
+                end_time: None,
+            }]),
+        });
+    }
     let synthesis_deadline = deadline.max(Instant::now() + Duration::from_secs(20));
-    let synthesis_messages = vec![Message {
+    let synth_budget = synthesis_deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::from_secs(20));
+    // Keep the exact same `tools` list when `messages` contain `ToolUse`/
+    // `ToolResult` blocks (or when round 0 used tools): omitting `tools` causes
+    // HTTP 400 on Anthropic / ValidationException on Bedrock and changes
+    // `auxiliary_prompt_cache_key`, breaking KV cache reuse.
+    let synth_request = AuxiliaryRequest {
+        system: Some(params.system_prompt.clone()),
+        messages: messages.clone(),
+        max_output_tokens: Some(params.max_output_tokens),
+        session_id: Some(params.session_id.clone()),
+        reasoning_effort: Some(params.reasoning_effort.clone()),
+    };
+    let synth_cancel = cancel.child_token();
+    let synth_result = tokio::time::timeout(
+        synth_budget,
+        auxiliary.0.complete_with_tools(
+            params.model.clone(),
+            synth_request,
+            tools,
+            synth_cancel.clone(),
+        ),
+    )
+    .await;
+    match synth_result {
+        Ok(Ok(reply)) if reply.tool_calls.is_empty() || !reply.text.trim().is_empty() => {
+            return Ok(ToolAuditOutcome {
+                text: reply.text,
+                stop_reason: reply.stop_reason,
+                tool_steps,
+            });
+        }
+        Ok(Err(error)) if error.code == AuxiliaryErrorCode::Cancelled => {
+            return Err(error);
+        }
+        Err(_) => {
+            synth_cancel.cancel();
+            return Err(AuxiliaryError {
+                code: AuxiliaryErrorCode::Cancelled,
+                message: "Audit synthesis timed out".into(),
+            });
+        }
+        _ => {
+            // Model insisted on another tool call or provider rejected tool
+            // schema: flatten history to plain text (no ToolUse/ToolResult
+            // parts) and run a clean tool-free single-shot fallback.
+            let flat = flatten_messages_for_single_shot(&messages);
+            let fallback_deadline = Instant::now() + Duration::from_secs(20);
+            let final_reply = run_single_shot(
+                auxiliary,
+                &params.model,
+                &params.system_prompt,
+                flat,
+                params.max_output_tokens,
+                &params.session_id,
+                &params.reasoning_effort,
+                fallback_deadline,
+                cancel,
+            )
+            .await?;
+            Ok(ToolAuditOutcome {
+                text: final_reply.text,
+                stop_reason: final_reply.stop_reason,
+                tool_steps,
+            })
+        }
+    }
+}
+
+fn flatten_messages_for_single_shot(messages: &[Message]) -> Vec<Message> {
+    let mut sections: Vec<String> = Vec::new();
+    for msg in messages {
+        let role_label = match msg.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::ToolResult => "Tool Output",
+        };
+        let mut parts_text = Vec::new();
+        match &msg.content {
+            MessageContent::Text(s) if !s.trim().is_empty() => parts_text.push(s.clone()),
+            MessageContent::Parts(parts) => {
+                for part in parts {
+                    match part {
+                        MessagePart::Text { text, .. } if !text.trim().is_empty() => {
+                            parts_text.push(text.clone());
+                        }
+                        MessagePart::ToolUse { name, input, .. } => {
+                            let args = serde_json::to_string(input).unwrap_or_default();
+                            parts_text.push(format!("[Called `{name}`: {}]", clip_chars(&args, 200)));
+                        }
+                        MessagePart::ToolResult { content, .. } => match content {
+                            ToolContent::Text(s) if !s.trim().is_empty() => {
+                                parts_text.push(clip_chars(s, 6_000));
+                            }
+                            ToolContent::Blocks(blocks) => {
+                                for block in blocks {
+                                    if let ContentBlock::Text { text } = block
+                                        && !text.trim().is_empty()
+                                    {
+                                        parts_text.push(clip_chars(text, 6_000));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !parts_text.is_empty() {
+            sections.push(format!("### {role_label}\n{}", parts_text.join("\n")));
+        }
+    }
+    vec![Message {
         role: Role::User,
         content: MessageContent::Parts(vec![MessagePart::Text {
             provider_metadata: None,
-            text: synthesis_prompt,
+            text: clip_chars(&sections.join("\n\n"), 48_000),
             start_time: None,
             end_time: None,
         }]),
-    }];
-    let final_reply = run_single_shot(
-        auxiliary,
-        &params.model,
-        &params.system_prompt,
-        synthesis_messages,
-        params.max_output_tokens,
-        &params.session_id,
-        &params.reasoning_effort,
-        synthesis_deadline,
-        cancel,
-    )
-    .await?;
-    Ok(ToolAuditOutcome {
-        text: final_reply.text,
-        stop_reason: final_reply.stop_reason,
-        tool_steps,
-    })
+    }]
+}
+
+fn trim_oldest_tool_results_if_needed(messages: &mut [Message], max_total_chars: usize) {
+    let measure = |msgs: &[Message]| -> usize {
+        msgs.iter()
+            .map(|msg| match &msg.content {
+                MessageContent::Text(s) => s.chars().count(),
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .map(|part| match part {
+                        MessagePart::Text { text, .. } => text.chars().count(),
+                        MessagePart::ToolResult { content, .. } => match content {
+                            ToolContent::Text(s) => s.chars().count(),
+                            ToolContent::Blocks(blocks) => blocks
+                                .iter()
+                                .map(|b| match b {
+                                    ContentBlock::Text { text } => text.chars().count(),
+                                    ContentBlock::Image { .. } => 0,
+                                })
+                                .sum(),
+                        },
+                        _ => 0,
+                    })
+                    .sum(),
+            })
+            .sum()
+    };
+    let mut total = measure(messages);
+    if total <= max_total_chars {
+        return;
+    }
+    const TRIM_KEEP_CHARS: usize = 2_000;
+    for msg in messages.iter_mut().skip(1) {
+        if total <= max_total_chars {
+            break;
+        }
+        if msg.role != Role::ToolResult {
+            continue;
+        }
+        let MessageContent::Parts(parts) = &mut msg.content else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            if total <= max_total_chars {
+                break;
+            }
+            if let MessagePart::ToolResult {
+                content: ToolContent::Blocks(blocks),
+                ..
+            } = part
+            {
+                for block in blocks.iter_mut() {
+                    if let ContentBlock::Text { text } = block {
+                        let len = text.chars().count();
+                        if len > TRIM_KEEP_CHARS + 80 {
+                            let clipped = clip_chars(text, TRIM_KEEP_CHARS);
+                            let saved = len.saturating_sub(clipped.chars().count() + 50);
+                            *text = format!(
+                                "{clipped}\n… [earlier tool output trimmed for synthesis budget]"
+                            );
+                            total = total.saturating_sub(saved);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

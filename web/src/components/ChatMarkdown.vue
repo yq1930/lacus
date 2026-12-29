@@ -101,9 +101,22 @@ const codeBlockOptions = computed(() => ({
 }))
 const MarkdownRender = shallowRef(renderer)
 const mask = useSecretMask()
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/g
+const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/
+/** True only when a masked private-key PEM block was opened in `text` and has not yet been closed. */
+function hasUnclosedPemBlock(text: string): boolean {
+  PEM_BEGIN_RE.lastIndex = 0
+  let lastBeginEnd = -1
+  let match: RegExpExecArray | null
+  while ((match = PEM_BEGIN_RE.exec(text)) !== null) {
+    lastBeginEnd = match.index + match[0].length
+  }
+  if (lastBeginEnd === -1) return false
+  return !PEM_END_RE.test(text.slice(lastBeginEnd))
+}
 /** True when a completed paragraph boundary can safely be masked once without straddling a multi-line secret. */
 function safeMaskSplit(prefix: string): boolean {
-  return !prefix.includes("-----BEGIN ")
+  return !hasUnclosedPemBlock(prefix)
     && !/\bbearer\s*$/i.test(prefix)
     && !/[:=]\s*["'`]?$/.test(prefix.trimEnd())
 }

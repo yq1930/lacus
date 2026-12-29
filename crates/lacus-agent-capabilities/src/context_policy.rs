@@ -1,6 +1,6 @@
 use crate::{
     history::{
-        HistoryEntry, HistoryRenderer, chain_by_id, context_compaction, context_configuration,
+        HistoryEntry, HistoryRenderer, chain_by_id_tail, context_compaction, context_configuration,
         digest_message, newest_chain, rising_chain, truncate_middle, user_message,
     },
     host::*,
@@ -565,7 +565,10 @@ impl ContextPolicy {
             let kept = match context.retained_entry(&history, &checkpoint.retain_from) {
                 Some(kept) => kept,
                 None => {
-                    let Some(position) = self.cut_position(&checkpoint.retain_from).await? else {
+                    let Some(position) = self
+                        .cut_position(&checkpoint.retain_from, through > self.timeline.sequence())
+                        .await?
+                    else {
                         continue;
                     };
                     context.position_entry(&history, &position)
@@ -609,9 +612,13 @@ impl ContextPolicy {
     }
 
     /// Where the event `cut` sits in the branch chain, read by its id.
-    async fn cut_position(&self, cut: &str) -> Result<Option<TimelinePosition>, HostError> {
+    async fn cut_position(
+        &self,
+        cut: &str,
+        include_tail: bool,
+    ) -> Result<Option<TimelinePosition>, HostError> {
         self.timeline
-            .query(chain_by_id(cut))
+            .query(chain_by_id_tail(cut, include_tail))
             .await
             .map(|reply| reply.positions.into_iter().next())
             .map_err(|error| HostError::failed(error.to_string()))
@@ -623,9 +630,13 @@ impl ContextPolicy {
         if let Some(kept) = view.context.retained_entry(&view.history, cut) {
             return Ok(kept);
         }
-        let position = self.cut_position(cut).await?.ok_or_else(|| {
-            HostError::failed(format!("Compaction cut {cut} is outside the branch chain"))
-        })?;
+        let include_tail = view.through > self.timeline.sequence();
+        let position = self
+            .cut_position(cut, include_tail)
+            .await?
+            .ok_or_else(|| {
+                HostError::failed(format!("Compaction cut {cut} is outside the branch chain"))
+            })?;
         Ok(view.context.position_entry(&view.history, &position))
     }
 
@@ -744,9 +755,10 @@ impl ContextPolicy {
         cut: &str,
     ) -> Result<CutWindow, HostError> {
         let branches = view.context.branches.clone();
+        let include_tail = view.through > self.timeline.sequence();
         let reply = self
             .timeline
-            .query(chain_by_id(cut))
+            .query(chain_by_id_tail(cut, include_tail))
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let cut_position = reply.positions.first().cloned();
@@ -758,7 +770,7 @@ impl ContextPolicy {
             .map(|checkpoint| checkpoint.retain_from.clone());
         let previous = match &previous {
             Some(previous) => self
-                .cut_position(previous)
+                .cut_position(previous, include_tail)
                 .await?
                 .map(|position| (previous.clone(), position)),
             None => None,
@@ -982,7 +994,7 @@ impl ContextPolicy {
             }
             let reply = self
                 .timeline
-                .query(chain_by_id(&id))
+                .query(chain_by_id_tail(&id, true))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
             events.extend(reply.positions.into_iter().zip(reply.events));
@@ -2110,7 +2122,10 @@ impl ContextPolicy {
         if let Some(carried) = carried.as_mut() {
             carried.from_position = match cut_position(view, &order, &carried.from) {
                 Some(position) => Some(position),
-                None => self.cut_position(&carried.from).await?,
+                None => {
+                    self.cut_position(&carried.from, view.through > self.timeline.sequence())
+                        .await?
+                }
             };
         }
         let turn = turn_id.map(|turn| (turn, carried.as_ref()));

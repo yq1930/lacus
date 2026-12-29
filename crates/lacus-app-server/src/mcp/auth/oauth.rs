@@ -236,11 +236,7 @@ async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, Target
         Ok(Ok(iter)) => {
             let addrs: Vec<std::net::SocketAddr> = iter.collect();
             if addrs.is_empty() {
-                return if has_proxy {
-                    Ok(base.clone())
-                } else {
-                    Err(TargetError::Unavailable)
-                };
+                return Err(TargetError::Unavailable);
             }
             if addrs.iter().all(|addr| is_benchmark_ip(addr.ip())) {
                 // Fake-IP DNS proxies (e.g. Clash/Surge/Mihomo in TUN or system-proxy mode)
@@ -259,15 +255,14 @@ async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, Target
             if addrs.iter().any(|addr| restricted_ip(addr.ip())) {
                 return Err(TargetError::Untrusted);
             }
-            if has_proxy {
-                return Ok(base.clone());
-            }
+            // Pin resolved public addresses even when an ambient proxy is
+            // present so direct fallbacks cannot rebind, and never bypass local
+            // DNS validation on lookup errors.
             http_builder()
                 .resolve_to_addrs(host, &addrs)
                 .build()
                 .map_err(|_| TargetError::Unavailable)
         }
-        Ok(Err(_)) | Err(_) if has_proxy => Ok(base.clone()),
         Ok(Err(_)) | Err(_) => Err(TargetError::Unavailable),
     }
 }
