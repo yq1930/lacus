@@ -545,22 +545,26 @@ impl EvaluateCandidatesHandler {
         // one, and never recommending an empty or uncommitted candidate branch).
         let mut judge_rejected_all = false;
         if let Some((_, verdict)) = &judge_summary
-            && let Some(winner_label) = parse_judge_winner(verdict)
+            && let Some(decision) = resolve_judge_verdict(verdict, &reports)
         {
-            if winner_label.eq_ignore_ascii_case("none") {
-                judge_rejected_all = true;
-            } else if let Some(pos) = ranked_indices.iter().position(|&idx| {
-                reports[idx].label.eq_ignore_ascii_case(winner_label)
-                    || reports[idx].branch.eq_ignore_ascii_case(winner_label)
-            }) {
-                let chosen_idx = ranked_indices[pos];
-                let eligible = candidate_is_actionable(&reports[chosen_idx])
-                    && (!run_verify
-                        || passing_count == 0
-                        || reports[chosen_idx].verify.as_ref().is_some_and(|v| v.passed));
-                if eligible {
-                    ranked_indices.remove(pos);
-                    ranked_indices.insert(0, chosen_idx);
+            match decision {
+                JudgeDecision::NoneRejected => {
+                    judge_rejected_all = true;
+                }
+                JudgeDecision::Candidate(chosen_idx) => {
+                    if let Some(pos) = ranked_indices.iter().position(|&idx| idx == chosen_idx) {
+                        let eligible = candidate_is_actionable(&reports[chosen_idx])
+                            && (!run_verify
+                                || passing_count == 0
+                                || reports[chosen_idx]
+                                    .verify
+                                    .as_ref()
+                                    .is_some_and(|v| v.passed));
+                        if eligible {
+                            ranked_indices.remove(pos);
+                            ranked_indices.insert(0, chosen_idx);
+                        }
+                    }
                 }
             }
         }
@@ -813,7 +817,7 @@ impl EvaluateCandidatesHandler {
             Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_owned(),
             _ => return None,
         };
-        if parse_judge_winner(&reply).is_none() && !cancel.is_cancelled() {
+        if resolve_judge_verdict(&reply, reports).is_none() && !cancel.is_cancelled() {
             let labels: Vec<&str> = reports.iter().map(|r| r.label.as_str()).collect();
             let extract_prompt = format!(
                 "Valid candidate labels: {} (or NONE).\n\nRaw judge notes:\n{}\n\nExtract the exact final decision in the required format starting with `WINNER: <label or NONE>`.",
@@ -842,7 +846,7 @@ impl EvaluateCandidatesHandler {
             .await
             {
                 let trimmed = extracted.text.trim();
-                if parse_judge_winner(trimmed).is_some() {
+                if resolve_judge_verdict(trimmed, reports).is_some() {
                     reply = trimmed.to_owned();
                 }
             }
@@ -1568,6 +1572,73 @@ fn kill_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 fn kill_process_group(_pid: Option<u32>) {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JudgeDecision {
+    NoneRejected,
+    Candidate(usize),
+}
+
+fn clean_judge_token(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(|character: char| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '`' | '*' | '_' | '"' | '\'' | '[' | ']' | '.' | ',' | ':' | ';' | '：'
+                )
+        })
+        .trim()
+}
+
+fn strip_judge_suffix(raw: &str) -> &str {
+    let mut head = raw;
+    for sep in [" — ", " – ", " - ", "—", "–", "(", ": ", "：", ". ", ", "] {
+        if let Some(before) = head.split(sep).next() {
+            head = before;
+        }
+    }
+    clean_judge_token(head)
+}
+
+fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<JudgeDecision> {
+    let raw = parse_judge_winner(verdict)?;
+    let primary = strip_judge_suffix(raw);
+    let first_word = primary
+        .split_whitespace()
+        .next()
+        .map(clean_judge_token)
+        .unwrap_or("");
+
+    let match_exact = |needle: &str| -> Option<usize> {
+        if needle.is_empty() {
+            return None;
+        }
+        let mut matched: Option<usize> = None;
+        for (idx, report) in reports.iter().enumerate() {
+            if report.label.eq_ignore_ascii_case(needle)
+                || report.branch.eq_ignore_ascii_case(needle)
+            {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(idx);
+            }
+        }
+        matched
+    };
+
+    if let Some(idx) = match_exact(raw).or_else(|| match_exact(primary)) {
+        return Some(JudgeDecision::Candidate(idx));
+    }
+
+    let is_none_token = |token: &str| token.eq_ignore_ascii_case("none");
+    if is_none_token(raw) || is_none_token(primary) || is_none_token(first_word) {
+        return Some(JudgeDecision::NoneRejected);
+    }
+
+    None
+}
+
 fn parse_judge_winner(verdict: &str) -> Option<&str> {
     for line in verdict.lines() {
         // Judge replies often wrap the verdict in Markdown (`**WINNER**: label`,
@@ -1590,14 +1661,7 @@ fn parse_judge_winner(verdict: &str) -> Option<&str> {
         else {
             continue;
         };
-        let without_parens = rest.split('(').next().unwrap_or(rest);
-        let candidate = without_parens
-            .trim()
-            .trim_matches(|character: char| {
-                character.is_whitespace()
-                    || matches!(character, '`' | '*' | '_' | '"' | '\'' | '[' | ']')
-            })
-            .trim();
+        let candidate = clean_judge_token(rest);
         if !candidate.is_empty() {
             return Some(candidate);
         }

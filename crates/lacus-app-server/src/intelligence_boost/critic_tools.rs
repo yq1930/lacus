@@ -592,11 +592,47 @@ fn flatten_messages_for_single_shot(messages: &[Message]) -> Vec<Message> {
             sections.push(format!("### {role_label}\n{}", parts_text.join("\n")));
         }
     }
+    const MAX_TOTAL_CHARS: usize = 48_000;
+    const MAX_FIRST_CHARS: usize = 20_000;
+    let combined = match sections.len() {
+        0 => String::new(),
+        1 => clip_chars(&sections[0], MAX_TOTAL_CHARS),
+        _ => {
+            let first = clip_chars(&sections[0], MAX_FIRST_CHARS);
+            let last_budget = MAX_TOTAL_CHARS
+                .saturating_sub(first.chars().count() + 4)
+                .max(4_000);
+            let last = clip_chars(sections.last().unwrap(), last_budget);
+            let mut remaining = MAX_TOTAL_CHARS
+                .saturating_sub(first.chars().count() + last.chars().count() + 4);
+            let mut kept_middle: Vec<String> = Vec::new();
+            let mut omitted_middle = false;
+            for section in sections[1..sections.len() - 1].iter().rev() {
+                let len = section.chars().count() + 2;
+                if len <= remaining {
+                    remaining -= len;
+                    kept_middle.push(section.clone());
+                } else {
+                    omitted_middle = true;
+                    break;
+                }
+            }
+            kept_middle.reverse();
+            let mut ordered = Vec::with_capacity(kept_middle.len() + 3);
+            ordered.push(first);
+            if omitted_middle {
+                ordered.push("[... earlier audit turns omitted to fit budget ...]".to_owned());
+            }
+            ordered.extend(kept_middle);
+            ordered.push(last);
+            clip_chars(&ordered.join("\n\n"), MAX_TOTAL_CHARS)
+        }
+    };
     vec![Message {
         role: Role::User,
         content: MessageContent::Parts(vec![MessagePart::Text {
             provider_metadata: None,
-            text: clip_chars(&sections.join("\n\n"), 48_000),
+            text: combined,
             start_time: None,
             end_time: None,
         }]),
@@ -919,18 +955,25 @@ pub(super) fn is_sensitive_path(path: &Path) -> bool {
 pub(super) fn filter_sensitive_diff_hunks(diff: &str) -> String {
     let mut output = String::with_capacity(diff.len());
     let mut skipping = false;
+    let mut in_file_header = false;
     let mut redacted_count = 0usize;
     for line in diff.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_file_header = true;
             skipping = diff_header_is_sensitive(rest);
             if skipping {
                 redacted_count += 1;
                 continue;
             }
+        } else if line.starts_with("@@ ") {
+            in_file_header = false;
         } else if !skipping
-            && (line.starts_with("--- a/") || line.starts_with("+++ b/"))
+            && in_file_header
             && let Some(raw_path) = line
-                .get(6..)
+                .strip_prefix("--- a/")
+                .or_else(|| line.strip_prefix("+++ b/"))
+                .or_else(|| line.strip_prefix("--- \"a/"))
+                .or_else(|| line.strip_prefix("+++ \"b/"))
                 .map(|s| s.trim_end_matches(['\r', '\n']).trim_matches('"'))
             && is_sensitive_path(Path::new(raw_path))
         {

@@ -557,7 +557,13 @@ function applyTree(found: GitChanges): void {
   }
   expanded.value = nextExpanded
   diffs.value = {}
-  if (reload.length > 0) void loadDiffsLimited(reload.map((entry) => () => loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)))
+  if (reload.length > 0) {
+    if (panelActive) {
+      void loadDiffsLimited(reload.map((entry) => () => loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)))
+    } else {
+      treeStale = true
+    }
+  }
 }
 
 async function loadTree(): Promise<void> {

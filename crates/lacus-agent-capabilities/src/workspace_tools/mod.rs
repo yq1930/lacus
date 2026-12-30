@@ -372,21 +372,34 @@ impl WorkspaceTools {
         let Some(fields) = &result.structured_content else {
             return Ok(());
         };
-        let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
-            return Ok(());
-        };
-        let path = PathBuf::from(path);
-        if !path.starts_with(&self.output_dir) {
-            return Err(HostError::failed(format!(
-                "Output path {} is outside the Session's output directory",
-                path.display()
-            )));
+        let mut paths = Vec::new();
+        if let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) {
+            paths.push(PathBuf::from(path));
         }
-        owner
-            .0
-            .register(self.session_id.clone(), path)
-            .await
-            .map_err(|failure| HostError::failed(failure.to_string()))
+        if let Some(files) = fields.get("files").and_then(|value| value.as_array()) {
+            for entry in files {
+                if let Some(path) = entry.get("outputPath").and_then(|value| value.as_str()) {
+                    let candidate = PathBuf::from(path);
+                    if !paths.contains(&candidate) {
+                        paths.push(candidate);
+                    }
+                }
+            }
+        }
+        for path in paths {
+            if !path.starts_with(&self.output_dir) {
+                return Err(HostError::failed(format!(
+                    "Output path {} is outside the Session's output directory",
+                    path.display()
+                )));
+            }
+            owner
+                .0
+                .register(self.session_id.clone(), path)
+                .await
+                .map_err(|failure| HostError::failed(failure.to_string()))?;
+        }
+        Ok(())
     }
 }
 

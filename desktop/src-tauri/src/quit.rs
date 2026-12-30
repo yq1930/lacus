@@ -227,6 +227,9 @@ pub fn request(app: &AppHandle, stop: Stop) {
             confirm.into(),
             "取消".into(),
         ));
+    if desktop.quit.asking.lock().unwrap().is_some() {
+        return;
+    }
     // A sheet on the window in front (excluding Quick Entry and windows that
     // already have a close confirmation sheet open; for local service restarts,
     // never attach to an SSH window so `clear_local` always clears `asking`),

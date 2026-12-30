@@ -1209,7 +1209,14 @@ impl McpService {
             }
             Ok(())
         })
-        .await
+        .await?;
+        let publication = self.publication.clone();
+        let _ = self
+            .run(cancel, move |_, cancel| async move {
+                publication.settle(&cancel).await
+            })
+            .await;
+        Ok(())
     }
 
     async fn run<T, F, Fut>(&self, cancel: &CancellationToken, operation: F) -> Result<T>
@@ -1416,15 +1423,21 @@ async fn write_secret(
     cancel: &CancellationToken,
 ) -> Result<()> {
     secret.generation = uuid::Uuid::new_v4().to_string();
-    let snapshot = settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?;
-    let mut document = snapshot.document;
-    document.set(workspace, id, secret);
-    settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await?;
-    Ok(())
+    loop {
+        let snapshot = settings
+            .read::<McpSecrets>(SettingsScope::User, cancel)
+            .await?;
+        let mut document = snapshot.document;
+        document.set(workspace, id, secret.clone());
+        match settings
+            .update(SettingsScope::User, &snapshot.revision, document, cancel)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(SettingsError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn remove_secret(
@@ -1433,17 +1446,23 @@ async fn remove_secret(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let snapshot = settings
-        .read::<McpSecrets>(SettingsScope::User, cancel)
-        .await?;
-    let mut document = snapshot.document;
-    if !document.remove(workspace, id) {
-        return Ok(());
+    loop {
+        let snapshot = settings
+            .read::<McpSecrets>(SettingsScope::User, cancel)
+            .await?;
+        let mut document = snapshot.document;
+        if !document.remove(workspace, id) {
+            return Ok(());
+        }
+        match settings
+            .update(SettingsScope::User, &snapshot.revision, document, cancel)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(SettingsError::Conflict) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await?;
-    Ok(())
 }
 
 /// Deletes the record only while it still carries `generation`; a replacement

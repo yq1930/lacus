@@ -464,15 +464,28 @@ impl Projection {
                 .into_iter()
                 .map(|(root, _)| McpSource::Project(root)),
         ) {
-            if secrets_unreadable && matches!(source, McpSource::Project(_)) {
-                let intent = self.sources.entry(source).or_insert_with(|| Source {
-                    revision: String::new(),
-                    configured: BTreeSet::new(),
-                    current: BTreeMap::new(),
-                    error: None,
-                    degraded: None,
-                });
+            if secrets_unreadable && let McpSource::Project(root) = source {
+                let intent = self
+                    .sources
+                    .entry(McpSource::Project(root.clone()))
+                    .or_insert_with(|| Source {
+                        revision: String::new(),
+                        configured: BTreeSet::new(),
+                        current: BTreeMap::new(),
+                        error: None,
+                        degraded: None,
+                    });
                 intent.error = Some("MCP project secrets could not be read");
+                let workspace = config::workspace(settings, SettingsScope::Project(root)).ok();
+                for (id, config) in &mut intent.current {
+                    let (McpServerSettings::Stdio { enabled, .. }
+                    | McpServerSettings::Remote { enabled, .. }) = config;
+                    *enabled = Some(
+                        workspace
+                            .as_deref()
+                            .is_some_and(|workspace| enablement.contains(workspace, id)),
+                    );
+                }
                 continue;
             }
             let read = match source.scope() {

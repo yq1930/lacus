@@ -334,8 +334,29 @@ function theme(element?: HTMLElement): ITheme {
   }
 }
 
+let delayTimer: ReturnType<typeof setTimeout> | undefined
+let delayResolve: (() => void) | undefined
+
+function cancelDelay(): void {
+  if (delayTimer !== undefined) {
+    clearTimeout(delayTimer)
+    delayTimer = undefined
+  }
+  const resolve = delayResolve
+  delayResolve = undefined
+  resolve?.()
+}
+
 function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+  cancelDelay()
+  return new Promise((resolve) => {
+    delayResolve = resolve
+    delayTimer = setTimeout(() => {
+      delayTimer = undefined
+      delayResolve = undefined
+      resolve()
+    }, ms)
+  })
 }
 
 function connected(): Promise<void> {
@@ -699,7 +720,7 @@ async function initTerminal(): Promise<void> {
 }
 
 function activateView(): void {
-  if (disposed) return
+  if (disposed || active) return
   active = true
   if (terminal === undefined) {
     void initTerminal()
@@ -721,6 +742,7 @@ function activateView(): void {
 function deactivateView(): void {
   active = false
   ++pumpGeneration
+  cancelDelay()
   stopConnected?.()
   stopConnected = undefined
   detachObservers()
@@ -770,6 +792,7 @@ onDeactivated(deactivateView)
 onBeforeUnmount(() => {
   disposed = true
   active = false
+  cancelDelay()
   stopConnected?.()
   stopConnected = undefined
   clearTimeout(findTimer)

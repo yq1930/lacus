@@ -525,7 +525,12 @@ fn run_glob(
                 .build()
                 .map_err(|error| input_error(format!("Invalid glob: {error}")))?
                 .compile_matcher();
-            if !excluded_file(path) && matcher.is_match(file_name(path)) {
+            let matched = if pattern.contains('/') {
+                matcher.is_match(relative(cwd, path)) || matcher.is_match(relative(&root, path))
+            } else {
+                matcher.is_match(file_name(path))
+            };
+            if !excluded_file(path) && matched {
                 files.push(record(path));
             }
         }
@@ -1898,13 +1903,18 @@ impl FileSearch<'_> {
             .collect();
         let (before, after) = (self.request.before as u64, self.request.after as u64);
         let mut last_output = 0u64;
-        for mut record in found {
+        let mut iter = found.into_iter().peekable();
+        while let Some(mut record) = iter.next() {
+            let next_line = iter.peek().map(|next| next.line);
             let match_end = record.end_line.unwrap_or(record.line);
             if before > 0 || after > 0 {
                 let start = (record.line.saturating_sub(before))
                     .max(1)
                     .max(last_output + 1);
-                let after_end = (match_end + after).min(lines.len() as u64);
+                let mut after_end = (match_end + after).min(lines.len() as u64);
+                if let Some(next) = next_line {
+                    after_end = after_end.min(next.saturating_sub(1));
+                }
                 let range = |from: u64, to: u64| -> Vec<String> {
                     (from..=to)
                         .filter(|line| *line >= 1)
@@ -2393,8 +2403,7 @@ fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool)
             let match_end = record.end_line.unwrap_or(record.line);
             if record.line <= last_rendered_line {
                 if record.line == last_entry_line
-                    && (last_entry_is_context
-                        || (record.end_line.is_none() && last_rendered_line == record.line))
+                    && last_entry_is_context
                     && let Some(last) = lines.last_mut()
                 {
                     *last = render(record.line, &record.content);

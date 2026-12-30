@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileDiff, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { fileLink } from "../../../mentions"
+import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore, type Folder as FolderState } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { useToastStore } from "../../../stores/toast"
@@ -20,6 +21,7 @@ import FileContextMenu from "./FileContextMenu.vue"
 const props = defineProps<{ sessionId: string; root: string; activePath?: string }>()
 const emit = defineEmits<{ opened: [] }>()
 const { t } = useI18n()
+const connection = useConnectionStore()
 const files = useFilesStore()
 const git = useGitStore()
 const ui = useUiStore()
@@ -357,6 +359,26 @@ let revealSeq = 0
 let unmounted = false
 let treeActive = false
 let staleGitChanges = false
+let staleFolders = false
+function recoverFailedFolders(): void {
+  const sessionFolders = files.folders[props.sessionId]
+  if (sessionFolders?.[""] === undefined) {
+    void files.readFolder(props.sessionId, "")
+  }
+  if (sessionFolders !== undefined) {
+    for (const [folderPath, folder] of Object.entries(sessionFolders)) {
+      if (folder.error !== undefined) void files.readFolder(props.sessionId, folderPath)
+    }
+  }
+}
+watch(() => connection.phase, (phase, before) => {
+  if (phase !== "connected" || before === "connected") return
+  if (!treeActive) {
+    staleFolders = true
+    return
+  }
+  recoverFailedFolders()
+})
 onMounted(() => {
   treeActive = true
   if (git.changesAvailable && props.root !== "" && git.changesFor(props.root) === undefined) {
@@ -365,6 +387,10 @@ onMounted(() => {
 })
 onActivated(() => {
   treeActive = true
+  if (staleFolders) {
+    staleFolders = false
+    recoverFailedFolders()
+  }
   if (staleGitChanges) {
     staleGitChanges = false
     if (git.changesAvailable && props.root !== "" && git.changesFor(props.root) === undefined) {

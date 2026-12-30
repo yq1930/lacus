@@ -261,8 +261,13 @@ impl Ssh {
         let host_clone = host.clone();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_cancel = cancel.clone();
+        let timeout = if self.quitting.load(Ordering::Acquire) {
+            QUIT_STOP_TIMEOUT
+        } else {
+            STOP_TIMEOUT
+        };
         let handle = std::thread::spawn(move || {
-            stop_remote_with_cancel(&host_clone, &build, STOP_TIMEOUT, Some(&thread_cancel));
+            stop_remote_with_cancel(&host_clone, &build, timeout, Some(&thread_cancel));
         });
         registry.entries.retain(|entry| !entry.handle.is_finished());
         registry.entries.push(PendingStop {
@@ -573,10 +578,14 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
     let origin = connected.origin.clone();
     let label = format!("{PREFIX}{}", host.id);
     if ssh.quitting.load(Ordering::Acquire) {
+        drop(_forward_guard);
+        drop(_holder_guard);
         ssh.stop_link(host, connected);
         return Err("应用正在退出。".into());
     }
     if let Err(error) = grant(app, ssh, &label, &origin) {
+        drop(_forward_guard);
+        drop(_holder_guard);
         ssh.stop_link(host, connected);
         return Err(error);
     }
@@ -588,6 +597,8 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
         let mut links = ssh.links.lock().unwrap();
         if ssh.quitting.load(Ordering::Acquire) {
             drop(links);
+            drop(_forward_guard);
+            drop(_holder_guard);
             ssh.stop_link(host, connected);
             return Err("应用正在退出。".into());
         }
@@ -596,13 +607,16 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
             .is_none_or(|listed| !same_address(listed, host))
         {
             drop(links);
+            drop(_forward_guard);
+            drop(_holder_guard);
             ssh.stop_link(host, connected);
             return Err(changed());
         }
-        links.insert(host.id.clone(), connected)
+        let replaced = links.insert(host.id.clone(), connected);
+        drop(_forward_guard);
+        drop(_holder_guard);
+        replaced
     };
-    drop(_forward_guard);
-    drop(_holder_guard);
     if let Some(mut replaced) = replaced {
         // A link opened meanwhile reaches the same remote service: only its
         // own ssh processes end.

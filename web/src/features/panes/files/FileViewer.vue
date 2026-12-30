@@ -503,10 +503,12 @@ const findCount = computed(() => {
   if (findQuery.value === "" || findInvalid.value) return ""
   return t("files.findCount", findMatchPosition.value)
 })
+const findNavSeq = ref(0)
 watch(findQuery, () => {
   findIndex.value = 0
   jumpLine.value = undefined
   replaceCursor.value = undefined
+  findNavSeq.value++
 })
 let preserveReplaceCursor = false
 watch([findIndex, findMatchCase, findRegex, findOpen], () => {
@@ -515,6 +517,9 @@ watch([findIndex, findMatchCase, findRegex, findOpen], () => {
     return
   }
   replaceCursor.value = undefined
+})
+watch([findMatchCase, findRegex], () => {
+  findNavSeq.value++
 })
 watch(findMatches, (matches) => {
   if (matches.length === 0) findIndex.value = 0
@@ -593,9 +598,9 @@ watch([html, () => props.file.target?.seq, () => codeJump.value?.seq, mode, file
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { immediate: true, flush: "post" })
 
-watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq, editing], (now, before) => {
+watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq, editing, findNavSeq], (now, before) => {
+  const moved = now[1] !== before[1] || now[4] !== before[4] || now[5] !== before[5] || now[7] !== before[7]
   if (editing.value) {
-    const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3] || now[4] !== before[4] || now[5] !== before[5]
     const targetLine = currentFindLine.value
     if (moved && findOpen.value && targetLine !== undefined) {
       void nextTick(() => editor.value?.scrollToLine(targetLine))
@@ -612,7 +617,6 @@ watch([html, findOpen, findMatches, findIndex, jumpLine, jumpSeq, editing], (now
   const row = currentLine === undefined ? undefined : rows[currentLine - 1]
   if (row === undefined) return
   row.classList.add("is-find-current")
-  const moved = now[1] !== before[1] || now[2] !== before[2] || now[3] !== before[3] || now[4] !== before[4] || now[5] !== before[5]
   if (!moved || !(row instanceof HTMLElement) || scroller.value === undefined) return
   scroller.value.scrollTop = Math.max(0, row.offsetTop - (scroller.value.clientHeight - row.offsetHeight) / 2)
 }, { flush: "post" })
@@ -683,6 +687,7 @@ async function openFind(): Promise<void> {
     if (mode.value !== "source") mode.value = "source"
   }
   findOpen.value = true
+  findNavSeq.value++
   await nextTick()
   findInput.value?.focus()
   findInput.value?.select?.()
@@ -845,6 +850,7 @@ function replaceCurrent(): void {
           preserveReplaceCursor = true
           findIndex.value = idx
         }
+        findNavSeq.value++
       })
     }
   } else {
@@ -852,11 +858,15 @@ function replaceCurrent(): void {
     // If any line in [lineNumber, targetLine] still matches (e.g., replacement contains query), advance past targetLine.
     const targetLine = lineNumber + addedLines
     void nextTick(() => {
-      if (findMatches.value.length <= 1) return
+      if (findMatches.value.length <= 1) {
+        findNavSeq.value++
+        return
+      }
       if (findMatches.value.some((line) => line >= lineNumber && line <= targetLine)) {
         const nextIdx = findMatches.value.findIndex((line) => line > targetLine)
         findIndex.value = nextIdx === -1 ? 0 : nextIdx
       }
+      findNavSeq.value++
     })
   }
 }
@@ -914,6 +924,7 @@ function stepFind(step: 1 | -1): void {
   const total = findMatches.value.length
   if (total === 0) return
   findIndex.value = (findIndex.value + step + total) % total
+  findNavSeq.value++
 }
 
 function toggleMatchCase(): void {
@@ -1360,6 +1371,16 @@ watch([cwd, () => git.changesAvailable, changesRevision], ([root, available]) =>
     return
   }
   void git.changes(root).catch(() => undefined)
+})
+watch(() => connection.phase, (phase, before) => {
+  if (phase !== "connected" || before === "connected") return
+  if (fileMode.value === "diff" && diffError.value !== "" && diffAvailable.value) {
+    if (!viewerActive) {
+      interruptedDiff = true
+      return
+    }
+    void loadGitDiff()
+  }
 })
 watch(() => props.file.target?.seq, () => { codeJump.value = undefined })
 watch(() => props.file.path, () => {

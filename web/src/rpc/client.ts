@@ -130,6 +130,10 @@ export class RpcClient {
       this.retryNow()
       return
     }
+    if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) {
+      this.abandon(socket, this.handshaken)
+      return
+    }
     if (!this.handshaken) {
       if ((socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) && Date.now() - this.openedAt > CONNECT_PROBE_GRACE_MS) {
         this.abandon(socket, socket.readyState !== WebSocket.CONNECTING)
@@ -252,7 +256,7 @@ export class RpcClient {
     if (hello.protocolVersion !== PROTOCOL_VERSION) {
       this.stopped = true
       this.handlers.phase("version-mismatch")
-      this.socket?.close()
+      if (socket !== undefined) this.abandon(socket)
       return
     }
     const reconnected = this.connectedOnce

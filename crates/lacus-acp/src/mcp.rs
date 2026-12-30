@@ -67,16 +67,44 @@ impl Bindings {
         tasks.spawn(async move {
             loop {
                 tokio::select! { ()=worker.stop.cancelled()=>break, ()=tokio::time::sleep(Duration::from_secs(10))=>{} }
-                let entries:Vec<_>=worker.entries.lock().unwrap().iter().map(|(id,b)|(id.clone(),b.clone())).collect();
-                for (id,binding) in entries {
-                    let renew=async {
-                        let mut generation=binding.generation.lock().await;
-                        if generation.is_some() && worker.rpc.ready() {
-                            let result=tokio::time::timeout(Duration::from_secs(5),worker.rpc.call("session.mcp_temporary.renew",json!({"sessionId":id,"bindingId":binding.id}))).await;
-                            if !matches!(result,Ok(Ok(_))) { *generation=None; }
+                let entries: Vec<_> = worker
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(id, b)| (id.clone(), b.clone()))
+                    .collect();
+                let mut set = tokio::task::JoinSet::new();
+                for (id, binding) in entries {
+                    let rpc = worker.rpc.clone();
+                    set.spawn(async move {
+                        let Ok(mut generation) = binding.generation.try_lock() else {
+                            return;
+                        };
+                        if generation.is_some() && rpc.ready() {
+                            let result = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                rpc.call(
+                                    "session.mcp_temporary.renew",
+                                    json!({"sessionId": id, "bindingId": binding.id}),
+                                ),
+                            )
+                            .await;
+                            if !matches!(result, Ok(Ok(_))) {
+                                *generation = None;
+                            }
                         }
-                    };
-                    tokio::select! { ()=worker.stop.cancelled()=>return, ()=renew=>{} }
+                    });
+                }
+                let join_all = async {
+                    while set.join_next().await.is_some() {}
+                };
+                tokio::select! {
+                    () = worker.stop.cancelled() => {
+                        set.abort_all();
+                        return;
+                    }
+                    () = join_all => {}
                 }
             }
         });

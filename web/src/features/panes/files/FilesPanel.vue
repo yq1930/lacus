@@ -9,6 +9,7 @@ import { fileLink } from "../../../mentions"
 import type { TextMatch } from "../../../rpc/files"
 import type { FileCandidate } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
+import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore, type OpenFile } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
@@ -27,6 +28,7 @@ import FileViewer from "./FileViewer.vue"
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const connection = useConnectionStore()
 const files = useFilesStore()
 const git = useGitStore()
 const panes = usePanesStore()
@@ -257,12 +259,29 @@ watch(() => current.value?.path, async (path) => {
   strip.value?.querySelector(".is-active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
 }, { immediate: true })
 function refreshAfterRun(): void {
+  if (files.bySession[props.sessionId] === undefined) void files.restore(props.sessionId)
   if (current.value !== undefined) void files.reload(props.sessionId, current.value.path)
   if (listable.value && files.folders[props.sessionId] !== undefined) {
     void files.refreshTree(props.sessionId)
     if (git.changesAvailable && root.value !== "") void git.changes(root.value).catch(() => undefined)
   }
 }
+function recoverAfterReconnect(): void {
+  if (files.bySession[props.sessionId] === undefined) {
+    void files.restore(props.sessionId)
+  }
+  if (current.value?.error !== undefined) {
+    void files.reload(props.sessionId, current.value.path)
+  }
+}
+watch(() => connection.phase, (phase, before) => {
+  if (phase !== "connected" || before === "connected") return
+  if (!panelActive) {
+    staleOnDeactivate = true
+    return
+  }
+  recoverAfterReconnect()
+})
 function attachObserver(): void {
   const element = panel.value
   if (observer !== undefined || element === undefined) return

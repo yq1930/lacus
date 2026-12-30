@@ -137,15 +137,16 @@ impl Inner {
                     cancel: cancel.clone(),
                 },
             );
+            drop(attempts);
+            let poll = self.clone().poll(
+                id.clone(),
+                authorization.device_code,
+                authorization.interval,
+                expires_at,
+                cancel,
+            );
+            self.tasks.spawn(poll);
         }
-        let poll = self.clone().poll(
-            id.clone(),
-            authorization.device_code,
-            authorization.interval,
-            expires_at,
-            cancel,
-        );
-        self.tasks.spawn(poll);
         Ok(DeviceLogin {
             attempt_id: id,
             verification_uri: authorization.verification_uri,
@@ -183,6 +184,9 @@ impl Inner {
                 Ok(Poll::SlowDown) => interval += SLOW_DOWN_SECS,
                 Ok(Poll::Expired) => break LoginState::Expired,
                 Ok(Poll::Granted(grant)) => {
+                    if cancel.is_cancelled() {
+                        break LoginState::Cancelled;
+                    }
                     break match self.store.sign_in(grant).await {
                         Ok(account) => LoginState::Completed { account },
                         Err(_) => LoginState::Failed {

@@ -155,8 +155,15 @@ struct Report {
 enum Fault {
     /// The transport ended; the reason as in [`State::ended`].
     Ended(String),
+    /// The send deadline expired before any bytes were written to stdin.
+    Timeout,
     /// The server answered with a JSON-RPC error.
-    Error(String),
+    Error { code: Option<i64>, message: String },
+}
+
+enum ExchangeFailure {
+    Fault(Fault),
+    Error(LspError),
 }
 
 type Reply = Result<Value, Fault>;
@@ -285,6 +292,13 @@ impl Server {
         state.ended.is_some() || matches!(state.initialized, Some(Err(_)))
     }
 
+    /// Whether the server has finished initializing (and reached quiescence if
+    /// required) without ending or failing.
+    pub fn is_ready(&self) -> bool {
+        let state = self.state.borrow();
+        state.settled() && state.ended.is_none() && matches!(state.initialized, Some(Ok(_)))
+    }
+
     /// What a server that reports its health says while it is not `ok`.
     pub fn health(&self) -> Option<String> {
         let state = self.state.borrow();
@@ -399,15 +413,38 @@ impl Server {
             None | Some(Value::Null | Value::Bool(false))
         );
         if supports_pull {
-            let outcome = self
-                .exchange_inner(
-                    "textDocument/diagnostic",
-                    json!({ "textDocument": { "uri": query.uri } }),
-                    deadline,
-                    cancel,
-                    stop_on_cancel_timeout,
-                )
-                .await?;
+            let mut attempt = 0u8;
+            let outcome = loop {
+                match self
+                    .exchange_raw(
+                        "textDocument/diagnostic",
+                        json!({ "textDocument": { "uri": query.uri } }),
+                        deadline,
+                        cancel,
+                        stop_on_cancel_timeout,
+                    )
+                    .await
+                {
+                    Ok(value) => break value,
+                    Err(ExchangeFailure::Fault(Fault::Error {
+                        code: Some(-32801 | -32802),
+                        ..
+                    })) => {
+                        let backoff = Duration::from_millis(150 * u64::from(attempt + 1));
+                        if attempt >= 2 || Instant::now() + backoff >= deadline {
+                            return Ok(Answer::DiagnosticsPending);
+                        }
+                        attempt += 1;
+                        tokio::select! {
+                            () = tokio::time::sleep(backoff) => {}
+                            () = sleep_until(deadline) => return Ok(Answer::DiagnosticsPending),
+                            () = cancel.cancelled() => return Err(LspError::cancelled()),
+                        }
+                    }
+                    Err(ExchangeFailure::Fault(fault)) => return Err(self.failure(fault)),
+                    Err(ExchangeFailure::Error(error)) => return Err(error),
+                }
+            };
             let mut diagnostics = if outcome.get("kind").and_then(Value::as_str) == Some("unchanged")
             {
                 self.fresh_diagnostics(&key, synced_at_rev, doc_version, synced_at_time)
@@ -749,19 +786,22 @@ impl Server {
             match disk {
                 ReconcileDisk::Skip => {}
                 ReconcileDisk::Close => {
-                    documents.remove(&other_uri);
-                    self.diagnostics
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .remove(&diagnostics_key(&other_uri));
-                    let _ = self
+                    if self
                         .notify_before(
                             "textDocument/didClose",
                             json!({ "textDocument": { "uri": other_uri } }),
                             Some(deadline),
                         )
-                        .await;
-                    workspace_changed = true;
+                        .await
+                        .is_ok()
+                    {
+                        documents.remove(&other_uri);
+                        self.diagnostics
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(&diagnostics_key(&other_uri));
+                        workspace_changed = true;
+                    }
                 }
                 ReconcileDisk::Unchanged { len, mtime } => {
                     if let Some(doc) = documents.get_mut(&other_uri) {
@@ -899,11 +939,6 @@ impl Server {
                     .map(|(uri, _)| uri.clone())
             };
             if let Some(oldest) = oldest {
-                documents.remove(&oldest);
-                self.diagnostics
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .remove(&diagnostics_key(&oldest));
                 self.notify_before(
                     "textDocument/didClose",
                     json!({ "textDocument": { "uri": oldest } }),
@@ -911,6 +946,11 @@ impl Server {
                 )
                 .await
                 .map_err(|fault| self.failure(fault))?;
+                documents.remove(&oldest);
+                self.diagnostics
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&diagnostics_key(&oldest));
             }
         }
         let synced_at_rev = self.cached_diagnostics_rev(&key);
@@ -1010,7 +1050,8 @@ impl Server {
         let outcome = match timeout(INITIALIZE_TIMEOUT, self.call("initialize", params)).await {
             Ok(Ok(result)) => self.initialized(result).await,
             Ok(Err(Fault::Ended(reason))) => Err(reason),
-            Ok(Err(Fault::Error(message))) => Err(format!("refused to initialize: {message}")),
+            Ok(Err(Fault::Timeout)) => Err("timed out sending initialize".into()),
+            Ok(Err(Fault::Error { message, .. })) => Err(format!("refused to initialize: {message}")),
             Err(_) => Err(format!(
                 "did not answer initialize within {} seconds",
                 INITIALIZE_TIMEOUT.as_secs()
@@ -1039,7 +1080,8 @@ impl Server {
         self.notify("initialized", json!({}))
             .await
             .map_err(|fault| match fault {
-                Fault::Ended(reason) | Fault::Error(reason) => reason,
+                Fault::Ended(reason) | Fault::Error { message: reason, .. } => reason,
+                Fault::Timeout => "timed out sending initialized".into(),
             })?;
         Ok(Initialized {
             capabilities,
@@ -1102,15 +1144,31 @@ impl Server {
         cancel: &CancellationToken,
         stop_on_cancel_timeout: bool,
     ) -> Result<Value, LspError> {
+        self.exchange_raw(method, params, deadline, cancel, stop_on_cancel_timeout)
+            .await
+            .map_err(|failure| match failure {
+                ExchangeFailure::Fault(fault) => self.failure(fault),
+                ExchangeFailure::Error(error) => error,
+            })
+    }
+
+    async fn exchange_raw(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        stop_on_cancel_timeout: bool,
+    ) -> Result<Value, ExchangeFailure> {
         let (request, mut reply) = self
             .request(method, params, Some(deadline))
             .await
-            .map_err(|fault| self.failure(fault))?;
+            .map_err(ExchangeFailure::Fault)?;
         let stopped = tokio::select! {
             reply = &mut reply => {
                 return reply
                     .unwrap_or_else(|_| Err(self.fault()))
-                    .map_err(|fault| self.failure(fault));
+                    .map_err(ExchangeFailure::Fault);
             }
             () = sleep_until(deadline) => {
                 LspError::timeout(format!("{} did not answer in time.", self.launch.id))
@@ -1136,7 +1194,7 @@ impl Server {
         } else {
             self.pending.lock().unwrap().remove(&request);
         }
-        Err(stopped)
+        Err(ExchangeFailure::Error(stopped))
     }
 
     async fn call(&self, method: &str, params: Value) -> Reply {
@@ -1190,18 +1248,17 @@ impl Server {
         let limit = deadline.map_or(WRITE_LIMIT, |deadline| {
             WRITE_LIMIT.min(deadline.saturating_duration_since(Instant::now()))
         });
-        let written = if limit.is_zero() {
-            Err(())
-        } else {
-            timeout(limit, async {
-                pipe.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-                    .await?;
-                pipe.write_all(&body).await?;
-                pipe.flush().await
-            })
-            .await
-            .map_err(|_| ())
-        };
+        if limit.is_zero() {
+            return Err(Fault::Timeout);
+        }
+        let written = timeout(limit, async {
+            pipe.write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .await?;
+            pipe.write_all(&body).await?;
+            pipe.flush().await
+        })
+        .await
+        .map_err(|_| ());
         match written {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
@@ -1276,13 +1333,14 @@ impl Server {
                     return;
                 };
                 let _ = sender.send(match message.get("error") {
-                    Some(error) => Err(Fault::Error(
-                        error
+                    Some(error) => Err(Fault::Error {
+                        code: error.get("code").and_then(Value::as_i64),
+                        message: error
                             .get("message")
                             .and_then(Value::as_str)
                             .unwrap_or("unknown error")
                             .to_owned(),
-                    )),
+                    }),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 });
             }
@@ -1389,12 +1447,16 @@ impl Server {
     }
 
     fn failure(&self, fault: Fault) -> LspError {
-        LspError::failed(match fault {
-            Fault::Ended(reason) => format!("{} {reason}", self.launch.id),
-            Fault::Error(message) => {
-                format!("{} answered with an error: {message}", self.launch.id)
+        match fault {
+            Fault::Ended(reason) => LspError::failed(format!("{} {reason}", self.launch.id)),
+            Fault::Timeout => {
+                LspError::timeout(format!("{} did not accept the request in time.", self.launch.id))
             }
-        })
+            Fault::Error { message, .. } => LspError::failed(format!(
+                "{} answered with an error: {message}",
+                self.launch.id
+            )),
+        }
     }
 }
 

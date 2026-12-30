@@ -1111,13 +1111,23 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         _ => None,
                                     })
                                 });
-                            // Also resolve inherited `plan:mode` and `plan:approved` along
-                            // the ancestor Chain so forked branches retain plan context.
+                            // Also resolve inherited `plan:mode`, `plan:approved`, and
+                            // `todo:list` along ancestor branches so forked branches
+                            // retain plan/todo context without double-applying current-branch
+                            // events. (`goal:*` and `<lacus-budget>` are strictly
+                            // branch-local per `lacus-goal` and must not be inherited.)
                             let mut inherited_plan_mode: Option<bool> = None;
                             let mut inherited_approved_plan: Option<Option<String>> = None;
+                            let mut inherited_incomplete_todos: Option<Vec<String>> = None;
                             let mut cursor: Option<String> = None;
                             const PLAN_PAGE: u64 = 128;
+                            const MAX_ANCESTOR_PAGES: usize = 8;
+                            let mut pages_scanned = 0usize;
                             'plan_scan: loop {
+                                if pages_scanned >= MAX_ANCESTOR_PAGES {
+                                    break;
+                                }
+                                pages_scanned += 1;
                                 let page_size = if cursor.is_some() {
                                     PLAN_PAGE + 1
                                 } else {
@@ -1151,12 +1161,16 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         .first()
                                         .is_some_and(|event| event.id == boundary)
                                 });
-                                let events = if boundary {
-                                    &plan_reply.events[1..]
-                                } else {
-                                    plan_reply.events.as_slice()
-                                };
-                                for event in events {
+                                let skip = usize::from(boundary);
+                                let events = &plan_reply.events[skip..];
+                                let positions = plan_reply.positions.get(skip..).unwrap_or(&[]);
+                                for (idx, event) in events.iter().enumerate() {
+                                    if positions
+                                        .get(idx)
+                                        .is_some_and(|pos| pos.branch_id == owner.branch_id)
+                                    {
+                                        continue;
+                                    }
                                     let EventKind::InputMessage(data) = &event.kind else {
                                         continue;
                                     };
@@ -1179,9 +1193,18 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                             } else {
                                                 extract_approved_plan_body(text)
                                             });
+                                        } else if inherited_incomplete_todos.is_none()
+                                            && key.as_deref() == Some("todo:list")
+                                        {
+                                            inherited_incomplete_todos = Some(if *retire {
+                                                Vec::new()
+                                            } else {
+                                                parse_incomplete_todos(text)
+                                            });
                                         }
                                         if inherited_plan_mode.is_some()
                                             && inherited_approved_plan.is_some()
+                                            && inherited_incomplete_todos.is_some()
                                         {
                                             break 'plan_scan;
                                         }
@@ -1210,6 +1233,8 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                 state.active_selection = inherited_selection;
                                 state.plan_mode_active = inherited_plan_mode.unwrap_or(false);
                                 state.approved_plan = inherited_approved_plan.flatten();
+                                state.incomplete_todos =
+                                    inherited_incomplete_todos.unwrap_or_default();
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
@@ -1362,6 +1387,7 @@ struct BranchFold {
     recent_operator_prompts: VecDeque<String>,
     plan_mode_active: bool,
     approved_plan: Option<String>,
+    approved_plan_implemented: bool,
     goal_active: bool,
     goal_judge_is_evaluator: bool,
     goal_updated_in_turn: bool,
@@ -1432,6 +1458,7 @@ impl BranchFold {
             recent_operator_prompts: VecDeque::new(),
             plan_mode_active: false,
             approved_plan: None,
+            approved_plan_implemented: false,
             goal_active: false,
             goal_judge_is_evaluator: false,
             goal_updated_in_turn: false,
@@ -1830,54 +1857,13 @@ impl BranchFold {
                         } else {
                             extract_approved_plan_body(text)
                         };
-                    } else if key.as_deref() == Some("goal:objective") {
-                        if *retire || text.contains("op=\"clear\"") {
-                            self.goal_active = false;
-                            self.goal_judge_is_evaluator = false;
-                        } else if text.contains("op=\"set\"") || text.contains("op=\"start\"") {
-                            self.goal_active = true;
-                            self.goal_judge_is_evaluator = text.contains("judge=\"evaluator\"");
-                        }
-                        // `op="edit"` updates the objective without changing paused/active status.
-                    } else if key.as_deref() == Some("goal:status") {
-                        let is_worker_pursuit_claim = self.goal_judge_is_evaluator
-                            && text.contains("op=\"completed\"")
-                            && !text.contains("by=\"evaluator\"");
-                        if is_worker_pursuit_claim {
-                            // In Pursuit (`judge="evaluator"`) mode, a worker's
-                            // `goal_update(status="completed")` only requests an
-                            // Evaluator branch; the goal stays active so Boost
-                            // yields to the Evaluator instead of racing it.
-                            self.goal_active = true;
-                        } else if *retire
-                            || text.contains("op=\"pause\"")
-                            || text.contains("op=\"completed\"")
-                            || text.contains("op=\"blocked\"")
-                            || text.contains("op=\"clear\"")
-                            || text.contains("status=\"paused\"")
-                            || text.contains("status=\"completed\"")
-                            || text.contains("status=\"stopped\"")
-                        {
-                            self.goal_active = false;
-                            if *retire
-                                || text.contains("op=\"clear\"")
-                                || text.contains("op=\"completed\"")
-                                || text.contains("status=\"completed\"")
-                            {
-                                self.goal_judge_is_evaluator = false;
-                            }
-                        } else if text.contains("status=\"active\"")
-                            || text.contains("op=\"resume\"")
-                        {
-                            self.goal_active = true;
-                        }
-                    } else if text.starts_with("<lacus-goal ")
-                        && text.contains("kind=\"continuation\"")
+                        self.approved_plan_implemented = false;
+                    } else if key.as_deref() == Some("goal:objective")
+                        || key.as_deref() == Some("goal:status")
+                        || (text.starts_with("<lacus-goal ")
+                            && text.contains("kind=\"continuation\""))
                     {
-                        // In Evaluator-judged Pursuit mode, a `CONTINUE` writes
-                        // a keyless continuation block after `op="completed"`;
-                        // re-activate `goal_active` so Boost yields to Pursuit.
-                        self.goal_active = true;
+                        self.apply_goal_block(text, key.as_deref(), *retire);
                     } else if text.starts_with("<lacus-budget") {
                         if *retire
                             || text.contains("kind=\"end\"")
@@ -2021,6 +2007,10 @@ impl BranchFold {
                 self.pending_calls.clear();
                 let turn_is_repeat_run = std::mem::take(&mut self.next_turn_is_repeat_run);
                 if std::mem::take(&mut self.reset_task_on_next_turn) {
+                    if self.approved_plan_implemented {
+                        self.approved_plan = None;
+                        self.approved_plan_implemented = false;
+                    }
                     self.task_base_head = None;
                     self.task_baseline_dirty = None;
                     self.task_observed_fingerprints.clear();
@@ -2188,26 +2178,29 @@ impl BranchFold {
                                     is_created_file,
                                 );
                             }
-                            if self.turn.task_file_diffs.len() < MAX_TASK_FILE_DIFFS
-                                || self.turn.task_file_diffs.contains_key(&path)
+                            if is_code_or_config_path(&path)
+                                && !critic_tools::is_sensitive_path(Path::new(&path))
+                                && (self.turn.task_file_diffs.len() < MAX_TASK_FILE_DIFFS
+                                    || self.turn.task_file_diffs.contains_key(&path))
                             {
                                 let log = self.turn.task_file_diffs.entry(path.clone()).or_default();
                                 if let Some(diff) = structured_diff {
-                                    log.push_segment(diff.to_owned());
+                                    log.push_segment(crate::secret_mask::mask_secrets(diff));
                                 } else if let Some(content) = full_write_content {
                                     let tag = if is_created_file {
                                         "NEW FILE"
                                     } else {
                                         "REWRITTEN FILE"
                                     };
+                                    let masked = crate::secret_mask::mask_secrets(content);
                                     log.replace_with(format_file_excerpt(
                                         tag,
                                         &path,
-                                        content,
+                                        &masked,
                                         MAX_PER_FILE_DIFF_CHARS,
                                     ));
                                 } else {
-                                    log.push_segment(text.clone());
+                                    log.push_segment(crate::secret_mask::mask_secrets(&text));
                                 }
                             }
                         }
@@ -2353,11 +2346,64 @@ impl BranchFold {
                 }
             }
             EventKind::TurnEnd(_) => {
+                self.approved_plan_implemented = self.approved_plan.is_some()
+                    && !self.turn.task_code_files.is_empty()
+                    && self.incomplete_todos.is_empty()
+                    && self.turn.task_last_exec_failed.is_none()
+                    && self.turn.task_unresolved_diagnostics.is_empty();
                 self.turn.active = false;
                 self.pending_calls.clear();
                 self.cancel_mid_turn_audit();
             }
             _ => {}
+        }
+    }
+
+    fn apply_goal_block(&mut self, text: &str, key: Option<&str>, retire: bool) {
+        if key == Some("goal:objective") {
+            if retire || text.contains("op=\"clear\"") {
+                self.goal_active = false;
+                self.goal_judge_is_evaluator = false;
+            } else if text.contains("op=\"set\"") || text.contains("op=\"start\"") {
+                self.goal_active = true;
+                self.goal_judge_is_evaluator = text.contains("judge=\"evaluator\"");
+            }
+            // `op="edit"` updates the objective without changing paused/active status.
+        } else if key == Some("goal:status") {
+            let is_worker_pursuit_claim = self.goal_judge_is_evaluator
+                && text.contains("op=\"completed\"")
+                && !text.contains("by=\"evaluator\"");
+            if is_worker_pursuit_claim {
+                // In Pursuit (`judge="evaluator"`) mode, a worker's
+                // `goal_update(status="completed")` only requests an
+                // Evaluator branch; the goal stays active so Boost
+                // yields to the Evaluator instead of racing it.
+                self.goal_active = true;
+            } else if retire
+                || text.contains("op=\"pause\"")
+                || text.contains("op=\"completed\"")
+                || text.contains("op=\"blocked\"")
+                || text.contains("op=\"clear\"")
+                || text.contains("status=\"paused\"")
+                || text.contains("status=\"completed\"")
+                || text.contains("status=\"stopped\"")
+            {
+                self.goal_active = false;
+                if retire
+                    || text.contains("op=\"clear\"")
+                    || text.contains("op=\"completed\"")
+                    || text.contains("status=\"completed\"")
+                {
+                    self.goal_judge_is_evaluator = false;
+                }
+            } else if text.contains("status=\"active\"") || text.contains("op=\"resume\"") {
+                self.goal_active = true;
+            }
+        } else if text.starts_with("<lacus-goal ") && text.contains("kind=\"continuation\"") {
+            // In Evaluator-judged Pursuit mode, a `CONTINUE` writes
+            // a keyless continuation block after `op="completed"`;
+            // re-activate `goal_active` so Boost yields to Pursuit.
+            self.goal_active = true;
         }
     }
 
@@ -5705,16 +5751,27 @@ async fn discover_and_backfill_git_edits(
                 continue;
             }
             if !current_untracked.is_some_and(|u| u.contains(&rel)) {
-                // File was reverted cleanly back to base_ref; drop stale diff so
-                // Critic does not audit edits that no longer exist on disk.
-                let had_existing = snapshot.file_diffs.iter().any(|(p, _)| p == &rel);
-                snapshot.file_diffs.retain(|(p, _)| p != &rel);
-                if had_existing && first_turn_post_verify_exec {
-                    if !changed_existing_paths.contains(&rel) {
-                        changed_existing_paths.push(rel.clone());
-                    }
-                    if !snapshot.last_exec_satisfied_verify {
-                        snapshot.needs_post_edit_verification = true;
+                let existed_at_base = if let Some(base) = explicit_base {
+                    let mut cat_cmd = crate::git_workspace::git(cwd);
+                    cat_cmd.args(["cat-file", "-e", &format!("{base}:./{rel}")]);
+                    crate::git_workspace::run_cancelled(cat_cmd, Duration::from_secs(1), cancel)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                if existed_at_base {
+                    // File existed at the explicit task baseline and now matches it cleanly;
+                    // drop stale diff so Critic does not audit edits that no longer exist on disk.
+                    let had_existing = snapshot.file_diffs.iter().any(|(p, _)| p == &rel);
+                    snapshot.file_diffs.retain(|(p, _)| p != &rel);
+                    if had_existing && first_turn_post_verify_exec {
+                        if !changed_existing_paths.contains(&rel) {
+                            changed_existing_paths.push(rel.clone());
+                        }
+                        if !snapshot.last_exec_satisfied_verify {
+                            snapshot.needs_post_edit_verification = true;
+                        }
                     }
                 }
                 continue;

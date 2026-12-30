@@ -213,11 +213,11 @@ impl DynPlugin for BrowserSessionPlugin {
                 if let Some(cancel) = cleanup.idle_cancel.lock().unwrap().take() {
                     cancel.cancel();
                 }
-                cleanup.idle.close();
-                cleanup.idle.wait().await;
                 if let Some(page) = cleanup.page.lock().await.take() {
                     page.close().await;
                 }
+                cleanup.idle.close();
+                cleanup.idle.wait().await;
                 Ok(())
             })?;
             tools.register(
@@ -399,23 +399,30 @@ impl Browser {
     /// A viewer asks for frames: starts the page's screencast if it has none,
     /// and stops it once no viewer has asked for [`VIEW_IDLE`].
     async fn watch(self: &Arc<Self>) {
+        if self.closing.is_cancelled() {
+            return;
+        }
         let Some(link) = self.screen.link() else {
             return;
         };
         let mut casting = self.screen.casting.lock().await;
+        if self.closing.is_cancelled() {
+            return;
+        }
         if casting
             .as_ref()
             .is_some_and(|cdp| Arc::ptr_eq(cdp, &link.cdp))
         {
             return;
         }
-        let started = link
-            .call(
+        let started = tokio::select! {
+            () = self.closing.cancelled() => return,
+            started = link.call(
                 "Page.startScreencast",
                 json!({ "format": "jpeg", "quality": 60, "maxWidth": VIEWPORT.0, "maxHeight": VIEWPORT.1 }),
-            )
-            .await;
-        if started.is_err() {
+            ) => started,
+        };
+        if started.is_err() || self.closing.is_cancelled() {
             return;
         }
         *casting = Some(link.cdp.clone());
@@ -443,7 +450,10 @@ impl Browser {
                     continue;
                 }
                 if open {
-                    let _ = link.call("Page.stopScreencast", json!({})).await;
+                    tokio::select! {
+                        () = browser.closing.cancelled() => {}
+                        _ = link.call("Page.stopScreencast", json!({})) => {}
+                    }
                 }
                 *casting = None;
                 return;
@@ -506,11 +516,19 @@ async fn act(
 
 struct Page {
     child: Child,
-    profile: PathBuf,
+    profile: Option<PathBuf>,
     cdp: Arc<Cdp>,
     session: String,
     console: Arc<Mutex<Console>>,
     screen: Arc<Screen>,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if let Some(profile) = self.profile.take() {
+            cleanup_profile(profile);
+        }
+    }
 }
 
 struct LaunchGuard {
@@ -671,7 +689,7 @@ impl Page {
                 let (profile, child) = guard.disarm();
                 Ok(Self {
                     child,
-                    profile,
+                    profile: Some(profile),
                     cdp,
                     session,
                     console,
@@ -686,7 +704,9 @@ impl Page {
         self.screen.closed();
         self.cdp.closed.cancel();
         let _ = self.child.kill().await;
-        remove_profile(self.profile).await;
+        if let Some(profile) = self.profile.take() {
+            remove_profile(profile).await;
+        }
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1056,9 +1076,28 @@ impl Cdp {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        if self.closed.is_cancelled() {
+            return Err("The browser connection closed.".into());
+        }
+        struct PendingGuard<'a> {
+            pending: &'a Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+            id: u64,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.pending.lock().unwrap().remove(&self.id);
+            }
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, sender);
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            id,
+        };
+        if self.closed.is_cancelled() {
+            return Err("The browser connection closed.".into());
+        }
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
             message["sessionId"] = json!(session);
@@ -1068,16 +1107,15 @@ impl Cdp {
             .send(Message::Text(message.to_string().into()))
             .is_err()
         {
-            self.pending.lock().unwrap().remove(&id);
             return Err("The browser connection closed.".into());
         }
-        match tokio::time::timeout(COMMAND_TIMEOUT, receiver).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_)) => Err("The browser connection closed.".into()),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err(format!("The browser did not answer {method} in time."))
-            }
+        tokio::select! {
+            () = self.closed.cancelled() => Err("The browser connection closed.".into()),
+            outcome = tokio::time::timeout(COMMAND_TIMEOUT, receiver) => match outcome {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err("The browser connection closed.".into()),
+                Err(_) => Err(format!("The browser did not answer {method} in time.")),
+            },
         }
     }
 }
@@ -1216,13 +1254,23 @@ impl Browsers {
         let _viewing = Viewing::start(&browser.screen);
         let mut changes = browser.screen.changed.subscribe();
         loop {
-            browser.watch().await;
+            tokio::select! {
+                () = browser.watch() => {}
+                () = browser.closing.cancelled() => {
+                    return reply(json!({ "seq": next_change(), "open": false }));
+                }
+                () = tokio::time::sleep_until(deadline) => {}
+                () = stopping.cancelled() => return Err(RpcError::interrupted()),
+            }
             let ended = tokio::time::Instant::now() >= deadline;
             if let Some(answer) = browser.screen.answer(request.after, ended) {
                 return reply(answer);
             }
             tokio::select! {
                 _ = changes.changed() => {}
+                () = browser.closing.cancelled() => {
+                    return reply(json!({ "seq": next_change(), "open": false }));
+                }
                 () = tokio::time::sleep_until(deadline) => {}
                 () = stopping.cancelled() => return Err(RpcError::interrupted()),
             }

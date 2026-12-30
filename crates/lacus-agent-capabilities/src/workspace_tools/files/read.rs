@@ -561,10 +561,11 @@ async fn run_one(
         .await?
         {
             Ok(resolved) => resolved,
-            Err(result) => return Ok((offload(tools, call_id, result).await?, None)),
+            Err(result) => return Ok((offload(tools, call_id, result, true).await?, None)),
         }
     };
     let require_exact_lines = input.window_given;
+    let allow_fold = !force && !(require_exact_lines && limit == 1);
     if !force
         && let Some(stat) = stat
         && let Some((binding, total_lines)) = reads
@@ -624,7 +625,7 @@ async fn run_one(
         stat,
     }) = binding
     else {
-        return Ok((offload(tools, call_id, result).await?, None));
+        return Ok((offload(tools, call_id, result, allow_fold).await?, None));
     };
     let revision = binding.raw_revision;
     let encoding = binding.encoding.clone();
@@ -668,7 +669,7 @@ async fn run_one(
             ));
         }
     }
-    let result = offload(tools, call_id, result).await?;
+    let result = offload(tools, call_id, result, allow_fold).await?;
     let offloaded = result
         .structured_content
         .as_ref()
@@ -714,6 +715,7 @@ async fn offload(
     tools: &FileTools,
     call_id: &str,
     result: ToolResult,
+    allow_fold: bool,
 ) -> Result<ToolResult, HostError> {
     let ToolContent::Text(content) = &result.content else {
         return Ok(result);
@@ -723,7 +725,7 @@ async fn offload(
     }
     let too_long_lines = minified_or_very_long_lines(content);
     if js_len(content) <= READ_INLINE_MAX_CHARS && !too_long_lines {
-        if let Some(folded) = fold_sparse_long_lines(content) {
+        if allow_fold && let Some(folded) = fold_sparse_long_lines(content) {
             let mut structured = result.structured_content.clone().unwrap_or_default();
             structured.insert("longLinesFolded".into(), Value::Bool(true));
             return Ok(ToolResult {
@@ -1078,7 +1080,7 @@ fn fold_sparse_long_lines(content: &str) -> Option<String> {
             let tail_chars: Vec<char> = line.chars().rev().take(TAIL_CHARS).collect();
             let tail: String = tail_chars.into_iter().rev().collect();
             out.push_str(&format!(
-                "{head} ... [line folded: {line_units} chars total; do not copy ellipsis into edit oldText] ... {tail}"
+                "{head} ... [line folded: {line_units} chars total; do not copy ellipsis into edit oldText; pass force: true or offset/limit: 1 to read the full line] ... {tail}"
             ));
         }
     }

@@ -725,38 +725,42 @@ impl Planning {
             )));
         }
         let branch = context.branch_id.clone();
-        let state = self
-            .plan_state(&branch)
-            .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
-        if !state.active {
-            return Ok(ToolResult::error(NOT_PLANNING));
-        }
-        if !self.config.interactive {
-            return Ok(ToolResult::error(NO_REVIEWER));
-        }
-        if cancel.is_cancelled() {
-            return Err(HostError::Cancelled(CANCELLED.into()));
-        }
         let key = (branch.clone(), context.request_id, call.id);
-        let (sender, mut decided) = oneshot::channel();
-        {
-            let mut waiters = self.waiters.lock().unwrap();
-            if waiters.closed {
-                return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
+        let (mut decided, mut guard) = {
+            let _transition = self.transitions.lock().await;
+            let state = self
+                .plan_state(&branch)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
+            if !state.active {
+                return Ok(ToolResult::error(NOT_PLANNING));
             }
-            if waiters.table.contains_key(&key) {
-                return Ok(ToolResult::error(format!(
-                    "Invalid exit_plan_mode input: duplicate call id {}",
-                    key.2
-                )));
+            if !self.config.interactive {
+                return Ok(ToolResult::error(NO_REVIEWER));
             }
-            waiters.table.insert(key.clone(), sender);
-        }
-        let mut guard = WaiterGuard {
-            waiters: &self.waiters,
-            key: key.clone(),
-            armed: true,
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled(CANCELLED.into()));
+            }
+            let (sender, decided) = oneshot::channel();
+            {
+                let mut waiters = self.waiters.lock().unwrap();
+                if waiters.closed {
+                    return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
+                }
+                if waiters.table.contains_key(&key) {
+                    return Ok(ToolResult::error(format!(
+                        "Invalid exit_plan_mode input: duplicate call id {}",
+                        key.2
+                    )));
+                }
+                waiters.table.insert(key.clone(), sender);
+            }
+            let guard = WaiterGuard {
+                waiters: &self.waiters,
+                key: key.clone(),
+                armed: true,
+            };
+            (decided, guard)
         };
         let decision = tokio::select! {
             biased;
@@ -840,11 +844,20 @@ impl Planning {
                     "No exit_plan_mode call is waiting for this decision",
                 )
             })?;
-        let _ = sender.send(if p.approved {
-            Decision::Approve
-        } else {
-            Decision::Revise(feedback)
-        });
+        if sender
+            .send(if p.approved {
+                Decision::Approve
+            } else {
+                Decision::Revise(feedback)
+            })
+            .is_err()
+        {
+            return Err(RpcError::app(
+                -32000,
+                "plan_not_pending",
+                "No exit_plan_mode call is waiting for this decision",
+            ));
+        }
         reply(json!({}))
     }
 

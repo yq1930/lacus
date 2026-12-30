@@ -1059,6 +1059,9 @@ fn replace_text(
     replace_all: bool,
     eol: Eol,
 ) -> Result<Option<(String, usize)>, ToolResult> {
+    if lf_old.is_empty() {
+        return Ok(None);
+    }
     let exact = lf_file.matches(lf_old).count();
     if exact > 0 {
         if !replace_all && exact > 1 {
@@ -1126,7 +1129,7 @@ fn without_line_numbers(lf_text: &str) -> Option<String> {
         })
         .collect::<Option<Vec<_>>>()?;
     let stripped = lines.join("\n");
-    (stripped != lf_text).then_some(stripped)
+    (!stripped.is_empty() && stripped != lf_text).then_some(stripped)
 }
 
 /// `text` with one level of backslash escaping undone, when it has any: a

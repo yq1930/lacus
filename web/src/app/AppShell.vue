@@ -130,7 +130,7 @@ watch(pageTitle, (title) => { document.title = `${title} — ${t("brand.product"
 watch(() => ui.drawerOpen, async (open) => {
   await nextTick()
   const element = drawer.value
-  if (element === undefined) return
+  if (element === undefined || ui.drawerOpen !== open || !element.isConnected) return
   if (open && !element.open) element.showModal()
   else if (!open && element.open) element.close()
 })

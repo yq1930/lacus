@@ -1661,41 +1661,43 @@ impl Manager {
 
     /// `plugin.reload` (§3.4).
     async fn reload(&self, name: &str) -> Result<Value, PluginError> {
-        let used = {
+        let (used, dir, definition, local_market) = {
             let record = self.state.record.lock().unwrap();
             if !self.known(&record, name) {
                 return Err(not_found(name));
             }
-            self.using(&record, name)
-        };
-        let (dir, definition, local_market) = match &used {
-            None => {
-                return Err(PluginError::new(
-                    "plugin_not_found",
-                    format!("{name} is off"),
-                ));
-            }
-            Some(Use::Builtin) => {
-                return Err(PluginError::new(
-                    "not_reloadable",
-                    format!("{name} is built in: it needs a rebuild; replace it instead"),
-                ));
-            }
-            Some(used) => {
-                let record = self.state.record.lock().unwrap();
-                let (dir, definition) = dir_of(&record, &self.state.defaults, name, used)
-                    .expect("a used plugin has a directory");
-                let local_market = match used {
-                    Use::Installed(id) => record.installed(id).and_then(|entry| {
-                        if matches!(&entry.source, Source::Path { .. }) {
-                            entry.origin.clone()
-                        } else {
-                            None
-                        }
-                    }),
-                    _ => None,
-                };
-                (dir, definition, local_market)
+            let used = self.using(&record, name);
+            match used {
+                None => {
+                    return Err(PluginError::new(
+                        "plugin_not_found",
+                        format!("{name} is off"),
+                    ));
+                }
+                Some(Use::Builtin) => {
+                    return Err(PluginError::new(
+                        "not_reloadable",
+                        format!("{name} is built in: it needs a rebuild; replace it instead"),
+                    ));
+                }
+                Some(used) => {
+                    let Some((dir, definition)) =
+                        dir_of(&record, &self.state.defaults, name, &used)
+                    else {
+                        return Err(not_found(name));
+                    };
+                    let local_market = match &used {
+                        Use::Installed(id) => record.installed(id).and_then(|entry| {
+                            if matches!(&entry.source, Source::Path { .. }) {
+                                entry.origin.clone()
+                            } else {
+                                None
+                            }
+                        }),
+                        _ => None,
+                    };
+                    (used, dir, definition, local_market)
+                }
             }
         };
         // A plugin whose directory is the local marketplace's is read with
@@ -1719,7 +1721,7 @@ impl Manager {
                 ),
             ));
         }
-        if let Some(Use::Installed(id)) = &used {
+        if let Use::Installed(id) = &used {
             let kinds = manifest.kinds();
             let id = id.clone();
             self.commit(
@@ -1733,14 +1735,27 @@ impl Manager {
                 },
             )?;
         }
+        let _applying = self.state.applying.lock().await;
+        {
+            let record = self.state.record.lock().unwrap();
+            let still_same = self.using(&record, name).as_ref() == Some(&used)
+                && dir_of(&record, &self.state.defaults, name, &used)
+                    .is_some_and(|(current_dir, _)| current_dir == dir);
+            if !still_same {
+                return Err(PluginError::new(
+                    "plugin_changed",
+                    format!("{name} changed while reloading"),
+                ));
+            }
+        }
         let mut outcome = Outcome::default();
-        let plugin = own_id(name, used.as_ref().expect("in use")).expect("not a built-in");
+        let plugin = own_id(name, &used).expect("not a built-in");
         self.owners
             .register(plugin, &dir, &manifest, &CONTENT, &mut outcome)
             .await;
         let row = row_id(name);
         match &manifest.code {
-            None => self.apply().await,
+            None => self.apply_locked().await,
             Some(code)
                 if !missing_instance_names(
                     self.state.catalog.get().expect("set at startup"),
@@ -1752,11 +1767,7 @@ impl Manager {
             }
             Some(code) => {
                 let current = self.loader.get(&row);
-                let module = module(
-                    own_id(name, used.as_ref().expect("in use")).expect("not a built-in"),
-                    &dir,
-                    code,
-                );
+                let module = module(own_id(name, &used).expect("not a built-in"), &dir, code);
                 let same = current.as_ref().is_some_and(|entry| {
                     entry.options["name"] == json!(module)
                         && entry.options.get("inject").cloned().unwrap_or(json!([]))
@@ -1772,7 +1783,7 @@ impl Manager {
                     let same_module = current
                         .as_ref()
                         .is_some_and(|entry| entry.options["name"] == json!(module));
-                    self.apply().await;
+                    self.apply_locked().await;
                     if same_module
                         && let Err(error) = self.loader.reload(&row).await
                     {
@@ -2087,12 +2098,7 @@ impl Manager {
     /// from `plugins.json` and reconciles it. A row rutis refuses stays in
     /// the loader with its reason, as after a restart. A used plugin whose
     /// manifest cannot be read gets no row, so it runs none of its content
-    /// either (§3.1).
-    async fn apply(&self) {
-        let _applying = self.state.applying.lock().await;
-        self.apply_locked().await;
-    }
-
+    /// either (§3.1). Caller must hold `self.state.applying`.
     async fn apply_locked(&self) {
         let record = self.state.record.lock().unwrap().clone();
         let state = self.state.clone();

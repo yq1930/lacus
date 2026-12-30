@@ -1420,6 +1420,9 @@ impl SessionState {
         let Some(server) = server else {
             return quick_syntax_check(&file, &extension, &text).await;
         };
+        if !server.is_ready() {
+            return quick_syntax_check(&file, &extension, &text).await;
+        }
         let Ok(uri) = Url::from_file_path(&file) else {
             return quick_syntax_check(&file, &extension, &text).await;
         };

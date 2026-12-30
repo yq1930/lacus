@@ -931,10 +931,31 @@ impl Part {
             }
             None => registered.expect("a ready request registers its flight"),
         };
+        // Ensure preflight cancellation or future drop cannot strand an
+        // unstarted `in_flight` slot and hang shared callers indefinitely.
+        struct PendingGuard {
+            part: Arc<Part>,
+            invocation: u64,
+            armed: bool,
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.part
+                        .settle(self.invocation, Settled::Refused("dismissed"));
+                }
+            }
+        }
+        let mut guard = PendingGuard {
+            part: Arc::clone(&self),
+            invocation,
+            armed: true,
+        };
         // The pending registration holds the slot across the preflight, so a
         // settings change, a new input, a dismissal or the Session's close
         // cancels this request like one already in flight.
         if self.compaction_due(max_chars, token.clone()).await {
+            guard.armed = false;
             self.settle(invocation, Settled::Refused("compaction_due"));
             return Ok(refused("compaction_due"));
         }
@@ -946,6 +967,7 @@ impl Part {
         let settings = match self.read_settings(self.stopping.child_token()).await {
             Ok(settings) => settings,
             Err(error) => {
+                guard.armed = false;
                 self.settle(invocation, Settled::Failed(error.clone()));
                 return Err(error);
             }
@@ -962,11 +984,13 @@ impl Part {
                 if ours {
                     state.settle_in_flight(invocation, Settled::Refused(reason));
                 }
+                guard.armed = false;
                 return Ok(refused(reason));
             }
             let ready = match self.decision(&state, &params.turn_id, &settings, Some(invocation)) {
                 Decision::Refused(reason) => {
                     state.settle_in_flight(invocation, Settled::Refused(reason));
+                    guard.armed = false;
                     return Ok(refused(reason));
                 }
                 // `ours` was just checked: the slot holds this invocation,
@@ -979,6 +1003,7 @@ impl Part {
                 flight.started = true;
                 let _ = flight.outcome.send(Some(Settled::Started));
             }
+            guard.armed = false;
             ready
         };
         let part = self.clone();
@@ -1398,7 +1423,7 @@ async fn read_line_host(
 }
 
 fn breaks_line(text: &str) -> bool {
-    let mut lines = text.split('\n');
+    let mut lines = text.trim_start().split(['\n', '\r']);
     lines.next();
     lines.any(|line| !line.trim().is_empty())
 }
