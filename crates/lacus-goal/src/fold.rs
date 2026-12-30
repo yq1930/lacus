@@ -793,7 +793,7 @@ pub fn decide_turn_end(fold: &Fold, limit: u64) -> Option<Decision> {
     })
 }
 
-fn is_transient_goal_error(error: &str) -> bool {
+pub(crate) fn is_transient_goal_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     let permanent = [
         "unauthorized",

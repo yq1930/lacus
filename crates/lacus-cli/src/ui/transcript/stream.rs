@@ -52,6 +52,9 @@ struct ActiveStream {
     /// Rows of the block at `committed_len` already written (an open fence's
     /// finished lines).
     open_rows: usize,
+    /// Byte watermark of `text` covered by `open_rows` while an open fence is
+    /// streaming, so prefix matching never collapses to `""` when `committed_len == 0`.
+    open_written_len: usize,
     /// The marker run of the fence open at the end of the text.
     open_fence: Option<String>,
     /// The fence open at the end of the text is a diagram (mermaid).
@@ -63,6 +66,14 @@ impl ActiveStream {
     /// lines of an open fence.
     fn wrote(&self) -> bool {
         self.committed_len > 0 || self.open_rows > 0
+    }
+
+    fn written_len(&self) -> usize {
+        self.committed_len.max(self.open_written_len)
+    }
+
+    fn written_prefix(&self) -> &str {
+        &self.text[..self.written_len().min(self.text.len())]
     }
 }
 
@@ -144,7 +155,7 @@ impl StreamPlanner {
         let mut plan = Plan::default();
         let mut used_settled: Vec<&str> = Vec::new();
         for mut stream in std::mem::take(&mut self.parked) {
-            let prefix = &stream.text[..stream.committed_len];
+            let prefix = stream.written_prefix();
             // The row keeps its id when it settles; a prefix match is only for
             // a stream that was re-identified, and an earlier answer with the
             // same text must never be taken for the twin.
@@ -154,10 +165,12 @@ impl StreamPlanner {
                 .filter(unused)
                 .find(|b| b.id == stream.id && b.text.starts_with(prefix))
                 .or_else(|| {
-                    settled
-                        .iter()
-                        .filter(unused)
-                        .find(|b| b.text.starts_with(prefix))
+                    (!prefix.is_empty()).then(|| {
+                        settled
+                            .iter()
+                            .filter(unused)
+                            .find(|b| b.text.starts_with(prefix))
+                    })?
                 });
             match twin {
                 None => self.parked.push(stream),
@@ -188,6 +201,7 @@ impl StreamPlanner {
                         committed_len: 0,
                         committed_rows: 0,
                         open_rows: 0,
+                        open_written_len: 0,
                         open_fence: None,
                         open_diagram: false,
                     }
@@ -224,7 +238,7 @@ impl StreamPlanner {
 
     fn unpark(&mut self, block: &TextBlock) -> Option<ActiveStream> {
         let index = self.parked.iter().position(|s| s.id == block.id)?;
-        let prefix = &self.parked[index].text[..self.parked[index].committed_len];
+        let prefix = self.parked[index].written_prefix();
         if !block.text.starts_with(prefix) {
             return None;
         }
@@ -244,11 +258,13 @@ impl StreamPlanner {
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| {
+                    let prefix = s.written_prefix();
                     !live_ids.contains(&s.id.as_str())
                         && s.wrote()
-                        && block.text.starts_with(&s.text[..s.committed_len])
+                        && !prefix.is_empty()
+                        && block.text.starts_with(prefix)
                 })
-                .max_by_key(|(_, s)| s.committed_len)
+                .max_by_key(|(_, s)| s.written_len())
                 .map(|(i, _)| i);
             if let Some(index) = candidate {
                 let stream = &mut self.active[index];
@@ -305,6 +321,7 @@ fn plan_blocks(
         stream.committed_len = end;
         stream.committed_rows += lines.len();
         stream.open_rows = 0;
+        stream.open_written_len = 0;
         return out;
     }
     if let Some(run) = stream.open_fence.clone() {
@@ -315,6 +332,7 @@ fn plan_blocks(
             if lines.len() > stream.open_rows {
                 let out = batch(stream, source, lines.clone());
                 stream.open_rows = lines.len();
+                stream.open_written_len = stable;
                 return out;
             }
         }

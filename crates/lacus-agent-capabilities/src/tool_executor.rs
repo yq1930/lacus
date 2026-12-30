@@ -43,6 +43,7 @@ pub struct ToolExecutorPlugin {
     approval: Key<Approval>,
     identity: Key<TimelineIdentity>,
     session_config: Key<lacus_agent_runtime::SessionConfig>,
+    platform: Key<crate::host_platform::HostPlatform>,
 }
 impl ToolExecutorPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -55,6 +56,7 @@ impl ToolExecutorPlugin {
             approval: names.key()?,
             identity: names.key()?,
             session_config: names.key()?,
+            platform: names.key()?,
         })
     }
 }
@@ -83,9 +85,14 @@ impl DynPlugin for ToolExecutorPlugin {
             let workspace = ctx
                 .get_at(&self.session_config)
                 .map(|config| PathBuf::from(&config.cwd));
-            let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .filter(|home| !home.is_empty())
-                .map(PathBuf::from);
+            let home = ctx
+                .get_at(&self.platform)
+                .map(|platform| platform.home.clone())
+                .or_else(|| {
+                    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .filter(|home| !home.is_empty())
+                        .map(PathBuf::from)
+                });
             let service = Arc::new(ToolExecutor {
                 state: Mutex::new(ToolState::default()),
                 tasks: TaskTracker::new(),
@@ -674,7 +681,11 @@ fn batch_write_target(
     let key = resolved_write_target(call)
         .and_then(|path| crate::workspace_tools::files::canonical_prefix(path).ok())
         .or_else(|| fallback_write_target(raw, workspace, home))
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| {
+            crate::workspace_tools::files::normalized_write_key(&path)
+                .to_string_lossy()
+                .into_owned()
+        })
         .unwrap_or_else(|| raw.trim_start_matches("./").to_owned());
     Some((key, raw.to_owned()))
 }

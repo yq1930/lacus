@@ -50,6 +50,9 @@ pub(super) struct ToolAuditParams {
     pub enable_tools: bool,
     pub task_base_head: Option<String>,
     pub focus_files: Vec<String>,
+    /// Optional whitelist of git refs (e.g. validated Best-of-N candidate branches)
+    /// that `critic_read_file` and `critic_git_diff` may inspect read-only via `ref`.
+    pub allowed_refs: Vec<String>,
 }
 
 pub(super) struct ToolAuditOutcome {
@@ -58,7 +61,7 @@ pub(super) struct ToolAuditOutcome {
     pub tool_steps: usize,
 }
 
-fn read_only_tool_definitions() -> Vec<ToolDefinition> {
+fn read_only_tool_definitions(allow_ref_param: bool) -> Vec<ToolDefinition> {
     let make = |name: &str, description: &str, input_schema: serde_json::Value| ToolDefinition {
         name: name.to_owned(),
         description: description.to_owned(),
@@ -68,20 +71,53 @@ fn read_only_tool_definitions() -> Vec<ToolDefinition> {
         metadata: None,
         file_changes: None,
     };
+    let read_schema = if allow_ref_param {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "Workspace-relative or absolute path inside cwd." },
+                "ref": { "type": "string", "description": "Optional whitelisted candidate git branch ref to read from instead of the base workspace." },
+                "startLine": { "type": "integer", "minimum": 1, "description": "1-based first line (default 1)." },
+                "endLine": { "type": "integer", "minimum": 1, "description": "1-based inclusive last line (default startLine + 199, max 240 lines)." }
+            }
+        })
+    } else {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string", "description": "Workspace-relative or absolute path inside cwd." },
+                "startLine": { "type": "integer", "minimum": 1, "description": "1-based first line (default 1)." },
+                "endLine": { "type": "integer", "minimum": 1, "description": "1-based inclusive last line (default startLine + 199, max 240 lines)." }
+            }
+        })
+    };
+    let diff_schema = if allow_ref_param {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "description": "Optional workspace-relative path to scope the diff." },
+                "ref": { "type": "string", "description": "Optional whitelisted candidate git branch ref to diff against base HEAD." }
+            }
+        })
+    } else {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "description": "Optional workspace-relative path to scope the diff." }
+            }
+        })
+    };
     vec![
         make(
             "critic_read_file",
             "Read a line range from a file inside the workspace to verify full context, types, imports, or callers. Read-only; max 240 lines per call.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string", "description": "Workspace-relative or absolute path inside cwd." },
-                    "startLine": { "type": "integer", "minimum": 1, "description": "1-based first line (default 1)." },
-                    "endLine": { "type": "integer", "minimum": 1, "description": "1-based inclusive last line (default startLine + 199, max 240 lines)." }
-                }
-            }),
+            read_schema,
         ),
         make(
             "critic_search_code",
@@ -114,13 +150,7 @@ fn read_only_tool_definitions() -> Vec<ToolDefinition> {
         make(
             "critic_git_diff",
             "Read the full uncommitted `git diff HEAD` for the workspace or a specific path inside cwd. Read-only.",
-            json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "path": { "type": "string", "description": "Optional workspace-relative path to scope the diff." }
-                }
-            }),
+            diff_schema,
         ),
     ]
 }
@@ -200,7 +230,7 @@ pub(super) async fn run_tool_enabled_audit(
         });
     }
 
-    let tools = read_only_tool_definitions();
+    let tools = read_only_tool_definitions(!params.allowed_refs.is_empty());
     let mut messages = vec![initial_user];
     let mut tool_steps = 0usize;
     let mut hit_max_tokens = false;
@@ -322,6 +352,7 @@ pub(super) async fn run_tool_enabled_audit(
             let cwd = &params.cwd;
             let base_head = params.task_base_head.as_deref();
             let focus_files = &params.focus_files;
+            let allowed_refs = &params.allowed_refs;
             let cancel_ref = &cancel;
             async move {
                 let (output, is_error) = if idx >= MAX_CALLS_PER_ROUND {
@@ -330,7 +361,15 @@ pub(super) async fn run_tool_enabled_audit(
                         true,
                     )
                 } else {
-                    execute_read_only_tool(cwd, &call, base_head, focus_files, cancel_ref).await
+                    execute_read_only_tool(
+                        cwd,
+                        &call,
+                        base_head,
+                        focus_files,
+                        allowed_refs,
+                        cancel_ref,
+                    )
+                    .await
                 };
                 (call, output, is_error)
             }
@@ -684,10 +723,21 @@ async fn execute_read_only_tool(
     call: &ToolCall,
     task_base_head: Option<&str>,
     focus_files: &[String],
+    allowed_refs: &[String],
     cancel: &CancellationToken,
 ) -> (String, bool) {
     match call.name.as_str() {
         "critic_read_file" => {
+            if let Some(git_ref) = call
+                .input
+                .get("ref")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                return tool_read_file_at_ref(cwd, &call.input, git_ref, allowed_refs, cancel)
+                    .await;
+            }
             let cwd = cwd.to_path_buf();
             let input = call.input.clone();
             match tokio::task::spawn_blocking(move || tool_read_file(&cwd, &input)).await {
@@ -717,9 +767,84 @@ async fn execute_read_only_tool(
                 Err(err) => (format!("List task failed: {err}"), true),
             }
         }
-        "critic_git_diff" => tool_git_diff(cwd, &call.input, task_base_head, cancel).await,
+        "critic_git_diff" => {
+            tool_git_diff(cwd, &call.input, task_base_head, allowed_refs, cancel).await
+        }
         other => (format!("Unknown read-only critic tool: {other}"), true),
     }
+}
+
+async fn tool_read_file_at_ref(
+    cwd: &Path,
+    input: &lacus_agent_types::JsonObject,
+    git_ref: &str,
+    allowed_refs: &[String],
+    cancel: &CancellationToken,
+) -> (String, bool) {
+    if !allowed_refs.iter().any(|allowed| allowed == git_ref) {
+        return (
+            format!("Ref `{git_ref}` is not in the whitelisted candidate refs."),
+            true,
+        );
+    }
+    let root = match canonical_root(cwd) {
+        Ok(root) => root,
+        Err(err) => return (err, true),
+    };
+    let Some(raw_path) = input
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    else {
+        return ("Missing required `path`".into(), true);
+    };
+    let rel = match resolve_git_diff_path(&root, raw_path) {
+        Ok(Some(rel)) => rel,
+        Ok(None) => return ("`path` must name a file inside the workspace".into(), true),
+        Err(err) => return (err, true),
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let spec = format!("{git_ref}:./{rel_str}");
+    let mut cmd = git_workspace::git(&root);
+    cmd.args(["show", &spec]);
+    let text = match git_workspace::run_cancelled(cmd, GIT_DIFF_TIMEOUT, cancel).await {
+        Ok(text) => text,
+        Err(err) => return (format!("git show `{spec}` failed: {err}"), true),
+    };
+    if text.len() > MAX_SCAN_FILE_BYTES as usize * 4 {
+        return (format!("`{spec}` exceeds 4 MiB read limit"), true);
+    }
+    if text.as_bytes()[..text.len().min(4_096)].contains(&0) {
+        return (format!("`{spec}` appears to be a binary file"), true);
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = input
+        .get("startLine")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| (n as usize).max(1))
+        .unwrap_or(1);
+    let default_end = start.saturating_add(199);
+    let requested_end = input
+        .get("endLine")
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| (n as usize).max(start))
+        .unwrap_or(default_end);
+    let end = requested_end
+        .min(start.saturating_add(MAX_READ_LINES - 1))
+        .min(total);
+    let mut out = format!("File: {rel_str} @ {git_ref} (lines {start}-{end} of {total})\n");
+    if start <= total && start <= end {
+        for (idx, line) in lines[(start - 1)..end].iter().enumerate() {
+            out.push_str(&format!("{:>5} | {}\n", start + idx, line));
+            if out.len() >= MAX_READ_CHARS {
+                out.push_str("... [truncated at character limit]\n");
+                break;
+            }
+        }
+    }
+    (out, false)
 }
 
 fn canonical_root(cwd: &Path) -> Result<PathBuf, String> {
@@ -1012,7 +1137,9 @@ fn collect_workspace_files(
         };
     }
 
-    if let Some((git_files, total_candidates)) = collect_git_ls_files(root, start, focus_files) {
+    if let Some((git_files, total_candidates)) =
+        collect_git_ls_files(root, start, focus_files, deadline)
+    {
         let truncated_by_cap = total_candidates > git_files.len();
         return CollectedFiles {
             files: git_files,
@@ -1086,12 +1213,16 @@ fn collect_git_ls_files(
     root: &Path,
     start: &Path,
     focus_files: &[String],
+    deadline: Instant,
 ) -> Option<(Vec<PathBuf>, usize)> {
     let rel = start.strip_prefix(root).ok()?;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .args([
             "ls-files",
             "-z",
@@ -1105,14 +1236,41 @@ fn collect_git_ls_files(
     } else {
         cmd.arg(".");
     }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let stdout_bytes = reader.join().ok()?;
+    if !status.success() {
         return None;
     }
     // Prioritize focus-file directories before statting and capping so large
     // monorepos never truncate away relevant sibling files.
     let mut candidates = Vec::new();
-    for raw in output.stdout.split(|b| *b == 0) {
+    for raw in stdout_bytes.split(|b| *b == 0) {
         if raw.is_empty() {
             continue;
         }
@@ -1403,6 +1561,7 @@ async fn tool_git_diff(
     cwd: &Path,
     input: &lacus_agent_types::JsonObject,
     task_base_head: Option<&str>,
+    allowed_refs: &[String],
     cancel: &CancellationToken,
 ) -> (String, bool) {
     let root = match canonical_root(cwd) {
@@ -1425,6 +1584,44 @@ async fn tool_git_diff(
     let base_ref = task_base_head
         .filter(|sha| !sha.trim().is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or("HEAD");
+
+    if let Some(target_ref) = input
+        .get("ref")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        if !allowed_refs.iter().any(|allowed| allowed == target_ref) {
+            return (
+                format!("Ref `{target_ref}` is not in the whitelisted candidate refs."),
+                true,
+            );
+        }
+        let range = format!("{base_ref}...{target_ref}");
+        let mut command = git_workspace::git(&root);
+        command.args(["diff", "--no-color", &range, "--"]);
+        if let Some(rel) = &scoped_rel {
+            command.arg(rel);
+        } else {
+            command.arg(".");
+        }
+        let output = git_workspace::run_cancelled(command, GIT_DIFF_TIMEOUT, cancel).await;
+        if cancel.is_cancelled() {
+            return ("Cancelled".into(), true);
+        }
+        return match output {
+            Ok(text) => {
+                let filtered = filter_sensitive_diff_hunks(&text);
+                if filtered.trim().is_empty() {
+                    (format!("No diff found for `{range}`."), false)
+                } else {
+                    (clip_chars(&filtered, MAX_DIFF_CHARS), false)
+                }
+            }
+            Err(err) => (format!("git diff `{range}` failed: {err}"), true),
+        };
+    }
+
     let mut command = git_workspace::git(&root);
     command.args(["diff", base_ref, "--no-color", "--"]);
     if let Some(rel) = &scoped_rel {
@@ -1439,6 +1636,19 @@ async fn tool_git_diff(
     let diff = match output {
         Ok(text) => text,
         Err(_) => {
+            // Unborn HEAD (e.g. `git init && git add .` before first commit):
+            // include both staged (`--cached`) and unstaged diffs so newly
+            // staged files are never invisible to Critic.
+            let mut staged_cmd = git_workspace::git(&root);
+            staged_cmd.args(["diff", "--cached", "--no-color", "--"]);
+            if let Some(rel) = &scoped_rel {
+                staged_cmd.arg(rel);
+            } else {
+                staged_cmd.arg(".");
+            }
+            let staged = git_workspace::run_cancelled(staged_cmd, GIT_DIFF_TIMEOUT, cancel)
+                .await
+                .unwrap_or_default();
             let mut fallback = git_workspace::git(&root);
             fallback.args(["diff", "--no-color", "--"]);
             if let Some(rel) = &scoped_rel {
@@ -1447,8 +1657,22 @@ async fn tool_git_diff(
                 fallback.arg(".");
             }
             match git_workspace::run_cancelled(fallback, GIT_DIFF_TIMEOUT, cancel).await {
-                Ok(text) => text,
-                Err(err) => return (format!("git diff failed: {err}"), true),
+                Ok(unstaged) => {
+                    if staged.trim().is_empty() {
+                        unstaged
+                    } else if unstaged.trim().is_empty() {
+                        staged
+                    } else {
+                        format!("{staged}\n{unstaged}")
+                    }
+                }
+                Err(err) => {
+                    if !staged.trim().is_empty() {
+                        staged
+                    } else {
+                        return (format!("git diff failed: {err}"), true);
+                    }
+                }
             }
         }
     };

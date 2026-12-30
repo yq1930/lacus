@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Plus, Search, X } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
@@ -43,6 +43,8 @@ const error = ref("")
 const expectedVersion = ref<number | null>(null)
 const baseline = ref("")
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+let unmounted = false
+onBeforeUnmount(() => { unmounted = true })
 const models = computed(() => (props.provider.models ?? []).filter((m) => `${m.model.modelId} ${m.model.displayName}`.toLowerCase().includes(query.value.toLowerCase())))
 const allowedEfforts = computed(() => {
   const list = [...(original.value?.model.metadata?.reasoning?.effortOptions ?? [])]
@@ -142,6 +144,7 @@ function open(model?: ManagementModel): void {
 async function close(): Promise<void> {
   if (busy.value) return
   if (dirty.value && !await confirm.value?.open(t("discard"))) return
+  if (unmounted) return
   editing.value = false
   dirty.value = false
 }
@@ -150,9 +153,11 @@ async function mutate(method: string, params: Record<string, unknown>, version =
   try {
     await connection.client.call(method, { providerId, expectedVersion: version, ...params }, readAck)
   } catch (cause) {
+    if (unmounted) throw cause
     if (cause instanceof RpcError && cause.appError === "provider_conflict") {
       try {
         const view = await connection.client.call("provider.management", { providerId }, readManagement)
+        if (unmounted) throw cause
         const fresh = view.providers.find((p) => p.providerId === providerId)
         if (fresh !== undefined) {
           emit("updated", fresh)
@@ -164,41 +169,43 @@ async function mutate(method: string, params: Record<string, unknown>, version =
     }
     throw cause
   }
+  if (unmounted) return props.provider
   const view = await connection.client.call("provider.management", { providerId }, readManagement)
   const updated = view.providers.find((p) => p.providerId === providerId)
   if (!updated) throw new Error(view.errors[0]?.message ?? t("unavailable"))
+  if (unmounted) return updated
   emit("updated", updated)
   await useModelsStore().load(true)
   return updated
 }
 async function toggle(model: ManagementModel): Promise<void> {
-  if (busy.value) return
+  if (busy.value || unmounted) return
   busy.value = true
   error.value = ""
   try {
     const enabledIds = (props.provider.models ?? []).filter((m) => m.enabled !== (m.model.modelId === model.model.modelId)).map((m) => m.model.modelId)
     await mutate("provider.models.set_enabled", { modelIds: enabledIds })
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 async function remove(model: ManagementModel, reset: boolean): Promise<void> {
   const question = reset ? "resetConfirm" : model.source === "user" ? "modelDeleteConfirm" : "defaultModelDeleteConfirm"
   if (busy.value || !await confirm.value?.open(t(question), { confirmLabel: t(reset ? "reset" : "remove") })) return
-  if (busy.value || connection.phase !== "connected") return
+  if (unmounted || busy.value || connection.phase !== "connected") return
   busy.value = true
   error.value = ""
   try { await mutate(reset ? "provider.models.reset" : "provider.models.delete", { modelId: model.model.modelId }) }
-  catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 /** A deleted default model comes back through a reset. */
 async function restore(modelId: string): Promise<void> {
-  if (busy.value) return
+  if (busy.value || unmounted) return
   busy.value = true
   error.value = ""
   try { await mutate("provider.models.reset", { modelId }) }
-  catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 const REASONS: Record<string, string> = { provider_unavailable: "providerUnavailable", limits_undeclared: "limitsUndeclared" }
 function reason(code: string): string {
@@ -230,9 +237,27 @@ async function save(): Promise<void> {
     const currentPreferences = props.provider.preferences[modelId.value]
     if (!existing || Object.keys(edit).length) {
       const updated = await mutate(existing ? "provider.models.edit" : "provider.models.create", existing ? { modelId: modelId.value, edit } : { model }, expectedVersion.value)
+      if (unmounted) return
       expectedVersion.value = updated.version
       const savedModel = (updated.models ?? []).find((entry) => entry.model.modelId === modelId.value)
-      if (savedModel !== undefined) original.value = savedModel
+      if (savedModel !== undefined) {
+        original.value = savedModel
+        const savedEfforts = (savedModel.model.metadata?.reasoning?.effortOptions ?? []).join(", ")
+        const savedPrefs = updated.preferences[savedModel.model.modelId]
+        baseline.value = JSON.stringify([
+          savedModel.model.modelId,
+          savedModel.model.displayName,
+          savedModel.model.capabilities.contextWindow?.toString() ?? numericText(context.value),
+          savedModel.model.capabilities.maxOutputTokens?.toString() ?? numericText(output.value),
+          savedModel.model.capabilities.toolCalling,
+          savedModel.model.capabilities.vision,
+          savedModel.model.capabilities.reasoning,
+          savedEfforts,
+          savedPrefs?.reasoningEffort ?? "",
+          savedPrefs?.serviceTier ?? "",
+          savedModel.endpointOverride ?? "",
+        ])
+      }
     }
     if (existing && props.provider.actions.includes("preferences.update")) {
       const patch: Record<string, unknown> = {}
@@ -240,13 +265,15 @@ async function save(): Promise<void> {
       if (tier.value !== (currentPreferences?.serviceTier ?? "")) patch.serviceTier = tier.value ? { action: "set", value: tier.value } : { action: "clear" }
       if (Object.keys(patch).length) {
         const updated = await mutate("provider.preferences.update", { modelId: modelId.value, patch }, expectedVersion.value)
+        if (unmounted) return
         expectedVersion.value = updated.version
       }
     }
+    if (unmounted) return
     editing.value = false
     dirty.value = false
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
+  finally { if (!unmounted) busy.value = false }
 }
 </script>
 

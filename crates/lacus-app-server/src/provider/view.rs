@@ -182,7 +182,8 @@ impl ProviderService {
                 let overridden = record
                     .model_config_overrides
                     .iter()
-                    .any(|entry| entry.model_id == model.model_id);
+                    .any(|entry| entry.model_id == model.model_id)
+                    || record.endpoint_overrides.contains_key(&model.model_id);
                 // The set governs the entries the provider can use: an
                 // unavailable entry keeps the enablement it has, so the
                 // owner offers no toggle for it.

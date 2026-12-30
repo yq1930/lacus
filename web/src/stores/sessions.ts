@@ -219,12 +219,23 @@ export const useSessionsStore = defineStore("sessions", () => {
     announce()
   }
 
+  function cleanupDeletedUi(sessionId: string): void {
+    const ui = useUiStore()
+    ui.unpin(sessionId)
+    ui.moveToSessionGroup(sessionId, undefined)
+    ui.markRead(sessionId)
+    if (ui.splitSessionId === sessionId) ui.closeSplit()
+    if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+    ui.resetSessionTabs(sessionId)
+  }
+
   async function remove(sessionId: string): Promise<void> {
     await refreshing
     await useConnectionStore().client.call("session.delete", { sessionId }, readAck)
     announce()
     await refreshing
     forget(sessionId)
+    cleanupDeletedUi(sessionId)
   }
 
   async function setArchived(sessionId: string, archived: boolean): Promise<void> {
@@ -278,7 +289,10 @@ export const useSessionsStore = defineStore("sessions", () => {
     })
     if (result.done.length > 0) announce()
     await refreshing
-    result.done.forEach(forget)
+    for (const sessionId of result.done) {
+      forget(sessionId)
+      cleanupDeletedUi(sessionId)
+    }
     return result
   }
 

@@ -560,7 +560,7 @@ pub(crate) fn render_block(
                 &run.command,
                 run.private,
                 &run.output[shown..],
-                run.total_lines - (run.output.len() - shown),
+                run.total_lines.saturating_sub(run.output.len() - shown),
                 Some((status.as_str(), color)),
                 width,
                 p,

@@ -771,7 +771,9 @@ impl Connection {
         };
         for branch in branches {
             let Ok(status) = session.state(&branch) else {
-                return;
+                // Ended child branches return `BranchEnded`; keep notifying
+                // remaining live branches and always send `Notification::Closed`.
+                continue;
             };
             if !self.notify(
                 &id,

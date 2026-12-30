@@ -161,7 +161,7 @@ impl Wait {
     }
 
     /// TS `takeMatchingInput`: any steer first, then a matching task.
-    fn take_matching(&self, wanted: &[String]) -> Option<Arrival> {
+    fn take_matching(&self, wanted: &[String]) -> Option<PendingArrival> {
         let mut state = self.state.lock().unwrap();
         let index = state
             .pending
@@ -175,7 +175,17 @@ impl Wait {
                     Arrival::Steer => false,
                 })
             })?;
-        state.pending.remove(index).map(|entry| entry.arrival)
+        state.pending.remove(index)
+    }
+
+    fn restore_pending(&self, entries: Vec<PendingArrival>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        for entry in entries.into_iter().rev() {
+            state.pending.push_front(entry);
+        }
     }
 
     /// Waits for the next matching arrival, the timeout or `cancel`.
@@ -225,6 +235,7 @@ impl Wait {
                 remaining.push(id.clone());
             }
         }
+        let mut arrived_entries: Vec<PendingArrival> = Vec::new();
         let mut arrived_ids: Vec<String> = Vec::new();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -237,14 +248,19 @@ impl Wait {
             } else {
                 task_ids
             };
-            if let Some(arrival) = self.take_matching(filter) {
-                match arrival {
+            if let Some(entry) = self.take_matching(filter) {
+                match &entry.arrival {
                     Arrival::Steer => {
+                        // Put back any already-arrived task completions collected
+                        // in `mode: "all"` so a subsequent `wait` never loses them.
+                        self.restore_pending(arrived_entries);
                         return Ok(WaitResult::UserSteer {
                             waited_ms: waited(),
                         });
                     }
                     Arrival::BackgroundTask(id) => {
+                        let id = id.clone();
+                        arrived_entries.push(entry);
                         if !arrived_ids.iter().any(|existing| existing == &id) {
                             arrived_ids.push(id.clone());
                         }
@@ -277,6 +293,7 @@ impl Wait {
                     return Ok(WaitResult::Timeout { waited_ms: waited() });
                 }
                 _ = cancel.cancelled() => {
+                    self.restore_pending(arrived_entries);
                     return Ok(WaitResult::Interrupted { waited_ms: waited() });
                 }
             }

@@ -632,7 +632,30 @@ pub(super) fn write_target(
         );
         result
     } else {
-        std::fs::hard_link(&temporary.0, path)
+        match std::fs::hard_link(&temporary.0, path) {
+            Ok(()) => Ok(()),
+            Err(error) if is_hard_link_unsupported(&error) => {
+                // Filesystems such as exFAT, FAT32, SMB/CIFS, FUSE, and cloud
+                // sync mounts reject `hard_link`; fall back to atomic O_CREAT|O_EXCL
+                // (`create_new(true)`) so creating a new file still never overwrites
+                // a concurrent target.
+                let mut direct = open_options();
+                direct.write(true).create_new(true);
+                #[cfg(unix)]
+                if let Some(mode) = super::new_file_mode() {
+                    std::os::unix::fs::OpenOptionsExt::mode(&mut direct, mode);
+                }
+                direct.open(path).and_then(|mut created| {
+                    if let Err(err) = created.write_all(bytes).and_then(|()| created.sync_all()) {
+                        drop(created);
+                        let _ = std::fs::remove_file(path);
+                        return Err(err);
+                    }
+                    Ok(())
+                })
+            }
+            Err(error) => Err(error),
+        }
     };
     if let Err(error) = committed {
         return Ok(Err(
@@ -654,6 +677,20 @@ pub(super) fn write_target(
         return Ok(Err(write_failure(&error, display, true)));
     }
     Ok(Ok(()))
+}
+
+fn is_hard_link_unsupported(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(raw) = error.raw_os_error() {
+        return matches!(
+            raw,
+            libc::EOPNOTSUPP | libc::ENOTSUP | libc::EXDEV | libc::EMLINK | libc::EPERM
+        );
+    }
+    false
 }
 
 #[cfg(unix)]

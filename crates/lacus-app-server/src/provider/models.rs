@@ -474,9 +474,14 @@ impl ProviderService {
                                         "Only default models can be reset".into(),
                                     ));
                                 }
-                                record
-                                    .model_config_overrides
-                                    .remove(index.ok_or(ProviderError::NotFound)?);
+                                let removed_config = index.map(|i| {
+                                    record.model_config_overrides.remove(i);
+                                });
+                                let removed_endpoint =
+                                    record.endpoint_overrides.remove(&model_id);
+                                if removed_config.is_none() && removed_endpoint.is_none() {
+                                    return Err(ProviderError::NotFound);
+                                }
                             }
                         }
                         Ok(())

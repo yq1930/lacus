@@ -528,7 +528,7 @@ impl ReviewAsk for Reviewer {
                             AuxiliaryRequest {
                                 system: Some(SYSTEM.into()),
                                 messages: vec![Message::text(Role::User, review_prompt)],
-                                max_output_tokens: Some(256),
+                                max_output_tokens: Some(512),
                                 session_id: Some(session_id),
                                 reasoning_effort: None,
                             },
@@ -540,50 +540,52 @@ impl ReviewAsk for Reviewer {
                     res
                 }
             };
+            let fallback_candidate = adopted
+                .filter(|alt| configured.as_ref().is_some_and(|cfg| cfg != alt));
             let first = run_once(model.clone()).await;
-            let reply = match first {
-                Ok(Ok(reply)) => reply,
-                first_err => {
-                    let fallback = adopted
-                        .filter(|alt| configured.as_ref().is_some_and(|cfg| cfg != alt))
-                        .filter(|_| !cancel.is_cancelled());
-                    if let Some(fallback_model) = fallback {
-                        let err_detail = match &first_err {
-                            Ok(Err(err)) => err.to_string(),
-                            Err(_) => "timed out".to_owned(),
-                            Ok(Ok(_)) => unreachable!(),
-                        };
-                        tracing::warn!(
-                            configured_provider = %model.provider_id,
-                            configured_model = %model.model_id,
-                            fallback_provider = %fallback_model.provider_id,
-                            fallback_model = %fallback_model.model_id,
-                            error = %err_detail,
-                            "Auto review auxiliary model failed; falling back to branch model"
-                        );
-                        model = fallback_model;
-                        match run_once(model.clone()).await {
-                            Ok(Ok(reply)) => reply,
-                            _ => return Ok(AskReview::None),
-                        }
-                    } else {
-                        return Ok(AskReview::None);
-                    }
+            let parsed_first = match &first {
+                Ok(Ok(reply)) => verdict(&reply.text).map(|v| (v, model.clone())),
+                _ => None,
+            };
+            let resolved = if let Some(found) = parsed_first {
+                Some(found)
+            } else if !cancel.is_cancelled()
+                && let Some(fallback_model) = fallback_candidate
+            {
+                let err_detail = match &first {
+                    Ok(Ok(_)) => "unparseable or truncated verdict".to_owned(),
+                    Ok(Err(err)) => err.to_string(),
+                    Err(_) => "timed out".to_owned(),
+                };
+                tracing::warn!(
+                    configured_provider = %model.provider_id,
+                    configured_model = %model.model_id,
+                    fallback_provider = %fallback_model.provider_id,
+                    fallback_model = %fallback_model.model_id,
+                    error = %err_detail,
+                    "Auto review auxiliary model failed or returned unparseable verdict; falling back to branch model"
+                );
+                model = fallback_model;
+                match run_once(model.clone()).await {
+                    Ok(Ok(reply)) => verdict(&reply.text).map(|v| (v, model.clone())),
+                    _ => None,
                 }
+            } else {
+                None
             };
             if self.state.get().policy.preset != PermissionPreset::Auto {
                 return Ok(AskReview::None);
             }
-            match verdict(&reply.text) {
-                Some((true, reason)) => {
-                    Ok(self.admit(call_id, &request.call.name, &reason, None, Some(&model)))
+            match resolved {
+                Some(((true, reason), used_model)) => {
+                    Ok(self.admit(call_id, &request.call.name, &reason, None, Some(&used_model)))
                 }
-                Some((false, reason)) => Ok(self.block(
+                Some(((false, reason), used_model)) => Ok(self.block(
                     call_id,
                     &request.call.name,
                     &reason,
                     &format!("Auto review: {reason}"),
-                    Some(&model),
+                    Some(&used_model),
                 )),
                 None => Ok(AskReview::None),
             }

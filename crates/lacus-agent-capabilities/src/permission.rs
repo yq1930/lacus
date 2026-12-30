@@ -642,9 +642,14 @@ impl Permission {
                 ),
             });
         }
+        let has_explicit_cwd = call
+            .input
+            .get("cwd")
+            .is_some_and(|value| !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty()));
         let decision = match decide(&policy, name, risk) {
             Decision::Ask { .. }
-                if !command.contains(COMMAND_SEPARATORS)
+                if !has_explicit_cwd
+                    && !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
                         rule.decision == CommandRuleDecision::Allow && matches(rule, command)
                     }) =>

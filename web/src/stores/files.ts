@@ -114,7 +114,8 @@ export const useFilesStore = defineStore("files", () => {
     if (inflight !== undefined) return inflight
     const saved = panes.of(sessionId).files
     if (saved === undefined || saved.paths.length === 0) return
-    const task = (async () => {
+    let task!: Promise<void>
+    task = (async () => {
       let transientError = false
       const read = await Promise.all(saved.paths.map((path) =>
         chat.readFile(sessionId, path).catch((cause: unknown) => {
@@ -124,7 +125,7 @@ export const useFilesStore = defineStore("files", () => {
           return undefined
         }),
       ))
-      if (bySession.value[sessionId] !== undefined) return
+      if (restoring.get(sessionId) !== task || bySession.value[sessionId] !== undefined) return
       const opened = read.flatMap((view): OpenFile[] => view === undefined || view.kind === "directory" ? [] : [{ path: view.path, preview: false, view }])
       if (transientError && opened.length === 0) return
       bySession.value = { ...bySession.value, [sessionId]: opened }
@@ -351,7 +352,35 @@ export const useFilesStore = defineStore("files", () => {
     return useConnectionStore().client.call("session.files.grep", { sessionId, query }, readTextSearch, 30_000)
   }
 
-  return { bySession, active, wrap, tree, folders, expanded, supports, readable, open, restore, reload, activate, keepOpen, close, edit, setDraft, discard, finish, save, readFolder, toggleFolder, refreshTree, collapseTree, grep }
+  /** Releases cached open files and folder trees when a Session closes or is deleted. */
+  function reset(sessionId: string): void {
+    if (bySession.value[sessionId] !== undefined) {
+      const { [sessionId]: _files, ...rest } = bySession.value
+      bySession.value = rest
+    }
+    if (active.value[sessionId] !== undefined) {
+      const { [sessionId]: _active, ...rest } = active.value
+      active.value = rest
+    }
+    if (folders.value[sessionId] !== undefined) {
+      const { [sessionId]: _folders, ...rest } = folders.value
+      folders.value = rest
+    }
+    if (expanded.value[sessionId] !== undefined) {
+      const { [sessionId]: _expanded, ...rest } = expanded.value
+      expanded.value = rest
+    }
+    restoring.delete(sessionId)
+    openSeq.delete(sessionId)
+    const prefix = `${sessionId}\0`
+    for (const map of [fileVersion, saveSeq, folderSeq] as const) {
+      for (const key of [...map.keys()]) {
+        if (key.startsWith(prefix)) map.delete(key)
+      }
+    }
+  }
+
+  return { bySession, active, wrap, tree, folders, expanded, supports, readable, open, restore, reload, activate, keepOpen, close, edit, setDraft, discard, finish, save, readFolder, toggleFolder, refreshTree, collapseTree, grep, reset }
 })
 
 /** Whether a file read again has the content shown: by revision where both have one, else by size and time. */

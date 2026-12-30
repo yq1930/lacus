@@ -86,6 +86,9 @@ fn opening_fence(line: &str) -> Option<(&str, &str)> {
     }
     let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let run = body.chars().take_while(|c| *c == marker).count();
+    if marker == '`' && body[run..].contains('`') {
+        return None;
+    }
     (run >= 3).then(|| (&body[..run], body[run..].trim()))
 }
 

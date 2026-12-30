@@ -585,6 +585,7 @@ async fn remove_scratch(
     layout: Arc<Layout>,
     store: Arc<SessionStore>,
     request: RemoveFolder,
+    cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
     let scratch = canonical(&layout.home.join("scratch"));
     let path = tokio::fs::canonicalize(&request.path)
@@ -602,11 +603,11 @@ async fn remove_scratch(
         true
     } else {
         store
-            .footprints(CancellationToken::new())
+            .all_cwds(cancel)
             .await
             .map_err(failed)?
             .into_iter()
-            .any(|row| !row.cwd.is_empty() && canonical(Path::new(&row.cwd)).starts_with(&path))
+            .any(|cwd| !cwd.is_empty() && canonical(Path::new(&cwd)).starts_with(&path))
     };
     if in_use_canonical {
         return Err(RpcError::app(
@@ -671,7 +672,9 @@ impl DynPlugin for StorageUsagePlugin {
                         match method.as_str() {
                             USAGE => usage(layout, store, cancel).await,
                             REMOVE_WORKTREE => remove_worktree(layout, params(value)?).await,
-                            REMOVE_SCRATCH => remove_scratch(layout, store, params(value)?).await,
+                            REMOVE_SCRATCH => {
+                                remove_scratch(layout, store, params(value)?, cancel).await
+                            }
                             _ => unreachable!("registered storage method"),
                         }
                     })

@@ -8,6 +8,8 @@
 const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
 /** `C:/…` and `C:\…` are Windows paths, not a one-letter URL scheme. */
 const WINDOWS_DRIVE = /^[a-z]:[\\/]/i
+/** Root-level `filename.ext:line[:col]` links (e.g. `README.md:10`, `Cargo.toml:14:5`) are file links, not URL schemes. */
+const FILE_LINE = /^[^/:?#]+\.[a-z\d]+:\d+(?::\d+)?(?:[?#].*)?$/i
 
 function decodePath(value: string): string {
   try {
@@ -28,7 +30,7 @@ export function markdownLinkPath(href: string): string | undefined {
     const path = localPath(raw)
     return path === "" ? undefined : decodePath(path)
   }
-  if (WINDOWS_DRIVE.test(href)) return decodePath(href.split(/[?#]/)[0] ?? href)
+  if (WINDOWS_DRIVE.test(href) || FILE_LINE.test(href)) return decodePath(href.split(/[?#]/)[0] ?? href)
   if (URL_SCHEME.test(href)) return undefined
   return decodePath(href.split(/[?#]/)[0] ?? href)
 }

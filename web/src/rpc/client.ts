@@ -131,8 +131,8 @@ export class RpcClient {
       return
     }
     if (!this.handshaken) {
-      if (socket.readyState === WebSocket.CONNECTING && Date.now() - this.openedAt > CONNECT_PROBE_GRACE_MS) {
-        this.abandon(socket)
+      if ((socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) && Date.now() - this.openedAt > CONNECT_PROBE_GRACE_MS) {
+        this.abandon(socket, socket.readyState !== WebSocket.CONNECTING)
       }
       return
     }
@@ -180,7 +180,7 @@ export class RpcClient {
     let opened = false
     this.connectTimer = setTimeout(() => {
       if (this.socket === socket && socket.readyState === WebSocket.CONNECTING) {
-        this.abandon(socket)
+        this.abandon(socket, false)
       }
     }, CONNECT_TIMEOUT_MS)
     socket.onopen = () => {
@@ -188,6 +188,7 @@ export class RpcClient {
       clearTimeout(this.connectTimer)
       this.connectTimer = undefined
       opened = true
+      this.openedAt = Date.now()
       void this.handshake()
     }
     socket.onmessage = (event) => this.receive(event.data)
@@ -217,13 +218,13 @@ export class RpcClient {
    * waits for a close handshake that can take a minute, so it is cut loose at
    * once and a new one opens.
    */
-  private abandon(socket: WebSocket): void {
+  private abandon(socket: WebSocket, opened = true): void {
     if (this.socket !== socket) return
     socket.onopen = null
     socket.onclose = null
     socket.onmessage = null
     socket.close()
-    this.closed(socket, true, this.epoch)
+    this.closed(socket, opened, this.epoch)
   }
 
   /** Pings the current socket; one that does not answer is abandoned. A reply, even an error, shows it is alive. */
@@ -238,7 +239,7 @@ export class RpcClient {
     const socket = this.socket
     let hello: HelloResult
     try {
-      hello = await this.call("hello", { protocolVersion: PROTOCOL_VERSION, clientKind: "web", clientName: "lacus-web" }, readHello)
+      hello = await this.call("hello", { protocolVersion: PROTOCOL_VERSION, clientKind: "web", clientName: "lacus-web" }, readHello, CONNECT_TIMEOUT_MS)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "protocol_version") {
         this.stopped = true
@@ -271,10 +272,14 @@ export class RpcClient {
    */
   private async diagnoseRefusal(epoch: number): Promise<void> {
     let signedOut = false
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
     try {
-      signedOut = (await fetch("/api/auth/session", { cache: "no-store" })).status === 401
+      signedOut = (await fetch("/api/auth/session", { cache: "no-store", signal: controller.signal })).status === 401
     } catch {
       signedOut = false
+    } finally {
+      clearTimeout(timer)
     }
     if (this.stopped || epoch !== this.epoch || this.socket !== undefined) return
     if (signedOut) {

@@ -455,7 +455,7 @@ pub(crate) fn cap_side_max_tokens(request: &mut ModelRequest, desired_cap: f64) 
         .filter(|&limit| limit > 0.0);
     let config = request.config.get_or_insert_default();
     let mut min_floor = if let Some(budget) = thinking_budget(config) {
-        (budget as f64 + 256.0).max(desired_cap)
+        budget as f64 + desired_cap.max(256.0)
     } else if reasoning_is_active(config, snapshot.as_ref()) {
         let effort_floor: f64 = match active_effort(config) {
             Some(e) if e.eq_ignore_ascii_case("minimal") || e.eq_ignore_ascii_case("low") => 2048.0,

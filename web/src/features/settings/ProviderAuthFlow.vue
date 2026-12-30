@@ -7,6 +7,7 @@ import QrCode from "../../components/QrCode.vue"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { settingsMessages } from "../../i18n/settings"
 import { useSettingsText } from "../../i18n/settings-general"
+import { ConnectionLost, RequestTimeout } from "../../rpc/client"
 import { readLoginAttempt, readLoginStatus, type LoginAttempt, type ManagementProvider } from "../../rpc/management"
 import { readAck } from "../../rpc/read"
 import { useConnectionStore } from "../../stores/connection"
@@ -26,6 +27,7 @@ const polling = ref(false)
 const error = ref("")
 let timer: ReturnType<typeof setTimeout> | undefined
 let generation = 0
+let transientPollErrors = 0
 let mounted = true
 const namespace = computed(() => props.provider.account?.namespace ?? "account")
 const target = computed(() => namespace.value === "account" ? { providerId: props.provider.providerId } : {})
@@ -52,8 +54,11 @@ async function poll(clearError = true): Promise<void> {
   try {
     const status = await connection.client.call(`${namespace.value}.login.status`, { ...target.value, attemptId: current.attemptId }, readLoginStatus)
     if (!mounted || generation !== epoch) return
+    const recovered = transientPollErrors > 0
+    transientPollErrors = 0
     if (status === "pending") {
-      timer = setTimeout(() => void poll(clearError), 1500)
+      if (recovered) error.value = ""
+      timer = setTimeout(() => void poll(clearError || recovered), 1500)
     } else {
       attempt.value = undefined
       callback.value = ""
@@ -65,7 +70,14 @@ async function poll(clearError = true): Promise<void> {
       } else error.value = t(status)
     }
   } catch (cause) {
-    if (mounted && generation === epoch) error.value = messageFrom(cause)
+    if (mounted && generation === epoch) {
+      error.value = messageFrom(cause)
+      const isTransient = cause instanceof RequestTimeout || cause instanceof ConnectionLost
+      if (isTransient && connection.phase === "connected" && attempt.value?.attemptId === current.attemptId && transientPollErrors < 20) {
+        transientPollErrors += 1
+        timer = setTimeout(() => void poll(false), 3000)
+      }
+    }
   } finally {
     if (mounted && generation === epoch) polling.value = false
   }
@@ -75,6 +87,7 @@ async function start(): Promise<void> {
   busy.value = true
   polling.value = false
   error.value = ""
+  transientPollErrors = 0
   const epoch = ++generation
   try {
     const method = `${namespace.value}.login.${mode.value === "browser" ? "browser.begin" : "begin"}`
@@ -113,14 +126,15 @@ async function finish(): Promise<void> {
 }
 async function cancel(): Promise<void> {
   const current = attempt.value
-  ++generation
+  const epoch = ++generation
+  transientPollErrors = 0
   clearTimeout(timer)
   attempt.value = undefined
   callback.value = ""
   busy.value = false
   polling.value = false
   if (!current) return
-  try { await cancelAttempt(current) } catch (cause) { error.value = messageFrom(cause) }
+  try { await cancelAttempt(current) } catch (cause) { if (mounted && epoch === generation) error.value = messageFrom(cause) }
 }
 function open(): void { if (url.value) window.open(url.value, "_blank", "noopener,noreferrer") }
 async function copy(): Promise<void> {

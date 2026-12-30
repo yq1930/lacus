@@ -99,6 +99,9 @@ struct OccupyingTask {
     /// Set by `ShellSession::stop` while interrupting/terminating so concurrent
     /// commands keep waiting on `ended` and cannot write into the dying PTY.
     stopping: bool,
+    /// Shared settlement recorded by `ShellSession::stop` so concurrent stop
+    /// callers wait for and receive the same outcome instead of `TaskError::Unknown`.
+    stop_result: Arc<std::sync::Mutex<Option<ExecEndedData>>>,
 }
 
 enum BackgroundKind {
@@ -562,20 +565,23 @@ impl ShellSession {
             tasks.spawn(async move {
                 let mut poll = tokio::time::interval(SHELL_EXIT_POLL);
                 let mut reading = true;
-                let mut pending_utf8: Vec<u8> = Vec::new();
+                let mut decoder = crate::workspace_tools::exec::Decoder::default();
+                let mut pending_escape = String::new();
                 loop {
                     tokio::select! {
                         biased;
                         _ = lifecycle.cancelled() => break,
                         chunk = rx.recv(), if reading => match chunk {
                             Some(Some(bytes)) => {
-                                let text = decode_utf8_chunk(&mut pending_utf8, &bytes);
-                                this.handle_output(&text).await;
+                                let text = decode_pty_chunk(&mut decoder, &mut pending_escape, &bytes);
+                                if !text.is_empty() {
+                                    this.handle_output(&text).await;
+                                }
                             }
                             _ => {
-                                if !pending_utf8.is_empty() {
-                                    let bytes = std::mem::take(&mut pending_utf8);
-                                    this.handle_output(&regularize_output(&bytes)).await;
+                                let tail = flush_pty_decoder(&mut decoder, &mut pending_escape);
+                                if !tail.is_empty() {
+                                    this.handle_output(&tail).await;
                                 }
                                 reading = false;
                             }
@@ -585,12 +591,14 @@ impl ShellSession {
                             Liveness::Replaced => break,
                             Liveness::Dead(status) => {
                                 while let Ok(Some(bytes)) = rx.try_recv() {
-                                    let text = decode_utf8_chunk(&mut pending_utf8, &bytes);
-                                    this.handle_output(&text).await;
+                                    let text = decode_pty_chunk(&mut decoder, &mut pending_escape, &bytes);
+                                    if !text.is_empty() {
+                                        this.handle_output(&text).await;
+                                    }
                                 }
-                                if !pending_utf8.is_empty() {
-                                    let bytes = std::mem::take(&mut pending_utf8);
-                                    this.handle_output(&regularize_output(&bytes)).await;
+                                let tail = flush_pty_decoder(&mut decoder, &mut pending_escape);
+                                if !tail.is_empty() {
+                                    this.handle_output(&tail).await;
                                 }
                                 this.handle_shell_exit(generation, status).await;
                                 break;
@@ -1211,6 +1219,7 @@ impl ShellSession {
                 description: description.clone(),
                 ended: Arc::new(Notify::new()),
                 stopping: false,
+                stop_result: Arc::new(std::sync::Mutex::new(None)),
             };
             self.timeline
                 .append(
@@ -1466,21 +1475,79 @@ impl ShellSession {
 
     /// Stops a task by id.
     pub async fn stop(self: &Arc<Self>, task_id: &str) -> Result<ExecEndedData, TaskError> {
+        enum OccupyingStop {
+            Start {
+                output_path: PathBuf,
+                end_marker: String,
+                text: String,
+                stop_result: Arc<std::sync::Mutex<Option<ExecEndedData>>>,
+            },
+            Wait {
+                ended: Arc<Notify>,
+                stop_result: Arc<std::sync::Mutex<Option<ExecEndedData>>>,
+            },
+            None,
+        }
         let occupying_stop = {
             let mut inner = self.inner.lock().await;
             if let Some(occ) = inner
                 .occupying
                 .as_mut()
-                .filter(|task| task.task_id == task_id && !task.stopping)
+                .filter(|task| task.task_id == task_id)
             {
-                occ.stopping = true;
-                let text = occ.commit(occ.pending.len());
-                Some((occ.output_path.clone(), occ.end_marker.clone(), text))
+                if occ.stopping {
+                    OccupyingStop::Wait {
+                        ended: Arc::clone(&occ.ended),
+                        stop_result: Arc::clone(&occ.stop_result),
+                    }
+                } else {
+                    occ.stopping = true;
+                    let text = occ.commit(occ.pending.len());
+                    OccupyingStop::Start {
+                        output_path: occ.output_path.clone(),
+                        end_marker: occ.end_marker.clone(),
+                        text,
+                        stop_result: Arc::clone(&occ.stop_result),
+                    }
+                }
             } else {
-                None
+                OccupyingStop::None
             }
         };
-        if let Some((output_path, end_marker, text)) = occupying_stop {
+        if let OccupyingStop::Wait { ended, stop_result } = occupying_stop {
+            loop {
+                let notified = ended.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(data) = stop_result.lock().unwrap().clone() {
+                    return Ok(data);
+                }
+                let still_occupying = {
+                    let inner = self.inner.lock().await;
+                    inner
+                        .occupying
+                        .as_ref()
+                        .is_some_and(|task| task.task_id == task_id)
+                };
+                if !still_occupying {
+                    return Ok(stop_result.lock().unwrap().clone().unwrap_or_else(|| {
+                        ExecEndedData {
+                            task_id: task_id.to_owned(),
+                            status: ExecStatus::Cancelled,
+                            result: ToolResult::text("Command interrupted."),
+                        }
+                    }));
+                }
+                notified.await;
+            }
+        }
+        if let OccupyingStop::Start {
+            output_path,
+            end_marker,
+            text,
+            stop_result,
+        } = occupying_stop
+        {
             // Run the interrupt/termination/settlement sequence in a tracked
             // task so caller cancellation cannot strand `inner.occupying` with
             // `stopping = true` and deadlock subsequent shell commands.
@@ -1517,7 +1584,7 @@ impl ShellSession {
                     settled: false,
                 };
                 if !text.is_empty() {
-                    session.append_output(output_path, text).await;
+                    session.append_output(output_path.clone(), text).await;
                 }
                 {
                     let mut inner = session.inner.lock().await;
@@ -1547,6 +1614,7 @@ impl ShellSession {
                         _ = tokio::time::sleep_until(deadline) => {}
                     }
                 }
+                let mut terminate_error: Option<std::io::Error> = None;
                 if !found {
                     let pty = {
                         let mut inner = session.inner.lock().await;
@@ -1555,10 +1623,39 @@ impl ShellSession {
                         inner.had_reset = true;
                         pty
                     };
-                    if let Some(mut pty) = pty {
-                        let _ = pty.terminate().await;
+                    if let Some(mut pty) = pty
+                        && let Err(error) = pty.terminate().await
+                    {
+                        terminate_error = Some(error);
                     }
                 }
+                let data = match &terminate_error {
+                    None => ExecEndedData {
+                        task_id: task_id_owned.clone(),
+                        status: ExecStatus::Cancelled,
+                        result: ToolResult::text("Command interrupted."),
+                    },
+                    Some(error) => {
+                        let mut result = ToolResult::error(format!(
+                            "Command could not be terminated: {error}\nOutput: {}",
+                            output_path.display()
+                        ));
+                        result.structured_content = Some(structured(json!({
+                            "code": "exec_terminate_failed",
+                            "taskId": task_id_owned,
+                            "outputPath": output_path.to_string_lossy(),
+                        })));
+                        ExecEndedData {
+                            task_id: task_id_owned.clone(),
+                            status: ExecStatus::Failed,
+                            result,
+                        }
+                    }
+                };
+                // Publish `stop_result` BEFORE removing `inner.occupying` so a
+                // concurrent `OccupyingStop::Wait` caller can never observe
+                // `still_occupying == false` while `stop_result` is still `None`.
+                *stop_result.lock().unwrap() = Some(data.clone());
                 let finished = {
                     let mut inner = session.inner.lock().await;
                     if let Some(occ) = inner
@@ -1566,16 +1663,15 @@ impl ShellSession {
                         .take_if(|task| task.task_id == task_id_owned)
                     {
                         inner.occupy_tail = Some(tail_bytes(&occ.capture, OUTPUT_LIMIT).to_owned());
-                        inner.occupy_exit = Some("[Command interrupted]".into());
+                        inner.occupy_exit = Some(if terminate_error.is_some() {
+                            "[Command failed to terminate]".into()
+                        } else {
+                            "[Command interrupted]".into()
+                        });
                         Some((occ.description, occ.ended))
                     } else {
                         None
                     }
-                };
-                let data = ExecEndedData {
-                    task_id: task_id_owned,
-                    status: ExecStatus::Cancelled,
-                    result: ToolResult::text("Command interrupted."),
                 };
                 if let Some((description, ended)) = finished {
                     session.settle(data.clone(), &description);
@@ -2051,28 +2147,47 @@ fn marker_hold(text: &str) -> usize {
         .map_or(text.len(), |len| text.len() - len)
 }
 
-fn regularize_output(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let sanitized = crate::workspace_tools::exec::sanitize(&text);
+fn regularize_text(text: &str) -> String {
+    let sanitized = crate::workspace_tools::exec::sanitize(text);
     crate::workspace_tools::exec::collapse_repeated_lines(&sanitized)
 }
 
-/// Decodes a PTY chunk, keeping up to three trailing bytes of an incomplete
-/// multi-byte UTF-8 character in `pending` for the next chunk so a character
-/// split across two 4 KiB reads is never corrupted into replacement
-/// characters before [`regularize_output`].
-fn decode_utf8_chunk(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
-    let mut buf = std::mem::take(pending);
-    buf.extend_from_slice(bytes);
-    match std::str::from_utf8(&buf) {
-        Ok(text) => regularize_output(text.as_bytes()),
-        Err(error) if error.error_len().is_none() => {
-            let valid = error.valid_up_to();
-            let text = regularize_output(&buf[..valid]);
-            *pending = buf.split_off(valid);
-            text
-        }
-        Err(_) => regularize_output(&buf),
+/// Incrementally decodes PTY bytes with [`exec::Decoder`] (preserving trailing
+/// UTF-8 sequences even when an earlier byte in the chunk was invalid) and
+/// buffers incomplete ANSI escape sequences or a trailing `\r` across 4 KiB
+/// reads so sanitization never tears escape codes or CRLF pairs.
+fn decode_pty_chunk(
+    decoder: &mut crate::workspace_tools::exec::Decoder,
+    pending_escape: &mut String,
+    bytes: &[u8],
+) -> String {
+    let decoded = decoder.write(bytes);
+    if decoded.is_empty() {
+        return String::new();
+    }
+    let mut combined = std::mem::take(pending_escape);
+    combined.push_str(&decoded);
+    let (ready, tail) = crate::workspace_tools::exec::split_incomplete_escape(&combined);
+    if !tail.is_empty() {
+        pending_escape.push_str(tail);
+    }
+    if ready.is_empty() {
+        String::new()
+    } else {
+        regularize_text(ready)
+    }
+}
+
+fn flush_pty_decoder(
+    decoder: &mut crate::workspace_tools::exec::Decoder,
+    pending_escape: &mut String,
+) -> String {
+    let mut combined = std::mem::take(pending_escape);
+    combined.push_str(&decoder.end());
+    if combined.is_empty() {
+        String::new()
+    } else {
+        regularize_text(&combined)
     }
 }
 

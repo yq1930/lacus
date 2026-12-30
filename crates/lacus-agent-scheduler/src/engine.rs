@@ -828,22 +828,32 @@ async fn launch(
     {
         args["starter"] = json!({"sessionId": session_id, "branchId": branch_id});
     }
-    let launched = match sessions(shared.sessions.as_ref(), "launch", args).await {
-        Err(_) => {
-            finish(
-                shared,
-                &run.run_id,
-                RunState::Lost,
-                "launch_reply_unknown".into(),
-            )
-            .await?;
-            return Ok(None);
+    let reload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let launched = loop {
+        match sessions(shared.sessions.as_ref(), "launch", args.clone()).await {
+            Err(_) => {
+                finish(
+                    shared,
+                    &run.run_id,
+                    RunState::Lost,
+                    "launch_reply_unknown".into(),
+                )
+                .await?;
+                return Ok(None);
+            }
+            Ok(Err(code))
+                if is_reloading(&code) && std::time::Instant::now() < reload_deadline =>
+            {
+                if !shared.pause(POLL).await {
+                    return Err(unloading());
+                }
+            }
+            Ok(Err(code)) => {
+                finish(shared, &run.run_id, RunState::Failed, code).await?;
+                return Ok(None);
+            }
+            Ok(Ok(value)) => break value,
         }
-        Ok(Err(code)) => {
-            finish(shared, &run.run_id, RunState::Failed, code).await?;
-            return Ok(None);
-        }
-        Ok(Ok(value)) => value,
     };
     let session_id = launched["sessionId"]
         .as_str()
@@ -1022,37 +1032,52 @@ async fn drive(shared: &Arc<Shared>, job: &Job, run: &Run) -> Result<(), Schedul
         "rawBlocks": [{"text": marker}],
         "content": [{"type": "text", "text": job.prompt}],
     });
-    let (input_id, start) = match sessions(shared.sessions.as_ref(), "input", input).await {
-        Ok(Ok(receipt)) => match (receipt["inputId"].as_str(), receipt["sequence"].as_u64()) {
-            (Some(input_id), Some(sequence)) => (input_id.to_owned(), sequence),
-            _ => {
-                return Err(SchedulerError::invalid_data(
-                    "input reply has no inputId and sequence",
-                ));
+    let input_reload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (input_id, start) = loop {
+        match sessions(shared.sessions.as_ref(), "input", input.clone()).await {
+            Ok(Ok(receipt)) => {
+                match (receipt["inputId"].as_str(), receipt["sequence"].as_u64()) {
+                    (Some(input_id), Some(sequence)) => break (input_id.to_owned(), sequence),
+                    _ => {
+                        return Err(SchedulerError::invalid_data(
+                            "input reply has no inputId and sequence",
+                        ));
+                    }
+                }
             }
-        },
-        Ok(Err(code))
-            if !is_reloading(&code)
-                && !matches!(code.as_str(), "publication_unknown" | "ambiguous") =>
-        {
-            return finish(shared, &run.run_id, RunState::Failed, code).await;
+            Ok(Err(code))
+                if is_reloading(&code) && std::time::Instant::now() < input_reload_deadline =>
+            {
+                if !shared.pause(POLL).await {
+                    return Err(unloading());
+                }
+            }
+            Ok(Err(code))
+                if !is_reloading(&code)
+                    && !matches!(code.as_str(), "publication_unknown" | "ambiguous") =>
+            {
+                return finish(shared, &run.run_id, RunState::Failed, code).await;
+            }
+            Ok(Err(_)) | Err(_) => {
+                match lookup_input(shared, &session_id, &run.submission_id).await {
+                    Ok(Some(accepted)) => break accepted,
+                    Ok(None) => {
+                        return finish(shared, &run.run_id, RunState::Lost, "input_unknown".into())
+                            .await;
+                    }
+                    Err(code) if code == UNLOADING => return Err(unloading()),
+                    Err(code) => {
+                        return finish(
+                            shared,
+                            &run.run_id,
+                            RunState::Lost,
+                            format!("lookup_failed: {code}"),
+                        )
+                        .await;
+                    }
+                }
+            }
         }
-        Ok(Err(_)) | Err(_) => match lookup_input(shared, &session_id, &run.submission_id).await {
-            Ok(Some(accepted)) => accepted,
-            Ok(None) => {
-                return finish(shared, &run.run_id, RunState::Lost, "input_unknown".into()).await;
-            }
-            Err(code) if code == UNLOADING => return Err(unloading()),
-            Err(code) => {
-                return finish(
-                    shared,
-                    &run.run_id,
-                    RunState::Lost,
-                    format!("lookup_failed: {code}"),
-                )
-                .await;
-            }
-        },
     };
     {
         let input_id = input_id.clone();

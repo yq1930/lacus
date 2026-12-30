@@ -423,6 +423,24 @@ impl HostPlatform {
     pub fn spawn(&self, spec: ProcessSpec) -> io::Result<ProcessTree> {
         native::spawn(Self::command(&spec, Stdio::null()))
     }
+    /// Prepares a shell command under the host's configured execution isolation
+    /// policy (`sandbox` / `network`), failing closed when isolation is enabled
+    /// but unavailable. Keep the returned guard alive until the child exits.
+    pub async fn prepare_isolated_command(
+        &self,
+        command: &str,
+        cwd: &Path,
+        workspaces: &[PathBuf],
+    ) -> Result<(tokio::process::Command, Option<IsolatedTempGuard>), ProcessSpecError> {
+        let (spec, _) = self.build_process_spec(command, cwd).await?;
+        let (spec, temp, _) = self
+            .prepare_isolated_process(spec, workspaces, None)
+            .await?;
+        Ok((
+            Self::command(&spec, Stdio::null()),
+            temp.map(IsolatedTempGuard),
+        ))
+    }
     /// [`Self::spawn`] with `stdin` written to the child's standard input,
     /// which then closes. A child that exits before reading it does not fail
     /// the start.
@@ -510,6 +528,10 @@ const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
     "LACUS_BUNDLED_GIT_BIN",
 ];
 const PLUGIN_BIN_DIRS_ENV: &str = "LACUS_PLUGIN_BIN_DIRS";
+/// Keeps a per-command isolated temporary directory alive until the child
+/// process spawned from [`HostPlatform::prepare_isolated_command`] exits.
+pub struct IsolatedTempGuard(#[allow(dead_code)] TemporaryDirectory);
+
 /// Starts every POSIX command, after the login profile has run. A profile may
 /// set `CDPATH` (zsh's `cdpath`), with which `cd name` may go to a directory
 /// under one of its entries instead of the working directory; the read-only
@@ -2136,13 +2158,21 @@ pub async fn kill_job(pid: u32) -> io::Result<()> {
 
 #[cfg(unix)]
 async fn wait_job_exit(pid: u32) -> io::Result<()> {
-    let group = -valid_unix_pid(pid)?;
+    let pgid = valid_unix_pid(pid)?;
+    let group = -pgid;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut checks = 0u32;
     loop {
         // SAFETY: signal 0 only probes the addressed group.
         if unsafe { libc::kill(group, 0) } != 0
             && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
+            return Ok(());
+        }
+        // A background job spawned under an interactive shell can stay as an
+        // unreaped zombie while the shell is busy or idle; `kill(-pgid, 0)`
+        // still returns 0 for zombies even though no live process remains.
+        if checks >= 1 && pgid_has_no_live_processes(pgid).await {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -2151,8 +2181,77 @@ async fn wait_job_exit(pid: u32) -> io::Result<()> {
                 "job processes are still alive",
             ));
         }
+        checks = checks.saturating_add(1);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+#[cfg(target_os = "macos")]
+async fn pgid_has_no_live_processes(pgid: libc::pid_t) -> bool {
+    let output = tokio::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-g", &pgid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let states: Vec<&str> = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    if states.is_empty() {
+        return unsafe { libc::kill(-pgid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    states.iter().all(|state| state.starts_with('Z'))
+}
+
+#[cfg(target_os = "linux")]
+async fn pgid_has_no_live_processes(pgid: libc::pid_t) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        let mut saw_any = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(close_paren) = stat.rfind(')') else {
+                continue;
+            };
+            let mut fields = stat[close_paren + 1..].split_whitespace();
+            let Some(state) = fields.next() else {
+                continue;
+            };
+            let _ppid = fields.next();
+            let Some(pgrp_str) = fields.next() else {
+                continue;
+            };
+            if pgrp_str.parse::<libc::pid_t>().ok() == Some(pgid) {
+                saw_any = true;
+                if state != "Z" && state != "X" {
+                    return false;
+                }
+            }
+        }
+        saw_any
+            || (unsafe { libc::kill(-pgid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+async fn pgid_has_no_live_processes(_pgid: libc::pid_t) -> bool {
+    false
 }
 
 impl HostPlatform {

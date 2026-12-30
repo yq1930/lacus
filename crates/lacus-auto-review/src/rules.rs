@@ -1611,7 +1611,15 @@ fn inline_script(args: &[String]) -> Option<&str> {
 fn git(args: &[String]) -> Option<&'static str> {
     let mut rest = args;
     while let Some((first, tail)) = rest.split_first() {
-        if matches!(first.as_str(), "-C" | "-c") {
+        if matches!(
+            first.as_str(),
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+        ) {
             rest = tail.get(1..).unwrap_or_default();
         } else if first.starts_with('-') {
             rest = tail;

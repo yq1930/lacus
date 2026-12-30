@@ -155,6 +155,7 @@ impl ShellRun {
         };
         let output = lines(output);
         let total_lines = output.len() + usize::from(attribute("truncated")? == "true");
+        let total_lines = total_lines.max(output.len());
         Some(Self {
             command,
             outcome,
@@ -237,6 +238,7 @@ impl ShellRun {
         if total_lines == 0 && output.first().is_some_and(|line| line == NO_OUTPUT) {
             output.clear();
         }
+        let total_lines = total_lines.max(output.len());
         Some(Self {
             command,
             outcome,

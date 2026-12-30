@@ -80,11 +80,27 @@ function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
   }
 }
 
+function pruneExpiredClaims(now = Date.now()): void {
+  try {
+    const expired: string[] = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const storageKey = localStorage.key(i)
+      if (storageKey === null || !storageKey.startsWith(CLAIM_PREFIX)) continue
+      const ts = Number(localStorage.getItem(storageKey) ?? 0)
+      if (!(ts > 0) || now - ts >= CLAIM_TTL_MS) expired.push(storageKey)
+    }
+    for (const storageKey of expired) localStorage.removeItem(storageKey)
+  } catch {
+    // Ignore storage iteration/removal failures.
+  }
+}
+
 /** Prevents two open Lacus windows from firing duplicate retries for the same turn end. */
 function claimCrossWindow(key: string): boolean {
   try {
     const storageKey = `${CLAIM_PREFIX}${key}`
     const now = Date.now()
+    pruneExpiredClaims(now)
     const existing = Number(localStorage.getItem(storageKey) ?? 0)
     if (existing > 0 && now - existing < CLAIM_TTL_MS) return false
     localStorage.setItem(storageKey, String(now))
@@ -404,6 +420,11 @@ export function useAutoRecoverErrors(): void {
         if (!openSessions.has(sessionOfBranchKey(key)) && !jobs.has(key)) map.delete(key)
       }
     }
+    for (const set of [wasRunningByBranch, selfTriggeredBranches] as const) {
+      for (const key of [...set]) {
+        if (!openSessions.has(sessionOfBranchKey(key)) && !jobs.has(key)) set.delete(key)
+      }
+    }
     for (const sessionId of [...lastCompletedTurn.keys()]) {
       if (!openSessions.has(sessionId)) lastCompletedTurn.delete(sessionId)
     }
@@ -447,6 +468,8 @@ export function useAutoRecoverErrors(): void {
       }
     }
   }
+
+  pruneExpiredClaims()
 
   watch(
     () => [

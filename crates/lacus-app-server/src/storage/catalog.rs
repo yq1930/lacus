@@ -395,6 +395,30 @@ impl SessionStore {
         }).await
     }
 
+    /// Every distinct non-empty workspace `cwd` recorded in the session catalog,
+    /// without scanning timeline event/content/snapshot tables.
+    pub(crate) async fn all_cwds(
+        &self,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<String>> {
+        self.timeline
+            .db
+            .run_read_cancellable(cancel, |connection| {
+                let mut statement = connection
+                    .prepare("SELECT DISTINCT cwd FROM session_catalog WHERE cwd != ''")
+                    .map_err(error)?;
+                let rows = statement
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(error)?;
+                let mut cwds = Vec::new();
+                for row in rows {
+                    cwds.push(row.map_err(error)?);
+                }
+                Ok(cwds)
+            })
+            .await
+    }
+
     /// Every Session in the catalog with what the storage page shows of it:
     /// where it runs, its title, when it last changed, whether it is archived
     /// or Lacus's own, and the bytes of its timeline's events, content and

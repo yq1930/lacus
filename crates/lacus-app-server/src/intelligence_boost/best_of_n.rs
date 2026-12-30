@@ -11,6 +11,7 @@ use crate::{git_workspace, provider::ProviderService, settings::SettingsService}
 use futures_util::future::join_all;
 use lacus_agent_capabilities::{
     host::{AuxiliaryModelHost, HostFuture, ToolExecutionContext},
+    host_platform::HostPlatform,
     tool_registry::{ToolContribution, ToolHandler},
 };
 use lacus_agent_types::{
@@ -56,6 +57,7 @@ pub(super) fn tool_contribution(
     settings: Arc<SettingsService>,
     provider: Option<Arc<ProviderService>>,
     auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    platform: Option<Arc<HostPlatform>>,
     active_model: Arc<ActiveBoostModel>,
     managed_worktrees: Option<PathBuf>,
 ) -> ToolContribution {
@@ -138,6 +140,7 @@ pub(super) fn tool_contribution(
             settings,
             provider,
             auxiliary,
+            platform,
             active_model,
             managed_worktrees,
         }),
@@ -150,6 +153,7 @@ struct EvaluateCandidatesHandler {
     settings: Arc<SettingsService>,
     provider: Option<Arc<ProviderService>>,
     auxiliary: Option<Arc<AuxiliaryModelHost>>,
+    platform: Option<Arc<HostPlatform>>,
     active_model: Arc<ActiveBoostModel>,
     managed_worktrees: Option<PathBuf>,
 }
@@ -286,7 +290,8 @@ impl EvaluateCandidatesHandler {
                 .clamp(10, MAX_VERIFY_TIMEOUT_SECS),
         );
 
-        let mut validated = Vec::with_capacity(input.candidates.len());
+        let mut validated: Vec<(String, String, Option<PathBuf>)> =
+            Vec::with_capacity(input.candidates.len());
         for spec in input.candidates {
             let label = spec.label.trim().to_owned();
             let branch = spec.branch.trim().to_owned();
@@ -364,6 +369,26 @@ impl EvaluateCandidatesHandler {
                     ));
                 }
             }
+            if validated.iter().any(|(l, _, _)| l == &label) {
+                return err_result(format!(
+                    "Duplicate candidate label `{label}`; each candidate must have a unique label."
+                ));
+            }
+            if validated.iter().any(|(_, b, _)| b == &branch) {
+                return err_result(format!(
+                    "Duplicate candidate branch `{branch}`; each candidate must target a distinct branch."
+                ));
+            }
+            if let Some(path) = worktree_path.as_ref()
+                && validated
+                    .iter()
+                    .any(|(_, _, existing)| existing.as_ref() == Some(path))
+            {
+                return err_result(format!(
+                    "Duplicate candidate worktree `{}` for `{label}`; concurrent verification requires distinct worktrees.",
+                    path.display()
+                ));
+            }
             validated.push((label, branch, worktree_path));
         }
 
@@ -373,13 +398,14 @@ impl EvaluateCandidatesHandler {
             let leader_rel = leader_rel.clone();
             let base_head = base_head.clone();
             let verify_cmd = verify_cmd.clone();
+            let platform = self.platform.clone();
             let cancel = cancel.clone();
             async move {
                 let commits = git_commit_count(&repo_root, &base_head, &branch).await;
                 let files_changed = git_changed_files(&repo_root, &base_head, &branch).await;
                 let shortstat = git_shortstat(&repo_root, &base_head, &branch).await;
                 let diff_excerpt = git_branch_diff(&repo_root, &base_head, &branch).await;
-                let uncommitted = match &wt_path {
+                let mut uncommitted = match &wt_path {
                     Some(path) => git_has_uncommitted(path).await,
                     None => false,
                 };
@@ -410,8 +436,15 @@ impl EvaluateCandidatesHandler {
                                 .map(|rel| path.join(rel))
                                 .filter(|sub| sub.is_dir())
                                 .unwrap_or_else(|| path.clone());
-                            let outcome =
-                                run_verify_command(&verify_cwd, cmd, timeout, &cancel).await;
+                            let outcome = run_verify_command(
+                                &verify_cwd,
+                                path,
+                                cmd,
+                                timeout,
+                                platform.as_deref(),
+                                &cancel,
+                            )
+                            .await;
                             // Clean untracked artifacts produced solely by `verifyCommand`
                             // (e.g. `.pytest_cache`, `__pycache__`, `*.tsbuildinfo`,
                             // `coverage/`) when tracked files remain clean so `apply`
@@ -426,6 +459,10 @@ impl EvaluateCandidatesHandler {
                                 clean_cmd.args(["clean", "-fd"]);
                                 let _ = git_workspace::run(clean_cmd, GIT_TIMEOUT).await;
                             }
+                            // Re-check uncommitted state after verification so a
+                            // command that mutated tracked files (e.g. lockfiles or
+                            // snapshots) is surfaced honestly before `apply`.
+                            uncommitted = git_has_uncommitted(path).await;
                             Some(outcome)
                         }
                     }
@@ -725,10 +762,11 @@ impl EvaluateCandidatesHandler {
                 clip_chars(&report.diff_excerpt, per_candidate_diff_budget)
             ));
         }
+        let allowed_refs: Vec<String> = reports.iter().map(|r| r.branch.clone()).collect();
         let enable_tools = config.effective_tool_enabled_critic();
         let judge_system = if enable_tools {
             format!(
-                "{JUDGE_SYSTEM_PROMPT}\n\nYou have read-only workspace inspection tools on the base repository (up to 3 rounds). Use them when needed to inspect untouched callers, type contracts, or test assertions before choosing WINNER."
+                "{JUDGE_SYSTEM_PROMPT}\n\nYou have read-only workspace inspection tools (up to 3 rounds). Use them when needed to inspect untouched callers, type contracts, or test assertions on the base repository, OR pass `ref: \"<candidate-branch>\"` to `critic_git_diff` / `critic_read_file` to inspect truncated diffs or full files of any candidate branch before choosing WINNER."
             )
         } else {
             JUDGE_SYSTEM_PROMPT.to_owned()
@@ -753,6 +791,7 @@ impl EvaluateCandidatesHandler {
                 enable_tools,
                 task_base_head: Some(base_head.to_owned()),
                 focus_files,
+                allowed_refs,
             },
             cancel.child_token(),
         )
@@ -783,6 +822,7 @@ impl EvaluateCandidatesHandler {
                     enable_tools: false,
                     task_base_head: None,
                     focus_files: Vec::new(),
+                    allowed_refs: Vec::new(),
                 },
                 cancel.child_token(),
             )
@@ -1269,23 +1309,53 @@ async fn git_has_uncommitted(path: &Path) -> bool {
 
 async fn run_verify_command(
     cwd: &Path,
+    worktree_root: &Path,
     command: &str,
     timeout: Duration,
+    platform: Option<&HostPlatform>,
     cancel: &CancellationToken,
 ) -> VerifyOutcome {
     let started = Instant::now();
-    #[cfg(unix)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("/bin/sh");
-        c.args(["-c", command]);
-        c.process_group(0);
-        c
-    };
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", command]);
-        c
+    let (mut cmd, _isolated_temp) = match platform {
+        Some(platform) => {
+            match platform
+                .prepare_isolated_command(command, cwd, &[worktree_root.to_path_buf()])
+                .await
+            {
+                Ok((mut c, temp)) => {
+                    #[cfg(unix)]
+                    c.process_group(0);
+                    (c, temp)
+                }
+                Err(error) => {
+                    return VerifyOutcome {
+                        passed: false,
+                        exit_code: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        zero_test_false_pass: false,
+                        hides_failure: false,
+                        timed_out: false,
+                        output_excerpt: format!(
+                            "Verification blocked ({}): {}",
+                            error.code, error.reason
+                        ),
+                    };
+                }
+            }
+        }
+        None => {
+            return VerifyOutcome {
+                passed: false,
+                exit_code: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+                zero_test_false_pass: false,
+                hides_failure: false,
+                timed_out: false,
+                output_excerpt:
+                    "Verification blocked (isolation_unavailable): HostPlatform is unavailable."
+                        .into(),
+            };
+        }
     };
     cmd.current_dir(cwd)
         .stdin(Stdio::null())

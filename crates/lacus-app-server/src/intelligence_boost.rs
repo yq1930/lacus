@@ -675,6 +675,7 @@ impl DynPlugin for IntelligenceBoostSessionPlugin {
             ctx.provide_at(self.active_model.clone(), active_model.clone())?;
             if config.collaboration_role != CollaborationRole::Member && config.interactive {
                 let auxiliary = ctx.get::<AuxiliaryModelHost>();
+                let platform = ctx.get::<lacus_agent_capabilities::host_platform::HostPlatform>();
                 tools.register(
                     ctx,
                     best_of_n::tool_contribution(
@@ -683,6 +684,7 @@ impl DynPlugin for IntelligenceBoostSessionPlugin {
                         settings.clone(),
                         provider.clone(),
                         auxiliary,
+                        platform,
                         active_model.clone(),
                         self.managed_worktrees.clone(),
                     ),
@@ -1389,6 +1391,14 @@ struct BranchFold {
     pending_queued_operator_inputs: HashMap<String, String>,
     /// Queued non-operator inputs (Goal/Budget/StopHook) not yet consumed.
     pending_non_operator_queues: HashSet<String>,
+    /// Queued `<lacus-repeat kind="run">` inputs not yet applied to a turn.
+    pending_repeat_run_ids: HashSet<String>,
+    /// Set when the applied input starting the next turn is a `/loop` tick.
+    next_turn_is_repeat_run: bool,
+    /// Event ID of a mid-turn `InputMode::Append` escalation rescue that has
+    /// not yet been consumed by the model, so `TurnEnd` Stage 0 never lets an
+    /// unconsumed mid-turn rescue swallow the failure fingerprint.
+    pending_unconsumed_escalation: Option<String>,
     /// Set when a new queued operator prompt is applied so the next `turn/start`
     /// starts a fresh task audit scope without wiping an in-flight turn.
     reset_task_on_next_turn: bool,
@@ -1441,6 +1451,9 @@ impl BranchFold {
             ended_bg_execs: HashSet::new(),
             pending_queued_operator_inputs: HashMap::new(),
             pending_non_operator_queues: HashSet::new(),
+            pending_repeat_run_ids: HashSet::new(),
+            next_turn_is_repeat_run: false,
+            pending_unconsumed_escalation: None,
             reset_task_on_next_turn: false,
             audit_gen: 0,
             announced_audit_gen: 0,
@@ -1578,6 +1591,10 @@ impl BranchFold {
         let exploratory_only = tier.is_none() && is_exploratory_read_command(command);
         if !exploratory_only {
             self.turn.last_exec_satisfied_verify = satisfies_gate;
+            if tier.is_none() {
+                self.turn.task_last_non_verify_exec_seq =
+                    self.turn.task_last_non_verify_exec_seq.max(seq);
+            }
         }
         if satisfies_gate && after_last_edit {
             self.turn.task_last_passing_verify_exec_seq =
@@ -1693,6 +1710,8 @@ struct TurnTelemetry {
     edited_files: BTreeSet<String>,
     code_files_edited: BTreeSet<String>,
     total_tool_calls: usize,
+    task_total_tool_calls: usize,
+    turn_is_repeat_run: bool,
     reply_text: String,
     /// Task-scoped telemetry preserved across Gate/Critic repair follow-ups
     /// until the next operator message arrives, preventing bypasses and giving
@@ -1703,6 +1722,7 @@ struct TurnTelemetry {
     task_unresolved_diagnostics: HashMap<String, String>,
     task_last_edit_seq: u64,
     task_last_passing_verify_exec_seq: u64,
+    task_last_non_verify_exec_seq: u64,
     task_last_exec_failed: Option<String>,
     task_last_failed_was_test: bool,
     task_edited_test_file: bool,
@@ -1737,10 +1757,15 @@ struct TurnAuditSnapshot {
     task_had_passing_test_run: bool,
     task_had_exec_or_external_mutation: bool,
     last_exec_satisfied_verify: bool,
+    task_last_passing_verify_exec_seq: u64,
+    task_last_non_verify_exec_seq: u64,
     consecutive_exec_failures: u8,
     last_exec_failed: Option<String>,
     incomplete_todos: Vec<String>,
     total_tool_calls: usize,
+    task_total_tool_calls: usize,
+    turn_is_repeat_run: bool,
+    has_unconsumed_escalation: bool,
     reply_text: String,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
@@ -1871,6 +1896,12 @@ impl BranchFold {
                         };
                     } else if text.contains("<lacus-agent-report") {
                         self.ingest_agent_report(text, event.sequence);
+                    } else if text.starts_with("<lacus-repeat") && text.contains("kind=\"run\"") {
+                        if data.effective_mode() == InputMode::Queue {
+                            self.pending_repeat_run_ids.insert(event.id.clone());
+                        } else if !self.turn.active {
+                            self.next_turn_is_repeat_run = true;
+                        }
                     }
                 }
                 if let Some(user) = &data.user {
@@ -1931,6 +1962,9 @@ impl BranchFold {
                             own_boost_msg = true;
                             self.escalation_follow_ups =
                                 self.escalation_follow_ups.saturating_add(1);
+                            if data.effective_mode() == InputMode::Append {
+                                self.pending_unconsumed_escalation = Some(event.id.clone());
+                            }
                         }
                     }
                     if !own_boost_msg && data.effective_mode() == InputMode::Queue {
@@ -1941,12 +1975,23 @@ impl BranchFold {
             EventKind::InputDeleted(data) => {
                 self.pending_queued_operator_inputs.remove(&data.input_id);
                 self.pending_non_operator_queues.remove(&data.input_id);
+                self.pending_repeat_run_ids.remove(&data.input_id);
+                if self.pending_unconsumed_escalation.as_deref() == Some(data.input_id.as_str()) {
+                    self.pending_unconsumed_escalation = None;
+                }
             }
             EventKind::InputConsumed(data) => {
                 self.pending_non_operator_queues.remove(&data.input_id);
+                if self.pending_unconsumed_escalation.as_deref() == Some(data.input_id.as_str()) {
+                    self.pending_unconsumed_escalation = None;
+                }
             }
             EventKind::InputApplied(data) => {
                 self.pending_non_operator_queues.remove(&data.input_id);
+                let is_repeat_run = self.pending_repeat_run_ids.remove(&data.input_id);
+                if is_repeat_run {
+                    self.next_turn_is_repeat_run = true;
+                }
                 if let Some(text) = self.pending_queued_operator_inputs.remove(&data.input_id) {
                     self.cancel_active_audit();
                     if !text.is_empty() {
@@ -1971,6 +2016,7 @@ impl BranchFold {
                 self.turn_start_seq = event.sequence;
                 self.goal_updated_in_turn = false;
                 self.pending_calls.clear();
+                let turn_is_repeat_run = std::mem::take(&mut self.next_turn_is_repeat_run);
                 if std::mem::take(&mut self.reset_task_on_next_turn) {
                     self.task_base_head = None;
                     self.task_baseline_dirty = None;
@@ -1982,13 +2028,16 @@ impl BranchFold {
                     self.post_critic_hard_gate_used = false;
                     self.escalation_follow_ups = 0;
                     self.last_escalation_fingerprint = None;
+                    self.pending_unconsumed_escalation = None;
                     self.spec_probe_follow_ups = 0;
                     self.collaboration_result_ids.clear();
                     self.turn = TurnTelemetry {
                         active: true,
+                        turn_is_repeat_run,
                         ..TurnTelemetry::default()
                     };
                 } else {
+                    let task_total_tool_calls = self.turn.task_total_tool_calls;
                     let task_code_files = std::mem::take(&mut self.turn.task_code_files);
                     let task_file_diffs = std::mem::take(&mut self.turn.task_file_diffs);
                     let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
@@ -1997,6 +2046,7 @@ impl BranchFold {
                     let task_last_edit_seq = self.turn.task_last_edit_seq;
                     let task_last_passing_verify_exec_seq =
                         self.turn.task_last_passing_verify_exec_seq;
+                    let task_last_non_verify_exec_seq = self.turn.task_last_non_verify_exec_seq;
                     let task_last_exec_failed = self.turn.task_last_exec_failed.take();
                     let task_last_failed_was_test = self.turn.task_last_failed_was_test;
                     let task_edited_test_file = self.turn.task_edited_test_file;
@@ -2011,12 +2061,15 @@ impl BranchFold {
                     let introduced_stubs = std::mem::take(&mut self.turn.introduced_stubs);
                     self.turn = TurnTelemetry {
                         active: true,
+                        task_total_tool_calls,
+                        turn_is_repeat_run,
                         task_code_files,
                         task_file_diffs,
                         task_exec_history,
                         task_unresolved_diagnostics,
                         task_last_edit_seq,
                         task_last_passing_verify_exec_seq,
+                        task_last_non_verify_exec_seq,
                         task_last_exec_failed,
                         task_last_failed_was_test,
                         task_edited_test_file,
@@ -2051,6 +2104,7 @@ impl BranchFold {
                 self.turn.reply_text.clear();
                 for call in &data.calls {
                     self.turn.total_tool_calls += 1;
+                    self.turn.task_total_tool_calls += 1;
                     self.pending_calls.insert(call.id.clone(), call.clone());
                 }
             }
@@ -2452,10 +2506,15 @@ impl BranchFold {
             task_had_passing_test_run: self.turn.task_had_passing_test_run,
             task_had_exec_or_external_mutation: self.turn.task_had_exec_or_external_mutation,
             last_exec_satisfied_verify: self.turn.last_exec_satisfied_verify,
+            task_last_passing_verify_exec_seq: self.turn.task_last_passing_verify_exec_seq,
+            task_last_non_verify_exec_seq: self.turn.task_last_non_verify_exec_seq,
             consecutive_exec_failures: self.turn.consecutive_exec_failures,
             last_exec_failed: self.turn.task_last_exec_failed.clone(),
             incomplete_todos: active_todos,
             total_tool_calls: self.turn.total_tool_calls,
+            task_total_tool_calls: self.turn.task_total_tool_calls,
+            turn_is_repeat_run: self.turn.turn_is_repeat_run,
+            has_unconsumed_escalation: self.pending_unconsumed_escalation.is_some(),
             reply_text: self.turn.reply_text.clone(),
             gate_follow_ups: self.gate_follow_ups,
             critic_follow_ups: self.critic_follow_ups,
@@ -2596,6 +2655,7 @@ impl BranchOwner {
                 enable_tools: config.tool_enabled_critic,
                 task_base_head: snapshot.task_base_head.clone(),
                 focus_files: snapshot.task_code_files.clone(),
+                allowed_refs: Vec::new(),
             },
             audit_cancel.child_token(),
         )
@@ -2818,16 +2878,26 @@ impl BranchOwner {
 
         // Stage 0: Auto-Escalation Root-Cause Rescue when the agent stalls on
         // repeated consecutive command/verification failures after editing code.
+        // If a mid-turn `Append` rescue was never consumed before `TurnEnd`, do
+        // not let its pre-recorded fingerprint or follow-up count suppress a
+        // proper queued Stage 0 rescue turn.
+        let escalation_fingerprint_matches = snapshot.last_exec_failed.as_deref()
+            == snapshot.last_escalation_fingerprint.as_deref()
+            && !snapshot.has_unconsumed_escalation;
+        let max_escalations = if snapshot.has_unconsumed_escalation {
+            3
+        } else {
+            2
+        };
         let stalled_in_failure_spiral = !self.is_member
             && !snapshot.task_code_files.is_empty()
             && snapshot.last_exec_failed.is_some()
-            && snapshot.last_exec_failed.as_deref()
-                != snapshot.last_escalation_fingerprint.as_deref()
+            && !escalation_fingerprint_matches
             && (snapshot.consecutive_exec_failures >= 2
                 || (snapshot.gate_follow_ups >= 1 && snapshot.consecutive_exec_failures >= 1));
         if config.effective_auto_escalation()
             && stalled_in_failure_spiral
-            && snapshot.escalation_follow_ups < 2
+            && snapshot.escalation_follow_ups < max_escalations
             && let Some(auxiliary) = &self.auxiliary
         {
             let Some((audit_id, audit_cancel)) =
@@ -2880,6 +2950,7 @@ impl BranchOwner {
                     enable_tools: config.tool_enabled_critic,
                     task_base_head: snapshot.task_base_head.clone(),
                     focus_files: snapshot.task_code_files.clone(),
+                    allowed_refs: Vec::new(),
                 },
                 audit_cancel.child_token(),
             )
@@ -3135,15 +3206,20 @@ impl BranchOwner {
             .iter()
             .map(|(_, diff)| diff.chars().count())
             .sum();
-        let critic_triggered = match config.level {
-            BoostLevel::Off => false,
-            BoostLevel::Balanced => {
-                snapshot.task_code_files.len() >= 2
-                    || (!snapshot.task_code_files.is_empty()
-                        && (snapshot.total_tool_calls >= 5 || total_diff_chars >= 400))
-            }
-            BoostLevel::Max => {
-                !snapshot.task_code_files.is_empty() || snapshot.total_tool_calls >= 4
+        let critic_triggered = if snapshot.turn_is_repeat_run && snapshot.task_code_files.is_empty()
+        {
+            false
+        } else {
+            match config.level {
+                BoostLevel::Off => false,
+                BoostLevel::Balanced => {
+                    snapshot.task_code_files.len() >= 2
+                        || (!snapshot.task_code_files.is_empty()
+                            && (snapshot.task_total_tool_calls >= 5 || total_diff_chars >= 400))
+                }
+                BoostLevel::Max => {
+                    !snapshot.task_code_files.is_empty() || snapshot.task_total_tool_calls >= 4
+                }
             }
         };
         let is_balanced_confirmation = config.level == BoostLevel::Balanced
@@ -3247,6 +3323,7 @@ impl BranchOwner {
                 enable_tools,
                 task_base_head: snapshot.task_base_head.clone(),
                 focus_files: snapshot.task_code_files.clone(),
+                allowed_refs: Vec::new(),
             },
             audit_cancel.child_token(),
         )
@@ -5318,7 +5395,13 @@ async fn discover_and_backfill_git_edits(
     }
 
     // Backfill missing diffs AND refresh stale diffs for files mutated or
-    // reverted via `exec` so Critic always audits the true current workspace state.
+    // reverted via `exec` (including on turn 1 when `observed_fingerprints` is
+    // empty and a non-verify `exec` ran after an earlier `edit`/`write`) so
+    // Critic always audits the true current workspace state and Stage A catches
+    // post-verify `exec` mutations.
+    let first_turn_post_verify_exec = observed_fingerprints.is_empty()
+        && snapshot.task_had_exec_or_external_mutation
+        && snapshot.task_last_non_verify_exec_seq > snapshot.task_last_passing_verify_exec_seq;
     let existing_diffs: BTreeSet<String> =
         snapshot.file_diffs.iter().map(|(p, _)| p.clone()).collect();
     let mut paths_to_diff: Vec<String> = snapshot
@@ -5331,6 +5414,13 @@ async fn discover_and_backfill_git_edits(
     for path in &changed_existing_paths {
         if !paths_to_diff.contains(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
             paths_to_diff.push(path.clone());
+        }
+    }
+    if snapshot.task_had_exec_or_external_mutation && observed_fingerprints.is_empty() {
+        for path in snapshot.task_code_files.iter().take(MAX_TASK_FILE_DIFFS) {
+            if !paths_to_diff.contains(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
+                paths_to_diff.push(path.clone());
+            }
         }
     }
     if paths_to_diff.is_empty() {
@@ -5367,7 +5457,16 @@ async fn discover_and_backfill_git_edits(
             if !current_untracked.is_some_and(|u| u.contains(&rel)) {
                 // File was reverted cleanly back to base_ref; drop stale diff so
                 // Critic does not audit edits that no longer exist on disk.
+                let had_existing = snapshot.file_diffs.iter().any(|(p, _)| p == &rel);
                 snapshot.file_diffs.retain(|(p, _)| p != &rel);
+                if had_existing && first_turn_post_verify_exec {
+                    if !changed_existing_paths.contains(&rel) {
+                        changed_existing_paths.push(rel.clone());
+                    }
+                    if !snapshot.last_exec_satisfied_verify {
+                        snapshot.needs_post_edit_verification = true;
+                    }
+                }
                 continue;
             }
         }

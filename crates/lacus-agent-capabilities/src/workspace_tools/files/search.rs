@@ -873,12 +873,11 @@ static LOOKBEHIND: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\(\?<[=!]([^)]*)\)").unwrap());
 static RANGE_QUANTIFIER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\{[^}]*,").unwrap());
-static BACKREFERENCE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\\[1-9]|\\k<").unwrap());
-static CATASTROPHIC: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"\([^)]*[*+][^)]*\)[*+]{1,}").unwrap());
 
-/// TS `validateRegexSafety`.
+/// TS `validateRegexSafety`, lexically aware of escapes and character classes
+/// so literal `\\1`, `(\*)+`, `([a-z*])+`, and `(\w+\.)+` work cleanly while
+/// still rejecting backreferences, variable lookbehind, excessive nesting, and
+/// nested quantifiers like `(a+)+` or `(.*)+`.
 fn validate_regex_safety(pattern: &str) -> Result<(), SearchError> {
     if js_len(pattern) > GREP_MAX_REGEX_LENGTH {
         return Err(input_error(format!(
@@ -893,29 +892,90 @@ fn validate_regex_safety(pattern: &str) -> Result<(), SearchError> {
             ));
         }
     }
-    if BACKREFERENCE.is_match(pattern) {
-        return Err(input_error(
-            "Backreferences (\\1, \\k<name>) are not allowed",
-        ));
-    }
+    let mut chars = pattern.chars().peekable();
+    let mut in_char_class = false;
+    let mut class_first = false;
     let (mut depth, mut max_depth) = (0usize, 0usize);
-    for c in pattern.chars() {
-        if c == '(' {
-            depth += 1;
-            max_depth = max_depth.max(depth);
-        } else if c == ')' {
-            depth = depth.saturating_sub(1);
+    // Per open group: `(saw_unescaped_quantifier, saw_trailing_literal_after_quantifier)`.
+    // Allows separated patterns like `(\w+\.)+` while catching `(a+)+` and `(.*)+`.
+    let mut group_stack: Vec<(bool, bool)> = Vec::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                if !in_char_class
+                    && (matches!(next, '1'..='9') || (next == 'k' && chars.peek() == Some(&'<')))
+                {
+                    return Err(input_error(
+                        "Backreferences (\\1, \\k<name>) are not allowed",
+                    ));
+                }
+                if !in_char_class
+                    && let Some(top) = group_stack.last_mut()
+                    && top.0
+                    && matches!(next, '.' | '/' | ':' | '-' | '_' | ',' | ';')
+                {
+                    top.1 = true;
+                }
+            }
+            class_first = false;
+            continue;
+        }
+        if in_char_class {
+            if c == ']' && !class_first {
+                in_char_class = false;
+            }
+            class_first = false;
+            continue;
+        }
+        match c {
+            '[' => {
+                in_char_class = true;
+                class_first = true;
+                if chars.peek() == Some(&'^') {
+                    chars.next();
+                }
+            }
+            '(' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+                group_stack.push((false, false));
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if let Some((has_quant, has_separator)) = group_stack.pop() {
+                    let outer_quant = matches!(chars.peek(), Some('*' | '+'));
+                    if has_quant && !has_separator && outer_quant {
+                        return Err(input_error(
+                            "Potentially catastrophic quantifier pattern detected (group with alternation/wildcard + broad quantifier)",
+                        ));
+                    }
+                    if (has_quant || outer_quant)
+                        && let Some(parent) = group_stack.last_mut()
+                    {
+                        parent.0 = true;
+                    }
+                }
+            }
+            '*' | '+' => {
+                if let Some(top) = group_stack.last_mut() {
+                    top.0 = true;
+                    top.1 = false;
+                }
+            }
+            '/' | ':' | '-' | '_' | ',' | ';' => {
+                if let Some(top) = group_stack.last_mut()
+                    && top.0
+                {
+                    top.1 = true;
+                }
+            }
+            _ => {}
         }
     }
     if max_depth > GREP_MAX_NESTING_DEPTH {
         return Err(input_error(format!(
             "Pattern nesting depth {max_depth} exceeds maximum of {GREP_MAX_NESTING_DEPTH}"
         )));
-    }
-    if CATASTROPHIC.is_match(pattern) {
-        return Err(input_error(
-            "Potentially catastrophic quantifier pattern detected (group with alternation/wildcard + broad quantifier)",
-        ));
     }
     Ok(())
 }
@@ -1385,6 +1445,9 @@ fn run_grep(
                             } else {
                                 let collected = high_prio_bytes.fetch_add(bytes, Ordering::Relaxed);
                                 if collected.saturating_add(bytes) > SEARCH_RESULT_BYTE_LIMIT * 2 {
+                                    // Keep the triggering file's matches (clamped by final merge)
+                                    // instead of dropping it and returning 0 matches + truncated.
+                                    thread_outcomes.outcomes.push(outcome);
                                     budget_truncated.store(true, Ordering::Relaxed);
                                     stopped.store(true, Ordering::Relaxed);
                                     return WalkState::Quit;

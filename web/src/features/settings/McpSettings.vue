@@ -254,9 +254,30 @@ async function load(): Promise<void> {
     return
   }
   if (busy.value || !mounted || seq !== loadSeq) return
+  const cancelAuthAttempt = authorization.value !== undefined
+  if (cancelAuthAttempt) {
+    const confirmed = await ask(
+      s('Cancel the current sign-in?', '取消当前的登录？'),
+      s('Cancel sign-in', '取消登录'),
+      s('Reloading the catalog cancels the unfinished OAuth sign-in.', '重新加载目录会取消尚未完成的 OAuth 登录。'),
+    )
+    if (!confirmed) return
+  }
+  if (busy.value || !mounted || seq !== loadSeq) return
   busy.value = true
   error.value = ""
   try {
+    const attemptId = cancelAuthAttempt ? authorization.value?.attemptId : undefined
+    if (attemptId !== undefined) {
+      await connection.client.call("mcp.auth.cancel", { attemptId }, readAck).catch(() => undefined)
+      if (!mounted || seq !== loadSeq) return
+      if (authorization.value?.attemptId === attemptId) {
+        callback.value = ""
+        authorization.value = undefined
+        authorizingId.value = ""
+        authorizingSource.value = "user"
+      }
+    }
     if (!connection.supports("mcp.catalog")) throw new Error(s('MCP management is not available on this server.', '此服务器不支持 MCP 管理。'))
     const path = cwd.value.trim()
     const next = await connection.client.call("mcp.catalog", path ? { cwd: path } : {}, readMcp)

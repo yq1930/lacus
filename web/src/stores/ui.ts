@@ -2,7 +2,10 @@ import { computed, ref, shallowRef, watch } from "vue"
 import { defineStore } from "pinia"
 import { approvalKeyboardBranch } from "../features/panes/lines/line-state"
 import { useAppearanceStore } from "./appearance"
+import { useFilesStore } from "./files"
 import { usePanesStore } from "./panes"
+import { usePreviewsStore } from "./previews"
+import { useTerminalsStore } from "./terminals"
 import { adopt, onStoredElsewhere } from "./storage-sync"
 
 export type ShellMode = "compact" | "regular" | "wide"
@@ -410,7 +413,9 @@ export const useUiStore = defineStore("ui", () => {
   }
 
   function clearReviewNotes(sessionId: string): void {
-    reviewNotes.value = { ...reviewNotes.value, [sessionId]: [] }
+    if (reviewNotes.value[sessionId] === undefined) return
+    const { [sessionId]: _removed, ...rest } = reviewNotes.value
+    reviewNotes.value = rest
   }
 
   function requestComposerInsert(sessionId: string, text: string): void {
@@ -488,11 +493,15 @@ export const useUiStore = defineStore("ui", () => {
     endingLine.value = undefined
   }
 
-  /** A closed Session keeps no line dialogs, line tabs or open panel. */
+  /** A closed Session keeps no line dialogs, line tabs, review notes or open panel caches. */
   function resetSessionTabs(sessionId: string): void {
     if (newLine.value?.sessionId === sessionId) newLine.value = undefined
     if (endingLine.value?.sessionId === sessionId) endingLine.value = undefined
+    clearReviewNotes(sessionId)
     usePanesStore().reset(sessionId)
+    useFilesStore().reset(sessionId)
+    usePreviewsStore().reset(sessionId)
+    useTerminalsStore().reset(sessionId)
   }
 
   return {

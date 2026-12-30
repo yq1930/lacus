@@ -1854,16 +1854,21 @@ impl Manager {
                 commit: String,
                 manifest: Box<Manifest>,
                 dir: PathBuf,
+                backup: Option<PathBuf>,
             },
         }
         let outcome = async {
-            // An entry pinned to the installed commit has nothing to fetch.
-            let pinned = sha
-                .as_deref()
-                .filter(|sha| old.starts_with(&sha.to_ascii_lowercase()));
+            // An entry pinned to the installed commit with unchanged subdir/url has nothing to fetch.
+            let source_changed = subdir != *recorded_subdir || url != *git;
+            let pinned = (!source_changed)
+                .then(|| {
+                    sha.as_deref()
+                        .filter(|sha| old.starts_with(&sha.to_ascii_lowercase()))
+                })
+                .flatten();
             let commit = if pinned.is_some() {
                 old.clone()
-            } else if entry.origin.is_none() && subdir.is_none() {
+            } else if entry.origin.is_none() && subdir.is_none() && !source_changed {
                 acquire::clone(git, reference.as_deref(), &staging).await?
             } else {
                 acquire::fetch(
@@ -1875,7 +1880,7 @@ impl Manager {
                 )
                 .await?
             };
-            if &commit == old {
+            if &commit == old && !source_changed {
                 if definition == entry.definition {
                     if &reference != recorded {
                         self.commit(
@@ -1950,13 +1955,38 @@ impl Manager {
                 ));
             }
             let target = self.state.dirs.clone_dir(&id, &commit)?;
-            let dir = staging
+            let backup = if target == entry.dir && source_changed && target.exists() {
+                // Same commit with a new subdir or repository URL: move the
+                // active `<id>/<commit>` directory aside first so any failure
+                // during placement, manifest verification, or commit can
+                // restore it cleanly without damaging the installed plugin.
+                let bak = target.with_file_name(format!(".backup-{}", uuid::Uuid::new_v4()));
+                tokio::fs::rename(&target, &bak)
+                    .await
+                    .map_err(|error| PluginError::new("update_failed", error.to_string()))?;
+                Some(bak)
+            } else {
+                None
+            };
+            let dir = match staging
                 .place_from_async(&self.state.dirs, subdir.as_deref(), &target)
-                .await?;
+                .await
+            {
+                Ok(dir) => dir,
+                Err(error) => {
+                    if let Some(bak) = &backup {
+                        let _ = tokio::fs::rename(bak, &target).await;
+                    }
+                    return Err(error);
+                }
+            };
             let manifest = match read_manifest(dir.clone(), definition.clone()).await {
                 Ok(manifest) => manifest,
                 Err(error) => {
                     let _ = self.state.dirs.delete_async(&dir).await;
+                    if let Some(bak) = &backup {
+                        let _ = tokio::fs::rename(bak, &target).await;
+                    }
                     return Err(error);
                 }
             };
@@ -1964,17 +1994,19 @@ impl Manager {
                 commit,
                 manifest: Box::new(manifest),
                 dir,
+                backup,
             })
         }
         .await;
         staging.remove_async().await;
-        let (commit, manifest, dir) = match outcome? {
+        let (commit, manifest, dir, backup) = match outcome? {
             UpdateStep::Done(reply) => return Ok(reply),
             UpdateStep::Place {
                 commit,
                 manifest,
                 dir,
-            } => (commit, *manifest, dir),
+                backup,
+            } => (commit, *manifest, dir, backup),
         };
         let committed = self.commit(
             |_, ()| entry.name.clone(),
@@ -1997,9 +2029,17 @@ impl Manager {
             },
         );
         let ((), change) = match committed {
-            Ok(done) => done,
+            Ok(done) => {
+                if let Some(bak) = &backup {
+                    let _ = tokio::fs::remove_dir_all(bak).await;
+                }
+                done
+            }
             Err(error) => {
                 let _ = self.state.dirs.delete_async(&dir).await;
+                if let Some(bak) = &backup {
+                    let _ = tokio::fs::rename(bak, &dir).await;
+                }
                 return Err(error);
             }
         };

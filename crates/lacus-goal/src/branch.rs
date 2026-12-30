@@ -720,6 +720,22 @@ impl Owner {
         {
             return Ok(());
         }
+        if let TurnOutcome::Failed { error } = &end.outcome {
+            if fold::is_transient_goal_error(error)
+                && self.state.lock().unwrap().fold.turn_ends == 1
+            {
+                self.tree
+                    .input(
+                        self.branch_id.clone(),
+                        text::evaluate_again(&self.branch_id, sequence),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            return self
+                .report(&role, "failed", "the evaluator's turn did not complete")
+                .await;
+        }
         if !matches!(end.outcome, TurnOutcome::Completed { .. }) {
             return self
                 .report(&role, "failed", "the evaluator's turn did not complete")

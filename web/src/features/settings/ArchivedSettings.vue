@@ -234,7 +234,7 @@ async function remove(session: SessionSummary): Promise<void> {
     if (unmounted) return
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
     drafts.discardSession(session.sessionId)
-  } catch (cause) { error.value = messageFrom(cause) }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
   finally {
     if (!unmounted) settle()
   }
@@ -247,7 +247,7 @@ async function restore(session: SessionSummary): Promise<void> {
     await sessions.setArchived(session.sessionId, false)
     if (unmounted) return
     if (page.value) page.value.sessions = page.value.sessions.filter((item) => item.sessionId !== session.sessionId)
-  } catch (cause) { error.value = messageFrom(cause) }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
   finally {
     if (!unmounted) settle()
   }
@@ -276,7 +276,7 @@ async function removeSelected(): Promise<void> {
     if (result.error !== undefined) error.value = result.error
     else if (selectedIds.value.length === 0) setSelecting(false)
     if (page.value && page.value.sessions.length === 0 && page.value.nextCursor !== undefined) queued = true
-  } catch (cause) { error.value = messageFrom(cause) }
+  } catch (cause) { if (!unmounted) error.value = messageFrom(cause) }
   finally {
     if (!unmounted) settle()
   }

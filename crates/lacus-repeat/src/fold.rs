@@ -91,6 +91,10 @@ pub struct Fold {
     /// The facts a forked Session copied left a loop block in force, and no
     /// set or clear of this branch has replaced it since.
     pub inherited: bool,
+    /// Queued inputs not yet consumed or deleted (e.g. Gate/Critic/StopHook
+    /// follow-ups or operator messages) so a model-paced loop does not terminate
+    /// as `Unscheduled` while a follow-up turn is still pending.
+    pub pending_queues: std::collections::BTreeSet<String>,
 }
 
 /// What the branch part does now.
@@ -139,6 +143,7 @@ impl Fold {
                 self.looped = None;
                 self.open = false;
                 self.inherited = false;
+                self.pending_queues.clear();
             }
             EventKind::SessionForked(_) => {
                 // The copied loop does not run here, but its block is still
@@ -146,6 +151,7 @@ impl Fold {
                 self.inherited |= self.looped.is_some();
                 self.looped = None;
                 self.open = false;
+                self.pending_queues.clear();
             }
             EventKind::TurnStart(_) => self.open = true,
             EventKind::TurnEnd(data) => {
@@ -164,6 +170,7 @@ impl Fold {
                 }
             }
             EventKind::InputConsumed(data) => {
+                self.pending_queues.remove(&data.input_id);
                 if let Some(looped) = &mut self.looped
                     && looped.last_run_id == data.input_id
                     && looped.run == RunState::Queued
@@ -172,6 +179,7 @@ impl Fold {
                 }
             }
             EventKind::InputDeleted(data) => {
+                self.pending_queues.remove(&data.input_id);
                 if let Some(looped) = &mut self.looped
                     && looped.last_run_id == data.input_id
                     && looped.run == RunState::Queued
@@ -196,6 +204,9 @@ impl Fold {
                 }
             }
             EventKind::InputMessage(data) => {
+                if data.effective_mode() == lacus_agent_types::InputMode::Queue {
+                    self.pending_queues.insert(event.id.clone());
+                }
                 for input in &data.blocks {
                     let InputBlock::Raw { text, .. } = input;
                     if let Some((attrs, body)) = block(text) {
@@ -288,6 +299,9 @@ impl Fold {
             && looped.wake.is_none()
             && looped.retry_at().is_none()
         {
+            if !self.pending_queues.is_empty() {
+                return Decision::Wait(Some(expires));
+            }
             return Decision::End(End::Unscheduled);
         }
         match looped.due() {

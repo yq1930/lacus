@@ -124,7 +124,11 @@ export function cleanLog(text: string): string {
 export function servedUrl(logs: string, port?: number): string | undefined {
   for (const match of logs.matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d+)?[^\s'"<>)\]]*/g)) {
     const url = localUrl(match[0])
-    if (url !== undefined && (port === undefined || new URL(url).port === String(port))) return url
+    if (url === undefined) continue
+    if (port === undefined) return url
+    const parsed = new URL(url)
+    const effectivePort = parsed.port || (parsed.protocol === "https:" ? "443" : "80")
+    if (effectivePort === String(port)) return url
   }
   return undefined
 }
@@ -168,7 +172,9 @@ export const usePreviewsStore = defineStore("previews", () => {
   })
 
   function update(sessionId: string, terminalId: string, change: (server: PreviewServer) => PreviewServer): void {
-    servers.value = { ...servers.value, [sessionId]: (servers.value[sessionId] ?? []).map((server) => server.terminalId === terminalId ? change(server) : server) }
+    const existing = servers.value[sessionId]
+    if (existing === undefined) return
+    servers.value = { ...servers.value, [sessionId]: existing.map((server) => server.terminalId === terminalId ? change(server) : server) }
   }
 
   function find(sessionId: string, terminalId: string | undefined): PreviewServer | undefined {
@@ -179,12 +185,15 @@ export const usePreviewsStore = defineStore("previews", () => {
   function loadConfigs(sessionId: string): Promise<void> {
     const inflight = loadingConfigs.get(sessionId)
     if (inflight !== undefined) return inflight
-    const task = (async () => {
+    let task!: Promise<void>
+    task = (async () => {
       try {
         const view = await chat.readFile(sessionId, LAUNCH_FILE)
+        if (loadingConfigs.get(sessionId) !== task) return
         const list = view.kind === "text" ? parseLaunch(view.text) : []
         configs.value = { ...configs.value, [sessionId]: { list } }
       } catch (cause) {
+        if (loadingConfigs.get(sessionId) !== task) return
         const missing = cause instanceof RpcError && cause.appError === "file_not_found"
         configs.value = { ...configs.value, [sessionId]: missing ? { list: [] } : { error: message(cause) } }
       }
@@ -200,11 +209,13 @@ export const usePreviewsStore = defineStore("previews", () => {
     if (!connection.supports("terminal.list")) return Promise.resolve()
     const pending = discovering.get(sessionId)
     if (pending !== undefined) return pending
-    const task = (async () => {
+    let task!: Promise<void>
+    task = (async () => {
       if (configs.value[sessionId] === undefined || configs.value[sessionId]?.error !== undefined) {
         await loadConfigs(sessionId)
       }
       const listed = await connection.client.call("terminal.list", { owner: sessionId }, readTerminals)
+      if (discovering.get(sessionId) !== task) return
       const known = servers.value[sessionId] ?? []
       const found = listed.filter((terminal) => terminal.command !== undefined && !known.some((server) => server.terminalId === terminal.terminalId))
       if (found.length === 0) return
@@ -420,5 +431,26 @@ export const usePreviewsStore = defineStore("previews", () => {
     }
   }
 
-  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, showArtifact, showBrowser, restore, reload, leave, start, stop, dismiss }
+  /** Releases per-session preview state and buffered server logs when a Session closes or is deleted. */
+  function reset(sessionId: string): void {
+    const sessionServers = servers.value[sessionId] ?? []
+    for (const server of sessionServers) following.delete(server.terminalId)
+    if (configs.value[sessionId] !== undefined) {
+      const { [sessionId]: _cfg, ...rest } = configs.value
+      configs.value = rest
+    }
+    if (servers.value[sessionId] !== undefined) {
+      const { [sessionId]: _srv, ...rest } = servers.value
+      servers.value = rest
+    }
+    if (previews.value[sessionId] !== undefined) {
+      const { [sessionId]: _prev, ...rest } = previews.value
+      previews.value = rest
+    }
+    discovering.delete(sessionId)
+    loadingConfigs.delete(sessionId)
+    browserShown.delete(sessionId)
+  }
+
+  return { configs, servers, previews, logsOpen, loadConfigs, discover, show, showArtifact, showBrowser, restore, reload, leave, start, stop, dismiss, reset }
 })

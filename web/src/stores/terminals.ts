@@ -199,5 +199,39 @@ export const useTerminalsStore = defineStore("terminals", () => {
     forget(sessionId, terminalId)
   }
 
-  return { bySession, active, aliases, exitCodes, available, load, reload, open, write, activate, markExited, rename, exitCodeOf, appendRecent, recentTextOf, forget, close }
+  /** Releases cached terminal state and output buffers when a Session closes or is deleted. */
+  function reset(sessionId: string): void {
+    const terminals = bySession.value[sessionId] ?? []
+    if (terminals.length > 0) {
+      const nextAliases = { ...aliases.value }
+      const nextExitCodes = { ...exitCodes.value }
+      for (const terminal of terminals) {
+        delete nextAliases[terminal.terminalId]
+        delete nextExitCodes[terminal.terminalId]
+        recentRaw.delete(terminal.terminalId)
+      }
+      aliases.value = nextAliases
+      exitCodes.value = nextExitCodes
+    }
+    if (bySession.value[sessionId] !== undefined) {
+      const { [sessionId]: _list, ...rest } = bySession.value
+      bySession.value = rest
+    }
+    if (active.value[sessionId] !== undefined) {
+      const { [sessionId]: _active, ...rest } = active.value
+      active.value = rest
+    }
+    loads.delete(sessionId)
+    loadedSessions.delete(sessionId)
+    mutationSeq.delete(sessionId)
+    const prefix = `${sessionId}\0`
+    for (const key of [...localOpenedSeq.keys()]) {
+      if (key.startsWith(prefix)) localOpenedSeq.delete(key)
+    }
+    for (const key of [...closedTerminals]) {
+      if (key.startsWith(prefix)) closedTerminals.delete(key)
+    }
+  }
+
+  return { bySession, active, aliases, exitCodes, available, load, reload, open, write, activate, markExited, rename, exitCodeOf, appendRecent, recentTextOf, forget, close, reset }
 })

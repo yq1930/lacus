@@ -1566,14 +1566,31 @@ fn strip_trailing_slash(value: &str) -> &str {
     }
 }
 
-fn collapse_slashes(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if !(ch == '/' && output.ends_with('/')) {
-            output.push(ch);
+fn normalize_lexical_posix(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
         }
     }
-    output
+    if absolute {
+        format!("/{}", parts.join("/"))
+    } else if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
 }
 
 fn high_cost_target(raw: &str, cwd: &str, home: &str) -> bool {
@@ -1584,26 +1601,40 @@ fn high_cost_target(raw: &str, cwd: &str, home: &str) -> bool {
     if target == "." || target == "./" {
         return false;
     }
-    let normalized = target.replace('\\', "/");
-    if normalized
-        .split('/')
-        .any(|part| HIGH_COST_BASENAMES.contains(&part))
-    {
+    let normalized_cwd = normalize_lexical_posix(&cwd.replace('\\', "/"));
+    let normalized_home = normalize_lexical_posix(&home.replace('\\', "/"));
+    let normalized_target = target.replace('\\', "/");
+    let resolved = if target == "~" {
+        normalized_home.clone()
+    } else if let Some(rest) = normalized_target.strip_prefix("~/") {
+        normalize_lexical_posix(&format!("{normalized_home}/{rest}"))
+    } else if normalized_target.starts_with('/') {
+        normalize_lexical_posix(&normalized_target)
+    } else {
+        normalize_lexical_posix(&format!("{normalized_cwd}/{normalized_target}"))
+    };
+    if resolved == "/" || resolved == normalized_home {
         return true;
     }
-    let resolved = if target == "~" {
-        home.to_owned()
-    } else if let Some(rest) = target.strip_prefix("~/") {
-        collapse_slashes(&format!("{home}/{rest}"))
-    } else if target.starts_with('/') {
-        let stripped = strip_trailing_slash(target);
-        if stripped.is_empty() { "/" } else { stripped }.to_owned()
-    } else {
-        let joined = collapse_slashes(&format!("{cwd}/{target}"));
-        let stripped = strip_trailing_slash(&joined);
-        if stripped.is_empty() { cwd } else { stripped }.to_owned()
-    };
-    if resolved == "/" || resolved == home {
+    // Check high-cost directory basenames only on the target path itself (or
+    // its relative suffix inside `cwd`), never on ancestor directories of `cwd`
+    // (e.g. a workspace living under `/workspace/build/project`). Also allow
+    // explicitly targeting a single file inside a `src/build/mod.rs` directory.
+    let relative_check = resolved
+        .strip_prefix(&format!("{normalized_cwd}/"))
+        .unwrap_or(&normalized_target);
+    let segments: Vec<&str> = relative_check
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let looks_like_file = segments
+        .last()
+        .is_some_and(|leaf| leaf.contains('.') && !HIGH_COST_BASENAMES.contains(leaf));
+    if !looks_like_file
+        && segments
+            .iter()
+            .any(|part| HIGH_COST_BASENAMES.contains(part))
+    {
         return true;
     }
     strip_trailing_slash(&resolved)
@@ -1876,7 +1907,7 @@ fn skip_escape(chars: &[char], start: usize) -> (usize, EscapeEffect) {
 /// Splits `text` before an escape sequence that has not ended yet, or before a
 /// trailing `\r` that could be part of a split CRLF or progress-bar overwrite,
 /// so cleaning a prefix of the output cannot tear output split across chunks.
-fn split_incomplete_escape(text: &str) -> (&str, &str) {
+pub(crate) fn split_incomplete_escape(text: &str) -> (&str, &str) {
     let mut index = 0;
     while let Some(relative) = text[index..].find('\u{1b}') {
         let start = index + relative;
