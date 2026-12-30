@@ -2385,6 +2385,11 @@ impl App {
                     self.shell_done(running, result);
                 }
             }
+            Update::ShellStopFailed { run_id } => {
+                if let Some(running) = self.shell.as_mut().filter(|r| r.run_id == run_id) {
+                    running.stopping = false;
+                }
+            }
             Update::Notice(text) => {
                 self.notices.push(text);
             }
@@ -5183,6 +5188,8 @@ impl App {
         self.prompt = None;
         self.snapshot = None;
         self.runs = Runs::default();
+        self.shell = None;
+        self.shell_runs.clear();
         self.window_floor = 0;
         self.history_floor = 0;
         self.load_more = false;

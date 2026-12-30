@@ -285,6 +285,58 @@ impl ScheduleWakeup {
             },
         };
         let branch = context.branch_id;
+        if stop {
+            let repeat = self
+                .tree
+                .get(&branch)
+                .and_then(|handle| handle.service::<RepeatLoop>())
+                .map_err(|error| match error {
+                    AgentError::Reloading(_) => HostError::Cancelled(CAPABILITY_RELOADING.into()),
+                    error => HostError::failed(error.to_string()),
+                })?;
+            let _held = repeat.hold().await;
+            let Some(looped) = repeat.current() else {
+                return Ok(ToolResult::error(text::NO_LOOP));
+            };
+            if let Some(queued) = looped.queued {
+                let queue = self
+                    .tree
+                    .get(&branch)
+                    .and_then(|handle| handle.service::<InputQueue>())
+                    .map_err(|error| match error {
+                        AgentError::Reloading(_) => {
+                            HostError::Cancelled(CAPABILITY_RELOADING.into())
+                        }
+                        error => HostError::failed(error.to_string()),
+                    })?;
+                if let Ok((Withdrawal::Deleted { sequence }, _)) = queue
+                    .withdraw(
+                        InputWithdrawData {
+                            input_id: queued.input_id,
+                            reason: Some("The loop was stopped".into()),
+                        },
+                        None,
+                    )
+                    .await
+                {
+                    repeat.wrote(sequence);
+                    if queued.set {
+                        return Ok(ToolResult::text(text::ENDED.to_owned()));
+                    }
+                }
+            }
+            return match self
+                .tree
+                .input(branch.clone(), text::clear(&branch, End::Model, &reason))
+                .await
+            {
+                Ok(event) => {
+                    repeat.wrote(event.sequence);
+                    Ok(ToolResult::text(text::ENDED.to_owned()))
+                }
+                Err(error) => Ok(ToolResult::error(error.to_string())),
+            };
+        }
         let looped = current(&self.tree, &branch).map_err(|error| match error {
             AgentError::Reloading(_) => HostError::Cancelled(CAPABILITY_RELOADING.into()),
             error => HostError::failed(error.to_string()),
@@ -292,26 +344,17 @@ impl ScheduleWakeup {
         let Some(looped) = looped else {
             return Ok(ToolResult::error(text::NO_LOOP));
         };
-        let (input, result) = if stop {
-            (
-                text::clear(&branch, End::Model, &reason),
-                text::ENDED.to_owned(),
-            )
-        } else {
-            if let Some(every) = looped.every {
-                return Ok(ToolResult::error(text::fixed(every)));
-            }
-            let Some(delay) = delay else {
-                return Ok(ToolResult::error(text::INVALID));
-            };
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_millis() as u64);
-            (
-                text::wake(&branch, now + delay * 1_000, delay, &reason),
-                text::scheduled(delay),
-            )
+        if let Some(every) = looped.every {
+            return Ok(ToolResult::error(text::fixed(every)));
+        }
+        let Some(delay) = delay else {
+            return Ok(ToolResult::error(text::INVALID));
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let input = text::wake(&branch, now + delay * 1_000, delay, &reason);
+        let result = text::scheduled(delay);
         match self.tree.input(branch.clone(), input).await {
             Ok(event) => {
                 if let Ok(handle) = self.tree.get(&branch)

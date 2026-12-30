@@ -1211,6 +1211,10 @@ pub enum Update {
         run_id: String,
         result: Result<ShellResult, String>,
     },
+    /// `shell.stop` for `run_id` failed, so the UI may allow stopping again.
+    ShellStopFailed {
+        run_id: String,
+    },
     /// A report to commit as a status block; `warning` colours it.
     Report {
         text: String,

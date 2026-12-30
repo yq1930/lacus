@@ -265,13 +265,13 @@ struct Worker {
     catalog_request: Option<(u64, String, bool, SessionsScope)>,
     /// When the next snapshot goes out; set by the first unpublished change.
     publish_at: Option<tokio::time::Instant>,
-    /// The `shell.run` in flight: its request id and run id.
-    shell: Option<(u64, String)>,
+    /// The `shell.run` in flight: its request id, owning session id, and run id.
+    shell: Option<(u64, String, String)>,
     /// This interface's id in the daemon's UI registry (`ui.attach`), when
     /// the daemon keeps one.
     ui_id: Option<String>,
-    /// `shell.stop` requests awaiting their replies.
-    shell_stops: Vec<u64>,
+    /// `shell.stop` requests awaiting their replies: `(request_id, run_id)`.
+    shell_stops: Vec<(u64, String)>,
     /// The model the session adopted, for the preference commands.
     model: Option<Configuration>,
     model_session: Option<String>,
@@ -939,7 +939,17 @@ impl Worker {
             .find(|entry| entry.id == model.model_id)
     }
 
+    async fn stop_detached_shell(&mut self) {
+        if let Some((_, owner, run_id)) = self.shell.take()
+            && !owner.is_empty()
+        {
+            let params = json!({"sessionId": owner, "runId": run_id});
+            let _ = self.client.send("shell.stop", params).await;
+        }
+    }
+
     async fn attach(&mut self, session_id: String, kind: SwitchKind) -> crate::Result<()> {
+        self.stop_detached_shell().await;
         let attached_session = self.invalidate_projection();
         self.enter(session_id, None, kind, attached_session).await
     }
@@ -1263,6 +1273,7 @@ impl Worker {
             // Home, not a Session: the first message creates one.
             Command::NewSession => {
                 if !self.session_id.is_empty() {
+                    self.stop_detached_shell().await;
                     self.parked = self.invalidate_projection();
                     self.send(Update::Permissions(Ok(
                         lacus_agent_types::PermissionPolicy {
@@ -1710,7 +1721,7 @@ impl Worker {
                     "mode": if private { "private" } else { "record" },
                 });
                 match self.client.send("shell.run", params).await {
-                    Ok(id) => self.shell = Some((id, run_id)),
+                    Ok(id) => self.shell = Some((id, self.session_id.clone(), run_id)),
                     Err(error) => self.send(Update::ShellDone {
                         run_id,
                         result: Err(error.to_string()),
@@ -1718,10 +1729,19 @@ impl Worker {
                 }
             }
             Command::ShellStop { run_id } => {
-                let params = json!({"sessionId": self.session_id, "runId": run_id});
+                let target_session = self
+                    .shell
+                    .as_ref()
+                    .filter(|(_, _, active_run)| active_run == &run_id)
+                    .map(|(_, sid, _)| sid.as_str())
+                    .unwrap_or(self.session_id.as_str());
+                let params = json!({"sessionId": target_session, "runId": run_id});
                 match self.client.send("shell.stop", params).await {
-                    Ok(id) => self.shell_stops.push(id),
-                    Err(error) => self.send(Update::Notice(error.to_string())),
+                    Ok(id) => self.shell_stops.push((id, run_id)),
+                    Err(error) => {
+                        self.send(Update::ShellStopFailed { run_id });
+                        self.send(Update::Notice(error.to_string()));
+                    }
                 }
             }
             Command::Mcp(args) => {
@@ -2233,16 +2253,19 @@ impl Worker {
                     && self
                         .shell
                         .as_ref()
-                        .is_some_and(|(request, _)| params["id"].as_u64() == Some(*request)) =>
+                        .is_some_and(|(request, _, _)| params["id"].as_u64() == Some(*request)) =>
             {
-                let run_id = self.shell.as_ref().expect("shell run").1.clone();
-                let data = &params["data"];
-                if let Some(text) = data["text"].as_str() {
-                    self.send(Update::ShellProgress {
-                        run_id,
-                        text: text.to_owned(),
-                        skipped: data["skipped"].as_u64().unwrap_or(0),
-                    });
+                let (_, owner, run_id) = self.shell.as_ref().expect("shell run");
+                if owner == &self.session_id {
+                    let run_id = run_id.clone();
+                    let data = &params["data"];
+                    if let Some(text) = data["text"].as_str() {
+                        self.send(Update::ShellProgress {
+                            run_id,
+                            text: text.to_owned(),
+                            skipped: data["skipped"].as_u64().unwrap_or(0),
+                        });
+                    }
                 }
             }
             "session.event" => {
@@ -3962,9 +3985,10 @@ impl Worker {
             }
             return Ok(());
         }
-        if let Some(index) = self.shell_stops.iter().position(|stop| *stop == id) {
-            self.shell_stops.remove(index);
+        if let Some(index) = self.shell_stops.iter().position(|(stop, _)| *stop == id) {
+            let (_, run_id) = self.shell_stops.remove(index);
             if let Err(error) = result {
+                self.send(Update::ShellStopFailed { run_id });
                 self.send(Update::Notice(format!("Shell stop: {error}")));
             }
             return Ok(());
@@ -3972,9 +3996,12 @@ impl Worker {
         if self
             .shell
             .as_ref()
-            .is_some_and(|(request, _)| *request == id)
+            .is_some_and(|(request, _, _)| *request == id)
         {
-            let (_, run_id) = self.shell.take().expect("shell run");
+            let (_, owner, run_id) = self.shell.take().expect("shell run");
+            if owner != self.session_id {
+                return Ok(());
+            }
             let result = result
                 .map_err(|error| match app_error(&error) {
                     Some("operation_interrupted") => {

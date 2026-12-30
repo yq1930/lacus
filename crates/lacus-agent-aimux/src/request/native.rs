@@ -140,10 +140,17 @@ pub(super) fn apply(
         if let Some(include) = reasoning.include_thoughts {
             thinking.insert("includeThoughts".into(), json!(include));
         }
-        if *kind == ProviderKind::Anthropic
-            && (reasoning.enabled.is_some() || reasoning.budget_tokens.is_some())
-        {
-            thinking.insert("type".into(), json!("enabled"));
+        if *kind == ProviderKind::Anthropic {
+            if reasoning.budget_tokens.is_some() {
+                thinking.insert("type".into(), json!("enabled"));
+            } else if reasoning.enabled.is_some() {
+                let thinking_type = if anthropic_supports_adaptive_thinking(&request.model_id) {
+                    "adaptive"
+                } else {
+                    "enabled"
+                };
+                thinking.insert("type".into(), json!(thinking_type));
+            }
         }
     }
     match kind {

@@ -290,7 +290,7 @@ fn show(app: &AppHandle, quick: &WebviewWindow) {
 
 /// Hides the box; the keyboard goes back to the app in front, which never
 /// stopped being the active one.
-fn put_away(quick: &WebviewWindow) {
+pub(crate) fn put_away(quick: &WebviewWindow) {
     quick
         .app_handle()
         .state::<Arc<Desktop>>()
@@ -410,7 +410,7 @@ pub fn discard(app: &AppHandle) {
 }
 
 /// Whether `window` is the box, showing the local service's page.
-fn is_quick(app: &AppHandle, window: &WebviewWindow) -> Result<bool, String> {
+pub(crate) fn is_quick(app: &AppHandle, window: &WebviewWindow) -> Result<bool, String> {
     let url = window.url().map_err(|error| error.to_string())?;
     Ok(window.label() == LABEL && app.state::<Arc<Desktop>>().service.in_workspace(&url))
 }

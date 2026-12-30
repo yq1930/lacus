@@ -1395,6 +1395,7 @@ fn fork_prefix_has_wire_thinking(
                 .iter()
                 .rposition(|msg| {
                     msg.role == Role::User
+                        && !crate::context_model::is_runtime_injected_message(msg)
                         && match &msg.content {
                             MessageContent::Text(_) => true,
                             MessageContent::Parts(parts) => parts

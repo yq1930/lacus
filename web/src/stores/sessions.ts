@@ -4,6 +4,7 @@ import { readAck, readCreate, readRenamedTitle, readSummaries } from "../rpc/rea
 import { obj, str } from "../rpc/read-core"
 import { translate } from "../i18n"
 import type { ModelId, SessionSummary } from "../rpc/protocol"
+import { useChatStore } from "./chat"
 import { useConnectionStore } from "./connection"
 import { useEnvironmentsStore } from "./environments"
 import { useGitStore } from "./git"
@@ -233,6 +234,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     if (ui.splitSessionId === sessionId) ui.closeSplit()
     if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
     ui.resetSessionTabs(sessionId)
+    useChatStore().forget(sessionId)
   }
 
   async function remove(sessionId: string): Promise<void> {

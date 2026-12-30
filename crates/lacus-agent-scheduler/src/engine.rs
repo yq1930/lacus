@@ -465,10 +465,20 @@ async fn report(shared: &Arc<Shared>, run: Run) -> Result<(), SchedulerError> {
         "rawBlocks": [{"text": text}],
         "content": [],
     });
-    let failure = match sessions(shared.sessions.as_ref(), "input", args).await {
-        Err(_) => "bridge_error".to_owned(),
-        Ok(Err(code)) => code,
-        Ok(Ok(_)) => return Ok(()),
+    let reload_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let failure = loop {
+        match sessions(shared.sessions.as_ref(), "input", args.clone()).await {
+            Err(_) => break "bridge_error".to_owned(),
+            Ok(Err(code))
+                if is_reloading(&code) && std::time::Instant::now() < reload_deadline =>
+            {
+                if !shared.pause(POLL).await {
+                    return Err(unloading());
+                }
+            }
+            Ok(Err(code)) => break code,
+            Ok(Ok(_)) => return Ok(()),
+        }
     };
     let run_id = run.run_id.clone();
     update_run(shared, &run_id, move |run| {

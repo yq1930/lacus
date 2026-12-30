@@ -1738,9 +1738,6 @@ fn strip_reasoning(
     });
     if let Some(end) = cache_prefix_end.as_mut() {
         *end = end.saturating_sub(removed_before_end);
-        if *end == 0 {
-            *cache_prefix_end = None;
-        }
     }
     if let Some(user) = last_user_idx.as_mut() {
         *user = user.saturating_sub(removed_before_user);
@@ -1819,9 +1816,6 @@ fn strip_prior_turn_reasoning(
     });
     if let Some(end) = cache_prefix_end.as_mut() {
         *end = end.saturating_sub(removed_before_end);
-        if *end == 0 {
-            *cache_prefix_end = None;
-        }
     }
 }
 

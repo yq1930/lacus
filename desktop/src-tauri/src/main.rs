@@ -156,6 +156,16 @@ fn main() {
             label,
             event: WindowEvent::CloseRequested { api, .. },
             ..
+        } if label == quick::LABEL => {
+            api.prevent_close();
+            if let Some(window) = app.get_webview_window(quick::LABEL) {
+                quick::put_away(&window);
+            }
+        }
+        RunEvent::WindowEvent {
+            label,
+            event: WindowEvent::CloseRequested { api, .. },
+            ..
         } if label.starts_with(ssh::PREFIX) => {
             if quit::confirm_close(app, &label) {
                 api.prevent_close();

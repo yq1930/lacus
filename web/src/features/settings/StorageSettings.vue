@@ -9,6 +9,7 @@ import { useSettingsText } from "../../i18n/settings-general"
 import { readAck } from "../../rpc/read"
 import { formatBytes, readStorageUsage, STORAGE_PARTS, type StoragePart, type StorageSession, type StorageUsage, type StorageWorktree } from "../../rpc/storage"
 import { useConnectionStore } from "../../stores/connection"
+import { useGitStore } from "../../stores/git"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import GeneralSettingsStatus from "./GeneralSettingsStatus.vue"
@@ -39,6 +40,7 @@ const PART_TEXT: Record<StoragePart, { name: Bilingual; note: Bilingual }> = {
 const s = useSettingsText()
 const { locale } = useI18n()
 const connection = useConnectionStore()
+const git = useGitStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const id = useId()
@@ -198,6 +200,7 @@ async function removeWorktrees(list: readonly WorktreeView[], discard: boolean):
       if (unmounted) break
       removed += 1
       freed += worktree.bytes
+      delete git.places[worktree.path]
       sessions.forgetWorkspace(worktree.path)
       archive.push(...worktree.sessions.filter((session) => !session.archived).map((session) => session.sessionId))
     }

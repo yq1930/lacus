@@ -903,10 +903,16 @@ impl SessionState {
             }
         };
         tokio::time::sleep(SETTLE).await;
-        Ok(ToolResult::text(format!(
-            "{done}\n\n{}",
-            self.list_window(app).await?
-        )))
+        match self.list_window(app.clone()).await {
+            Ok(window) => Ok(ToolResult::text(format!("{done}\n\n{window}"))),
+            Err(error) => {
+                self.windows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&app.bundle_id);
+                Ok(ToolResult::text(format!("{done}\n\n{error}")))
+            }
+        }
     }
 
     async fn snapshot(&self, app: AppInfo) -> Result<ToolResult, String> {

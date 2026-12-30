@@ -3055,7 +3055,9 @@ impl BranchOwner {
         {
             let mut gaps = Vec::new();
             if self.is_member
-                && !snapshot.task_code_files.is_empty()
+                && (!snapshot.task_code_files.is_empty()
+                    || snapshot.task_had_exec_or_external_mutation
+                    || snapshot.total_tool_calls > 0)
                 && let Some((branch_name, dirty_count)) =
                     detect_uncommitted_member_worktree(Path::new(&self.cwd), &self.stop).await
             {

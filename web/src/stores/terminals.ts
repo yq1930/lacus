@@ -111,11 +111,21 @@ export const useTerminalsStore = defineStore("terminals", () => {
     return load(sessionId)
   }
 
+  const resetSeq = new Map<string, number>()
+
   async function open(sessionId: string, cwd: string): Promise<void> {
+    const seq = resetSeq.get(sessionId) ?? 0
+    const instanceId = connection.hello?.instanceId
     bumpMutation(sessionId)
     const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd, cols: 80, rows: 24 }, readOpenedTerminal)
-    const seq = bumpMutation(sessionId)
-    localOpenedSeq.set(terminalKey(sessionId, terminal.terminalId), seq)
+    if ((resetSeq.get(sessionId) ?? 0) !== seq || connection.hello?.instanceId !== instanceId) {
+      if (connection.hello?.instanceId === instanceId) {
+        void connection.client.call("terminal.close", { terminalId: terminal.terminalId }, readAck).catch(() => {})
+      }
+      return
+    }
+    const mutSeq = bumpMutation(sessionId)
+    localOpenedSeq.set(terminalKey(sessionId, terminal.terminalId), mutSeq)
     const terminals = bySession.value[sessionId] ?? []
     const existing = terminals.findIndex((item) => item.terminalId === terminal.terminalId)
     const next = existing === -1 ? [...terminals, terminal] : terminals.map((item, index) => index === existing ? terminal : item)
@@ -190,17 +200,21 @@ export const useTerminalsStore = defineStore("terminals", () => {
   }
 
   async function close(sessionId: string, terminalId: string): Promise<void> {
+    const seq = resetSeq.get(sessionId) ?? 0
+    const instanceId = connection.hello?.instanceId
     bumpMutation(sessionId)
     try {
       await connection.client.call("terminal.close", { terminalId }, readAck)
     } catch (cause) {
       if (!(cause instanceof RpcError && cause.appError === "terminal_unknown")) throw cause
     }
+    if ((resetSeq.get(sessionId) ?? 0) !== seq || connection.hello?.instanceId !== instanceId) return
     forget(sessionId, terminalId)
   }
 
   /** Releases cached terminal state and output buffers when a Session closes or is deleted. */
   function reset(sessionId: string): void {
+    resetSeq.set(sessionId, (resetSeq.get(sessionId) ?? 0) + 1)
     const terminals = bySession.value[sessionId] ?? []
     if (terminals.length > 0) {
       const nextAliases = { ...aliases.value }

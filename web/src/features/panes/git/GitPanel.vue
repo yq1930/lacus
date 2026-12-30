@@ -132,6 +132,7 @@ const onGitTreeKeydown = useDiffListKeyboard({
 })
 const committing = ref(false)
 const generatingCommit = ref(false)
+const submitting = ref(false)
 const pending = ref<string>()
 const expanded = ref<Record<string, boolean>>({})
 const diffs = ref<Record<string, DiffState>>({})
@@ -978,6 +979,7 @@ watch(cwd, () => {
   pending.value = undefined
   committing.value = false
   generatingCommit.value = false
+  submitting.value = false
   removing.value = false
   syncing.value = undefined
   treeFilter.value = ""
@@ -994,6 +996,7 @@ watch(() => props.sessionId, () => {
   pending.value = undefined
   committing.value = false
   generatingCommit.value = false
+  submitting.value = false
   removing.value = false
   syncing.value = undefined
 }, { flush: "sync" })
@@ -1196,20 +1199,34 @@ async function copyPath(path: string): Promise<void> {
 }
 
 async function createPullRequest(): Promise<void> {
+  if (submitting.value || unmounted || connection.phase !== "connected") return
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  submitting.value = true
   try {
-    await chat.submit(props.sessionId, MAIN_BRANCH, t(gitlab.value ? "git.createMrPrompt" : "git.createPrPrompt"))
+    await chat.submit(sessionId, MAIN_BRANCH, t(gitlab.value ? "git.createMrPrompt" : "git.createPrPrompt"))
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("command.failed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("command.failed"), description: message(cause) })
+  } finally {
+    if (stillCurrent(sessionId, directory, token)) submitting.value = false
   }
 }
 
 async function fix(): Promise<void> {
+  if (submitting.value || unmounted || connection.phase !== "connected") return
   const found = pullRequest.value?.available === true ? pullRequest.value.pullRequest : null
   if (found === null || failed.value === undefined) return
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  submitting.value = true
   try {
-    await requestFix(props.sessionId, found, failed.value)
+    await requestFix(sessionId, found, failed.value)
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("command.failed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: t("command.failed"), description: message(cause) })
+  } finally {
+    if (stillCurrent(sessionId, directory, token)) submitting.value = false
   }
 }
 
@@ -1559,12 +1576,12 @@ async function removeWorktree(): Promise<void> {
         </ul>
         <div v-if="pullRequest.pullRequest.state === 'open'" class="git-fix">
           <label class="ui-choice git-auto-fix"><button type="button" role="switch" class="ui-switch" :aria-checked="autoFixOn(sessionId)" @click="setAutoFix(sessionId, !autoFixOn(sessionId))" />{{ t("git.autoFix") }}</label>
-          <button v-if="failed" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="running || connection.phase !== 'connected'" @click="fix"><Wrench aria-hidden="true" />{{ t("git.fix") }}</button>
+          <button v-if="failed" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="running || submitting || connection.phase !== 'connected'" @click="fix"><Wrench aria-hidden="true" />{{ t("git.fix") }}</button>
         </div>
       </template>
       <template v-else>
         <p class="git-note">{{ t(gitlab ? "git.noMergeRequest" : "git.noPullRequest") }}</p>
-        <button v-if="status.branch" type="button" class="ui-button git-action" data-variant="secondary" data-size="sm" :disabled="running || connection.phase !== 'connected'" @click="createPullRequest">{{ t(gitlab ? "git.createMr" : "git.createPr") }}</button>
+        <button v-if="status.branch" type="button" class="ui-button git-action" data-variant="secondary" data-size="sm" :disabled="running || submitting || connection.phase !== 'connected'" @click="createPullRequest">{{ t(gitlab ? "git.createMr" : "git.createPr") }}</button>
       </template>
     </section>
 

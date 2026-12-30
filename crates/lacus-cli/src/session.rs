@@ -907,6 +907,9 @@ async fn wait_turn(
                 }
                 run.request = None;
                 if retained {
+                    if run.stop.is_none() {
+                        run.stopping = false;
+                    }
                     display.record(&format!("[shell interrupted] Run {} may still be running. Record-mode output may still be recorded. Ctrl+C stops it.", run.run_id))?;
                 } else if run.stop.is_none() {
                     shell = None;

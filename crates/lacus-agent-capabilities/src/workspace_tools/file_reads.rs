@@ -613,7 +613,7 @@ impl FileReads {
     pub(crate) async fn externally_modified_paths(&self, cwd: &Path) -> Vec<String> {
         const MAX_REPORTED: usize = 8;
         const HASH_VERIFY_LIMIT: u64 = 2 * 1024 * 1024;
-        let tracked: Vec<(PathBuf, FileStat, [u8; 32], Option<FileStat>)> = {
+        let tracked: Vec<(PathBuf, FileStat, [u8; 32], u64, Option<FileStat>)> = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             state
                 .bindings
@@ -624,6 +624,7 @@ impl FileReads {
                             path.clone(),
                             stat,
                             binding.text.raw_revision,
+                            binding.established,
                             state.reported_external_stats.get(path).copied(),
                         )
                     })
@@ -634,17 +635,32 @@ impl FileReads {
             return Vec::new();
         }
         let cwd = cwd.to_path_buf();
-        let (found, unchanged_stats): (
+        let (found, deleted, unchanged_stats): (
             Vec<(PathBuf, [u8; 32], FileStat, String)>,
+            Vec<(PathBuf, FileStat, [u8; 32], u64, String)>,
             Vec<(PathBuf, [u8; 32], FileStat)>,
         ) =
             tokio::task::spawn_blocking(move || {
                 use sha2::{Digest, Sha256};
                 let mut changed = Vec::new();
+                let mut deleted = Vec::new();
                 let mut unchanged = Vec::new();
-                for (path, old_stat, old_rev, last_reported) in tracked {
-                    let Ok(meta) = std::fs::metadata(&path) else {
-                        continue;
+                for (path, old_stat, old_rev, old_established, last_reported) in tracked {
+                    let meta = match std::fs::metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            let display = path
+                                .strip_prefix(&cwd)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .into_owned();
+                            deleted.push((path, old_stat, old_rev, old_established, display));
+                            if changed.len() + deleted.len() >= MAX_REPORTED {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
                     };
                     let Some(now_stat) = FileStat::from_metadata(&meta) else {
                         continue;
@@ -667,15 +683,15 @@ impl FileReads {
                         .to_string_lossy()
                         .into_owned();
                     changed.push((path, old_rev, now_stat, display));
-                    if changed.len() >= MAX_REPORTED {
+                    if changed.len() + deleted.len() >= MAX_REPORTED {
                         break;
                     }
                 }
-                (changed, unchanged)
+                (changed, deleted, unchanged)
             })
             .await
             .unwrap_or_default();
-        if found.is_empty() && unchanged_stats.is_empty() {
+        if found.is_empty() && deleted.is_empty() && unchanged_stats.is_empty() {
             return Vec::new();
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -686,7 +702,7 @@ impl FileReads {
                 binding.stat = Some(now_stat);
             }
         }
-        let mut display_paths = Vec::with_capacity(found.len());
+        let mut display_paths = Vec::with_capacity(found.len() + deleted.len());
         for (path, old_rev, now_stat, display) in found {
             let Some(binding) = state.bindings.get_mut(&path) else {
                 continue;
@@ -705,6 +721,26 @@ impl FileReads {
             state.reported_external_stats.insert(path, now_stat);
             state.superseded_calls.extend(old_calls);
             display_paths.push(display);
+        }
+        for (path, old_stat, old_rev, old_established, display) in deleted {
+            let matches = state.bindings.get(&path).is_some_and(|binding| {
+                binding.text.raw_revision == old_rev
+                    && binding.stat == Some(old_stat)
+                    && binding.established == old_established
+            });
+            if !matches {
+                continue;
+            }
+            if let Some(binding) = state.bindings.remove(&path) {
+                let old_calls: Vec<String> = binding
+                    .windows
+                    .into_iter()
+                    .flat_map(|window| window.source_calls)
+                    .collect();
+                state.superseded_calls.extend(old_calls);
+            }
+            state.reported_external_stats.remove(&path);
+            display_paths.push(format!("{display} (deleted)"));
         }
         display_paths.sort();
         display_paths
@@ -1332,7 +1368,7 @@ fn covered_sources_in_binding(
     limit: u64,
     total_lines: u64,
     latest_compaction: Option<(u64, Option<u64>)>,
-) -> Option<(Vec<String>, u64)> {
+) -> Option<(Vec<String>, u64, bool)> {
     let windows: Vec<&ReadWindow> = binding
         .windows
         .iter()
@@ -1344,57 +1380,71 @@ fn covered_sources_in_binding(
     if windows.is_empty() {
         return None;
     }
-    if total_lines == 0 {
-        if offset != 1 {
+    let cover = |pool: &[&ReadWindow]| -> Option<(Vec<String>, u64)> {
+        if pool.is_empty() {
             return None;
         }
-        let mut calls = Vec::new();
-        let mut min_established = u64::MAX;
-        for window in windows {
-            if window.offset == 1 && window.limit == 0 {
-                min_established = min_established.min(window.established);
-                calls.extend(window.source_calls.iter().cloned());
+        if total_lines == 0 {
+            if offset != 1 {
+                return None;
             }
-        }
-        if calls.is_empty() {
-            return None;
-        }
-        calls.sort();
-        calls.dedup();
-        return Some((calls, min_established));
-    }
-    let mut intervals: Vec<(u64, u64, &ReadWindow)> = windows
-        .into_iter()
-        .map(|window| {
-            (
-                window.offset,
-                window.offset.saturating_add(window.limit),
-                window,
-            )
-        })
-        .collect();
-    intervals.sort_unstable_by_key(|(start, stop, _)| (*start, *stop));
-    let end = offset.saturating_add(limit);
-    let mut cursor = offset;
-    let mut calls = Vec::new();
-    let mut min_established = u64::MAX;
-    for (start, stop, window) in intervals {
-        if stop <= cursor {
-            continue;
-        }
-        if start > cursor {
-            return None;
-        }
-        cursor = cursor.max(stop);
-        min_established = min_established.min(window.established);
-        calls.extend(window.source_calls.iter().cloned());
-        if cursor >= end {
+            let mut calls = Vec::new();
+            let mut min_established = u64::MAX;
+            for window in pool {
+                if window.offset == 1 && window.limit == 0 {
+                    min_established = min_established.min(window.established);
+                    calls.extend(window.source_calls.iter().cloned());
+                }
+            }
+            if calls.is_empty() {
+                return None;
+            }
             calls.sort();
             calls.dedup();
             return Some((calls, min_established));
         }
+        let mut intervals: Vec<(u64, u64, &ReadWindow)> = pool
+            .iter()
+            .map(|window| {
+                (
+                    window.offset,
+                    window.offset.saturating_add(window.limit),
+                    *window,
+                )
+            })
+            .collect();
+        intervals.sort_unstable_by_key(|(start, stop, _)| (*start, *stop));
+        let end = offset.saturating_add(limit);
+        let mut cursor = offset;
+        let mut calls = Vec::new();
+        let mut min_established = u64::MAX;
+        for (start, stop, window) in intervals {
+            if stop <= cursor {
+                continue;
+            }
+            if start > cursor {
+                return None;
+            }
+            cursor = cursor.max(stop);
+            min_established = min_established.min(window.established);
+            calls.extend(window.source_calls.iter().cloned());
+            if cursor >= end {
+                calls.sort();
+                calls.dedup();
+                return Some((calls, min_established));
+            }
+        }
+        None
+    };
+    let exact_windows: Vec<&ReadWindow> = windows
+        .iter()
+        .copied()
+        .filter(|window| window.exact_line_numbers)
+        .collect();
+    if let Some((calls, min_established)) = cover(&exact_windows) {
+        return Some((calls, min_established, true));
     }
-    None
+    cover(&windows).map(|(calls, min_established)| (calls, min_established, false))
 }
 
 fn apply_hydrated_records(
@@ -1474,18 +1524,20 @@ fn apply_hydrated_records(
                     && !matches!(encoding, TextEncoding::Legacy { .. })
                     && let Some(previous) = &previous
                     && let Some(old_lines) = previous.total_lines
-                    && let Some((mut sources, min_established)) = covered_sources_in_binding(
-                        previous,
-                        &previous.text.encoding,
-                        1,
-                        old_lines,
-                        old_lines,
-                        latest_compaction,
-                    ) {
+                    && let Some((mut sources, min_established, all_exact)) =
+                        covered_sources_in_binding(
+                            previous,
+                            &previous.text.encoding,
+                            1,
+                            old_lines,
+                            old_lines,
+                            latest_compaction,
+                        )
+                {
                     sources.push(record.call_id.clone());
                     sources.sort();
                     sources.dedup();
-                    Some((old_lines, sources, min_established))
+                    Some((old_lines, sources, min_established, all_exact))
                 } else {
                     None
                 };
@@ -1503,7 +1555,7 @@ fn apply_hydrated_records(
                     binding.total_lines = Some(lines);
                 }
                 if !state.pruned_calls.contains(&record.call_id)
-                    && let Some((old_lines, sources, min_established)) = record_sources
+                    && let Some((old_lines, sources, min_established, all_exact)) = record_sources
                     && !sources
                         .iter()
                         .any(|source| state.pruned_calls.contains(source))
@@ -1516,7 +1568,7 @@ fn apply_hydrated_records(
                             limit: edit.lines.unwrap_or(old_lines),
                             encoding,
                             established: min_established,
-                            exact_line_numbers: edit.lines == Some(old_lines),
+                            exact_line_numbers: all_exact && edit.lines == Some(old_lines),
                             source_calls: sources,
                         },
                     );

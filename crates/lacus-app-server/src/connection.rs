@@ -719,6 +719,7 @@ impl Connection {
         let usage = if let Some(session_id) = session_id {
             match rpc.index.acquire(session_id).await {
                 Ok(usage) => Some(usage),
+                Err(AgentError::Closed(_)) if matches!(call, Call::Close(_)) => None,
                 Err(error) => return Some(Err(RpcError::from(error))),
             }
         } else {

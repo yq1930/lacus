@@ -1,4 +1,4 @@
-import { onBeforeUnmount } from "vue"
+import { onBeforeUnmount, onScopeDispose } from "vue"
 import { useI18n } from "vue-i18n"
 import { useChatStore } from "../stores/chat"
 import { useFilesStore } from "../stores/files"
@@ -39,15 +39,25 @@ export function useToolPanes(): void {
   const terminals = useTerminalsStore()
   const previews = usePreviewsStore()
   const toast = useToastStore()
+  let disposed = false
+  onScopeDispose(() => { disposed = true })
+
+  function isAlive(sessionId: string): boolean {
+    if (disposed) return false
+    const view = chat.views[sessionId]
+    return view !== undefined && view.status !== "closed"
+  }
 
   async function showTerminal(sessionId: string, name: string | undefined, started = false): Promise<void> {
     // A terminal the model just started is listed first: a Terminal tab that shows no terminal opens a shell of its own.
     if (started && terminals.available) await terminals.reload(sessionId).catch(() => undefined)
+    if (!isAlive(sessionId)) return
     if (name === undefined || !terminals.available) {
       panes.reveal(sessionId, "terminal")
       return
     }
     await terminals.load(sessionId)
+    if (!isAlive(sessionId)) return
     panes.reveal(sessionId, "terminal")
     const open = terminals.bySession[sessionId] ?? []
     // As the tool names one: by its id, else by its title, else by its title in any case.
@@ -88,8 +98,11 @@ export function useToolPanes(): void {
       case "preview": {
         const url = text(input, "url")
         const page = url === undefined ? undefined : localUrl(url)
-        if (page === undefined) panes.reveal(sessionId, "preview")
-        else await previews.show(sessionId, page, undefined, false)
+        if (page === undefined) {
+          if (isAlive(sessionId)) panes.reveal(sessionId, "preview")
+        } else {
+          await previews.show(sessionId, page, undefined, false, () => isAlive(sessionId))
+        }
         return
       }
       default: {

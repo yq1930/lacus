@@ -269,17 +269,21 @@ async function saveDraft(): Promise<void> {
 }
 
 async function remove(row: HookRow): Promise<void> {
+  if (unmounted || busy.value) return
   if (await confirm.value?.open(s("Delete this hook?", "删除这个钩子？"), { confirmLabel: s("Delete", "删除"), detail: row.command }) !== true) return
+  if (unmounted || busy.value) return
   const document = catalog.value?.userDocument
   if (!document) return
   const place = placeNow(row)
   if (place === undefined) {
-    error.value = s("This hook was changed or deleted elsewhere. The list was reloaded; check it before trying again.", "这个钩子在别处被修改或删除了。列表已重新载入，请检查后再试。")
-    await readCatalog().catch(() => undefined)
+    if (!unmounted) {
+      error.value = s("This hook was changed or deleted elsewhere. The list was reloaded; check it before trying again.", "这个钩子在别处被修改或删除了。列表已重新载入，请检查后再试。")
+      await readCatalog().catch(() => undefined)
+    }
     return
   }
   const removed = await run(() => save(withoutHandler(document, place)))
-  if (removed && editing.value?.event === place.event && editing.value.group === place.group && editing.value.index === place.index) finishEditing()
+  if (!unmounted && removed && editing.value?.event === place.event && editing.value.group === place.group && editing.value.index === place.index) finishEditing()
 }
 
 async function setAllDisabled(disabled: boolean): Promise<void> {

@@ -1203,10 +1203,19 @@ impl Reading {
         let mut operands: Vec<&str> = vec![];
         let mut named: Vec<&str> = vec![];
         let mut pattern_named = false;
+        let mut end_of_options = false;
         let mut index = 0;
         while index < args.len() {
             let word = args[index].as_str();
             index += 1;
+            if !end_of_options && word == "--" {
+                end_of_options = true;
+                continue;
+            }
+            if end_of_options {
+                operands.push(word);
+                continue;
+            }
             let (value, role) = match self.take(word) {
                 Taken::Operand => {
                     operands.push(word);
@@ -1519,6 +1528,7 @@ fn tokenize_shell_command(command: &str) -> Vec<String> {
                     end_word(&mut tokens, &mut current, &mut target);
                 }
             }
+            '&' if target && current.is_empty() => continue,
             ';' | '|' | '&' => break,
             _ => current.push(ch),
         }
@@ -2413,14 +2423,11 @@ pub(crate) fn looks_like_interactive_prompt(tail: &str) -> Option<&'static str> 
         return None;
     }
     let lower = last_line.to_ascii_lowercase();
-    let ends_prompt_char = lower.ends_with('?')
-        || lower.ends_with(':')
-        || lower.ends_with(']')
-        || lower.ends_with(')');
-    if lower.contains("[y/n]")
-        || lower.contains("(y/n)")
-        || lower.contains("(yes/no)")
-        || lower.contains("[yes/no]")
+    let trimmed_yn = lower.trim_end_matches([' ', '\t', ':', '?', '.']);
+    if trimmed_yn.ends_with("[y/n]")
+        || trimmed_yn.ends_with("(y/n)")
+        || trimmed_yn.ends_with("(yes/no)")
+        || trimmed_yn.ends_with("[yes/no]")
     {
         return Some("confirmation prompt ([y/n])");
     }
@@ -2430,10 +2437,13 @@ pub(crate) fn looks_like_interactive_prompt(tail: &str) -> Option<&'static str> 
     if lower.contains("(use arrow keys)") || lower.contains("select an option") {
         return Some("interactive TUI menu");
     }
-    if !ends_prompt_char {
-        return None;
-    }
-    if lower.contains("passphrase") || lower.ends_with("password:") || lower.contains("enter password") {
+    if (lower.ends_with(':') || lower.ends_with('?'))
+        && !lower.contains("no passphrase")
+        && !lower.contains("without passphrase")
+        && (lower.contains("passphrase")
+            || lower.ends_with("password:")
+            || lower.contains("enter password"))
+    {
         return Some("password/passphrase prompt");
     }
     if (lower.starts_with("overwrite ") || lower.contains("do you want to continue") || lower.contains("are you sure you want to continue") || lower.contains("proceed?"))

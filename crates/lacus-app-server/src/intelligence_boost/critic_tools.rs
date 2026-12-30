@@ -1120,10 +1120,18 @@ fn collect_workspace_files(
     root: &Path,
     start: &Path,
     focus_files: &[String],
+    filter: Option<&str>,
     deadline: Instant,
 ) -> CollectedFiles {
     if start.is_file() {
-        if let Ok(meta) = std::fs::symlink_metadata(start)
+        let rel = start
+            .strip_prefix(root)
+            .unwrap_or(start)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let matches_filter = filter.is_none_or(|needle| rel.to_ascii_lowercase().contains(needle));
+        if matches_filter
+            && let Ok(meta) = std::fs::symlink_metadata(start)
             && !meta.file_type().is_symlink()
             && meta.is_file()
             && meta.len() <= MAX_SCAN_FILE_BYTES
@@ -1145,10 +1153,9 @@ fn collect_workspace_files(
         };
     }
 
-    if let Some((git_files, total_candidates)) =
-        collect_git_ls_files(root, start, focus_files, deadline)
+    if let Some((git_files, total_candidates, truncated_by_cap)) =
+        collect_git_ls_files(root, start, focus_files, filter, deadline)
     {
-        let truncated_by_cap = total_candidates > git_files.len();
         return CollectedFiles {
             files: git_files,
             total_candidates,
@@ -1203,6 +1210,16 @@ fn collect_workspace_files(
                 && !is_sensitive_path(&child)
                 && child.starts_with(root)
             {
+                if let Some(needle) = filter {
+                    let rel = child
+                        .strip_prefix(root)
+                        .unwrap_or(&child)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !rel.to_ascii_lowercase().contains(needle) {
+                        continue;
+                    }
+                }
                 files.push(child);
             }
         }
@@ -1221,8 +1238,9 @@ fn collect_git_ls_files(
     root: &Path,
     start: &Path,
     focus_files: &[String],
+    filter: Option<&str>,
     deadline: Instant,
-) -> Option<(Vec<PathBuf>, usize)> {
+) -> Option<(Vec<PathBuf>, usize, bool)> {
     let rel = start.strip_prefix(root).ok()?;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(root)
@@ -1285,6 +1303,11 @@ fn collect_git_ls_files(
         let Ok(rel_str) = std::str::from_utf8(raw) else {
             continue;
         };
+        if let Some(needle) = filter
+            && !rel_str.replace('\\', "/").to_ascii_lowercase().contains(needle)
+        {
+            continue;
+        }
         let full = root.join(rel_str);
         if is_sensitive_path(&full) || is_non_text_extension(&full) {
             continue;
@@ -1294,18 +1317,20 @@ fn collect_git_ls_files(
     prioritize_focus_files(root, &mut candidates, focus_files);
     let total_candidates = candidates.len();
     let mut files = Vec::with_capacity(total_candidates.min(MAX_WALK_FILES));
+    let mut truncated_by_cap = false;
     for full in candidates {
-        if files.len() >= MAX_WALK_FILES {
-            break;
-        }
         let Ok(meta) = std::fs::symlink_metadata(&full) else {
             continue;
         };
         if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= MAX_SCAN_FILE_BYTES {
+            if files.len() >= MAX_WALK_FILES {
+                truncated_by_cap = true;
+                break;
+            }
             files.push(full);
         }
     }
-    Some((files, total_candidates))
+    Some((files, total_candidates, truncated_by_cap))
 }
 
 fn prioritize_focus_files(root: &Path, files: &mut [PathBuf], focus_files: &[String]) {
@@ -1396,7 +1421,7 @@ fn tool_search_code(
         .map_err(|err| format!("Invalid search pattern: {err}"))?;
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let collected = collect_workspace_files(&root, &start, focus_files, deadline);
+    let collected = collect_workspace_files(&root, &start, focus_files, None, deadline);
     let mut matches = Vec::new();
     let mut total_chars = 0usize;
     let mut scanned = 0usize;
@@ -1486,7 +1511,8 @@ fn tool_list_files(
         .unwrap_or(50);
 
     let deadline = Instant::now() + WALK_TIME_BUDGET;
-    let collected = collect_workspace_files(&root, &start, focus_files, deadline);
+    let collected =
+        collect_workspace_files(&root, &start, focus_files, filter.as_deref(), deadline);
     let mut listed = Vec::new();
     for file in collected.files {
         let rel = file
@@ -1504,16 +1530,29 @@ fn tool_list_files(
             break;
         }
     }
+    let incomplete =
+        listed.len() < max_results && (collected.truncated_by_cap || collected.truncated_by_time);
     if listed.is_empty() {
-        Ok("No matching files found.".into())
+        if incomplete {
+            Ok("[INCOMPLETE LIST: workspace scan hit limit before matching; narrow path or filter]"
+                .into())
+        } else {
+            Ok("No matching files found.".into())
+        }
+    } else if incomplete {
+        Ok(format!(
+            "{}\n[INCOMPLETE LIST: workspace scan hit limit ({} candidates); narrow path or filter]",
+            listed.join("\n"),
+            collected.total_candidates
+        ))
     } else {
         Ok(listed.join("\n"))
     }
 }
 
-/// Validates a relative path for `git diff -- <path>` even when the file was
-/// deleted or renamed in the current working tree, while still blocking path
-/// traversal, symlink escapes, and sensitive paths.
+/// Validates a path for `git diff -- <path>` or `git show <ref>:<path>` even
+/// when the file was deleted or only exists on another ref, while still
+/// blocking path traversal, symlink escapes, and sensitive paths.
 fn resolve_git_diff_path(root: &Path, raw: &str) -> Result<Option<PathBuf>, String> {
     if raw.starts_with('-') || raw.contains('\0') {
         return Err("Invalid diff path".into());
@@ -1525,13 +1564,38 @@ fn resolve_git_diff_path(root: &Path, raw: &str) -> Result<Option<PathBuf>, Stri
         let rel = target.strip_prefix(root).unwrap_or(&target).to_path_buf();
         return Ok((!rel.as_os_str().is_empty()).then_some(rel));
     }
-    // Lexical fallback for deleted/renamed files that no longer exist on disk.
+    // Lexical fallback for deleted/renamed/branch-only files not present on disk.
     let candidate = Path::new(raw);
-    if candidate.is_absolute() {
-        return Err(format!("`{raw}` is outside the workspace"));
-    }
+    let rel_candidate = if candidate.is_absolute() {
+        let mut tail = Vec::new();
+        let mut cur = candidate;
+        let resolved_base = loop {
+            if cur.exists() {
+                break std::fs::canonicalize(cur)
+                    .map_err(|_| format!("Cannot resolve parent of `{raw}`"))?;
+            }
+            let Some(name) = cur.file_name() else {
+                return Err(format!("`{raw}` is outside the workspace"));
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return Err(format!("`{raw}` is outside the workspace"));
+            };
+            cur = parent;
+        };
+        let mut reconstructed = resolved_base;
+        for part in tail.into_iter().rev() {
+            reconstructed.push(part);
+        }
+        reconstructed
+            .strip_prefix(root)
+            .map(Path::to_path_buf)
+            .map_err(|_| format!("`{raw}` is outside the workspace"))?
+    } else {
+        candidate.to_path_buf()
+    };
     let mut clean = PathBuf::new();
-    for comp in candidate.components() {
+    for comp in rel_candidate.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::Normal(part) => clean.push(part),

@@ -212,6 +212,16 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
                         "window.dispatchEvent(new CustomEvent(\"lacus:command\", {{ detail: {detail} }}))"
                     ));
                 }
+            } else if window.label() == crate::quick::LABEL {
+                if crate::quick::is_quick(app, &window).unwrap_or(false) {
+                    if let Ok(detail) = serde_json::to_string("closeTabOrWindow") {
+                        let _ = window.eval(format!(
+                            "window.dispatchEvent(new CustomEvent(\"lacus:command\", {{ detail: {detail} }}))"
+                        ));
+                    }
+                } else {
+                    crate::quick::put_away(&window);
+                }
             } else if window.label() == window::MAIN {
                 window::hide(app);
             } else {

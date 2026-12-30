@@ -156,17 +156,27 @@ impl Fold {
             EventKind::TurnStart(_) => self.open = true,
             EventKind::TurnEnd(data) => {
                 self.open = false;
-                if let Some(looped) = &mut self.looped
-                    && looped.run == RunState::Running
-                {
-                    looped.run = RunState::Done;
-                    looped.ended_at = event.create_at;
-                    looped.failed = match data.outcome {
-                        TurnOutcome::Completed { .. } => 0,
-                        TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. } => {
-                            looped.failed.saturating_add(1)
-                        }
-                    };
+                if let Some(looped) = &mut self.looped {
+                    if looped.run == RunState::Running {
+                        looped.run = RunState::Done;
+                        looped.ended_at = event.create_at;
+                        looped.failed = match data.outcome {
+                            TurnOutcome::Completed { .. } => 0,
+                            TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. } => {
+                                looped.failed.saturating_add(1)
+                            }
+                        };
+                    } else if looped.run == RunState::Done
+                        && looped.every.is_none()
+                        && looped.wake.is_none()
+                        && matches!(
+                            data.outcome,
+                            TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. }
+                        )
+                    {
+                        looped.ended_at = event.create_at;
+                        looped.failed = looped.failed.saturating_add(1);
+                    }
                 }
             }
             EventKind::InputConsumed(data) => {

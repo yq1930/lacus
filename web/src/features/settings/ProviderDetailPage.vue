@@ -63,12 +63,15 @@ async function discard(): Promise<boolean> {
   return true
 }
 async function changeTab(next: "connection" | "models"): Promise<void> {
-  if (tab.value !== next && await discard()) tab.value = next
+  if (unmounted || busy.value || tab.value === next) return
+  if (!await discard() || unmounted || busy.value) return
+  tab.value = next
 }
 async function reload(): Promise<void> {
-  if (!await discard()) return
+  if (unmounted || busy.value) return
+  if (!await discard() || unmounted || busy.value) return
   await load()
-  ++formKey.value
+  if (!unmounted) ++formKey.value
 }
 async function refresh(): Promise<void> {
   if (!detail.value || locked.value) return
@@ -121,7 +124,7 @@ onBeforeUnmount(() => {
           <button v-if="canDelete" type="button" class="ui-button" data-variant="danger-ghost" :disabled="deleteLocked" @click="remove()">{{ t("remove") }}</button>
         </template>
       </SettingsSubpageHeader>
-      <nav v-if="detail" class="provider-tabs ui-segmented" :aria-label="t('providers')"><button type="button" :aria-pressed="tab === 'connection'" @click="changeTab('connection')">{{ t("connection") }}</button><button type="button" :aria-pressed="tab === 'models'" @click="changeTab('models')">{{ t("models") }} ({{ detail.models?.length ?? 0 }})</button></nav>
+      <nav v-if="detail" class="provider-tabs ui-segmented" :aria-label="t('providers')"><button type="button" :disabled="busy" :aria-pressed="tab === 'connection'" @click="changeTab('connection')">{{ t("connection") }}</button><button type="button" :disabled="busy" :aria-pressed="tab === 'models'" @click="changeTab('models')">{{ t("models") }} ({{ detail.models?.length ?? 0 }})</button></nav>
     </div>
     <p v-if="connection.phase === 'reconnecting'" class="ui-banner settings-banner" role="status">{{ t("page.reconnecting") }}</p>
     <p v-if="loading || busy" class="ui-banner settings-banner" role="status">{{ t(busy ? "working" : "loading") }}</p>

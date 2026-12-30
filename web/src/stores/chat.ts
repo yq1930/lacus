@@ -589,7 +589,7 @@ export const useChatStore = defineStore("chat", () => {
     }
   }
 
-  function closeChannel(channel: Channel): void {
+  function resetClosedChannel(channel: Channel): void {
     const view = channel.view
     clearTimeout(channel.publishTimer)
     channel.publishTimer = undefined
@@ -611,15 +611,14 @@ export const useChatStore = defineStore("chat", () => {
     channel.history = undefined
     channel.olderRequest = undefined
     channel.adoptedConfig = undefined
-    channel.queued = []
-    channel.historyQueue = []
-    channel.main.queued = []
     channel.main.projection = new Projection()
     channel.branches.clear()
     channel.lines = new Lines()
     channel.states.clear()
     channel.stale = false
+    channel.failedTurn = undefined
     view.status = "closed"
+    view.failedTurn = undefined
     view.running = false
     view.stopping = false
     view.sessionRunning = false
@@ -642,6 +641,11 @@ export const useChatStore = defineStore("chat", () => {
     clearRunFinishedTimer(channel)
     view.hasOlder = false
     view.loadingOlder = false
+  }
+
+  function closeChannel(channel: Channel): void {
+    const view = channel.view
+    resetClosedChannel(channel)
     const ui = useUiStore()
     const isVisible = ui.viewingSessionId === view.sessionId || ui.visibleSplitSessionId === view.sessionId
     useSessionsStore().forget(view.sessionId)
@@ -1395,6 +1399,18 @@ export const useChatStore = defineStore("chat", () => {
     }
     return calls.stop(...args)
   }
+  /** Drops a deleted Session's cached channel and view without waiting for a server `session.closed` notice. */
+  function forget(sessionId: string): void {
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) resetClosedChannel(channel)
+    const ui = useUiStore()
+    const isVisible = ui.viewingSessionId === sessionId || ui.visibleSplitSessionId === sessionId
+    if (!isVisible) {
+      channels.delete(sessionId)
+      delete views[sessionId]
+    }
+  }
+
   const { retry, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel } = calls
-  return { views, open, reload, resync, receive, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, callOutput: calls.callOutput, moveCall: calls.moveCall, stopTask: calls.stopTask }
+  return { views, open, reload, resync, receive, forget, setPaneOpener, suggestAfter, takeSuggestion, ensureLine, retryLine, loadOlder, submit, retry, stop, createLine, endLine, respond, allowAlways, allowForSession, answerQuestion, setPlanning, reviewPlan, compact, askAside, usage, usageReport, fork, prompts, writeGoal, writeLoop, setEffort, setServiceTier, setAutoCompact, setPermission, withdrawInput, searchFiles, readFile, turnChanges, rewindTurn, memberApproval, setModel, editQueuedInput: calls.editQueuedInput, taskOutput: calls.taskOutput, callOutput: calls.callOutput, moveCall: calls.moveCall, stopTask: calls.stopTask }
 })

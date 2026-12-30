@@ -1851,6 +1851,7 @@ impl CollaborationSession {
             })
             .map(|request| {
                 request.approvals_open = false;
+                request.cancel_retry.cancel();
                 covered.insert(request.op.clone());
                 if turn.is_none() {
                     request.settle = Some(CollaborationOutcome::Cancelled {
@@ -2820,6 +2821,9 @@ impl CollaborationSession {
                 .filter(|id| id.as_str() != data.session_id.as_str())
                 .cloned()
                 .collect();
+            if active_siblings.is_empty() {
+                branch.member_edited_files.clear();
+            }
             (suppressed, summary, overlapping, active_siblings)
         };
         if suppressed {

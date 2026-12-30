@@ -154,6 +154,7 @@ export const usePreviewsStore = defineStore("previews", () => {
   const following = new Set<string>()
   const discovering = new Map<string, Promise<void>>()
   const loadingConfigs = new Map<string, Promise<void>>()
+  const resetSeq = new Map<string, number>()
   /** The Sessions whose preview showed the model's browser in this window. */
   const browserShown = new Set<string>()
 
@@ -163,6 +164,8 @@ export const usePreviewsStore = defineStore("previews", () => {
     servers.value = {}
     following.clear()
     discovering.clear()
+    loadingConfigs.clear()
+    browserShown.clear()
     const nextPreviews: Record<string, Preview> = {}
     for (const [sessionId, preview] of Object.entries(previews.value)) {
       if (preview.serverId === undefined) nextPreviews[sessionId] = preview
@@ -322,12 +325,21 @@ export const usePreviewsStore = defineStore("previews", () => {
 
   /** Starts a launch file's server in a terminal of the Session and shows it once it serves. */
   async function start(sessionId: string, cwd: string, config: LaunchConfig): Promise<void> {
+    const seq = resetSeq.get(sessionId) ?? 0
+    const instanceId = connection.hello?.instanceId
     const folder = config.cwd === undefined ? cwd : config.cwd.startsWith("/") ? config.cwd : `${cwd.replace(/\/+$/, "")}/${config.cwd}`
     const terminal = await connection.client.call("terminal.open", { owner: sessionId, cwd: folder, cols: 120, rows: 40, command: config.command, title: config.name }, readOpenedTerminal)
+    const stillValid = (): boolean => (resetSeq.get(sessionId) ?? 0) === seq && connection.hello?.instanceId === instanceId
+    if (!stillValid()) {
+      if (connection.hello?.instanceId === instanceId) {
+        void connection.client.call("terminal.close", { terminalId: terminal.terminalId }, readAck).catch(() => {})
+      }
+      return
+    }
     const url = config.url ?? (config.port === undefined ? undefined : `http://localhost:${config.port}/`)
     servers.value = { ...servers.value, [sessionId]: [...(servers.value[sessionId] ?? []), { terminalId: terminal.terminalId, name: config.name, ...(url === undefined ? {} : { url }), ready: false, exited: false, logs: "" }] }
     void follow(sessionId, terminal.terminalId, config.port)
-    if (url !== undefined) await show(sessionId, url, terminal.terminalId)
+    if (url !== undefined) await show(sessionId, url, terminal.terminalId, true, stillValid)
     else {
       previews.value = { ...previews.value, [sessionId]: { serverId: terminal.terminalId, reload: (previews.value[sessionId]?.reload ?? 0) + 1 } }
       logsOpen.value = true
@@ -433,6 +445,7 @@ export const usePreviewsStore = defineStore("previews", () => {
 
   /** Releases per-session preview state and buffered server logs when a Session closes or is deleted. */
   function reset(sessionId: string): void {
+    resetSeq.set(sessionId, (resetSeq.get(sessionId) ?? 0) + 1)
     const sessionServers = servers.value[sessionId] ?? []
     for (const server of sessionServers) following.delete(server.terminalId)
     if (configs.value[sessionId] !== undefined) {

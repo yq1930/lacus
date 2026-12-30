@@ -75,7 +75,8 @@ impl Draft {
         };
         match text.split_whitespace().next()? {
             command @ ("/exit" | "/export" | "/mcp" | "/effort" | "/reasoning" | "/fast"
-            | "/agent") => Some(command),
+            | "/agent" | "/goal" | "/rename" | "/approvals" | "/permissions"
+            | "/approval") => Some(command),
             _ if text.starts_with('!') => Some("!"),
             _ => None,
         }
