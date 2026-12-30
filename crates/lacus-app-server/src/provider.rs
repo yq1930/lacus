@@ -714,12 +714,27 @@ fn validate_static_record(
         &record.removed_models,
     ] {
         let mut ids = HashSet::new();
+        let pricing_invalid = |model: &ModelEntry| {
+            model
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.pricing.as_ref())
+                .is_some_and(|pricing| {
+                    pricing
+                        .input_token_price
+                        .is_some_and(|value| !value.is_finite() || value < 0.0)
+                        || pricing
+                            .output_token_price
+                            .is_some_and(|value| !value.is_finite() || value < 0.0)
+                })
+        };
         if models.iter().any(|model| {
             model.model_id.trim().is_empty()
                 || model.display_name.trim().is_empty()
                 || !ids.insert(&model.model_id)
                 || !limits_valid(&model.capabilities)
                 || !declarations_hold(model)
+                || pricing_invalid(model)
         }) {
             return Err(failure(
                 "Provider contains invalid or duplicate model descriptors",

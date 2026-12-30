@@ -317,7 +317,8 @@ fn publish(
     if let Some(diff) = diff {
         structured["diff"] = json!(diff);
     }
-    let result = wrote(format!("Wrote {display}"), structured, &display, before);
+    let effect_path = path.to_string_lossy();
+    let result = wrote(format!("Wrote {display}"), structured, &effect_path, before);
     let stat = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| FileStat::from_metadata(&metadata));
@@ -676,7 +677,7 @@ pub(super) fn write_target(
     if let Err(error) = std::fs::File::open(path.parent().expect("resolved target has parent"))
         .and_then(|parent| parent.sync_all())
     {
-        return Ok(Err(write_failure(&error, display, true)));
+        return Ok(Err(write_failure_at(&error, display, Some(path))));
     }
     Ok(Ok(()))
 }
@@ -893,6 +894,19 @@ fn owned_temporary(path: &Path, owned: &std::fs::File) -> bool {
 }
 
 fn write_failure(error: &std::io::Error, display: &str, may_have_modified: bool) -> ToolResult {
+    write_failure_at(
+        error,
+        display,
+        may_have_modified.then_some(Path::new(display)),
+    )
+}
+
+fn write_failure_at(
+    error: &std::io::Error,
+    display: &str,
+    modified_path: Option<&Path>,
+) -> ToolResult {
+    let may_have_modified = modified_path.is_some();
     let warning = if may_have_modified {
         "\nThe file may have been partially written. Read it before retrying."
     } else {
@@ -926,9 +940,9 @@ fn write_failure(error: &std::io::Error, display: &str, may_have_modified: bool)
         structured["mayHaveModified"] = json!(true);
     }
     let mut result = failed(message, structured);
-    if may_have_modified {
+    if let Some(effect_path) = modified_path {
         result.effects = Some(vec![ToolEffect::FileWritten {
-            path: display.to_owned(),
+            path: effect_path.to_string_lossy().into_owned(),
         }]);
     }
     result

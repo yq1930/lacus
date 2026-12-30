@@ -528,9 +528,9 @@ impl ReviewAsk for Reviewer {
                             AuxiliaryRequest {
                                 system: Some(SYSTEM.into()),
                                 messages: vec![Message::text(Role::User, review_prompt)],
-                                max_output_tokens: Some(512),
+                                max_output_tokens: Some(1024),
                                 session_id: Some(session_id),
-                                reasoning_effort: None,
+                                reasoning_effort: Some("low".to_owned()),
                             },
                             token.clone(),
                         ),
@@ -622,6 +622,11 @@ impl Reviewer {
         let mut recent_requests: Vec<String> = Vec::new();
         let mut goal_objective: Option<String> = None;
         let mut goal_seen = false;
+        let mut goal_judge_seen = false;
+        let mut goal_judge_is_evaluator = false;
+        let mut goal_status_seen = false;
+        let mut goal_active_by_status: Option<bool> = None;
+        let mut saw_worker_completed_claim = false;
         let mut pages_scanned = 0usize;
         let mut applied = HashSet::new();
         let mut cursor: Option<String> = None;
@@ -644,17 +649,65 @@ impl Reviewer {
                         applied.insert(data.input_id.clone());
                     }
                     EventKind::InputMessage(message) => {
-                        if !goal_seen {
-                            for block in &message.blocks {
-                                let InputBlock::Raw { text, key, retire } = block;
-                                if key.as_deref() == Some("goal:objective") {
-                                    goal_seen = true;
-                                    if !*retire {
+                        for block in message.blocks.iter().rev() {
+                            let InputBlock::Raw { text, key, retire } = block;
+                            if !goal_status_seen && key.as_deref() == Some("goal:status") {
+                                if *retire
+                                    || text.contains("op=\"pause\"")
+                                    || text.contains("op=\"blocked\"")
+                                    || text.contains("op=\"clear\"")
+                                    || text.contains("status=\"paused\"")
+                                    || text.contains("status=\"stopped\"")
+                                {
+                                    goal_status_seen = true;
+                                    goal_active_by_status = Some(false);
+                                } else if text.contains("op=\"completed\"")
+                                    || text.contains("status=\"completed\"")
+                                {
+                                    goal_status_seen = true;
+                                    if text.contains("by=\"evaluator\"") {
+                                        goal_active_by_status = Some(false);
+                                    } else {
+                                        saw_worker_completed_claim = true;
+                                    }
+                                } else if text.contains("status=\"active\"")
+                                    || text.contains("op=\"resume\"")
+                                    || text.contains("op=\"set\"")
+                                    || text.contains("op=\"start\"")
+                                {
+                                    goal_status_seen = true;
+                                    goal_active_by_status = Some(true);
+                                }
+                            } else if key.as_deref() == Some("goal:objective") {
+                                if *retire || text.contains("op=\"clear\"") {
+                                    if !goal_seen {
+                                        goal_seen = true;
+                                    }
+                                    if !goal_judge_seen {
+                                        goal_judge_seen = true;
+                                    }
+                                } else if text.contains("op=\"edit\"") {
+                                    // `op="edit"` omits `judge="..."` and keeps the
+                                    // judge from the earlier `op="set"`; record the
+                                    // updated objective but keep scanning for the judge.
+                                    if !goal_seen {
+                                        goal_seen = true;
                                         if let Some(body) = extract_goal_objective(text) {
                                             goal_objective = Some(body);
                                         }
                                     }
-                                    break;
+                                } else {
+                                    if !goal_seen {
+                                        goal_seen = true;
+                                        if let Some(body) = extract_goal_objective(text) {
+                                            goal_objective = Some(body);
+                                        }
+                                    }
+                                    if !goal_judge_seen {
+                                        goal_judge_seen = true;
+                                        goal_judge_is_evaluator =
+                                            text.contains("judge=\"evaluator\"");
+                                    }
                                 }
                             }
                         }
@@ -683,12 +736,20 @@ impl Reviewer {
                     }
                     _ => {}
                 }
-                if recent_requests.len() >= MAX_USER_CONTEXT_TURNS && goal_seen {
+                let goal_resolved = (goal_seen && goal_objective.is_none())
+                    || (goal_seen
+                        && goal_status_seen
+                        && (!saw_worker_completed_claim || goal_judge_seen));
+                if recent_requests.len() >= MAX_USER_CONTEXT_TURNS && goal_resolved {
                     break;
                 }
             }
+            let goal_resolved = (goal_seen && goal_objective.is_none())
+                || (goal_seen
+                    && goal_status_seen
+                    && (!saw_worker_completed_claim || goal_judge_seen));
             if (recent_requests.len() >= MAX_USER_CONTEXT_TURNS
-                && (goal_seen || pages_scanned >= MAX_GOAL_SCAN_PAGES))
+                && (goal_resolved || pages_scanned >= MAX_GOAL_SCAN_PAGES))
                 || !has_more
             {
                 break;
@@ -699,8 +760,13 @@ impl Reviewer {
             cursor = Some(last.id.clone());
         }
         recent_requests.reverse();
+        let goal_is_active = match goal_active_by_status {
+            Some(active) => active,
+            None if saw_worker_completed_claim => goal_judge_is_evaluator,
+            None => true,
+        };
         let mut combined = String::new();
-        if let Some(goal) = goal_objective {
+        if goal_is_active && let Some(goal) = goal_objective {
             combined.push_str("Active Goal: ");
             combined.push_str(&truncate(&goal, 1_000));
         }

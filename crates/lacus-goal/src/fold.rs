@@ -652,6 +652,8 @@ impl Fold {
                             self.status = Some(status.clone());
                             if *active_now {
                                 self.active = *sequence;
+                                self.transient_retries = 0;
+                                self.last_turn_error = None;
                             }
                         }
                     }

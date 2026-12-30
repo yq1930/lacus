@@ -1342,6 +1342,58 @@ impl ContextPolicy {
                         .insert((entry_id, tool_use_id.clone()));
                     pruned_ids.push(tool_use_id);
                 }
+                if !pruned_ids.is_empty() {
+                    let mut live_call_ids = HashSet::new();
+                    for (idx, entry) in view.history.iter().enumerate() {
+                        if entry.tool_context
+                            || entry.message.role != Role::ToolResult
+                            || prune.pruned_calls.contains(&entry.id)
+                        {
+                            continue;
+                        }
+                        if let MessageContent::Parts(parts) = &entry.message.content {
+                            for part in parts {
+                                if let MessagePart::ToolResult { tool_use_id, .. } = part {
+                                    let use_pruned = view.history[..idx]
+                                        .iter()
+                                        .rev()
+                                        .find_map(|prev| {
+                                            if prev.tool_context
+                                                || prev.message.role != Role::Assistant
+                                            {
+                                                return None;
+                                            }
+                                            let MessageContent::Parts(prev_parts) =
+                                                &prev.message.content
+                                            else {
+                                                return None;
+                                            };
+                                            prev_parts
+                                                .iter()
+                                                .any(|p| {
+                                                    matches!(
+                                                        p,
+                                                        MessagePart::ToolUse { id, .. }
+                                                            if id == tool_use_id
+                                                    )
+                                                })
+                                                .then(|| {
+                                                    prune.pruned_tool_uses.contains(&(
+                                                        prev.id.clone(),
+                                                        tool_use_id.clone(),
+                                                    ))
+                                                })
+                                        })
+                                        .unwrap_or(false);
+                                    if !use_pruned {
+                                        live_call_ids.insert(tool_use_id.as_str());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pruned_ids.retain(|id| !live_call_ids.contains(id.as_str()));
+                }
             }
         }
         if !pruned_ids.is_empty()
@@ -1455,12 +1507,29 @@ impl ContextPolicy {
                 .collect();
             let keep_from = tool_results.len().saturating_sub(KEEP_RECENT_TOOL_RESULTS);
             let keep_sec_from = tool_results.len().saturating_sub(KEEP_RECENT_SECONDARY);
-            let earliest_recent = tool_results.get(keep_from).copied().unwrap_or(usize::MAX);
-            (
-                tool_results[keep_from..].iter().copied().collect(),
-                tool_results[keep_sec_from..].iter().copied().collect(),
-                earliest_recent,
-            )
+            let mut recent_set: HashSet<usize> =
+                tool_results[keep_from..].iter().copied().collect();
+            let mut recent_sec_set: HashSet<usize> =
+                tool_results[keep_sec_from..].iter().copied().collect();
+            // Protect the entire latest parallel tool batch (all ToolResult
+            // entries after the last Assistant message) even when a batch
+            // exceeds KEEP_RECENT_TOOL_RESULTS / KEEP_RECENT_SECONDARY.
+            if let Some(last_assistant) = view
+                .history
+                .iter()
+                .rposition(|entry| !entry.tool_context && entry.message.role == Role::Assistant)
+            {
+                for &idx in tool_results.iter().rev() {
+                    if idx > last_assistant {
+                        recent_set.insert(idx);
+                        recent_sec_set.insert(idx);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let earliest_recent = recent_set.iter().copied().min().unwrap_or(usize::MAX);
+            (recent_set, recent_sec_set, earliest_recent)
         };
         let failed_call_ids: HashSet<&str> = view
             .history
@@ -1492,6 +1561,20 @@ impl ContextPolicy {
             .rev()
             .find_map(|(index, _)| tool_result_entry(view, index, first).map(|entry| entry.index));
         if !superseded.is_empty() {
+            // Providers can reuse short call IDs (e.g. `call_0`) across turns.
+            // Track occurrences across history so Tier 0 only prunes paired
+            // `read` results and never prunes the newest occurrence of a reused
+            // call ID as superseded.
+            let mut call_id_occurrences: HashMap<&str, (usize, usize)> = HashMap::new();
+            for index in 0..view.history.len() {
+                if let Some(entry) = tool_result_entry(view, index, first) {
+                    let slot = call_id_occurrences
+                        .entry(entry.tool_use_id)
+                        .or_insert((0, entry.index));
+                    slot.0 += 1;
+                    slot.1 = entry.index;
+                }
+            }
             // Tier 0: explicitly superseded reads (stale snapshots of edited or
             // re-read files) are reclaimed first even if within the recent window,
             // except the single newest tool result.
@@ -1502,6 +1585,13 @@ impl ContextPolicy {
                         && tool_result_size(entry.content) > SUPERSEDED_READ_PRUNE_ABOVE
                         && !already_pruned.contains(entry.entry_id)
                         && Some(entry.index) != latest_result_index
+                        && paired_tool_call(&view.history, entry.index, entry.tool_use_id)
+                            .is_some_and(|(name, _)| name == "read")
+                        && !call_id_occurrences
+                            .get(entry.tool_use_id)
+                            .is_some_and(|&(count, last_index)| {
+                                count > 1 && entry.index == last_index
+                            })
                 })
                 .collect();
             if !tier0.is_empty() {

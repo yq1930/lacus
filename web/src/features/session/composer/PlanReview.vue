@@ -50,6 +50,7 @@ const error = ref("")
 const planExpanded = ref(false)
 const planHeadings = computed(() => extractSymbols(props.review.plan, "plan.md"))
 let listening = false
+let unmounted = false
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 
 /** Scrolls the plan to a heading and briefly tints it lake blue; reduced-motion keeps the plain jump. */
@@ -218,6 +219,7 @@ onDeactivated(() => {
   flashTimer = undefined
 })
 onBeforeUnmount(() => {
+  unmounted = true
   detach()
   clearTimeout(flashTimer)
   flashTimer = undefined
@@ -236,6 +238,9 @@ watch(draftKey, () => {
 async function decide(approved: boolean): Promise<void> {
   const target = kept.value
   if (busy.value || target.sent) return
+  const sessionId = props.sessionId
+  const review = props.review
+  const key = draftKey.value
   busy.value = true
   error.value = ""
   try {
@@ -243,16 +248,18 @@ async function decide(approved: boolean): Promise<void> {
     const steered = typeof target.steered === "string" ? target.steered : ""
     const alreadySteered = notes !== "" && steered === notes
     if (approved && notes !== "" && !alreadySteered) {
-      await chat.submit(props.sessionId, props.review.branchId, notes, undefined, "steer")
+      await chat.submit(sessionId, review.branchId, notes, undefined, "steer")
       target.steered = notes
     }
     // Notes an earlier try already sent as a steer are not sent again as the plan's feedback.
-    await chat.reviewPlan(props.sessionId, props.review, approved, alreadySteered ? "" : target.feedback)
+    await chat.reviewPlan(sessionId, review, approved, alreadySteered ? "" : target.feedback)
     target.sent = true
   } catch (cause) {
-    error.value = cause instanceof RpcError && cause.appError === "plan_not_pending" ? t("plan.notPending") : cause instanceof Error && cause.message ? cause.message : t("plan.failed")
+    if (!unmounted && draftKey.value === key) {
+      error.value = cause instanceof RpcError && cause.appError === "plan_not_pending" ? t("plan.notPending") : cause instanceof Error && cause.message ? cause.message : t("plan.failed")
+    }
   } finally {
-    busy.value = false
+    if (!unmounted && draftKey.value === key) busy.value = false
   }
 }
 </script>

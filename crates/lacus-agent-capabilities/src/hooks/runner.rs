@@ -501,7 +501,18 @@ fn hook_env(
 ) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = env
         .into_iter()
-        .filter(|(key, _)| !MANAGED_ENV.iter().any(|name| key == name))
+        .filter(|(key, _)| {
+            !MANAGED_ENV.iter().any(|name| {
+                #[cfg(windows)]
+                {
+                    key.to_string_lossy().eq_ignore_ascii_case(name)
+                }
+                #[cfg(not(windows))]
+                {
+                    key == name
+                }
+            })
+        })
         .collect();
     env.extend(
         vars.iter()

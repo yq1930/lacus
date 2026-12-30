@@ -217,7 +217,6 @@ impl DynPlugin for SessionTitle {
                             if !observed.stop.is_cancelled()
                                 && !state.generating
                                 && !state.titled
-                                && !state.no_text
                                 && state.failures < 3
                             {
                                 let owner = observed.clone();
@@ -266,7 +265,6 @@ struct State {
     generating: bool,
     titled: bool,
     failures: usize,
-    no_text: bool,
 }
 /// Restores `generating` however an attempt leaves: early return, timeout,
 /// cancellation, or panic.
@@ -321,7 +319,7 @@ impl Owner {
                 self.state.lock().unwrap().titled = true;
                 return Ok("skipped");
             }
-            let mut first = None;
+            let mut first_text: Option<String> = None;
             let mut model = None;
             let mut operator = false;
             let mut inputs = HashMap::<String, UserInput>::new();
@@ -352,13 +350,25 @@ impl Owner {
                         EventKind::InputMessage(message) => {
                             if let Some(user) = &message.user {
                                 operator |= event.id == input_id;
-                                if first.is_none() {
+                                if first_text.is_none() {
                                     inputs.insert(event.id.clone(), user.clone());
                                 }
                             }
                         }
-                        EventKind::InputApplied(applied) if first.is_none() => {
-                            first = inputs.remove(&applied.input_id)
+                        EventKind::InputApplied(applied) if first_text.is_none() => {
+                            if let Some(user) = inputs.remove(&applied.input_id) {
+                                // The operator's own words: a loaded Skill's block and
+                                // `$skill:` references stay out of the title. Skip
+                                // image-only or skill-only turns so a later text turn
+                                // can still title the session.
+                                let words = operator_words(&user.content)
+                                    .chars()
+                                    .take(2000)
+                                    .collect::<String>();
+                                if !words.trim_matches(space).is_empty() {
+                                    first_text = Some(words);
+                                }
+                            }
                         }
                         EventKind::ContextConfigured(configured) => {
                             model = Some(ModelId {
@@ -376,7 +386,7 @@ impl Owner {
                 if events.iter().any(|event| event.sequence >= sequence) {
                     trigger_seen = true;
                 }
-                let collected = (first.is_some() && model.is_some()) || !operator;
+                let collected = (first_text.is_some() && model.is_some()) || !operator;
                 if last.sequence >= head || (trigger_seen && collected) {
                     break;
                 }
@@ -384,7 +394,7 @@ impl Owner {
             if !self.current(epoch) || !operator {
                 return Ok("skipped");
             }
-            let Some(first) = first else {
+            let Some(text) = first_text else {
                 return Ok("skipped");
             };
             {
@@ -399,15 +409,6 @@ impl Owner {
             let _generating = Generating(&self.state);
             let document = document?;
             let stored = stored.map_err(|_| ())?;
-            // The operator's own words: a loaded Skill's block and the `$skill:` references stay out of the title.
-            let text = operator_words(&first.content)
-                .chars()
-                .take(2000)
-                .collect::<String>();
-            if text.trim_matches(space).is_empty() {
-                self.state.lock().unwrap().no_text = true;
-                return Ok("skipped");
-            }
             let cancel = self.stop.child_token();
             let explicit = match document.model {
                 Some(model) => Some(model),
@@ -521,7 +522,19 @@ impl Owner {
         if cancel.is_cancelled() {
             return Err(());
         }
-        if let Some(model) = explicit.or(adopted) {
+        let mut candidates = Vec::new();
+        if let Some(model) = explicit {
+            candidates.push(model);
+        }
+        if let Some(model) = adopted
+            && !candidates.contains(&model)
+        {
+            candidates.push(model);
+        }
+        for model in candidates {
+            if cancel.is_cancelled() {
+                return Err(());
+            }
             let reply = self
                 .auxiliary
                 .0
@@ -530,9 +543,9 @@ impl Owner {
                     AuxiliaryRequest {
                         system: Some(SYSTEM.into()),
                         messages: vec![Message::text(Role::User, text)],
-                        max_output_tokens: Some(64),
+                        max_output_tokens: Some(256),
                         session_id: Some(self.id.clone()),
-                        reasoning_effort: None,
+                        reasoning_effort: Some("low".to_owned()),
                     },
                     cancel.clone(),
                 )

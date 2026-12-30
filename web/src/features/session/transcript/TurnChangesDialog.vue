@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
+import { computed, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronRight, Copy, FilePlus, FileText, FolderOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -44,6 +44,7 @@ const notice = ref("")
 const selected = ref(new Set<string>())
 const expanded = ref(new Set<string>())
 let sequence = 0
+let activeUndo = 0
 
 type PreviewDiff = { lines: DiffLine[]; added: number; removed: number }
 
@@ -162,6 +163,9 @@ function open(turn: string): void {
 
 function close(): void {
   ++sequence
+  ++activeUndo
+  busy.value = false
+  loading.value = false
   turnId.value = undefined
   dialog.value?.close()
 }
@@ -187,6 +191,7 @@ async function undo(): Promise<void> {
   const paths = selectedRestorable.value.map((file) => file.path)
   if (turn === undefined || paths.length === 0) return
   const req = sequence
+  const runId = ++activeUndo
   busy.value = true
   notice.value = ""
   try {
@@ -206,7 +211,7 @@ async function undo(): Promise<void> {
     // Stay busy through the reload so the stale list cannot be undone again.
     await reload()
   } finally {
-    busy.value = false
+    if (runId === activeUndo) busy.value = false
   }
 }
 
@@ -217,6 +222,7 @@ function onDialogClick(event: MouseEvent): void {
   if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) cancel()
 }
 
+watch(() => [props.sessionId, props.branchId], close)
 onBeforeUnmount(close)
 onDeactivated(close)
 defineExpose({ open })

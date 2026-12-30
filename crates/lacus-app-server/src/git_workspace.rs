@@ -263,6 +263,42 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// Trims up to 3 trailing bytes belonging to an incomplete UTF-8 multi-byte
+/// sequence split across a hard byte-limit truncation boundary, even when
+/// earlier bytes in the buffer are non-UTF-8.
+fn trim_truncated_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let mut start = len;
+    let floor = len.saturating_sub(3);
+    while start > floor && (bytes[start - 1] & 0xC0) == 0x80 {
+        start -= 1;
+    }
+    if start == 0 {
+        return bytes;
+    }
+    let lead = bytes[start - 1];
+    let expected = if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xE0 == 0xC0 {
+        2
+    } else if lead & 0xF0 == 0xE0 {
+        3
+    } else if lead & 0xF8 == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    let available = len - (start - 1);
+    if available < expected {
+        &bytes[..start - 1]
+    } else {
+        bytes
+    }
+}
+
 struct Bounded {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -1220,36 +1256,122 @@ impl GitWorkspace {
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
-        let mut command = git(Path::new(&request.cwd));
-        command.args(["status", "--porcelain=v2", "--branch"]);
-        let status = run_cancelled(command, GIT_TIMEOUT, cancel)
-            .await
-            .map_err(git_failed)?;
-        let (mut upstream, mut ahead, mut behind, mut changed) = (None, 0u64, 0u64, 0u64);
-        let mut branch_name = None;
-        for line in status.lines() {
-            if let Some(name) = line.strip_prefix("# branch.head ") {
-                if name == "(detached)" {
-                    branch_name = None;
-                } else {
-                    branch_name = Some(name.to_owned());
-                }
-            } else if let Some(name) = line.strip_prefix("# branch.upstream ") {
-                upstream = Some(name.to_owned());
-            } else if let Some(counts) = line.strip_prefix("# branch.ab ") {
-                let mut counts = counts.split(' ');
-                ahead = counts
-                    .next()
-                    .and_then(|count| count.trim_start_matches('+').parse().ok())
-                    .unwrap_or(0);
-                behind = counts
-                    .next()
-                    .and_then(|count| count.trim_start_matches('-').parse().ok())
-                    .unwrap_or(0);
-            } else if !line.starts_with('#') && !line.is_empty() {
-                changed += 1;
+        let mut command = git(Path::new(&root));
+        command.args(["status", "--porcelain=v2", "--branch", "-z"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                git_failed(Failure::Missing)
+            } else {
+                git_failed(Failure::Failed(error.to_string()))
             }
-        }
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| git_failed(Failure::Failed("git stdout unavailable".into())))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| git_failed(Failure::Failed("git stderr unavailable".into())))?;
+        let pipe_cancel = CancellationToken::new();
+        let read_status = async {
+            let parse_stdout = async {
+                let mut reader = tokio::io::BufReader::new(stdout);
+                let mut buf = Vec::new();
+                let mut branch_name = None;
+                let mut upstream = None;
+                let mut ahead = 0u64;
+                let mut behind = 0u64;
+                let mut changed = 0u64;
+                let mut skip_next = false;
+                loop {
+                    buf.clear();
+                    let read = tokio::io::AsyncBufReadExt::read_until(&mut reader, 0, &mut buf)
+                        .await
+                        .map_err(|error| Failure::Failed(error.to_string()))?;
+                    if read == 0 {
+                        break;
+                    }
+                    if buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    if buf[0] == b'#' {
+                        let line = String::from_utf8_lossy(&buf);
+                        if let Some(name) = line.strip_prefix("# branch.head ") {
+                            if name == "(detached)" {
+                                branch_name = None;
+                            } else {
+                                branch_name = Some(name.to_owned());
+                            }
+                        } else if let Some(name) = line.strip_prefix("# branch.upstream ") {
+                            upstream = Some(name.to_owned());
+                        } else if let Some(counts) = line.strip_prefix("# branch.ab ") {
+                            let mut counts = counts.split(' ');
+                            ahead = counts
+                                .next()
+                                .and_then(|count| count.trim_start_matches('+').parse().ok())
+                                .unwrap_or(0);
+                            behind = counts
+                                .next()
+                                .and_then(|count| count.trim_start_matches('-').parse().ok())
+                                .unwrap_or(0);
+                        }
+                    } else if buf[0] != b'!' {
+                        changed += 1;
+                        // Porcelain v2 `-z` emits a second NUL-delimited path for
+                        // renames/copies (`2 ...`).
+                        if buf[0] == b'2' {
+                            skip_next = true;
+                        }
+                    }
+                }
+                Ok::<_, Failure>((branch_name, upstream, ahead, behind, changed))
+            };
+            let drain_stderr = read_pipe_bounded(stderr, 64 * 1024, false, &pipe_cancel);
+            let (parsed, err_bytes) = tokio::try_join!(parse_stdout, drain_stderr)?;
+            let exit = child
+                .wait()
+                .await
+                .map_err(|error| Failure::Failed(error.to_string()))?;
+            if !exit.success() {
+                let detail = String::from_utf8_lossy(&err_bytes.0).trim().to_owned();
+                return Err(Failure::Failed(if detail.is_empty() {
+                    "git status failed".to_owned()
+                } else {
+                    detail
+                }));
+            }
+            Ok::<_, Failure>(parsed)
+        };
+        let (branch_name, upstream, ahead, behind, changed) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = child.kill().await;
+                return Err(git_failed(Failure::Failed("git cancelled".into())));
+            }
+            res = tokio::time::timeout(GIT_TIMEOUT, read_status) => {
+                match res {
+                    Ok(Ok(parsed)) => parsed,
+                    Ok(Err(err)) => return Err(git_failed(err)),
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        return Err(git_failed(Failure::Failed("git status timed out".into())));
+                    }
+                }
+            }
+        };
         // An unborn repository reports `# branch.oid (initial)`; `branch.head`
         // still names the checked-out branch.
         let root_canon = tokio::fs::canonicalize(&root)
@@ -1451,8 +1573,13 @@ impl GitWorkspace {
             };
             return Err(git_failed(Failure::Failed(detail)));
         }
-        let mut text = String::from_utf8_lossy(&result.stdout).into_owned();
-        let binary = result.stdout.contains(&0)
+        let stdout = if result.truncated {
+            trim_truncated_utf8_tail(&result.stdout)
+        } else {
+            &result.stdout[..]
+        };
+        let mut text = String::from_utf8_lossy(stdout).into_owned();
+        let binary = stdout.contains(&0)
             || text
                 .lines()
                 .any(|line| line.starts_with("Binary files ") && line.ends_with(" differ"));
@@ -1717,24 +1844,23 @@ impl GitWorkspace {
         }
         let dir = Path::new(&root);
         if request.all {
-            let mut head = git(dir);
-            head.args(["rev-parse", "--verify", "HEAD"]);
-            let has_head = match run(head, GIT_TIMEOUT).await {
-                Ok(_) => true,
-                Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
-                Err(Failure::Failed(_)) => false,
-            };
-            let has_index = if has_head {
-                true
-            } else {
-                let mut listed = git(dir);
-                listed.args(["ls-files", "-z"]);
-                !run(listed, GIT_TIMEOUT)
-                    .await
-                    .map_err(git_failed)?
-                    .is_empty()
-            };
-            if has_index {
+            // Check whether the index actually contains any tracked entries
+            // (independent of HEAD, since an empty-tree commit or `git rm --cached`
+            // has HEAD yet an empty index where `git checkout -- .` fails).
+            let mut listed = git(dir);
+            listed.args(["ls-files", "-z"]);
+            let bounded = run_bounded(listed, GIT_TIMEOUT, 64, None)
+                .await
+                .map_err(git_failed)?;
+            if bounded.code != Some(0) && !(bounded.truncated && !bounded.stdout.is_empty()) {
+                let detail = String::from_utf8_lossy(&bounded.stderr).trim().to_owned();
+                return Err(git_failed(Failure::Failed(if detail.is_empty() {
+                    "git ls-files failed".to_owned()
+                } else {
+                    detail
+                })));
+            }
+            if !bounded.stdout.is_empty() {
                 let mut command = git(dir);
                 command.args(["checkout", "--", "."]);
                 run(command, GIT_TIMEOUT).await.map_err(git_failed)?;
@@ -1925,17 +2051,7 @@ impl GitWorkspace {
             return Err(git_failed(Failure::Failed(detail)));
         }
         let stdout = if bounded.truncated {
-            let mut end = bounded.stdout.len();
-            for _ in 0..3 {
-                match std::str::from_utf8(&bounded.stdout[..end]) {
-                    Ok(_) => break,
-                    Err(error) if error.error_len().is_none() => {
-                        end = error.valid_up_to();
-                    }
-                    Err(_) => break,
-                }
-            }
-            &bounded.stdout[..end]
+            trim_truncated_utf8_tail(&bounded.stdout)
         } else {
             &bounded.stdout[..]
         };
@@ -2083,10 +2199,7 @@ impl GitWorkspace {
             return Err(unavailable());
         };
         let branch = request.branch.trim();
-        let mut command = git(Path::new(&request.cwd));
-        command.args(["check-ref-format", "--branch", branch]);
-        if branch.is_empty() || branch.starts_with('-') || run(command, GIT_TIMEOUT).await.is_err()
-        {
+        if branch.is_empty() || branch.starts_with('-') {
             return Err(RpcError::invalid(format!(
                 "{branch:?} is not a valid branch name"
             )));
@@ -2095,6 +2208,24 @@ impl GitWorkspace {
         let (Some(root), Some(main)) = (found.root, found.main) else {
             return Err(not_repository());
         };
+        let mut command = git(Path::new(&root));
+        command.args(["check-ref-format", "--branch", branch]);
+        let normalized = match run(command, GIT_TIMEOUT).await {
+            Ok(out) => out,
+            Err(Failure::Missing) => return Err(git_failed(Failure::Missing)),
+            Err(Failure::Failed(_)) => {
+                return Err(RpcError::invalid(format!(
+                    "{branch:?} is not a valid branch name"
+                )));
+            }
+        };
+        // Reject shorthand syntax like `@{-1}` whose resolved branch name differs
+        // from the literal requested name.
+        if normalized.trim() != branch {
+            return Err(RpcError::invalid(format!(
+                "{branch:?} is not a valid branch name"
+            )));
+        }
         let path = worktree_path(worktrees, &main, branch);
         if tokio::fs::try_exists(&path).await.unwrap_or(false) {
             return Err(RpcError::app(

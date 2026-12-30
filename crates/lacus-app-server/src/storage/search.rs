@@ -538,7 +538,24 @@ async fn with_index<T: Send + 'static>(
         if slot.is_none() {
             *slot = Some(SessionSearchIndex::new(path.as_deref())?);
         }
-        operation(slot.as_mut().expect("search index initialized"))
+        let index = slot.as_mut().expect("search index initialized");
+        let interrupt = cancel.clone();
+        let _ = index
+            .db
+            .progress_handler(1000, Some(move || interrupt.is_cancelled()));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(index)));
+        let _ = index.db.progress_handler(0, None::<fn() -> bool>);
+        let result = match outcome {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(_) if cancel.is_cancelled() => {
+                Err(AgentError::Cancelled("Session search cancelled".into()))
+            }
+            Err(err) => Err(err),
+        }
     })
     .await
     .map_err(error)?

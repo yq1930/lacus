@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onDeactivated, ref, useId } from "vue"
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onDeactivated, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowLeft, ChevronRight, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
@@ -162,15 +162,20 @@ function turnNumber(message: RewindMessage): number {
 }
 
 async function openFile(path: string): Promise<void> {
+  const sessionId = props.sessionId
+  const req = request
   try {
-    if (await fileStore.open(props.sessionId, path)) {
-      panes.open(props.sessionId, "files")
+    if (await fileStore.open(sessionId, path)) {
+      if (unmounted || req !== request || props.sessionId !== sessionId) return
+      panes.open(sessionId, "files")
       close()
-    } else {
+    } else if (!unmounted && req === request && props.sessionId === sessionId) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
     }
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.openFailed"), description: messageOf(cause) })
+    if (!unmounted && req === request && props.sessionId === sessionId) {
+      toast.push({ tone: "danger", title: t("chat.openFailed"), description: messageOf(cause) })
+    }
   }
 }
 
@@ -268,6 +273,8 @@ async function run(): Promise<void> {
   const runId = ++activeRun
   const sessionId = props.sessionId
   const chosen = scope.value
+  const restoreTurns = turnsSince(props.turns, message)
+  const restoreCwd = props.cwd
   busy.value = true
   error.value = ""
   try {
@@ -282,7 +289,7 @@ async function run(): Promise<void> {
       }
       if (unmounted || req !== request) return
     }
-    const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, turnsSince(props.turns, message), props.cwd)
+    const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, restoreTurns, restoreCwd)
     if (unmounted || req !== request) return
     if (forked !== undefined) {
       close()
@@ -305,6 +312,7 @@ async function run(): Promise<void> {
   }
 }
 
+watch(() => props.sessionId, close)
 onDeactivated(close)
 onBeforeUnmount(() => {
   unmounted = true

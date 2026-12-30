@@ -721,7 +721,8 @@ fn publish(
     if diff_truncated {
         structured["diffTruncated"] = json!(true);
     }
-    let result = wrote(summary, structured, &display, before);
+    let effect_path = path.to_string_lossy();
+    let result = wrote(summary, structured, &effect_path, before);
     let stat = std::fs::metadata(path)
         .ok()
         .and_then(|metadata| FileStat::from_metadata(&metadata));

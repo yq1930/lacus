@@ -890,30 +890,35 @@ impl Manager {
         reference: Option<String>,
         phase: &(dyn Fn(&str) + Sync),
     ) -> Result<(Catalog, Source, PathBuf), PluginError> {
-        let staging = self.state.dirs.stage()?;
-        let Some((commit, catalog)) =
-            checkout_market(&git, reference.as_deref(), None, &staging, phase).await?
-        else {
-            return Err(PluginError::new(
-                "acquire_failed",
-                "the marketplace checkout was not read",
-            ));
-        };
-        let key = market_key(&catalog.name)?;
-        if markets.find(&catalog.name).is_ok() {
-            return Err(PluginError::new(
-                "market_exists",
-                format!("a marketplace named {:?} is added", catalog.name),
-            ));
+        let staging = self.state.dirs.stage_async().await?;
+        let outcome = async {
+            let Some((commit, catalog)) =
+                checkout_market(&git, reference.as_deref(), None, &staging, phase).await?
+            else {
+                return Err(PluginError::new(
+                    "acquire_failed",
+                    "the marketplace checkout was not read",
+                ));
+            };
+            let key = market_key(&catalog.name)?;
+            if markets.find(&catalog.name).is_ok() {
+                return Err(PluginError::new(
+                    "market_exists",
+                    format!("a marketplace named {:?} is added", catalog.name),
+                ));
+            }
+            let dir = self.place_market(&staging, &key, &commit).await?;
+            let source = Source::Git {
+                git,
+                reference,
+                commit,
+                subdir: None,
+            };
+            Ok((catalog, source, dir))
         }
-        let dir = self.place_market(staging, &key, &commit).await?;
-        let source = Source::Git {
-            git,
-            reference,
-            commit,
-            subdir: None,
-        };
-        Ok((catalog, source, dir))
+        .await;
+        staging.remove_async().await;
+        outcome
     }
 
     /// Moves a marketplace's sparse checkout, the catalog and the entries'
@@ -921,24 +926,25 @@ impl Manager {
     /// without its Git directory, which nothing reads again.
     async fn place_market(
         &self,
-        staging: Staging,
+        staging: &Staging,
         key: &str,
         commit: &str,
     ) -> Result<PathBuf, PluginError> {
         let dirs = self.state.dirs.clone();
+        let git_dir = acquire::work_dir(staging).join(".git");
         let key = key.to_owned();
         let commit = commit.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let git_dir = acquire::work_dir(&staging).join(".git");
+        let target = tokio::task::spawn_blocking(move || {
             let _ = std::fs::remove_dir_all(git_dir);
             let target = dirs.market_dir(&key, &commit)?;
             if target.exists() {
                 dirs.delete(&target)?;
             }
-            staging.place(&dirs, &target)
+            Ok::<_, PluginError>(target)
         })
         .await
-        .map_err(task_failed)?
+        .map_err(task_failed)??;
+        staging.place_async(&self.state.dirs, &target).await
     }
 
     /// Deletes a marketplace checkout, and its name's directory once empty.
@@ -992,16 +998,26 @@ impl Manager {
             return Ok(json!({"name": name, "changed": false, "plugins": plugins}));
         };
         phase("fetch");
-        let staging = self.state.dirs.stage()?;
-        let Some((commit, catalog)) = checkout_market(
-            &git,
-            reference.as_deref(),
-            Some(old.as_str()),
-            &staging,
-            phase,
-        )
-        .await?
-        else {
+        let staging = self.state.dirs.stage_async().await?;
+        let fetched = async {
+            let Some((commit, catalog)) = checkout_market(
+                &git,
+                reference.as_deref(),
+                Some(old.as_str()),
+                &staging,
+                phase,
+            )
+            .await?
+            else {
+                return Ok::<_, PluginError>(None);
+            };
+            let key = market_key(&market.name)?;
+            let dir = self.place_market(&staging, &key, &commit).await?;
+            Ok(Some((commit, catalog, dir)))
+        }
+        .await;
+        staging.remove_async().await;
+        let Some((commit, catalog, dir)) = fetched? else {
             phase("check");
             let (name, plugins) = tokio::task::spawn_blocking(move || {
                 let catalog = Catalog::read(&market.dir)?;
@@ -1012,8 +1028,6 @@ impl Manager {
             .map_err(task_failed)??;
             return Ok(json!({"name": name, "changed": false, "plugins": plugins}));
         };
-        let key = market_key(&market.name)?;
-        let dir = self.place_market(staging, &key, &commit).await?;
         let source = Source::Git {
             git,
             reference,

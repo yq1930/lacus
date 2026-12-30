@@ -606,15 +606,26 @@ struct Acquired {
 }
 impl Acquired {
     /// `<home>/.agents/.staging/<random>`, created on first use.
-    fn operation_dir(&mut self, home: &Path) -> Result<&Path, RpcError> {
+    async fn operation_dir(&mut self, home: &Path) -> Result<PathBuf, RpcError> {
         if self.staging.is_none() {
-            self.staging = Some(Staging::in_root(&home.join(STAGING)).map_err(acquire_error)?);
+            self.staging = Some(
+                Staging::in_real_root_async(home, STAGING)
+                    .await
+                    .map_err(acquire_error)?,
+            );
         }
         Ok(self
             .staging
             .as_ref()
             .expect("the staging directory just created")
-            .path())
+            .path()
+            .to_path_buf())
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(staging) = self.staging.take() {
+            staging.remove_async().await;
+        }
     }
 }
 
@@ -645,13 +656,23 @@ async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError
             if let Some(reference) = &reference {
                 acquire::check_ref(reference).map_err(acquire_error)?;
             }
-            let staging = Staging::in_root(&home.join(STAGING)).map_err(acquire_error)?;
-            let commit = acquire::clone(&git, reference.as_deref(), &staging)
+            let staging = Staging::in_real_root_async(home, STAGING)
                 .await
                 .map_err(acquire_error)?;
-            let root = tokio::fs::canonicalize(acquire::work_dir(&staging))
-                .await
-                .map_err(|_| invalid("The acquired source cannot be read"))?;
+            let commit = match acquire::clone(&git, reference.as_deref(), &staging).await {
+                Ok(commit) => commit,
+                Err(error) => {
+                    staging.remove_async().await;
+                    return Err(acquire_error(error));
+                }
+            };
+            let root = match tokio::fs::canonicalize(acquire::work_dir(&staging)).await {
+                Ok(root) => root,
+                Err(_) => {
+                    staging.remove_async().await;
+                    return Err(invalid("The acquired source cannot be read"));
+                }
+            };
             Ok(Acquired {
                 source: SkillInstallSource::Git {
                     git,
@@ -829,12 +850,15 @@ impl DynPlugin for SkillsCatalogPlugin {
                                 };
                                 let acquired = acquire(p.source, &home).await?;
                                 let id = p.id.unwrap_or_else(|| acquired.source.default_id());
-                                let preview: SkillPreview = catalog
+                                let preview = catalog
                                     .preview(&acquired.root, &id, cwd.as_deref())
                                     .await
-                                    .map_err(skills_error)?;
+                                    .map_err(skills_error);
+                                let source = acquired.source.clone();
+                                acquired.cleanup().await;
+                                let preview: SkillPreview = preview?;
                                 reply(SkillsPreviewResult {
-                                    source: SourceReply::from(&acquired.source),
+                                    source: SourceReply::from(&source),
                                     skills: preview
                                         .skills
                                         .into_iter()
@@ -878,23 +902,26 @@ impl DynPlugin for SkillsCatalogPlugin {
                                         revision: Some(skill.revision),
                                     })
                                     .collect();
-                                let operation_dir = acquired.operation_dir(&home)?.to_owned();
                                 let replace = match p.overwrite {
                                     true => Replace::Recorded,
                                     false => Replace::Create,
                                 };
-                                let outcome = catalog
-                                    .install(
-                                        &id,
-                                        acquired.source.clone(),
-                                        &acquired.root,
-                                        &operation_dir,
-                                        &selection,
-                                        replace,
-                                    )
-                                    .await
-                                    .map_err(skills_error)?;
-                                reply(install_result(&id, outcome))
+                                let outcome = match acquired.operation_dir(&home).await {
+                                    Ok(operation_dir) => catalog
+                                        .install(
+                                            &id,
+                                            acquired.source.clone(),
+                                            &acquired.root,
+                                            &operation_dir,
+                                            &selection,
+                                            replace,
+                                        )
+                                        .await
+                                        .map_err(skills_error),
+                                    Err(error) => Err(error),
+                                };
+                                acquired.cleanup().await;
+                                reply(install_result(&id, outcome?))
                             }
                             "skills.update" => {
                                 let p: InstallationParams = params(value)?;
@@ -914,19 +941,22 @@ impl DynPlugin for SkillsCatalogPlugin {
                                         revision: None,
                                     })
                                     .collect();
-                                let operation_dir = acquired.operation_dir(&home)?.to_owned();
-                                let outcome = catalog
-                                    .install(
-                                        &p.id,
-                                        acquired.source.clone(),
-                                        &acquired.root,
-                                        &operation_dir,
-                                        &selection,
-                                        Replace::Expected(record),
-                                    )
-                                    .await
-                                    .map_err(skills_error)?;
-                                reply(install_result(&p.id, outcome))
+                                let outcome = match acquired.operation_dir(&home).await {
+                                    Ok(operation_dir) => catalog
+                                        .install(
+                                            &p.id,
+                                            acquired.source.clone(),
+                                            &acquired.root,
+                                            &operation_dir,
+                                            &selection,
+                                            Replace::Expected(record),
+                                        )
+                                        .await
+                                        .map_err(skills_error),
+                                    Err(error) => Err(error),
+                                };
+                                acquired.cleanup().await;
+                                reply(install_result(&p.id, outcome?))
                             }
                             "skills.remove" => {
                                 let p: InstallationParams = params(value)?;

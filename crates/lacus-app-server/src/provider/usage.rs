@@ -68,9 +68,11 @@ fn price(entry: &ModelEntry) -> Option<UsagePrice> {
     Some(UsagePrice {
         input: pricing
             .and_then(|p| p.input_token_price)
+            .filter(|n| n.is_finite() && *n >= 0.)
             .or_else(|| listed("input"))?,
         output: pricing
             .and_then(|p| p.output_token_price)
+            .filter(|n| n.is_finite() && *n >= 0.)
             .or_else(|| listed("output"))?,
         cache_read: listed("cache_read"),
         cache_write: listed("cache_write"),

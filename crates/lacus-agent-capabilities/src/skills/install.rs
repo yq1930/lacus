@@ -300,7 +300,35 @@ pub(crate) fn place(
         copy_tree(from, &place.join(relative))?;
     }
     let dest = user_root.join(id);
-    std::fs::create_dir_all(user_root).map_err(|error| unusable(user_root, error))?;
+    if let Some(parent) = user_root.parent() {
+        if std::fs::symlink_metadata(parent)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return Err(SkillsError::InstallIo(format!(
+                "{} is not a real directory",
+                parent.display()
+            )));
+        }
+    }
+    match std::fs::symlink_metadata(user_root) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(SkillsError::InstallIo(format!(
+                "{} is not a real directory",
+                user_root.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(user_root).map_err(|error| unusable(user_root, error))?;
+            if !real_dir(user_root)? {
+                return Err(SkillsError::InstallIo(format!(
+                    "{} is not a real directory",
+                    user_root.display()
+                )));
+            }
+        }
+        Err(error) => return Err(unusable(user_root, error)),
+    }
     let old = match std::fs::symlink_metadata(&dest) {
         Ok(meta) if replace && meta.is_dir() && !meta.file_type().is_symlink() => {
             let old = operation_dir.join("old");

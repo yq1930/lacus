@@ -153,8 +153,9 @@ const reviews = computed(() => view.value?.reviews.filter((review) => review.bra
 const prompted = computed(() => approval.value !== undefined || questions.value.length > 0 || reviews.value.length > 0)
 const planControl = computed(() => {
   const session = view.value
+  const sessionId = props.sessionId
   if (session?.status !== "ready" || !session.methods.includes("session.plan.set")) return undefined
-  return { active: session.planning, toggle: () => setPlanning(!session.planning) }
+  return { active: session.planning, toggle: () => setPlanningFor(sessionId, !session.planning) }
 })
 const shellControl = computed(() => {
   const session = view.value
@@ -195,42 +196,61 @@ const rewindUnavailable = computed(() => {
 const runningTasks = computed(() => (view.value?.backgroundTasks ?? []).filter((task) => task.finish === undefined).length)
 const rewinding = useRewind({ pane: () => props.pane })
 /** A user message's edit, sent in its place where the Session forks (file-rewind.md §11), with the files since restored when asked. */
-const messageEditing: MessageEditing = {
-  restorable: async (key) => {
-    const message = rewindMessages.value.find((one) => one.key === key)
-    return message === undefined || !fileChanges.value ? 0 : rewinding.restorableSince(props.sessionId, turnsSince(rewindTurns.value, message))
-  },
-  send: async (key, edit, restoreCode) => {
-    const message = rewindMessages.value.find((one) => one.key === key)
-    if (message === undefined) throw new Error(t("rewind.refused.turn"))
-    const blocked = rewindUnavailable.value
-    if (blocked !== undefined) throw new Error(blocked)
-    await rewinding.resend(props.sessionId, message.cut, restoreCode && fileChanges.value ? turnsSince(rewindTurns.value, message) : undefined, edit, summary.value?.cwd)
-  },
-  parked: new Map(),
-}
+const parkedEditsBySession = new Map<string, MessageEditing["parked"]>()
+const messageEditing = computed<MessageEditing>(() => {
+  const sessionId = props.sessionId
+  let parked = parkedEditsBySession.get(sessionId)
+  if (parked === undefined) {
+    parked = new Map()
+    parkedEditsBySession.set(sessionId, parked)
+  }
+  return {
+    restorable: async (key) => {
+      if (props.sessionId !== sessionId) return 0
+      const message = rewindMessages.value.find((one) => one.key === key)
+      return message === undefined || !fileChanges.value ? 0 : rewinding.restorableSince(sessionId, turnsSince(rewindTurns.value, message))
+    },
+    send: async (key, edit, restoreCode) => {
+      if (props.sessionId !== sessionId) return
+      const message = rewindMessages.value.find((one) => one.key === key)
+      if (message === undefined) throw new Error(t("rewind.refused.turn"))
+      const blocked = rewindUnavailable.value
+      if (blocked !== undefined) throw new Error(blocked)
+      await rewinding.resend(sessionId, message.cut, restoreCode && fileChanges.value ? turnsSince(rewindTurns.value, message) : undefined, edit, summary.value?.cwd)
+    },
+    parked,
+  }
+})
 /**
  * A message sent again in a fork before it (file-rewind.md §11), as a turn's Retry and `/retry` do:
  * with `model` when another, the files since restored when asked.
  */
-async function retryMessage(key: string, model: ModelChoice | undefined, restoreCode: boolean): Promise<void> {
+async function retryMessageFor(sessionId: string, key: string, model: ModelChoice | undefined, restoreCode: boolean): Promise<void> {
+  if (props.sessionId !== sessionId) return
   const message = rewindMessages.value.find((one) => one.key === key)
   if (message === undefined) throw new Error(t("rewind.refused.turn"))
   const blocked = rewindUnavailable.value
   if (blocked !== undefined) throw new Error(blocked)
   const turns = restoreCode && fileChanges.value ? turnsSince(rewindTurns.value, message) : undefined
-  await rewinding.resend(props.sessionId, message.cut, turns, { text: message.text, images: message.images }, summary.value?.cwd, model === undefined ? {} : { model })
+  await rewinding.resend(sessionId, message.cut, turns, { text: message.text, images: message.images }, summary.value?.cwd, model === undefined ? {} : { model })
 }
 /** A turn's Retry, where the Session can fork and nothing holds it now. */
-const turnRetry = computed<TurnRetry | undefined>(() => canFork.value && rewindable.value && rewindUnavailable.value === undefined
-  ? { model: view.value?.model, restorable: messageEditing.restorable, run: retryMessage }
-  : undefined)
+const turnRetry = computed<TurnRetry | undefined>(() => {
+  if (!(canFork.value && rewindable.value && rewindUnavailable.value === undefined)) return undefined
+  const sessionId = props.sessionId
+  return {
+    model: view.value?.model,
+    restorable: messageEditing.value.restorable,
+    run: (key, model, restoreCode) => retryMessageFor(sessionId, key, model, restoreCode),
+  }
+})
 /**
  * `/retry [model]`: the latest message that can be sent again, with the model the words name (one by
  * its name or id, or the only one whose name holds them), else with the Session's. False when nothing
  * was sent, so the composer gives the command back.
  */
 async function retryLatest(words: string): Promise<boolean> {
+  const sessionId = props.sessionId
   // The latest message, not the latest one a fork can go back before: one sent while a turn ran says why it cannot be retried.
   const latest = [...(view.value?.rows ?? [])].reverse().find((row) => row.kind === "user")
   const message = latest === undefined ? undefined : rewindMessages.value.find((one) => one.key === latest.key)
@@ -242,6 +262,7 @@ async function retryLatest(words: string): Promise<boolean> {
   let model: ModelChoice | undefined
   if (words !== "") {
     if (models.providers === undefined && models.available) await models.load()
+    if (unmounted || props.sessionId !== sessionId) return false
     const choices = modelChoices(models.providers ?? [], view.value?.model)
     const found = modelsNamed(words, choices)
     // The same model from more than one provider is still one model: the Session's provider's comes first.
@@ -254,7 +275,7 @@ async function retryLatest(words: string): Promise<boolean> {
     model = sameModel(one, view.value?.model) ? undefined : one
   }
   try {
-    await retryMessage(message.key, model, false)
+    await retryMessageFor(sessionId, message.key, model, false)
     return true
   } catch (cause) {
     toast.push({ tone: "danger", title: t("retry.failed"), description: cause instanceof Error ? cause.message : String(cause) })
@@ -270,9 +291,10 @@ const sentMessages = computed(() => [
 /** The App Server serves the permission methods on the connection; a Session may also list them. */
 const permissionControl = computed(() => {
   const session = view.value
+  const sessionId = props.sessionId
   const serves = (method: string) => connection.supports(method) || session?.methods.includes(method) === true
   if (session?.status !== "ready" || !serves("session.permission.get") || !serves("session.permission.update")) return undefined
-  return { policy: session.permission, select: setPermission }
+  return { policy: session.permission, select: (preset: PermissionPreset) => setPermissionFor(sessionId, preset) }
 })
 /** In split view only the pane the operator is in answers approvals from the keyboard. */
 const approvalKeyboard = computed(() => active.value && split.value === (ui.activePane === "split") && ui.approvalKeyboard(props.sessionId, MAIN_BRANCH, view.value?.approvals ?? []))
@@ -688,46 +710,63 @@ const expandedStillActive = computed(() => {
 watch(expandedStillActive, (available) => { if (!available) expandedDock.value = undefined }, { flush: "sync" })
 
 /** Sends from the composer; the transcript goes to its end, as a sent message is read from there. */
-function send(text: string, attachments: DraftAttachments): Promise<void> {
-  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
-  transcript.value?.jumpToLatest()
-  return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments)
+function sendFor(sessionId: string, text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(sessionId, MAIN_BRANCH)
+  if (props.sessionId === sessionId) transcript.value?.jumpToLatest()
+  return chat.submit(sessionId, MAIN_BRANCH, text, attachments)
 }
 /** Sends the draft into the running turn at its next boundary instead of queueing it. */
-function steer(text: string, attachments: DraftAttachments): Promise<void> {
-  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
-  transcript.value?.jumpToLatest()
-  return chat.submit(props.sessionId, MAIN_BRANCH, text, attachments, "steer")
+function steerFor(sessionId: string, text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(sessionId, MAIN_BRANCH)
+  if (props.sessionId === sessionId) transcript.value?.jumpToLatest()
+  return chat.submit(sessionId, MAIN_BRANCH, text, attachments, "steer")
 }
+const send = computed(() => {
+  const sessionId = props.sessionId
+  return (text: string, attachments: DraftAttachments) => sendFor(sessionId, text, attachments)
+})
+const steer = computed(() => {
+  const sessionId = props.sessionId
+  return (text: string, attachments: DraftAttachments) => steerFor(sessionId, text, attachments)
+})
 const steerAvailable = computed(() => connection.phase === "connected")
 /** A quick reply under the latest reply (§4.16) sends its words as the composer would, while the composer is there. */
-const quickReply = computed(() => prompted.value || view.value?.status !== "ready" ? undefined : (text: string) => send(text, { images: [], pastes: [] }))
+const quickReply = computed(() => {
+  if (prompted.value || view.value?.status !== "ready") return undefined
+  const submit = send.value
+  return (text: string) => submit(text, { images: [], pastes: [] })
+})
 
 /** Runs the main line again after its latest turn failed; a second press waits for the first. */
 const retrying = ref(false)
+let retrySeq = 0
+let stopSeq = 0
 async function retryTurn(): Promise<void> {
   if (retrying.value) return
+  const seq = ++retrySeq
   retrying.value = true
-  clearAutoRecovery(props.sessionId, MAIN_BRANCH)
+  const sessionId = props.sessionId
+  clearAutoRecovery(sessionId, MAIN_BRANCH)
   transcript.value?.jumpToLatest()
   try {
-    await chat.retry(props.sessionId, MAIN_BRANCH)
+    await chat.retry(sessionId, MAIN_BRANCH)
   } catch (cause) {
     failure(cause)
   } finally {
-    retrying.value = false
+    if (!unmounted && seq === retrySeq && props.sessionId === sessionId) retrying.value = false
   }
 }
 
 /** Compacts context and immediately retries the failed turn for context-limit recovery. */
 async function compactAndRetry(): Promise<void> {
   if (retrying.value) return
+  const seq = ++retrySeq
   retrying.value = true
   const sessionId = props.sessionId
   clearAutoRecovery(sessionId, MAIN_BRANCH)
   try {
     const compactResult = await chat.compact(sessionId)
-    if (unmounted || props.sessionId !== sessionId) return
+    if (unmounted || seq !== retrySeq || props.sessionId !== sessionId) return
     if (compactResult.status !== "completed") {
       toast.push({
         tone: "info",
@@ -741,13 +780,13 @@ async function compactAndRetry(): Promise<void> {
   } catch (cause) {
     failure(cause)
   } finally {
-    if (!unmounted && props.sessionId === sessionId) retrying.value = false
+    if (!unmounted && seq === retrySeq && props.sessionId === sessionId) retrying.value = false
   }
 }
 
-async function setPlanning(active: boolean): Promise<void> {
+async function setPlanningFor(sessionId: string, active: boolean): Promise<void> {
   try {
-    await chat.setPlanning(props.sessionId, active)
+    await chat.setPlanning(sessionId, active)
   } catch (cause) {
     failure(cause)
   }
@@ -759,6 +798,7 @@ async function setPlanning(active: boolean): Promise<void> {
  */
 async function stop(): Promise<void> {
   if (stoppingLocal.value) return
+  const seq = ++stopSeq
   stoppingLocal.value = true
   const sessionId = props.sessionId
   try {
@@ -772,7 +812,7 @@ async function stop(): Promise<void> {
     if (deleted.length > 0) restoreQueued(drafts.get(`session:${sessionId}:main`), deleted)
     await chat.stop(sessionId, MAIN_BRANCH)
   } finally {
-    if (!unmounted && props.sessionId === sessionId) stoppingLocal.value = false
+    if (!unmounted && seq === stopSeq && props.sessionId === sessionId) stoppingLocal.value = false
   }
 }
 
@@ -821,7 +861,12 @@ async function applyTranscriptJump(request: typeof ui.transcriptJumpRequest): Pr
 }
 watch(() => [ui.transcriptJumpRequest, view.value?.status, transcript.value, active.value] as const, ([request]) => { void applyTranscriptJump(request) }, { flush: "post", immediate: true })
 
-watch(() => props.sessionId, () => { stoppingLocal.value = false })
+watch(() => props.sessionId, () => {
+  ++retrySeq
+  ++stopSeq
+  stoppingLocal.value = false
+  retrying.value = false
+})
 
 /** Puts the `/btw` answer into the composer, ready to send or edit. */
 function promoteAside(text: string): void {
@@ -919,12 +964,21 @@ function branch(text: string, cut: number): void {
   ui.requestNewLine({ sessionId: props.sessionId, parentBranchId: MAIN_BRANCH, at: cut, text })
 }
 
-async function createBranch(prompt: string): Promise<void> {
-  const at = view.value?.lastTurnEnd
+async function createBranchFor(sessionId: string, prompt: string): Promise<void> {
+  const at = chat.views[sessionId]?.lastTurnEnd
   if (at === undefined) throw new Error(t("lines.noFinishedTurn"))
-  const branchId = await chat.createLine(props.sessionId, MAIN_BRANCH, at, prompt)
-  panes.openLine(props.sessionId, branchId)
+  const branchId = await chat.createLine(sessionId, MAIN_BRANCH, at, prompt)
+  panes.openLine(sessionId, branchId)
 }
+
+async function createBranch(prompt: string): Promise<void> {
+  return createBranchFor(props.sessionId, prompt)
+}
+
+const createBranchAction = computed(() => {
+  const sessionId = props.sessionId
+  return (prompt: string) => createBranchFor(sessionId, prompt)
+})
 
 /** Makes the split pane's Session the routed one, and the routed one the split. */
 async function swapPanes(): Promise<void> {
@@ -935,9 +989,9 @@ async function swapPanes(): Promise<void> {
   ui.activePane = "main"
 }
 
-async function setPermission(preset: PermissionPreset): Promise<void> {
+async function setPermissionFor(sessionId: string, preset: PermissionPreset): Promise<void> {
   try {
-    const outcome = await chat.setPermission(props.sessionId, preset)
+    const outcome = await chat.setPermission(sessionId, preset)
     if (outcome === "conflict") toast.push({ tone: "info", title: t("permission.conflict") })
   } catch (cause) {
     failure(cause)
@@ -1090,13 +1144,13 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
         />
       </div>
       <div v-if="approval" class="composer-panel prompt-dock">
-        <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" :upcoming="approvals.slice(1, 3)" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
+        <ApprovalPrompt :key="JSON.stringify([sessionId, approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" :upcoming="approvals.slice(1, 3)" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
       </div>
       <div v-else-if="questions.length" class="composer-panel question-prompts prompt-dock">
-        <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
+        <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([sessionId, question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
       </div>
       <div v-else-if="reviews.length" class="composer-panel question-prompts prompt-dock">
-        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
+        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([sessionId, review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
       </div>
       <div v-if="expandedDock" class="composer-panel dock-expanded">
         <GoalBar v-if="expandedDock === 'goal' && shownGoal" :session-id="sessionId" :goal="shownGoal" :writable="view.methods.includes('session.goal.set') && connection.phase === 'connected'" />
@@ -1134,7 +1188,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       :select-effort="connection.supports('session.model.update') ? (value) => chat.setEffort(sessionId, value) : undefined"
       :service-tier="view.serviceTier"
       :select-service-tier="connection.supports('session.model.update') ? async (value) => { await chat.setServiceTier(sessionId, value) } : undefined"
-      :create-branch="canNewLine ? createBranch : undefined"
+      :create-branch="canNewLine ? createBranchAction : undefined"
       :open-lines="branchable ? () => panes.openLines(sessionId) : undefined"
       :session-commands="sessionCommands"
       :list-skills="listSkills"

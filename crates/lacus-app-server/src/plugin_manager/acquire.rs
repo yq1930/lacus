@@ -193,11 +193,16 @@ impl PluginsDir {
 
     /// A new, empty staging directory.
     pub fn stage(&self) -> Result<Staging, PluginError> {
-        let dir = self
-            .staging_root()
-            .join(uuid::Uuid::new_v4().simple().to_string());
-        self.create(&dir)?;
-        Ok(Staging(Some(dir)))
+        let root = self.staging_root();
+        let mut last_err = None;
+        for _ in 0..3 {
+            let dir = root.join(uuid::Uuid::new_v4().simple().to_string());
+            match self.create(&dir) {
+                Ok(()) => return Ok(Staging(Some(dir))),
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(last_err.expect("at least one attempt"))
     }
 
     pub async fn stage_async(&self) -> Result<Staging, PluginError> {
@@ -251,6 +256,14 @@ impl PluginsDir {
                     let dir = commit.path();
                     if !installed.contains(&dir) && self.check(&dir).is_ok() {
                         let _ = self.delete(&dir);
+                    } else if commit
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".backup-")
+                        && std::fs::symlink_metadata(&dir)
+                            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
                     }
                 }
             }
@@ -263,12 +276,62 @@ impl PluginsDir {
 pub struct Staging(Option<PathBuf>);
 
 impl Staging {
-    /// An empty operation directory under `root`, created when missing.
-    pub fn in_root(root: &Path) -> Result<Self, PluginError> {
-        std::fs::create_dir_all(root).map_err(acquire_failed)?;
-        let dir = root.join(uuid::Uuid::new_v4().simple().to_string());
-        std::fs::create_dir(&dir).map_err(acquire_failed)?;
-        Ok(Staging(Some(dir)))
+    /// An empty operation directory under `base/relative`, validating each
+    /// relative segment is a real (non-symlink) directory and retrying on
+    /// transient `NotFound` races with concurrent empty-parent cleanup.
+    pub async fn in_real_root_async(base: &Path, relative: &str) -> Result<Self, PluginError> {
+        let base = base.to_path_buf();
+        let relative = relative.to_owned();
+        spawn_blocking(move || Self::in_real_root(&base, &relative)).await
+    }
+
+    /// Blocking companion to [`Self::in_real_root_async`].
+    pub fn in_real_root(base: &Path, relative: &str) -> Result<Self, PluginError> {
+        for attempt in 0..3 {
+            std::fs::create_dir_all(base).map_err(acquire_failed)?;
+            let mut root = base.to_path_buf();
+            let mut raced = false;
+            for part in relative.split('/').filter(|p| !p.is_empty()) {
+                root.push(part);
+                match std::fs::symlink_metadata(&root) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => return Err(outside(&root.display().to_string())),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&root) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let meta =
+                                    std::fs::symlink_metadata(&root).map_err(acquire_failed)?;
+                                if !meta.is_dir() || meta.file_type().is_symlink() {
+                                    return Err(outside(&root.display().to_string()));
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
+                                raced = true;
+                                break;
+                            }
+                            Err(e) => return Err(acquire_failed(e)),
+                        }
+                    }
+                    Err(error) => return Err(acquire_failed(error)),
+                }
+            }
+            if raced {
+                continue;
+            }
+            let dir = root.join(uuid::Uuid::new_v4().simple().to_string());
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Staging(Some(dir))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempt < 2 => {
+                    continue;
+                }
+                Err(error) => return Err(acquire_failed(error)),
+            }
+        }
+        Err(acquire_failed(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "staging root disappeared concurrently",
+        )))
     }
 
     pub fn path(&self) -> &Path {
@@ -277,10 +340,6 @@ impl Staging {
 
     /// Renames the clone's work tree to `target`, which `dirs` checks; the
     /// rest of the staging directory is deleted on drop.
-    pub fn place(self, dirs: &PluginsDir, target: &Path) -> Result<PathBuf, PluginError> {
-        self.place_from(dirs, None, target)
-    }
-
     pub async fn place_async(
         &self,
         dirs: &PluginsDir,
@@ -292,15 +351,6 @@ impl Staging {
     /// Renames the work tree's `subdir`, or the whole work tree, to `target`,
     /// which `dirs` checks; the rest of the staging directory, the clone's
     /// Git directory with it when only `subdir` moves, is deleted on drop.
-    pub fn place_from(
-        self,
-        dirs: &PluginsDir,
-        subdir: Option<&str>,
-        target: &Path,
-    ) -> Result<PathBuf, PluginError> {
-        place_from_at(dirs, self.path(), subdir, target)
-    }
-
     pub async fn place_from_async(
         &self,
         dirs: &PluginsDir,

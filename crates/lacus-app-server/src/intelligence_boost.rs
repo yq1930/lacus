@@ -1375,6 +1375,7 @@ struct BranchFold {
     post_critic_hard_gate_used: bool,
     escalation_follow_ups: u8,
     last_escalation_fingerprint: Option<String>,
+    last_mid_turn_attempt_fingerprint: Option<String>,
     spec_probe_follow_ups: u8,
     /// `EventKind::CollaborationResult` event ids already processed so the
     /// companion `<lacus-agent-report>` input never double-counts or overrides
@@ -1444,6 +1445,7 @@ impl BranchFold {
             post_critic_hard_gate_used: false,
             escalation_follow_ups: 0,
             last_escalation_fingerprint: None,
+            last_mid_turn_attempt_fingerprint: None,
             spec_probe_follow_ups: 0,
             collaboration_result_ids: HashSet::new(),
             pending_calls: HashMap::new(),
@@ -1934,6 +1936,7 @@ impl BranchFold {
                                     self.post_critic_hard_gate_used = false;
                                     self.spec_probe_follow_ups = 0;
                                     self.last_escalation_fingerprint = None;
+                                    self.last_mid_turn_attempt_fingerprint = None;
                                 }
                             }
                         }
@@ -2028,6 +2031,7 @@ impl BranchFold {
                     self.post_critic_hard_gate_used = false;
                     self.escalation_follow_ups = 0;
                     self.last_escalation_fingerprint = None;
+                    self.last_mid_turn_attempt_fingerprint = None;
                     self.pending_unconsumed_escalation = None;
                     self.spec_probe_follow_ups = 0;
                     self.collaboration_result_ids.clear();
@@ -2545,7 +2549,9 @@ impl BranchFold {
             return None;
         }
         let fingerprint = self.turn.task_last_exec_failed.clone()?;
-        if self.last_escalation_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+        if self.last_escalation_fingerprint.as_deref() == Some(fingerprint.as_str())
+            || self.last_mid_turn_attempt_fingerprint.as_deref() == Some(fingerprint.as_str())
+        {
             return None;
         }
         self.build_snapshot(event.sequence)
@@ -2702,12 +2708,15 @@ impl BranchOwner {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
                             state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint =
+                                snapshot.last_exec_failed.clone();
                         }
                     }
                     Err(error) => {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint =
+                                snapshot.last_exec_failed.clone();
                         }
                         tracing::debug!(error = %error, "Mid-turn escalation append skipped");
                     }
@@ -2718,7 +2727,8 @@ impl BranchOwner {
                     if !audit_cancel.is_cancelled() {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint =
+                                snapshot.last_exec_failed.clone();
                         }
                     }
                     self.emit_notice(
@@ -2740,7 +2750,8 @@ impl BranchOwner {
                     if !audit_cancel.is_cancelled() {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint =
+                                snapshot.last_exec_failed.clone();
                         }
                     }
                     self.emit_notice(
@@ -4620,12 +4631,11 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
     };
 
     // Pass 1: prioritize explicit `VERDICT:` lines outside fenced code blocks
-    // and blockquotes. If the first substantive line is an explicit
-    // `VERDICT: REVISE` with findings, ignore later inline `VERDICT: PASS` or
-    // repeated `VERDICT: REVISE` examples inside the body prose.
+    // and blockquotes. Once an explicit `VERDICT: REVISE` with non-empty
+    // findings is seen (even after an introductory preamble line), lock it so
+    // later inline `VERDICT: PASS` mentions inside the findings cannot flip it.
     let mut explicit_verdict: Option<CriticVerdict> = None;
-    let mut locked_opening_revise = false;
-    let mut saw_non_empty = false;
+    let mut locked_revise = false;
     let mut fence_char: Option<char> = None;
     for (idx, line) in lines.iter().enumerate() {
         let raw_trimmed = line.trim_start();
@@ -4639,11 +4649,9 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
         if cleaned.is_empty() {
             continue;
         }
-        let is_first_substantive = !saw_non_empty;
-        saw_non_empty = true;
         let upper = cleaned.to_ascii_uppercase();
         if upper.starts_with("VERDICT: PASS") || upper.starts_with("VERDICT:PASS") {
-            if !locked_opening_revise {
+            if !locked_revise {
                 explicit_verdict = Some(CriticVerdict::Pass);
             }
             continue;
@@ -4653,14 +4661,12 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
                 cleaned[prefix.len()..].trim_start_matches([':', '-', ' ', '\t'])
             })
         }) {
-            if locked_opening_revise {
+            if locked_revise {
                 continue;
             }
             let parsed = match collect_revise_body(idx, inline) {
                 Some(body) => {
-                    if is_first_substantive {
-                        locked_opening_revise = true;
-                    }
+                    locked_revise = true;
                     CriticVerdict::Revise(body)
                 }
                 None => CriticVerdict::Unparsed,
@@ -4967,6 +4973,117 @@ fn strip_leading_env_assignments(segment: &str) -> &str {
     }
 }
 
+fn has_mutating_redirection(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'>' => {
+                let mut after = i + 1;
+                if after < bytes.len() && bytes[after] == b'>' {
+                    after += 1;
+                } else if after < bytes.len() && bytes[after] == b'&' {
+                    // Allow harmless fd duplication such as `2>&1`, `1>&2`, `>&2`.
+                    let fd_start = after + 1;
+                    let fd_end = bytes[fd_start..]
+                        .iter()
+                        .position(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&' | b')'))
+                        .map_or(bytes.len(), |pos| fd_start + pos);
+                    let fd = &seg[fd_start..fd_end];
+                    if matches!(fd, "1" | "2" | "-") {
+                        i = fd_end;
+                        continue;
+                    }
+                    return true;
+                }
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                let target_end = bytes[after..]
+                    .iter()
+                    .position(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&' | b')'))
+                    .map_or(bytes.len(), |pos| after + pos);
+                let target = &seg[after..target_end];
+                if target != "/dev/null" {
+                    return true;
+                }
+                i = target_end;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn find_has_mutating_action(lower_cmd: &str) -> bool {
+    lower_cmd.split_whitespace().skip(1).any(|tok| {
+        matches!(
+            tok,
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+        )
+    })
+}
+
+fn sort_has_output_flag(lower_cmd: &str) -> bool {
+    for tok in lower_cmd.split_whitespace().skip(1) {
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o"
+            || tok == "--output"
+            || tok.starts_with("--output=")
+            || (tok.starts_with('-')
+                && !tok.starts_with("--")
+                && !tok.starts_with("-t")
+                && tok[1..].contains('o'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when every segment of a shell command is a pure read-only
 /// exploratory probe (`rg`, `grep`, `test`, `which`, `git diff/log/status`,
 /// etc.) whose non-zero exit (typically exit 1 = "no match / not found") must
@@ -5006,6 +5123,46 @@ fn is_exploratory_read_command(command: &str) -> bool {
         "git check-ignore",
         "diff",
     ];
+    const PIPE_READ_FILTERS: &[&str] = &[
+        "head",
+        "tail",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "wc",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "jq",
+        "cat",
+        "nl",
+        "column",
+        "less",
+        "more",
+        "fold",
+        "fmt",
+        "rev",
+        "tac",
+        "strings",
+        "base64",
+        "sha256sum",
+        "shasum",
+        "md5",
+        "md5sum",
+        "true",
+    ];
+    let matches_prefix = |lower: &str, prefixes: &[&str]| -> bool {
+        prefixes.iter().any(|prefix| {
+            lower == *prefix
+                || lower
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+    };
     let mut saw_any = false;
     let cleaned = strip_heredoc_bodies(command);
     for (raw_seg, _) in split_shell_segments_with_connectors(&cleaned) {
@@ -5018,24 +5175,33 @@ fn is_exploratory_read_command(command: &str) -> bool {
         if seg.is_empty() || seg.starts_with("cd ") {
             continue;
         }
-        // Check the primary command before any unquoted pipe (`|`).
         let pipes = split_unquoted_pipes(seg);
-        let first_pipe = pipes
-            .first()
-            .map(String::as_str)
-            .unwrap_or(seg)
-            .trim();
-        let first_cmd = strip_leading_command_wrappers(first_pipe);
-        let lower = first_cmd.to_ascii_lowercase();
-        saw_any = true;
-        let is_probe = PROBE_PREFIXES.iter().any(|prefix| {
-            lower == *prefix
-                || lower
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        });
-        if !is_probe {
-            return false;
+        if pipes.is_empty() {
+            continue;
+        }
+        for (pipe_idx, pipe_seg) in pipes.iter().enumerate() {
+            let trimmed_pipe = pipe_seg.trim();
+            if trimmed_pipe.is_empty() || has_mutating_redirection(trimmed_pipe) {
+                return false;
+            }
+            let stripped = strip_leading_command_wrappers(trimmed_pipe);
+            let lower = stripped.to_ascii_lowercase();
+            if pipe_idx == 0 {
+                saw_any = true;
+                if !matches_prefix(&lower, PROBE_PREFIXES) {
+                    return false;
+                }
+                if matches_prefix(&lower, &["find"]) && find_has_mutating_action(&lower) {
+                    return false;
+                }
+            } else {
+                if !matches_prefix(&lower, PIPE_READ_FILTERS) {
+                    return false;
+                }
+                if matches_prefix(&lower, &["sort"]) && sort_has_output_flag(&lower) {
+                    return false;
+                }
+            }
         }
     }
     saw_any
@@ -5171,9 +5337,10 @@ async fn resolve_git_dirty_fingerprints(
     cwd: &Path,
     cancel: &CancellationToken,
 ) -> Option<(BTreeMap<String, [u8; 32]>, BTreeSet<String>)> {
+    const MAX_GIT_STATUS_ENTRIES: usize = 2_000;
     let prefix = resolve_git_prefix(cwd, cancel).await?;
     let mut cmd = crate::git_workspace::git(cwd);
-    cmd.args(["status", "--porcelain", "-z", "--", "."]);
+    cmd.args(["status", "--porcelain", "-z", "--untracked-files=all", "--", "."]);
     let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
         .await
         .ok()?;
@@ -5181,6 +5348,9 @@ async fn resolve_git_dirty_fingerprints(
     let mut untracked = BTreeSet::new();
     let mut parts = out.split('\0');
     while let Some(entry) = parts.next() {
+        if entries.len() >= MAX_GIT_STATUS_ENTRIES {
+            break;
+        }
         if entry.len() < 4 {
             continue;
         }
@@ -5400,6 +5570,7 @@ async fn discover_and_backfill_git_edits(
     let mut next_fingerprints = BTreeMap::new();
     let mut changed_existing_paths = Vec::new();
     let mut cleared_fingerprints = Vec::new();
+    let mut cleared_to_verify: Vec<(String, [u8; 32])> = Vec::new();
     if let Some(current_dirty) = current_dirty {
         for path in &snapshot.task_code_files {
             if let Some(fp) = current_dirty.get(path) {
@@ -5411,12 +5582,30 @@ async fn discover_and_backfill_git_edits(
                 {
                     changed_existing_paths.push(path.clone());
                 }
-            } else if observed_fingerprints.contains_key(path) {
+            } else if let Some(prev_fp) = observed_fingerprints.get(path) {
                 cleared_fingerprints.push(path.clone());
                 if snapshot.task_had_exec_or_external_mutation {
-                    changed_existing_paths.push(path.clone());
+                    cleared_to_verify.push((path.clone(), *prev_fp));
                 }
             }
+        }
+    }
+    if !cleared_to_verify.is_empty() {
+        // Distinguish `git commit` (disk bytes unchanged, only left dirty set)
+        // from `git checkout` / deletion (disk bytes actually changed).
+        let cwd_owned = cwd.to_path_buf();
+        if let Ok(mutated) = tokio::task::spawn_blocking(move || {
+            cleared_to_verify
+                .into_iter()
+                .filter_map(|(path, prev_fp)| {
+                    let disk_fp = fingerprint_worktree_file(&cwd_owned.join(&path));
+                    (disk_fp != prev_fp).then_some(path)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        {
+            changed_existing_paths.extend(mutated);
         }
     }
     if (!newly_discovered.is_empty() || !changed_existing_paths.is_empty())
@@ -5462,17 +5651,45 @@ async fn discover_and_backfill_git_edits(
             cleared_fingerprints,
         );
     }
-    let base_ref = snapshot
+    let explicit_base = snapshot
         .task_base_head
         .as_deref()
-        .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or("HEAD");
+        .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()));
+    let base_ref = explicit_base.unwrap_or("HEAD");
     for rel in paths_to_diff {
         let mut diff_cmd = crate::git_workspace::git(cwd);
         diff_cmd.args(["diff", base_ref, "--no-color", "--", &rel]);
-        if let Ok(raw_diff) =
-            crate::git_workspace::run_cancelled(diff_cmd, Duration::from_secs(2), cancel).await
-        {
+        let diff_result =
+            crate::git_workspace::run_cancelled(diff_cmd, Duration::from_secs(2), cancel).await;
+        let diff_result = if diff_result.is_err() && explicit_base.is_none() {
+            // Unborn HEAD (brand-new repo with staged/unstaged files before the
+            // first commit): fall back to `--cached` + working-tree diff.
+            let mut cached_cmd = crate::git_workspace::git(cwd);
+            cached_cmd.args(["diff", "--cached", "--no-color", "--", &rel]);
+            let cached =
+                crate::git_workspace::run_cancelled(cached_cmd, Duration::from_secs(2), cancel)
+                    .await;
+            let mut work_cmd = crate::git_workspace::git(cwd);
+            work_cmd.args(["diff", "--no-color", "--", &rel]);
+            let work =
+                crate::git_workspace::run_cancelled(work_cmd, Duration::from_secs(2), cancel).await;
+            match (cached, work) {
+                (Ok(a), Ok(b)) => {
+                    let combined = match (a.trim().is_empty(), b.trim().is_empty()) {
+                        (false, false) => format!("{a}\n{b}"),
+                        (false, true) => a,
+                        _ => b,
+                    };
+                    Ok(combined)
+                }
+                (Ok(a), Err(_)) => Ok(a),
+                (Err(_), Ok(b)) => Ok(b),
+                (Err(e), Err(_)) => Err(e),
+            }
+        } else {
+            diff_result
+        };
+        if let Ok(raw_diff) = diff_result {
             let safe = critic_tools::filter_sensitive_diff_hunks(&raw_diff);
             let trimmed = safe.trim();
             if !trimmed.is_empty() {

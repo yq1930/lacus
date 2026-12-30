@@ -26,6 +26,7 @@ const notHeld = ref(false)
 const expandedId = ref<string>()
 let editButton: HTMLElement | undefined
 let unmounted = false
+let activeOp = 0
 const hasAttachments = computed(() => draft.value?.item.user.content.some((block) => block.type !== "text") === true)
 const unavailable = computed(() => notHeld.value || (draft.value !== undefined && !props.items.some((item) => item.id === draft.value?.item.id)))
 function textOf(item: QueuedInput): string {
@@ -45,7 +46,11 @@ function toggleExpanded(id: string): void {
   expandedId.value = expandedId.value === id ? undefined : id
 }
 watch(() => props.sessionId, () => {
+  ++activeOp
   expandedId.value = undefined
+  notHeld.value = false
+  editButton = undefined
+  busy.value = false
   ime.composing.value = false
 })
 
@@ -71,17 +76,24 @@ async function save(): Promise<void> {
   if (busy.value || unavailable.value || editing === undefined) return
   const content = contentOf(editing)
   if (content.length === 0) return
+  const sessionId = props.sessionId
+  const targetKept = kept.value
+  const op = ++activeOp
   busy.value = true
   try {
-    const result = await chat.editQueuedInput(props.sessionId, editing.item.id, { content })
+    const result = await chat.editQueuedInput(sessionId, editing.item.id, { content })
     if (unmounted) return
-    if (result.status === "edited") void closeEditor()
-    else notHeld.value = true
+    if (result.status === "edited") {
+      if (op === activeOp && props.sessionId === sessionId) void closeEditor()
+      else if (targetKept.editing === editing) targetKept.editing = undefined
+    } else if (op === activeOp && props.sessionId === sessionId) {
+      notHeld.value = true
+    }
   } catch (cause) {
     if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 
@@ -103,28 +115,33 @@ async function saveAndSteer(): Promise<void> {
   if (busy.value || unavailable.value || editing === undefined || !props.running) return
   const content = contentOf(editing)
   if (content.length === 0) return
+  const sessionId = props.sessionId
+  const targetKept = kept.value
+  const op = ++activeOp
   busy.value = true
   try {
-    const result = await chat.withdrawInput(props.sessionId, editing.item.id, { content })
+    const result = await chat.withdrawInput(sessionId, editing.item.id, { content })
     if (unmounted) return
     if (result.status === "deleted") {
-      await closeEditor()
+      if (op === activeOp && props.sessionId === sessionId) await closeEditor()
+      else if (targetKept.editing === editing) targetKept.editing = undefined
       if (unmounted) return
       toast.push({ tone: "success", title: t("queue.steerSaved") })
     } else if (result.steer !== undefined) {
       // The message was already adopted by the run; the edited text went in as a new steer.
-      await closeEditor()
+      if (op === activeOp && props.sessionId === sessionId) await closeEditor()
+      else if (targetKept.editing === editing) targetKept.editing = undefined
       if (unmounted) return
       toast.push({ tone: "info", title: t("queue.notHeldSteered") })
     } else {
-      notHeld.value = true
+      if (op === activeOp && props.sessionId === sessionId) notHeld.value = true
       toast.push({ tone: "info", title: t("queue.notHeld") })
     }
   } catch (cause) {
     if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 
@@ -150,6 +167,7 @@ function editKeys(event: KeyboardEvent): void {
 
 async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   if (busy.value) return
+  const op = ++activeOp
   busy.value = true
   // The toast outlives this page: its action puts the words back in the Session they were queued in.
   const sessionId = props.sessionId
@@ -163,7 +181,7 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
     if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 
@@ -181,6 +199,7 @@ async function moveItem(index: number, delta: -1 | 1): Promise<void> {
   const firstPayload = { content: editableContentOf(first) }
   const secondPayload = { content: editableContentOf(second) }
   const sessionId = props.sessionId
+  const op = ++activeOp
   busy.value = true
   let rollbackId: string | undefined
   try {
@@ -203,7 +222,7 @@ async function moveItem(index: number, delta: -1 | 1): Promise<void> {
     }
     if (!unmounted) toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 
@@ -227,6 +246,7 @@ async function mergeAll(): Promise<void> {
   const rest = snapshot.slice(1)
   const content = mergeContent(snapshot)
   if (content.length === 0) return
+  const op = ++activeOp
   busy.value = true
   const sessionId = props.sessionId
   try {
@@ -264,12 +284,13 @@ async function mergeAll(): Promise<void> {
     if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 
 async function withdrawAll(): Promise<void> {
   if (busy.value || props.items.length < 2) return
+  const op = ++activeOp
   busy.value = true
   const sessionId = props.sessionId
   const snapshot = [...props.items]
@@ -300,7 +321,7 @@ async function withdrawAll(): Promise<void> {
     if (unmounted) return
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    if (!unmounted) busy.value = false
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
   }
 }
 onDeactivated(() => {

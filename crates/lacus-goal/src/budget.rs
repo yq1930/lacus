@@ -219,8 +219,10 @@ fn operator_text(data: &InputMessageData) -> Option<String> {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
+            ContentBlock::Text { text } if !text.trim_start().starts_with("<lacus-skill ") => {
+                Some(text.as_str())
+            }
+            _ => None,
         })
         .collect();
     Some(words.join("\n"))

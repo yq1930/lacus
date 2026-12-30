@@ -1391,14 +1391,19 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     else if (!await outputStyle.choose(styleWords)) restoreCommand(target, message)
     return
   }
+  const draftKey = props.draftKey
+  const sessionId = props.sessionId
+  const storesPastes = props.storesPastes
+  const createBranch = props.createBranch
+  const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
   // A prompt command sends its prompt, the words after it as the focus, behind the reference that loads its
   // Skill; a failed send gives back what was typed.
   const asked = dismissed.value || branchWords !== undefined ? undefined : promptCommand(message)
   if (asked !== undefined) noteRecentCommand(asked.name)
   const request = asked === undefined ? message : asked.words === "" ? t(asked.prompt) : `${t(asked.prompt)}\n\n${t(asked.focus, { focus: asked.words })}`
   let outgoing = asked?.skill === undefined ? request : `$skill: ${asked.skill}\n${request}`
-  sending.value = true
-  error.value = ""
+  target.sending = true
+  target.error = ""
   // The words leave the field as the send starts, so what is typed meanwhile is a new message; a
   // failure puts them back ahead of it. Attachments stay until the server takes them.
   target.text = ""
@@ -1408,12 +1413,16 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     if (asked === undefined && !dismissed.value && branchWords === undefined && message.startsWith("/") && listSkills !== undefined) {
       let listed: Array<{ name: string; description: string; argumentHint?: string }>
       try { listed = await listSkills() } catch { listed = [] }
+      if (props.draftKey !== draftKey) {
+        if (message.trim() !== "") target.text = target.text === "" ? message : `${message}\n\n${target.text}`
+        return
+      }
       const rewritten = skillMessage(message, listed.filter((skill) => !COMMAND_SKILLS.has(skill.name)))
       if (rewritten !== undefined) outgoing = rewritten
     }
     if (branchWords !== undefined) {
-      if (!props.createBranch) throw new Error(t("composer.branchUnavailable"))
-      await props.createBranch(branchWords)
+      if (!createBranch) throw new Error(t("composer.branchUnavailable"))
+      await createBranch(branchWords)
     } else {
       const sentMentions = target.mentions
       const sentImages = target.images
@@ -1426,15 +1435,14 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       // Pastes and document/text files upload through separate `attachment.put`
       // RPC calls when the server stores attachments; only the submit frame's
       // own text, inline images, and attachment references count toward its cap.
-      const framePayload = props.storesPastes
+      const framePayload = storesPastes
         ? { text: outgoingText, images, attachmentCount: pastes.length + (files?.length ?? 0), fileNames: sentFiles.map((file) => file.name) }
         : { text: outgoingText, images, pastes, ...(files ? { files } : {}) }
       if (new TextEncoder().encode(JSON.stringify(framePayload)).length > 14 * 1024 * 1024) throw new Error(t("composer.messageTooLarge"))
-      const sender = mode === "steer" && props.running && props.steer !== undefined ? props.steer : props.send
       await sender(outgoingText, { images, pastes, ...(files ? { files } : {}) })
-      const sentCwd = props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd
+      const sentCwd = sessionId === undefined ? undefined : sessions.byId.get(sessionId)?.cwd
       recordPromptHistory(outgoingText, {
-        ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...(sentCwd ? { workspace: workspaceName(sentCwd) } : {}),
       })
       target.mentions = target.mentions.filter((mention) => !sentMentions.includes(mention))
@@ -1442,7 +1450,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))
       target.files = target.files.filter((file) => !sentFiles.includes(file))
     }
-    forgetRecall()
+    if (props.draftKey === draftKey) forgetRecall()
   } catch (cause) {
     if (message.trim() !== "") target.text = target.text === "" ? message : `${message}\n\n${target.text}`
     target.error = cause instanceof Error ? cause.message : String(cause)
@@ -1546,18 +1554,21 @@ async function togglePlan(): Promise<void> {
  */
 async function onMode(mode: WorkMode): Promise<void> {
   if (changingMode.value) return
+  const target = draft.value
+  const planMode = props.planMode
+  const permission = props.permission
   changingMode.value = true
-  error.value = ""
+  target.error = ""
   try {
     if (mode === "plan") {
-      if (props.planMode?.active === false) await props.planMode.toggle()
+      if (planMode?.active === false) await planMode.toggle()
       return
     }
-    const planning = props.planMode?.active === true
-    if (planning) await props.planMode?.toggle()
-    if (props.permission !== undefined && (planning || props.permission.policy?.preset !== mode)) await props.permission.select(mode)
+    const planning = planMode?.active === true
+    if (planning) await planMode?.toggle()
+    if (permission !== undefined && (planning || permission.policy?.preset !== mode)) await permission.select(mode)
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
     changingMode.value = false
   }

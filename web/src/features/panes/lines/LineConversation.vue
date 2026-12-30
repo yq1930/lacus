@@ -65,27 +65,47 @@ const running = computed(() => branch.value?.running ?? false)
 const stopping = computed(() => branch.value?.stopping ?? false)
 const latestReply = computed(() => latestAssistantReply(rows.value))
 
-watch(() => [props.sessionId, props.branchId], () => chat.ensureLine(props.sessionId, props.branchId), { immediate: true })
-
-function send(text: string, attachments: DraftAttachments): Promise<void> {
-  clearAutoRecovery(props.sessionId, props.branchId)
-  transcript.value?.jumpToLatest()
-  return chat.submit(props.sessionId, props.branchId, text, attachments)
-}
-
 /** Runs this line again after its latest turn failed; a second press waits for the first. */
 const retrying = ref(false)
+let retrySeq = 0
+let unmounted = false
+
+watch(() => [props.sessionId, props.branchId], () => {
+  ++retrySeq
+  retrying.value = false
+  chat.ensureLine(props.sessionId, props.branchId)
+}, { immediate: true })
+
+function sendFor(sessionId: string, branchId: string, text: string, attachments: DraftAttachments): Promise<void> {
+  clearAutoRecovery(sessionId, branchId)
+  if (props.sessionId === sessionId && props.branchId === branchId) transcript.value?.jumpToLatest()
+  return chat.submit(sessionId, branchId, text, attachments)
+}
+
+const send = computed(() => {
+  const sessionId = props.sessionId
+  const branchId = props.branchId
+  return (text: string, attachments: DraftAttachments) => sendFor(sessionId, branchId, text, attachments)
+})
+
 async function retryTurn(): Promise<void> {
   if (retrying.value) return
+  const seq = ++retrySeq
+  const sessionId = props.sessionId
+  const branchId = props.branchId
   retrying.value = true
-  clearAutoRecovery(props.sessionId, props.branchId)
+  clearAutoRecovery(sessionId, branchId)
   transcript.value?.jumpToLatest()
   try {
-    await chat.retry(props.sessionId, props.branchId)
+    await chat.retry(sessionId, branchId)
   } catch (cause) {
-    toast.push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted && seq === retrySeq) {
+      toast.push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause) })
+    }
   } finally {
-    retrying.value = false
+    if (!unmounted && seq === retrySeq && props.sessionId === sessionId && props.branchId === branchId) {
+      retrying.value = false
+    }
   }
 }
 
@@ -93,9 +113,11 @@ function quote(text: string): void {
   void composer.value?.quote(text)
 }
 
-function stop(): Promise<void> {
-  return chat.stop(props.sessionId, props.branchId)
-}
+const stop = computed(() => {
+  const sessionId = props.sessionId
+  const branchId = props.branchId
+  return () => chat.stop(sessionId, branchId)
+})
 
 function branchHere(text: string, at: number): void {
   ui.requestNewLine({ sessionId: props.sessionId, parentBranchId: props.branchId, at, text })
@@ -116,12 +138,18 @@ function newChild(): void {
   ui.requestNewLine({ sessionId: props.sessionId, parentBranchId: props.branchId, at, text: "" })
 }
 
-async function createBranch(prompt: string): Promise<void> {
-  const at = branch.value?.lastTurnEnd
+async function createBranchFor(sessionId: string, parentBranchId: string, prompt: string): Promise<void> {
+  const at = chat.views[sessionId]?.branches[parentBranchId]?.lastTurnEnd
   if (at === undefined) throw new Error(t("lines.noFinishedTurn"))
-  const branchId = await chat.createLine(props.sessionId, props.branchId, at, prompt)
-  panes.openLine(props.sessionId, branchId)
+  const branchId = await chat.createLine(sessionId, parentBranchId, at, prompt)
+  panes.openLine(sessionId, branchId)
 }
+
+const createBranch = computed(() => {
+  const sessionId = props.sessionId
+  const parentBranchId = props.branchId
+  return (prompt: string) => createBranchFor(sessionId, parentBranchId, prompt)
+})
 
 function retry(): void {
   chat.retryLine(props.sessionId, props.branchId)
@@ -182,7 +210,10 @@ function detachKeys(): void {
 onMounted(attachKeys)
 onActivated(attachKeys)
 onDeactivated(detachKeys)
-onBeforeUnmount(detachKeys)
+onBeforeUnmount(() => {
+  unmounted = true
+  detachKeys()
+})
 </script>
 
 <template>
@@ -252,13 +283,13 @@ onBeforeUnmount(detachKeys)
         @cancel-auto-recovery="cancelAutoRecovery(sessionId, branchId)"
       />
       <div v-if="approval" class="line-approval">
-        <ApprovalPrompt :key="JSON.stringify([approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
+        <ApprovalPrompt :key="JSON.stringify([sessionId, approval.branchId, approval.requestId])" :session-id="sessionId" :request="approval" :keyboard="approvalKeyboard" :rules-available="rulesAvailable" :waiting="approvals.length" @open-member="(requestId) => panes.openMember(sessionId, requestId)" />
       </div>
       <div v-else-if="questions.length" class="line-approval question-prompts">
-        <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
+        <QuestionPrompt v-for="(question, index) in questions" :key="JSON.stringify([sessionId, question.branchId, question.requestId, question.callId])" :session-id="sessionId" :question="question" :keyboard="promptKeyboard && index === 0" />
       </div>
       <div v-else-if="reviews.length" class="line-approval question-prompts">
-        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
+        <PlanReview v-for="(review, index) in reviews" :key="JSON.stringify([sessionId, review.branchId, review.requestId, review.callId])" :session-id="sessionId" :review="review" :keyboard="promptKeyboard && index === 0" />
       </div>
       <ComposerPanel
         v-else-if="open"

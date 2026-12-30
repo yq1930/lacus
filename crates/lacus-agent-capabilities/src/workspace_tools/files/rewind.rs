@@ -139,6 +139,7 @@ impl Record {
 struct Turn {
     ended: bool,
     files: BTreeMap<String, Record>,
+    key_to_path: HashMap<PathBuf, String>,
     commands: Vec<CommandRun>,
 }
 
@@ -184,7 +185,8 @@ impl FileTools {
             ended,
             files,
             commands,
-        } = read_turn(branch, turn_id).await?;
+            key_to_path: _,
+        } = read_turn(&self.cwd, &self.home, branch, turn_id).await?;
         let files = blocking(move || {
             let cancel = CancellationToken::new();
             files
@@ -217,7 +219,7 @@ impl FileTools {
         mut paths: Vec<String>,
         cancel: CancellationToken,
     ) -> Result<Rewound, RpcError> {
-        let mut turn = read_turn(branch, turn_id).await?;
+        let mut turn = read_turn(&self.cwd, &self.home, branch, turn_id).await?;
         if !turn.ended {
             return Err(RpcError::app(
                 -32000,
@@ -225,6 +227,18 @@ impl FileTools {
                 "The turn has not ended; undo its file changes after it ends",
             ));
         }
+        let cwd = self.cwd.clone();
+        let home = self.home.clone();
+        let mut paths = blocking(move || {
+            for path in &mut paths {
+                if let Ok(resolved) = super::resolve_path(&cwd, &home, path) {
+                    *path = resolved.to_string_lossy().into_owned();
+                }
+            }
+            paths
+        })
+        .await
+        .map_err(failure)?;
         paths.sort_by(|a, b| {
             super::normalized_write_key(Path::new(a))
                 .cmp(&super::normalized_write_key(Path::new(b)))
@@ -240,12 +254,18 @@ impl FileTools {
         }
         let mut records = Vec::with_capacity(paths.len());
         for path in paths {
-            let Some(record) = turn.files.remove(&path) else {
+            let norm_key = super::normalized_write_key(Path::new(&path));
+            let lookup_key = turn
+                .key_to_path
+                .get(&norm_key)
+                .cloned()
+                .unwrap_or_else(|| path.clone());
+            let Some(record) = turn.files.remove(&lookup_key) else {
                 return Err(RpcError::invalid(format!(
                     "{path} is not a file this turn's write or edit changed"
                 )));
             };
-            records.push((path, record));
+            records.push((lookup_key, record));
         }
         let mut locks = Vec::with_capacity(records.len());
         for (path, _) in &records {
@@ -281,7 +301,12 @@ fn failure(error: impl std::fmt::Display) -> RpcError {
 
 /// Folds the turn's tool calls and results, and whether it ended. A turn
 /// this branch never started is `invalid_params`.
-async fn read_turn(branch: &Branch, turn_id: &str) -> Result<Turn, RpcError> {
+async fn read_turn(
+    cwd: &Path,
+    home: &Path,
+    branch: &Branch,
+    turn_id: &str,
+) -> Result<Turn, RpcError> {
     let bounds = branch
         .query(turn_query(turn_id, &["turn/start", "turn/end"], None, 2))
         .await?;
@@ -295,7 +320,7 @@ async fn read_turn(branch: &Branch, turn_id: &str) -> Result<Turn, RpcError> {
         .iter()
         .any(|event| matches!(event.kind, EventKind::TurnEnd(_)));
     let mut names = HashMap::new();
-    let mut files = BTreeMap::new();
+    let mut raw_writes: Vec<(String, Option<Start>, Option<[u8; 32]>)> = Vec::new();
     let mut commands = Vec::new();
     let mut from = None;
     loop {
@@ -323,17 +348,12 @@ async fn read_turn(branch: &Branch, turn_id: &str) -> Result<Turn, RpcError> {
                         for effect in call.result.effects.iter().flatten() {
                             match effect {
                                 ToolEffect::FileWritten { path } if keeping => {
-                                    let record =
-                                        files.entry(path.clone()).or_insert_with(|| Record {
-                                            start: fields.and_then(start),
-                                            end: None,
-                                            calls: 0,
-                                        });
-                                    record.end = fields
+                                    let initial = fields.and_then(start);
+                                    let revision = fields
                                         .and_then(|fields| fields.get("revision"))
                                         .and_then(Value::as_str)
                                         .and_then(parse_revision);
-                                    record.calls += 1;
+                                    raw_writes.push((path.clone(), initial, revision));
                                 }
                                 ToolEffect::FileWritten { .. } => {}
                                 ToolEffect::CommandRun {
@@ -357,9 +377,36 @@ async fn read_turn(branch: &Branch, turn_id: &str) -> Result<Turn, RpcError> {
             _ => break,
         }
     }
+    let cwd_owned = cwd.to_path_buf();
+    let home_owned = home.to_path_buf();
+    let (files, key_to_path) = blocking(move || {
+        let mut files: BTreeMap<String, Record> = BTreeMap::new();
+        let mut key_to_path: HashMap<PathBuf, String> = HashMap::new();
+        for (path, initial, revision) in raw_writes {
+            let resolved = super::resolve_path(&cwd_owned, &home_owned, &path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path);
+            let norm_key = super::normalized_write_key(Path::new(&resolved));
+            let canonical_key = key_to_path
+                .entry(norm_key)
+                .or_insert_with(|| resolved.clone())
+                .clone();
+            let record = files.entry(canonical_key).or_insert_with(|| Record {
+                start: initial,
+                end: None,
+                calls: 0,
+            });
+            record.end = revision;
+            record.calls += 1;
+        }
+        (files, key_to_path)
+    })
+    .await
+    .map_err(failure)?;
     Ok(Turn {
         ended,
         files,
+        key_to_path,
         commands,
     })
 }

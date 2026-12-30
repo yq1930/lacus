@@ -99,9 +99,6 @@ fn restricted_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(ip) => restricted_v4(ip),
         std::net::IpAddr::V6(ip) => {
-            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-                return true;
-            }
             if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
                 return restricted_v4(v4);
             }
@@ -116,11 +113,17 @@ fn restricted_ip(ip: std::net::IpAddr) -> bool {
                 );
                 return restricted_v4(embedded);
             }
-            (s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001)
-                || s0 & 0xffc0 == 0xfe80
-                || s0 & 0xffc0 == 0xfec0
-                || s0 & 0xfe00 == 0xfc00
+            // Allowlist global unicast 2000::/3 only, excluding special-purpose
+            // IANA ranges (2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20) to
+            // match `web::network::is_public_ip`.
+            let octets = ip.octets();
+            if (octets[0] & 0xe0) != 0x20 {
+                return true;
+            }
+            (s0 == 0x2001 && s1 < 0x0200)
                 || (s0 == 0x2001 && s1 == 0x0db8)
+                || s0 == 0x2002
+                || (s0 == 0x3fff && (s1 & 0xf000) == 0)
         }
     }
 }

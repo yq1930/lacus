@@ -26,10 +26,17 @@ impl ToolNames {
             ));
         }
         if let Some(hash) = generated_hash(&wire) {
-            self.hashes
-                .entry(hash.to_owned())
-                .and_modify(|entry| *entry = None)
-                .or_insert_with(|| Some(original.to_owned()));
+            if wire != original {
+                self.hashes
+                    .entry(hash.to_owned())
+                    .and_modify(|entry| *entry = None)
+                    .or_insert_with(|| Some(original.to_owned()));
+            } else {
+                // Literal tool names ending in `_<12hex>` must never be
+                // hash-recovery targets and must mark that hash ambiguous if an
+                // encoded tool shares the same suffix.
+                self.hashes.insert(hash.to_owned(), None);
+            }
         }
         self.original.insert(wire.clone(), original.to_owned());
         self.wire.insert(original.to_owned(), wire.clone());

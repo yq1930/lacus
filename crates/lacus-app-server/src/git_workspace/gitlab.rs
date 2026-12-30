@@ -93,6 +93,36 @@ struct Remote {
     path: String,
 }
 
+/// Decodes RFC 3986 `%XX` sequences in a URL path as strict UTF-8, leaving
+/// literal `+` untouched so project paths with CJK or spaces are not
+/// double-encoded when later passed through `encode_path`.
+fn percent_decode_path(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).and_then(|b| hex_nibble(*b))?;
+            let lo = bytes.get(i + 2).and_then(|b| hex_nibble(*b))?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// `https://host[:port]/path`, `ssh://[user@]host[:port]/path` or the
 /// scp-like `[user@]host:path`.
 fn remote(origin: &str) -> Option<Remote> {
@@ -103,11 +133,12 @@ fn remote(origin: &str) -> Option<Remote> {
             _ => return None,
         };
         let url = Url::parse(origin).ok()?;
+        let path = percent_decode_path(url.path())?;
         return Some(Remote {
             host: url.host_str()?.to_ascii_lowercase(),
             port: url.port_or_known_default(),
             ssh,
-            path: url.path().to_owned(),
+            path,
         });
     }
     let (authority, path) = origin.split_once(':')?;
@@ -180,7 +211,8 @@ impl Instance {
             if remote.port != self.base.port_or_known_default() {
                 return None;
             }
-            let prefix = self.base.path().trim_matches('/');
+            let decoded_base = percent_decode_path(self.base.path())?;
+            let prefix = decoded_base.trim_matches('/');
             if !prefix.is_empty() {
                 path = path.strip_prefix(prefix)?.strip_prefix('/')?;
             }
