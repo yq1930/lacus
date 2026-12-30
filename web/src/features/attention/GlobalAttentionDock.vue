@@ -157,7 +157,7 @@ function close(): void {
 watch(() => ui.attentionDockOpen, async (open) => {
   await nextTick()
   const element = dialog.value
-  if (element === undefined) return
+  if (element === undefined || ui.attentionDockOpen !== open || !element.isConnected) return
   if (open && !element.open) {
     filter.value = "all"
     ime.composing.value = false
@@ -498,7 +498,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                   {{ t("prompt.allowSession") }}
                 </button>
                 <button
-                  v-if="item.canAlwaysAllow && connection.supports('permission.set_rules')"
+                  v-if="item.canAlwaysAllow && connection.supports('permission.rules') && connection.supports('permission.set_rules')"
                   type="button"
                   class="ui-button"
                   data-variant="secondary"

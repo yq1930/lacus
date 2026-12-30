@@ -669,7 +669,7 @@ watch([() => ui.switcherOpen, searchesSchedules, () => connection.phase], async 
 watch(() => ui.switcherOpen, async (open) => {
   await nextTick()
   const element = dialog.value
-  if (element === undefined) return
+  if (element === undefined || ui.switcherOpen !== open || !element.isConnected) return
   if (open && !element.open) {
     if (models.available && models.providers === undefined) void models.load()
     query.value = ""
@@ -848,7 +848,10 @@ function onCancel(event: Event): void {
   ime.cancel(event, () => dialog.value?.close())
 }
 const stopStoredCommands = onStoredElsewhere(RECENT_COMMANDS_KEY, () => { recentCommandKeys.value = readRecentCommands() })
-onBeforeUnmount(stopStoredCommands)
+onBeforeUnmount(() => {
+  stopStoredCommands()
+  if (dialog.value?.open === true) dialog.value.close()
+})
 </script>
 
 <template>

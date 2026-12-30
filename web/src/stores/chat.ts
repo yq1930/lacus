@@ -676,6 +676,8 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   onScopeDispose(() => {
+    clearTimeout(refreshTimer)
+    refreshTimer = undefined
     for (const channel of channels.values()) {
       clearTimeout(channel.publishTimer)
       channel.publishTimer = undefined

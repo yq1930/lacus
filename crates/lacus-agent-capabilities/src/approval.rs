@@ -177,10 +177,37 @@ impl Approval {
             unreachable!("before transforms keep the event key");
         };
         let approval_id = &data.approval_id;
+        struct PendingGuard<'a> {
+            approval: &'a Approval,
+            approval_id: String,
+            armed: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let taken = take(
+                        &mut self.approval.inner.lock().unwrap(),
+                        &self.approval_id,
+                    );
+                    if taken.is_some() {
+                        self.approval.cancelled(&self.approval_id, CANCELLED);
+                    }
+                }
+            }
+        }
+        let mut pending_guard = PendingGuard {
+            approval: self,
+            approval_id: approval_id.clone(),
+            armed: true,
+        };
         let decision = tokio::select! {
             biased;
-            decision = received => decision,
+            decision = received => {
+                pending_guard.armed = false;
+                decision
+            }
             _ = cancel.cancelled() => {
+                pending_guard.armed = false;
                 let taken = take(&mut self.inner.lock().unwrap(), approval_id);
                 if taken.is_some() {
                     self.cancelled(approval_id, CANCELLED);
@@ -319,8 +346,16 @@ impl Approval {
                 Err(ApprovalRespondError::Cancelled)
             }
             Some(item) => {
-                let _ = item.response.send(Outcome::Answered(data.decision));
-                Ok(())
+                if item
+                    .response
+                    .send(Outcome::Answered(data.decision))
+                    .is_ok()
+                {
+                    Ok(())
+                } else {
+                    cancelled = true;
+                    Err(ApprovalRespondError::Cancelled)
+                }
             }
             None => Err(ApprovalRespondError::Unknown),
         };

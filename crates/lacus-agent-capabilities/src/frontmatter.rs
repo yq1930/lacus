@@ -31,11 +31,11 @@ pub struct Frontmatter {
     pub body: String,
 }
 
-/// Splits `input`. A file that does not start with `---` is all body; `None`
-/// when it opens frontmatter that does not close or parse.
+/// Splits `input`. A file that does not open with a standalone `---` line is
+/// all body; `None` when it opens frontmatter that does not close or parse.
 pub fn parse_frontmatter(input: &str) -> Option<Frontmatter> {
     let text = input.trim_start_matches('\u{feff}').trim_start();
-    if !text.starts_with("---") {
+    if !starts_with_fence(text) {
         return Some(Frontmatter {
             fields: BTreeMap::new(),
             body: text.trim().to_owned(),
@@ -47,15 +47,42 @@ pub fn parse_frontmatter(input: &str) -> Option<Frontmatter> {
     Some(Frontmatter { fields, body })
 }
 
-/// Splits `text`, which starts with `---`, into its frontmatter block and the
-/// untrimmed text after the block; `None` when the opening line has no newline
-/// or the block does not close.
+fn is_fence_line(line: &str) -> bool {
+    line.trim_end_matches('\r').trim_end() == "---"
+}
+
+fn starts_with_fence(text: &str) -> bool {
+    let first_line = text.split('\n').next().unwrap_or("");
+    is_fence_line(first_line)
+}
+
+/// Splits `text`, which starts with a standalone `---` line, into its
+/// frontmatter block and the untrimmed text after the closing `---` line;
+/// `None` when the opening line has no newline or the block does not close.
 fn split(text: &str) -> Option<(&str, &str)> {
-    let after_open = 3 + text[3..].find('\n')?;
-    let close = after_open + text[after_open..].find("\n---")?;
-    let block = text.get(after_open + 1..close).unwrap_or("");
-    let rest = text.get(close + 4..).unwrap_or("");
-    Some((block, rest))
+    let first_nl = text.find('\n')?;
+    if !is_fence_line(&text[..first_nl]) {
+        return None;
+    }
+    let body_start = first_nl + 1;
+    let mut offset = body_start;
+    while offset <= text.len() {
+        let rest_slice = &text[offset..];
+        let (line, next_offset) = match rest_slice.find('\n') {
+            Some(rel) => (&rest_slice[..rel], offset + rel + 1),
+            None => (rest_slice, text.len()),
+        };
+        if is_fence_line(line) {
+            let block = text[body_start..offset].trim_end_matches(['\r', '\n']);
+            let rest = &text[next_offset..];
+            return Some((block, rest));
+        }
+        if next_offset == text.len() && rest_slice.find('\n').is_none() {
+            break;
+        }
+        offset = next_offset;
+    }
+    None
 }
 
 /// The body of `input` after its frontmatter block, trimmed, whether or
@@ -63,7 +90,7 @@ fn split(text: &str) -> Option<(&str, &str)> {
 /// delimited block.
 pub fn frontmatter_body(input: &str) -> String {
     let text = input.trim_start_matches('\u{feff}').trim_start();
-    if text.starts_with("---")
+    if starts_with_fence(text)
         && let Some((_, rest)) = split(text)
     {
         return rest.trim().to_owned();
@@ -201,7 +228,7 @@ fn collect_indented_block(lines: &[&str], start: usize) -> (Vec<String>, usize) 
         if leading < indent {
             break;
         }
-        collected.push(raw[indent..].to_owned());
+        collected.push(raw[indent..].trim_end_matches('\r').to_owned());
         j += 1;
     }
     while collected.last().is_some_and(String::is_empty) {

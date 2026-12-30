@@ -378,16 +378,34 @@ fn parse_file(name: &str, text: &str) -> (Entry, String) {
         kind: None,
         updated: None,
     };
-    let Some(rest) = text
+    let trimmed_bom = text.trim_start_matches('\u{feff}');
+    let Some(rest) = trimmed_bom
         .strip_prefix("---\n")
-        .or_else(|| text.strip_prefix("---\r\n"))
+        .or_else(|| trimmed_bom.strip_prefix("---\r\n"))
     else {
-        return (entry, text.trim().to_owned());
+        return (entry, trimmed_bom.trim().to_owned());
     };
-    let Some(end) = rest.find("\n---") else {
-        return (entry, text.trim().to_owned());
+    let mut offset = 0usize;
+    let mut close_range: Option<(usize, usize)> = None;
+    while offset <= rest.len() {
+        let slice = &rest[offset..];
+        let (line, next_offset) = match slice.find('\n') {
+            Some(rel) => (&slice[..rel], offset + rel + 1),
+            None => (slice, rest.len()),
+        };
+        if line.trim_end_matches('\r').trim_end() == "---" {
+            close_range = Some((offset, next_offset));
+            break;
+        }
+        if next_offset == rest.len() && slice.find('\n').is_none() {
+            break;
+        }
+        offset = next_offset;
+    }
+    let Some((header_end, body_start)) = close_range else {
+        return (entry, trimmed_bom.trim().to_owned());
     };
-    for line in rest[..end].lines() {
+    for line in rest[..header_end].lines() {
         let Some((key, value)) = line.trim().split_once(':') else {
             continue;
         };
@@ -399,9 +417,7 @@ fn parse_file(name: &str, text: &str) -> (Entry, String) {
             _ => {}
         }
     }
-    let body = rest[end + 4..]
-        .split_once('\n')
-        .map_or("", |(_, body)| body);
+    let body = rest.get(body_start..).unwrap_or("");
     (entry, body.trim().to_owned())
 }
 

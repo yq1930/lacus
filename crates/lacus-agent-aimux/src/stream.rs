@@ -621,6 +621,21 @@ pub(crate) fn error(failure: AiMuxError, cancel: &CancellationToken) -> HostErro
             }));
             HostErrorKind::Other
         }
+        // A truncated SSE JSON frame or proxy HTML error page delivered over
+        // HTTP 200 surfaces as `JsonParse`; classify it as a truncated
+        // transport failure so uncommitted turns retry transparently without
+        // duplicating already-committed output.
+        AiMuxError::JsonParse { .. } => {
+            model = Some(Box::new(ModelFailureFacts {
+                origin: ModelFailureOrigin::Transport,
+                error_type: Some(ModelFailureFacts::TRUNCATED.into()),
+                message: None,
+                request_id: None,
+                transient: false,
+                retry_after: None,
+            }));
+            HostErrorKind::Other
+        }
         _ => HostErrorKind::Other,
     };
     let (kind, message) = error_message(failure);
@@ -726,6 +741,25 @@ fn error_message(failure: AiMuxError) -> (&'static str, String) {
                 None => "Retry: failed without recorded errors".into(),
             },
         ),
+        AiMuxError::JsonParse { message, cause } => {
+            let hint = cause.as_ref().and_then(safe_json_parse_hint);
+            let sanitized = match hint {
+                Some(hint) => format!("json_parse: invalid JSON response ({hint})"),
+                None => {
+                    let head = message
+                        .split_once("\nError message:")
+                        .map(|(_, err)| err.trim())
+                        .unwrap_or_else(|| message.trim());
+                    let clipped: String = head.chars().take(240).collect();
+                    if clipped.is_empty() {
+                        "json_parse: invalid JSON response".into()
+                    } else {
+                        format!("json_parse: {clipped}")
+                    }
+                }
+            };
+            ("json_parse", sanitized)
+        }
         failure => {
             let kind = match &failure {
                 AiMuxError::JsonParse { .. } => "json_parse",

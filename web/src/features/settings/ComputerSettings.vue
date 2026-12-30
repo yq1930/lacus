@@ -65,7 +65,7 @@ async function load(): Promise<void> {
     status.value = state
     desktopInfo.value = info
   } catch (cause) { if (mounted && seq === refreshSeq) error.value = messageFrom(cause) }
-  finally { if (mounted) busy.value = false }
+  finally { if (mounted && seq === refreshSeq) busy.value = false }
 }
 async function refreshPermissions(): Promise<void> {
   if (!mounted || busy.value || activeRequest || connection.phase !== "connected" || !status.value) return
@@ -86,13 +86,16 @@ async function refreshPermissions(): Promise<void> {
 }
 async function write(document: Record<string, unknown>): Promise<void> {
   const current = snapshot.value
-  if (!current || busy.value) return
+  if (!mounted || !current || busy.value || activeRequest) return
+  const seq = ++refreshSeq
+  permSeq += 1
   busy.value = true
   error.value = ""
   try {
-    snapshot.value = await connection.client.call("settings.edit", { source: "computer", scope: "user", expectedRevision: current.revision, document, clear: [] }, readComputerSettings)
-  } catch (cause) { error.value = messageFrom(cause) }
-  finally { busy.value = false }
+    const next = await connection.client.call("settings.edit", { source: "computer", scope: "user", expectedRevision: current.revision, document, clear: [] }, readComputerSettings)
+    if (mounted && seq === refreshSeq) snapshot.value = next
+  } catch (cause) { if (mounted && seq === refreshSeq) error.value = messageFrom(cause) }
+  finally { if (mounted && seq === refreshSeq) busy.value = false }
 }
 function toggle(): void {
   if (snapshot.value) void write({ ...snapshot.value.document, enabled: !snapshot.value.enabled })
@@ -138,7 +141,7 @@ const adHocGuidance = computed(() => {
 })
 
 async function request(permission: Permission): Promise<void> {
-  if (!mounted || activeRequest) return
+  if (!mounted || busy.value || activeRequest) return
   const seq = ++refreshSeq
   permSeq += 1
   activeRequest = true
@@ -161,17 +164,18 @@ async function request(permission: Permission): Promise<void> {
   finally { activeRequest = false }
 }
 async function restartService(): Promise<void> {
-  if (restarting.value) return
+  if (!mounted || restarting.value) return
   restarting.value = true
   error.value = ""
   try { await restartLocalService() }
-  catch (cause) { error.value = messageFrom(cause) }
-  finally { restarting.value = false }
+  catch (cause) { if (mounted) error.value = messageFrom(cause) }
+  finally { if (mounted) restarting.value = false }
 }
 async function revealBundle(): Promise<void> {
+  if (!mounted) return
   error.value = ""
   try { await revealAppBundle() }
-  catch (cause) { error.value = messageFrom(cause) }
+  catch (cause) { if (mounted) error.value = messageFrom(cause) }
 }
 function onFocus(): void {
   void refreshPermissions()
@@ -230,7 +234,7 @@ onBeforeUnmount(() => {
             <h4 :id="`computer-${permission.id}`">{{ s(permission.label[0], permission.label[1]) }}</h4>
             <p>{{ !allowed(permission.id) ? s('Not allowed', '未允许') : needsPermissionRestart(permission.id) ? s('Allowed (restart local service)', '已允许（需重启本地服务）') : s('Allowed', '已允许') }}</p>
           </div>
-          <button v-if="!allowed(permission.id)" type="button" class="ui-button" data-size="md" data-variant="secondary" :disabled="!canChooseWorkspace && !connection.supports('computer.request')" @click="request(permission.id)">{{ s('Allow in System Settings', '去系统设置允许') }}</button>
+          <button v-if="!allowed(permission.id)" type="button" class="ui-button" data-size="md" data-variant="secondary" :disabled="busy || (!canChooseWorkspace && !connection.supports('computer.request'))" @click="request(permission.id)">{{ s('Allow in System Settings', '去系统设置允许') }}</button>
         </section>
       </div>
       <h3 class="settings-section-title">{{ s('Allowed apps', '已允许的应用') }}</h3>

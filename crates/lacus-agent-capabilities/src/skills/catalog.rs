@@ -140,6 +140,7 @@ async fn scan_scope(
                         snapshot.skills.push(skill);
                     }
                 }
+                snapshot.issues.extend(repo_snap.issues);
             }
         }
         Ok(snapshot)
@@ -522,10 +523,18 @@ impl SkillsCatalog {
         let snapshot = first_plugin_scan(plugin.into(), registration.clone()).await;
         let issues = snapshot.issues.clone();
         let mut state = self.state.lock().await;
-        state
-            .plugins
-            .insert(plugin.into(), (registration, snapshot));
-        self.advance(&mut state);
+        let still_registered = state
+            .settings
+            .as_ref()
+            .ok()
+            .and_then(|settings| settings.plugins.get(plugin))
+            == Some(&registration);
+        if still_registered {
+            state
+                .plugins
+                .insert(plugin.into(), (registration, snapshot));
+            self.advance(&mut state);
+        }
         Ok(issues)
     }
 

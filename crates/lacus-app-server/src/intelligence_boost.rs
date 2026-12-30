@@ -2364,6 +2364,7 @@ impl BranchFold {
             self.turn.task_code_files.insert(norm.clone());
             if invalidate_verify {
                 self.turn.task_last_edit_seq = self.turn.task_last_edit_seq.max(seq);
+                self.turn.last_exec_satisfied_verify = false;
                 if is_executable_code_path(&norm) {
                     self.turn.task_had_passing_test_run = false;
                 }
@@ -4205,11 +4206,41 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     }
     // Go multi-package `go test ./...` prints `[no test files]` for helper
     // packages alongside passing `ok\tpkg` / `--- PASS:` packages.
+    // `go test -run NoMatch ./...` prints `testing: warning: no tests to run`
+    // followed by `ok  \tpkg\t0.002s` (exit 0); treat that as a false pass
+    // unless at least one test actually ran (`--- pass:`) or another package
+    // passed without that warning.
+    if lower.contains("testing: warning: no tests to run") {
+        let mut saw_real_pass = lower.contains("--- pass:");
+        if !saw_real_pass {
+            let mut prev_warned = false;
+            for line in lower.lines() {
+                let trimmed = line.trim();
+                if trimmed.contains("testing: warning: no tests to run") {
+                    prev_warned = true;
+                    continue;
+                }
+                if trimmed.starts_with("ok\t") || trimmed.starts_with("ok  ") {
+                    if !prev_warned && !trimmed.contains("[no tests to run]") && !trimmed.contains("[no test files]") {
+                        saw_real_pass = true;
+                        break;
+                    }
+                    prev_warned = false;
+                } else if trimmed.starts_with("?") || trimmed.starts_with("fail") {
+                    prev_warned = false;
+                }
+            }
+        }
+        if !saw_real_pass {
+            return true;
+        }
+    }
     if lower.contains("[no test files]") || lower.contains("[no tests to run]") {
         let go_has_passing_pkg = lower.lines().any(|line| {
             let trimmed = line.trim_start();
-            trimmed.starts_with("ok\t")
-                || trimmed.starts_with("ok  ")
+            (trimmed.starts_with("ok\t") || trimmed.starts_with("ok  "))
+                && !trimmed.contains("[no test files]")
+                && !trimmed.contains("[no tests to run]")
                 || trimmed.contains("--- pass:")
         });
         if !go_has_passing_pkg {
@@ -5835,6 +5866,10 @@ pub(crate) fn classify_verification_command(
         "zig test",
         "mvn test",
         "mvn verify",
+        "mvnw test",
+        "./mvnw test",
+        "mvnw verify",
+        "./mvnw verify",
         "gradle test",
         "gradlew test",
         "./gradlew test",
@@ -5894,8 +5929,6 @@ pub(crate) fn classify_verification_command(
         "make build",
         "cmake --build",
         "zig build",
-        "gradlew",
-        "./gradlew",
         "dotnet build",
         "swift build",
         "php -l",
@@ -5991,12 +6024,121 @@ pub(crate) fn classify_verification_command(
             continue;
         }
         let tokens: Vec<&str> = lower.split_whitespace().collect();
-        let compile_only_test = tokens.iter().any(|t| *t == "--no-run");
-        let listing_only_test = tokens
-            .iter()
-            .any(|t| matches!(*t, "--collect-only" | "--list" | "--list-tests" | "--dry-run"))
-            || (tokens.first().copied() == Some("vitest")
-                && tokens.get(1).copied() == Some("list"));
+        let compile_only_test = tokens.iter().any(|t| *t == "--no-run")
+            || (tokens.first().copied() == Some("go")
+                && tokens.get(1).copied() == Some("test")
+                && tokens.iter().skip(2).any(|t| *t == "-c"));
+        let listing_only_test = tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "--collect-only"
+                    | "--co"
+                    | "--list"
+                    | "--list-tests"
+                    | "--listtests"
+                    | "--dry-run"
+            )
+        }) || (tokens.first().copied() == Some("vitest")
+            && tokens.get(1).copied() == Some("list"))
+            || (tokens.first().copied() == Some("swift")
+                && tokens.get(1).copied() == Some("test")
+                && tokens.get(2).copied() == Some("list"))
+            || (tokens.first().copied() == Some("go")
+                && tokens.get(1).copied() == Some("test")
+                && tokens
+                    .iter()
+                    .skip(2)
+                    .any(|t| *t == "-list" || t.starts_with("-list=")))
+            || (tokens.first().copied() == Some("cargo")
+                && tokens.iter().any(|t| *t == "nextest")
+                && tokens.iter().any(|t| *t == "list"));
+
+        // Handle Gradle (`gradle`, `gradlew`, `./gradlew`) and Maven (`mvn`, `mvnw`, `./mvnw`)
+        // including multi-module tasks (e.g. `./gradlew :app:test`, `mvn -pl mod test`) while
+        // excluding non-verification housekeeping commands (`clean`, `tasks`, `--stop`).
+        if let Some(tool @ ("gradle" | "gradlew" | "./gradlew" | "mvn" | "mvnw" | "./mvnw")) =
+            tokens.first().copied()
+        {
+            let is_mvn = matches!(tool, "mvn" | "mvnw" | "./mvnw");
+            let mut i = 1;
+            let mut saw_test = false;
+            let mut saw_build = false;
+            let mut skip_tests = false;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if is_mvn
+                    && matches!(
+                        tok,
+                        "-dskiptests"
+                            | "-dskiptests=true"
+                            | "-dmaven.test.skip"
+                            | "-dmaven.test.skip=true"
+                    )
+                {
+                    skip_tests = true;
+                    i += 1;
+                    continue;
+                }
+                if is_mvn
+                    && matches!(
+                        tok,
+                        "-f" | "--file" | "-pl" | "--projects" | "-p" | "--activate-profiles"
+                            | "-s" | "--settings" | "-gs" | "--global-settings" | "-l"
+                            | "--log-file" | "-t" | "--toolchains" | "-rf" | "--resume-from"
+                    )
+                {
+                    i += 2;
+                    continue;
+                }
+                if !is_mvn
+                    && matches!(
+                        tok,
+                        "-p" | "--project-dir" | "-b" | "--build-file" | "-c"
+                            | "--settings-file" | "-g" | "--gradle-user-home" | "-i"
+                            | "--init-script" | "-x" | "--exclude-task"
+                    )
+                {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') || tok.contains('/') || tok.contains('\\') {
+                    i += 1;
+                    continue;
+                }
+                let task = tok.rsplit(':').next().unwrap_or(tok);
+                if matches!(task, "clean" | "tasks" | "dependencies" | "projects" | "help") {
+                    i += 1;
+                    continue;
+                }
+                if task == "test"
+                    || task == "verify"
+                    || task == "integrationtest"
+                    || task == "connectedcheck"
+                    || task.ends_with("unittest")
+                    || task.ends_with("test") && task != "latest"
+                {
+                    saw_test = true;
+                } else if matches!(
+                    task,
+                    "build" | "check" | "assemble" | "compile" | "package" | "install"
+                        | "test-compile" | "compilejava" | "compilekotlin" | "compiletestjava"
+                        | "compiletestkotlin" | "classes" | "testclasses" | "lint"
+                ) || task.starts_with("compile")
+                    || task.starts_with("assemble")
+                    || task.starts_with("lint")
+                {
+                    saw_build = true;
+                }
+                i += 1;
+            }
+            if saw_test && !skip_tests && !listing_only_test {
+                return Some(VerifyTier::TestRun);
+            }
+            if saw_build || (saw_test && skip_tests) {
+                best = best.max(Some(VerifyTier::BuildOrLint));
+            }
+            continue;
+        }
 
         // Handle `cargo [+toolchain] [global-flags] <subcmd>` (e.g. `cargo +nightly test`,
         // `cargo --manifest-path crates/foo/Cargo.toml test`).

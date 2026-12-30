@@ -61,7 +61,13 @@ function list<T>(value: unknown, read: (item: unknown) => T): T[] {
 function optional<T>(value: unknown, read: (item: unknown) => T): T | undefined { return value === undefined || value === null ? undefined : read(value) }
 function httpUrl(value: unknown): string {
   const result = string(value)
-  if (!["http:", "https:"].includes(new URL(result).protocol)) throw new ProtocolError("Invalid management URL")
+  let parsed: URL
+  try {
+    parsed = new URL(result)
+  } catch {
+    throw new ProtocolError("Invalid management URL")
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new ProtocolError("Invalid management URL")
   return result
 }
 

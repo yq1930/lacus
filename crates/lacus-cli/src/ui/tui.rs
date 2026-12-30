@@ -528,27 +528,27 @@ fn run_terminal(host: Box<dyn SessionPort>, surroundings: Env) -> i32 {
                     && (matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
                         || full.as_ref().is_some_and(FullScreen::focused)) =>
             {
-                let Some(full) = &mut full else { continue };
+                let Some(fs) = &mut full else { continue };
                 dirty = true;
                 match key.code {
-                    KeyCode::Tab | KeyCode::Up if key.mods.0 == 0 => full.focus_older(&app),
-                    KeyCode::BackTab | KeyCode::Down => full.focus_newer(&app),
-                    KeyCode::Tab => full.focus_newer(&app),
-                    KeyCode::Esc => full.clear_focus(),
-                    KeyCode::Enter if key.mods.0 == 0 && full.focused_card().is_some() => {
-                        let card = full.focused_card().expect("picked card").to_owned();
+                    KeyCode::Tab | KeyCode::Up if key.mods.0 == 0 => fs.focus_older(&app),
+                    KeyCode::BackTab | KeyCode::Down => fs.focus_newer(&app),
+                    KeyCode::Tab => fs.focus_newer(&app),
+                    KeyCode::Esc => fs.clear_focus(),
+                    KeyCode::Enter if key.mods.0 == 0 && fs.focused_card().is_some() => {
+                        let card = fs.focused_card().expect("picked card").to_owned();
                         app.open_card(&card);
                     }
                     KeyCode::Char('e') if key.mods.0 == 0 => {
-                        if let Some(text) = full.focused_text(&app) {
+                        if let Some(text) = fs.focused_text(&app) {
                             app.set_draft(&text);
                         }
-                        full.clear_focus();
-                        full.follow();
+                        fs.clear_focus();
+                        fs.follow();
                     }
                     KeyCode::Char(pressed @ ('b' | 'f')) if key.mods.0 == 0 => {
                         if let (Some(text), Some(at)) =
-                            (full.focused_text(&app), full.focused_cut(&app))
+                            (fs.focused_text(&app), fs.focused_cut(&app))
                         {
                             if pressed == 'b' {
                                 app.draft_line(at, &text);
@@ -556,28 +556,68 @@ fn run_terminal(host: Box<dyn SessionPort>, surroundings: Env) -> i32 {
                                 app.ask_fork(at, text.clone(), Some(text));
                             }
                         }
-                        full.clear_focus();
-                        full.follow();
+                        fs.clear_focus();
+                        fs.follow();
                     }
                     KeyCode::Char('q') if key.mods.0 == 0 => {
-                        if let Some(text) = full.focused_text(&app)
+                        if let Some(text) = fs.focused_text(&app)
                             && !app.composer.quote(&text)
                             && app.composer.shell().is_some()
                         {
                             app.set_notice(t("Leave shell mode to quote a message"));
                         }
-                        full.clear_focus();
-                        full.follow();
+                        fs.clear_focus();
+                        fs.follow();
                     }
                     _ => {
-                        full.clear_focus();
+                        fs.clear_focus();
                         match app.handle(InputEvent::Key(key)) {
+                            Outcome::Continue => {
+                                if let Some(jump) = app.jump.take() {
+                                    apply_jump(fs, &app, jump);
+                                }
+                                dirty = true;
+                            }
+                            Outcome::SwitchMode => {
+                                if let Some(mut leaving) = full.take() {
+                                    let _ = terminal.write(&leaving.leave());
+                                }
+                                if terminal.set_fullscreen(false).is_err() {
+                                    let code = terminal.lost();
+                                    app.host.shutdown();
+                                    return code;
+                                }
+                                screen = Screen::new(terminal.size(), synchronized);
+                                app.set_fullscreen(false);
+                                dirty = true;
+                            }
+                            Outcome::Edit {
+                                area,
+                                target,
+                                text,
+                                seed,
+                            } => {
+                                if let Err(code) = edit_management(
+                                    &mut app,
+                                    &mut terminal,
+                                    area,
+                                    target,
+                                    text,
+                                    seed,
+                                ) {
+                                    app.host.shutdown();
+                                    return code;
+                                }
+                                status.forget();
+                                progress.forget();
+                                title.forget();
+                                dirty = true;
+                            }
                             Outcome::Exit(code) => break code,
                             Outcome::Web => {
                                 app.host.send(Command::ToggleWeb);
                                 dirty = true;
                             }
-                            _ => {}
                         }
                     }
                 }

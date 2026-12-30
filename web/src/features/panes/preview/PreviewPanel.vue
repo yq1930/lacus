@@ -322,9 +322,19 @@ async function copyBrowserUrl(): Promise<void> {
   }
 }
 
+function isSafeHttpUrl(url: string | undefined): boolean {
+  if (url === undefined || url === "") return false
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 function openBrowserExternal(): void {
   const url = browserUrl.value
-  if (url === undefined || url === "") return
+  if (!isSafeHttpUrl(url)) return
   window.open(url, "_blank", "noopener,noreferrer")
 }
 
@@ -453,7 +463,7 @@ watch(() => shown.value?.logs, async () => {
         <span v-if="browserUrl" class="preview-browser-url" :title="browserUrl">{{ browserUrl }}</span>
         <span class="ui-badge preview-browser-badge" data-tone="primary" data-mono>{{ browserHudText }}</span>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserUrl" :aria-label="t('preview.copyAddress')" v-tooltip="t('preview.copyAddress')" @click="copyBrowserUrl"><Copy aria-hidden="true" /></button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserUrl" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openBrowserExternal"><ExternalLink aria-hidden="true" /></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!isSafeHttpUrl(browserUrl)" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openBrowserExternal"><ExternalLink aria-hidden="true" /></button>
       </template>
       <input v-else v-model="address" class="ui-field preview-address" data-size="sm" spellcheck="false" autocomplete="off" :placeholder="t('preview.addressPlaceholder')" :aria-label="t('preview.address')" />
       <template v-if="preview.url">

@@ -567,16 +567,23 @@ impl SummaryStrategy {
                 return Ok(None);
             }
         };
-        // Turning thinking off on Anthropic/Bedrock strips stored thinking
-        // blocks and invalidates the KV cache prefix, so keep the session's
-        // thinking config and record `Inherit` truthfully. On all other
-        // protocols (OpenAI, OpenAI-compatible, Gemini, xAI) prior-turn
-        // reasoning is already stripped before the trailing user message, so
-        // apply the factory reasoning config to save latency, tokens and 8K
-        // output headroom while preserving KV cache sharing.
+        // Turning thinking off strips stored thinking blocks on the wire and
+        // invalidates the KV cache prefix whenever the cached prefix carries
+        // thinking parts:
+        // - Anthropic/Bedrock keep thinking across turns when enabled -> keep Inherit.
+        // - OpenAI-compatible/OpenAI-chat retain current-turn assistant thinking
+        //   after the last real user message; OpenAI-responses/Gemini/xAI retain
+        //   thinking across the entire cached prefix -> use Low (minimum active
+        //   reasoning) instead of Off so `request.rs` does not call
+        //   `strip_reasoning()` and blow the 150K+ KV cache prefix.
         let mut request = if fork_preserves_provider_thinking(&base_request, &resolved.connection) {
             stats.reasoning = SummaryReasoning::Inherit;
             (*base_request).clone()
+        } else if stats.reasoning == SummaryReasoning::Off
+            && fork_prefix_has_wire_thinking(&base_request, &resolved.connection)
+        {
+            stats.reasoning = SummaryReasoning::Low;
+            (*stats.apply_reasoning(base_request, &resolved.connection)).clone()
         } else {
             (*stats.apply_reasoning(base_request, &resolved.connection)).clone()
         };
@@ -1273,6 +1280,138 @@ fn fork_preserves_provider_thinking(
             explicit_anthropic || anthropic_effort || generic_reasoning
         }
         ModelConnection::Http(_) | ModelConnection::Local => false,
+    }
+}
+
+fn fork_request_disables_reasoning(request: &ModelRequest) -> bool {
+    let is_off = |effort: Option<&str>| {
+        matches!(
+            effort.map(str::to_ascii_lowercase).as_deref(),
+            Some("none" | "off")
+        )
+    };
+    let Some(config) = request.config.as_ref() else {
+        return false;
+    };
+    if let Some(r) = config.reasoning.as_ref() {
+        if is_off(r.effort.as_deref()) || r.budget_tokens.is_some_and(|b| b <= 0.0) {
+            return true;
+        }
+    }
+    if let Some(options) = config.provider_options.as_ref() {
+        if is_off(options.openai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_off(
+                options
+                    .openai_compatible
+                    .as_ref()
+                    .and_then(|o| o.reasoning_effort.as_deref()),
+            )
+            || is_off(options.xai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_off(options.deepseek.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_off(options.moonshotai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_off(options.zenmux.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || is_off(options.aihubmix.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+            || options
+                .gemini
+                .as_ref()
+                .and_then(|g| g.thinking_config.as_ref())
+                .and_then(|t| t.thinking_budget)
+                .is_some_and(|b| b <= 0.0)
+            || options
+                .openai_compatible
+                .as_ref()
+                .and_then(|o| o.enable_thinking)
+                == Some(false)
+            || options
+                .openai_compatible
+                .as_ref()
+                .and_then(|o| o.thinking.as_ref())
+                .and_then(|t| t.thinking_type)
+                == Some(ThinkingType::Disabled)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn fork_prefix_has_wire_thinking(
+    request: &ModelRequest,
+    connection: &ModelConnection,
+) -> bool {
+    let ModelConnection::Http(http) = connection else {
+        return false;
+    };
+    // If the base request itself disabled reasoning, `request.rs` already
+    // stripped stored thinking on the wire; keep `Off` so we neither re-enable
+    // reasoning nor invalidate the cached prefix.
+    if fork_request_disables_reasoning(request) {
+        return false;
+    }
+    let has_thinking = |msg: &Arc<Message>| {
+        msg.role == Role::Assistant
+            && matches!(
+                &msg.content,
+                MessageContent::Parts(parts)
+                    if parts.iter().any(|part| match part {
+                        MessagePart::Thinking {
+                            provider_metadata, ..
+                        } => match http.protocol {
+                            ModelProtocol::OpenaiResponses => matches!(
+                                provider_metadata,
+                                Some(ContentMetadata::OpenaiResponses {
+                                    encrypted_content: Some(enc),
+                                    ..
+                                }) if !enc.is_empty()
+                            ),
+                            ModelProtocol::XaiResponses => matches!(
+                                provider_metadata,
+                                Some(ContentMetadata::XaiResponses {
+                                    encrypted_content: Some(enc),
+                                    ..
+                                }) if !enc.is_empty()
+                            ),
+                            _ => true,
+                        },
+                        _ => false,
+                    })
+            )
+    };
+    let prefix_len = request
+        .metadata
+        .as_ref()
+        .and_then(|m| m.extensions.get("cachePrefixMessages"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(request.messages.len())
+        .min(request.messages.len());
+    let prefix = &request.messages[..prefix_len];
+    match http.protocol {
+        // `OpenaiChat` and `OpenaiCompatible` run `strip_prior_turn_reasoning`
+        // before the last real user prompt, keeping assistant thinking from the
+        // current active turn on the wire.
+        ModelProtocol::OpenaiChat | ModelProtocol::OpenaiCompatible => {
+            let last_user_idx = prefix
+                .iter()
+                .rposition(|msg| {
+                    msg.role == Role::User
+                        && match &msg.content {
+                            MessageContent::Text(_) => true,
+                            MessageContent::Parts(parts) => parts
+                                .iter()
+                                .any(|part| !matches!(part, MessagePart::ToolResult { .. })),
+                        }
+                })
+                .unwrap_or(0);
+            prefix[last_user_idx..].iter().any(has_thinking)
+        }
+        // `OpenaiResponses`, `Gemini`, `Xai`, and `XaiResponses` keep thinking
+        // across the entire cached prefix unless reasoning is explicitly disabled.
+        ModelProtocol::OpenaiResponses
+        | ModelProtocol::Gemini
+        | ModelProtocol::Xai
+        | ModelProtocol::XaiResponses => prefix.iter().any(has_thinking),
+        ModelProtocol::Anthropic | ModelProtocol::Bedrock => false,
     }
 }
 

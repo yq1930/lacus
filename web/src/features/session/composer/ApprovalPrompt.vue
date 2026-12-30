@@ -232,12 +232,15 @@ function setOptionActive(id: DecisionId): void {
   const idx = decisionIds.value.indexOf(id)
   if (idx >= 0) activeIndex.value = idx
 }
+function isAllowChoice(id: DecisionId | Choice): boolean {
+  return id === "allow" || id === "session" || id === "dir" || id === "always"
+}
 function activateDecision(id: DecisionId, allowDanger = false): void {
   if (id === "feedback") {
     openFeedback()
     return
   }
-  if (id === "allow" && dangerRisk.value && !allowDanger) {
+  if (isAllowChoice(id) && dangerRisk.value && !allowDanger) {
     pulseDangerBlocked()
     return
   }
@@ -452,8 +455,9 @@ function onKeydown(event: KeyboardEvent): void {
     feedback: !isMember.value,
   })
   if (decision === undefined) return
-  if (decision === "allow" && dangerRisk.value) {
+  if (isAllowChoice(decision) && dangerRisk.value) {
     event.preventDefault()
+    setOptionActive(decision)
     pulseDangerBlocked()
     return
   }
@@ -604,8 +608,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           class="cc-choice-row approval-option"
           :data-index="optionNumber('session')"
           :data-active="isOptionActive('session') || undefined"
-          :aria-keyshortcuts="keyboard !== false ? 'S' : undefined"
-          :data-key="keyboard !== false ? 'S' : undefined"
+          :aria-keyshortcuts="keyboard !== false && !dangerRisk ? 'S' : undefined"
+          :data-key="keyboard !== false && !dangerRisk ? 'S' : undefined"
           :disabled="pending"
           @pointerenter="setOptionActive('session')"
           @focus="setOptionActive('session')"
@@ -617,8 +621,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           class="cc-choice-row approval-option"
           :data-index="optionNumber('dir')"
           :data-active="isOptionActive('dir') || undefined"
-          :aria-keyshortcuts="keyboard !== false ? 'D' : undefined"
-          :data-key="keyboard !== false ? 'D' : undefined"
+          :aria-keyshortcuts="keyboard !== false && !dangerRisk ? 'D' : undefined"
+          :data-key="keyboard !== false && !dangerRisk ? 'D' : undefined"
           :disabled="pending"
           @pointerenter="setOptionActive('dir')"
           @focus="setOptionActive('dir')"
@@ -630,8 +634,8 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           class="cc-choice-row approval-option"
           :data-index="optionNumber('always')"
           :data-active="isOptionActive('always') || undefined"
-          :aria-keyshortcuts="keyboard !== false ? 'A' : undefined"
-          :data-key="keyboard !== false ? 'A' : undefined"
+          :aria-keyshortcuts="keyboard !== false && !dangerRisk ? 'A' : undefined"
+          :data-key="keyboard !== false && !dangerRisk ? 'A' : undefined"
           :disabled="pending"
           @pointerenter="setOptionActive('always')"
           @focus="setOptionActive('always')"

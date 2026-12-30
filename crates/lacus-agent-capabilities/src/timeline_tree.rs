@@ -1288,9 +1288,13 @@ impl TimelineTree {
             .nodes
             .get(id)
             .and_then(|node| node.context.clone());
-        let running = context
-            .and_then(|context| context.branch().state().ok())
-            .is_some_and(|status| status.running);
+        let branch_state = context.as_ref().map(|context| context.branch().state());
+        let reloading = matches!(branch_state, Some(Err(AgentError::Reloading(_))));
+        let running = match branch_state {
+            Some(Ok(status)) => status.running,
+            Some(Err(AgentError::Reloading(_))) => true,
+            _ => false,
+        };
         if running && matches!(data.source, BranchSource::Tool { .. }) {
             self.state
                 .lock()
@@ -1298,6 +1302,30 @@ impl TimelineTree {
                 .pending
                 .insert(id.into(), PendingEnd { sequence, data });
             self.end_notify.notify_waiters();
+            if reloading && let Some(context) = context {
+                let owner = self.clone();
+                let id_owned = id.to_owned();
+                let state = self.state.lock().unwrap();
+                if !state.closing && !state.ended.contains_key(&id_owned) {
+                    self.builds.spawn(async move {
+                        let branch = context.branch();
+                        tokio::select! {
+                            _ = branch.idle() => {}
+                            _ = owner.cancel.cancelled() => return,
+                        }
+                        let pending = {
+                            let mut state = owner.state.lock().unwrap();
+                            match state.pending.get(&id_owned) {
+                                Some(p) if p.sequence == sequence => state.pending.remove(&id_owned),
+                                _ => None,
+                            }
+                        };
+                        if let Some(pending) = pending {
+                            owner.close_ended(&id_owned, pending.sequence, pending.data);
+                        }
+                    });
+                }
+            }
             return;
         }
         self.close_ended(id, sequence, data);

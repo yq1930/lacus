@@ -65,11 +65,12 @@ const kindOptions = computed<UiSelectOption[]>(() => [
     ? [{ value: storedKind.value, label: storedKindLabel.value }]
     : []),
 ])
+const trimmedKey = computed(() => apiKey.value.trim())
 const dirty = computed(() => snapshot.value !== undefined && (
-  kind.value !== storedKind.value || apiKey.value !== "" || endpoint.value.trim() !== snapshot.value.endpoint || proxy.value.trim() !== "" || clearProxy.value
+  kind.value !== storedKind.value || trimmedKey.value !== "" || endpoint.value.trim() !== snapshot.value.endpoint || proxy.value.trim() !== "" || clearProxy.value
 ))
 const problem = computed(() => {
-  if (requiresKey.value && apiKey.value === "" && !keepsKey.value) return s("Enter the service's API key.", "请填写该服务的 API Key。")
+  if (requiresKey.value && trimmedKey.value === "" && !keepsKey.value) return s("Enter the service's API key.", "请填写该服务的 API Key。")
   for (const url of [usesService.value ? endpoint.value.trim() : "", proxy.value.trim()]) {
     if (url !== "" && !(/^https?:\/\/[^/]/i.test(url) && URL.canParse(url))) return s("Enter a complete URL, including http:// or https://.", "请填写完整的网址，包含 http:// 或 https://。")
   }
@@ -128,7 +129,7 @@ async function save(): Promise<void> {
     const service = usesService.value
       ? {
           kind: normalizeKind(kind.value),
-          ...(requiresKey.value && apiKey.value !== "" ? { apiKey: apiKey.value } : {}),
+          ...(requiresKey.value && trimmedKey.value !== "" ? { apiKey: trimmedKey.value } : {}),
           ...(url === "" ? {} : { endpoint: url }),
         }
       : { kind: ACCOUNT }

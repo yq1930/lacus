@@ -389,9 +389,6 @@ impl Permission {
             .get("path")
             .and_then(|path| path.as_str())
             .filter(|path| !path.is_empty());
-        let target = self
-            .resolve_target(category, path, home.clone(), read_facts.is_some(), cancel)
-            .await?;
         let command = match (
             category,
             call.input.get("command").or_else(|| {
@@ -410,28 +407,139 @@ impl Permission {
             },
             None => None,
         };
-        let dispatched = self.state.get();
-        let policy = dispatched.policy;
-        let access = policy.preset.file_access();
-        let name = &call.name;
-        if policy.disallowed_tools.contains(name) {
-            return Ok(Decision::Deny {
-                reason: format!("Tool `{name}` is disallowed by the permission policy"),
-            });
-        }
-        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
-            return Ok(decision);
-        }
-        if write && access == FileAccess::ReadOnly {
-            return Ok(Decision::Deny {
-                reason: "File writes are not allowed by the read-only preset".into(),
-            });
-        }
-        if write && access != FileAccess::Unrestricted {
-            let facts = self.ctx.get_at(&self.facts);
-            if let (Some(Ok((_, target))), Some(facts)) = (&target, facts) {
+        const MAX_POLICY_RETRIES: usize = 4;
+        for attempt in 0..MAX_POLICY_RETRIES {
+            let dispatched = self.state.get();
+            let policy = dispatched.policy;
+            let access = policy.preset.file_access();
+            let target = self
+                .resolve_target(
+                    category,
+                    access,
+                    path,
+                    home.clone(),
+                    read_facts.is_some(),
+                    cancel,
+                )
+                .await?;
+            if self.state.get().version != dispatched.version {
+                if attempt + 1 < MAX_POLICY_RETRIES {
+                    continue;
+                }
+                return Ok(Decision::Deny {
+                    reason: "Permission policy changed repeatedly during evaluation".into(),
+                });
+            }
+            let name = &call.name;
+            if policy.disallowed_tools.contains(name) {
+                return Ok(Decision::Deny {
+                    reason: format!("Tool `{name}` is disallowed by the permission policy"),
+                });
+            }
+            if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
+                return Ok(decision);
+            }
+            if write && access == FileAccess::ReadOnly {
+                return Ok(Decision::Deny {
+                    reason: "File writes are not allowed by the read-only preset".into(),
+                });
+            }
+            if write && access != FileAccess::Unrestricted {
+                let facts = self.ctx.get_at(&self.facts);
+                if let (Some(Ok((_, target))), Some(facts)) = (&target, facts) {
+                    let facts = tokio::select! {
+                        result = facts.0.facts(&self.session_id, access, target, GrantMode::Write, cancel.clone()) => result,
+                        _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(HostError::Cancelled(reason));
+                        }
+                        Err(error) => {
+                            return Ok(Decision::Deny {
+                                reason: format!("File access facts could not be read: {error}"),
+                            });
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        if attempt + 1 < MAX_POLICY_RETRIES {
+                            continue;
+                        }
+                        return Ok(Decision::Deny {
+                            reason: "Permission policy changed repeatedly during evaluation".into(),
+                        });
+                    }
+                    let scope = format!("the {} preset", policy.preset.name());
+                    if facts.system {
+                        return Ok(Decision::Deny {
+                            reason: format!("Writing to a system path is not allowed by {scope}"),
+                        });
+                    }
+                    if facts.owned {
+                        return Ok(Decision::Deny {
+                            reason: format!(
+                                "Writing to a session-owned file is not allowed by {scope}"
+                            ),
+                        });
+                    }
+                    if access == FileAccess::WorkspaceReadWrite {
+                        if facts.workspace || facts.grant {
+                            return Ok(decide(&policy, name, risk));
+                        }
+                        return Ok(Decision::Ask {
+                            reason: format!(
+                                "Writing outside the session workspace requires approval: {}{}",
+                                target.display(),
+                                facts
+                                    .discovery_error
+                                    .as_ref()
+                                    .map(|error| format!(" (worktree discovery: {error})"))
+                                    .unwrap_or_default()
+                            ),
+                        });
+                    }
+                } else if access == FileAccess::WorkspaceReadWrite {
+                    return Ok(match target {
+                        Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
+                            decide(&policy, name, risk)
+                        }
+                        Some(Ok((_, target))) => Decision::Ask {
+                            reason: format!(
+                                "Writing outside the session workspace requires approval: {}",
+                                target.display()
+                            ),
+                        },
+                        Some(Err(reason)) => Decision::Deny { reason },
+                        None => Decision::Ask {
+                            reason:
+                                "A file write without a verified workspace target requires approval"
+                                    .into(),
+                        },
+                    });
+                }
+            }
+            if category == Risk::Read
+                && access != FileAccess::Unrestricted
+                && path.is_some()
+                && let Some(facts) = &read_facts
+            {
+                let target = match &target {
+                    Some(Ok((_, target))) => target,
+                    Some(Err(reason)) => {
+                        return Ok(Decision::Deny {
+                            reason: reason.clone(),
+                        });
+                    }
+                    None => {
+                        return Ok(Decision::Deny {
+                            reason: "A file read without a resolved target cannot be allowed"
+                                .into(),
+                        });
+                    }
+                };
                 let facts = tokio::select! {
-                    result = facts.0.facts(&self.session_id, access, target, GrantMode::Write, cancel.clone()) => result,
+                    result = facts.0.facts(&self.session_id, access, target, GrantMode::Read, cancel.clone()) => result,
                     _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
                 };
                 let facts = match facts {
@@ -446,28 +554,17 @@ impl Permission {
                     }
                 };
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide(call, risk, cancel)).await;
-                }
-                let scope = format!("the {} preset", policy.preset.name());
-                if facts.system {
-                    return Ok(Decision::Deny {
-                        reason: format!("Writing to a system path is not allowed by {scope}"),
-                    });
-                }
-                if facts.owned {
-                    return Ok(Decision::Deny {
-                        reason: format!(
-                            "Writing to a session-owned file is not allowed by {scope}"
-                        ),
-                    });
-                }
-                if access == FileAccess::WorkspaceReadWrite {
-                    if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk));
+                    if attempt + 1 < MAX_POLICY_RETRIES {
+                        continue;
                     }
+                    return Ok(Decision::Deny {
+                        reason: "Permission policy changed repeatedly during evaluation".into(),
+                    });
+                }
+                if !(facts.workspace || facts.system || facts.owned || facts.grant) {
                     return Ok(Decision::Ask {
                         reason: format!(
-                            "Writing outside the session workspace requires approval: {}{}",
+                            "Reading outside the session workspace requires approval: {}{}",
                             target.display(),
                             facts
                                 .discovery_error
@@ -477,225 +574,177 @@ impl Permission {
                         ),
                     });
                 }
-            } else if access == FileAccess::WorkspaceReadWrite {
-                return Ok(match target {
-                    Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk)
-                    }
-                    Some(Ok((_, target))) => Decision::Ask {
-                        reason: format!(
-                            "Writing outside the session workspace requires approval: {}",
-                            target.display()
-                        ),
-                    },
-                    Some(Err(reason)) => Decision::Deny { reason },
-                    None => Decision::Ask {
-                        reason:
-                            "A file write without a verified workspace target requires approval"
-                                .into(),
-                    },
-                });
             }
-        }
-        if category == Risk::Read
-            && access != FileAccess::Unrestricted
-            && path.is_some()
-            && let Some(facts) = &read_facts
-        {
-            let target = match &target {
-                Some(Ok((_, target))) => target,
-                Some(Err(reason)) => {
-                    return Ok(Decision::Deny {
-                        reason: reason.clone(),
-                    });
+            if category == Risk::Read
+                && access != FileAccess::Unrestricted
+                && let Some(facts) = &read_facts
+                && let Some(serde_json::Value::Array(paths)) = call.input.get("paths")
+            {
+                let path_strings: Vec<String> = paths
+                    .iter()
+                    .filter_map(|path| path.as_str())
+                    .map(str::to_owned)
+                    .collect();
+                let targets = self
+                    .resolve_read_paths(access, path_strings, home.clone(), cancel)
+                    .await?;
+                let mut policy_changed = false;
+                for target in targets {
+                    let target = match target {
+                        Some(Ok((_, target))) => target,
+                        Some(Err(reason)) => return Ok(Decision::Deny { reason }),
+                        None => {
+                            return Ok(Decision::Deny {
+                                reason:
+                                    "A file read without a resolved target cannot be allowed"
+                                        .into(),
+                            });
+                        }
+                    };
+                    let facts = tokio::select! {
+                        result = facts.0.facts(&self.session_id, access, &target, GrantMode::Read, cancel.clone()) => result,
+                        _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
+                    };
+                    let facts = match facts {
+                        Ok(facts) => facts,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(HostError::Cancelled(reason));
+                        }
+                        Err(error) => {
+                            return Ok(Decision::Deny {
+                                reason: format!("File access facts could not be read: {error}"),
+                            });
+                        }
+                    };
+                    if self.state.get().version != dispatched.version {
+                        if attempt + 1 < MAX_POLICY_RETRIES {
+                            policy_changed = true;
+                            break;
+                        }
+                        return Ok(Decision::Deny {
+                            reason: "Permission policy changed repeatedly during evaluation".into(),
+                        });
+                    }
+                    if !(facts.workspace || facts.system || facts.owned || facts.grant) {
+                        return Ok(Decision::Deny {
+                            reason: format!(
+                                "Reading outside the session workspace requires approval, which a read of several paths cannot ask for: {}. Read that file with its own read call.",
+                                target.display()
+                            ),
+                        });
+                    }
                 }
-                None => {
-                    return Ok(Decision::Deny {
-                        reason: "A file read without a resolved target cannot be allowed".into(),
-                    });
+                if policy_changed {
+                    continue;
                 }
+            }
+            let (Some(command), Some(rules)) = (command, rules.as_ref()) else {
+                return Ok(decide(&policy, name, risk));
             };
-            let facts = tokio::select! {
-                result = facts.0.facts(&self.session_id, access, target, GrantMode::Read, cancel.clone()) => result,
-                _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
-            };
-            let facts = match facts {
-                Ok(facts) => facts,
-                Err(HostError::Cancelled(reason)) => {
-                    return Err(HostError::Cancelled(reason));
-                }
+            let rules = match rules {
+                Ok(rules) => rules,
                 Err(error) => {
                     return Ok(Decision::Deny {
-                        reason: format!("File access facts could not be read: {error}"),
+                        reason: format!("Command rules could not be read: {error}"),
                     });
                 }
             };
-            if self.state.get().version != dispatched.version {
-                return Box::pin(self.decide(call, risk, cancel)).await;
-            }
-            if !(facts.workspace || facts.system || facts.owned || facts.grant) {
-                return Ok(Decision::Ask {
+            // ADR 025 D3: a deny rule is tried against every separated segment as
+            // written and, when the read-only rule can read the script, against
+            // each command's words as the shell reads them, split again at
+            // whitespace, so quoting or escaping a word does not hide a command.
+            let shell_words = read_only_command::script_words(command).unwrap_or_default();
+            if let Some(rule) = rules.iter().find(|rule| {
+                rule.decision == CommandRuleDecision::Deny
+                    && (command
+                        .split(COMMAND_SEPARATORS)
+                        .flat_map(|segment| segment.split(['{', '}']))
+                        .any(|segment| {
+                            denies(rule, &segment.split_whitespace().collect::<Vec<_>>())
+                        })
+                        || shell_words.iter().any(|words| {
+                            denies(
+                                rule,
+                                &words
+                                    .iter()
+                                    .flat_map(|word| word.split_whitespace())
+                                    .collect::<Vec<_>>(),
+                            )
+                        }))
+            }) {
+                let matching = match rule.matching {
+                    CommandMatch::Exact => "exact",
+                    CommandMatch::Prefix => "prefix",
+                };
+                return Ok(Decision::Deny {
                     reason: format!(
-                        "Reading outside the session workspace requires approval: {}{}",
-                        target.display(),
-                        facts
-                            .discovery_error
-                            .as_ref()
-                            .map(|error| format!(" (worktree discovery: {error})"))
-                            .unwrap_or_default()
+                        "Command denied by command rule `{}` ({matching})",
+                        rule.command
                     ),
                 });
             }
-        }
-        if category == Risk::Read
-            && access != FileAccess::Unrestricted
-            && let Some(facts) = &read_facts
-            && let Some(serde_json::Value::Array(paths)) = call.input.get("paths")
-        {
-            let path_strings: Vec<String> = paths
-                .iter()
-                .filter_map(|path| path.as_str())
-                .map(str::to_owned)
-                .collect();
-            let targets = self
-                .resolve_read_paths(path_strings, home.clone(), cancel)
-                .await?;
-            for target in targets {
-                let target = match target {
-                    Some(Ok((_, target))) => target,
-                    Some(Err(reason)) => return Ok(Decision::Deny { reason }),
-                    None => {
-                        return Ok(Decision::Deny {
-                            reason: "A file read without a resolved target cannot be allowed"
-                                .into(),
-                        });
-                    }
-                };
-                let facts = tokio::select! {
-                    result = facts.0.facts(&self.session_id, access, &target, GrantMode::Read, cancel.clone()) => result,
-                    _ = cancel.cancelled() => return Err(HostError::Cancelled(CANCELLED.into())),
-                };
-                let facts = match facts {
-                    Ok(facts) => facts,
-                    Err(HostError::Cancelled(reason)) => {
-                        return Err(HostError::Cancelled(reason));
-                    }
-                    Err(error) => {
-                        return Ok(Decision::Deny {
-                            reason: format!("File access facts could not be read: {error}"),
-                        });
-                    }
-                };
-                if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide(call, risk, cancel)).await;
+            let has_explicit_cwd = call.input.get("cwd").is_some_and(|value| {
+                !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty())
+            });
+            let decision = match decide(&policy, name, risk) {
+                Decision::Ask { .. }
+                    if !has_explicit_cwd
+                        && !command.contains(COMMAND_SEPARATORS)
+                        && rules.iter().any(|rule| {
+                            rule.decision == CommandRuleDecision::Allow && matches(rule, command)
+                        }) =>
+                {
+                    Decision::Allow
                 }
-                if !(facts.workspace || facts.system || facts.owned || facts.grant) {
-                    return Ok(Decision::Deny {
-                        reason: format!(
-                            "Reading outside the session workspace requires approval, which a read of several paths cannot ask for: {}. Read that file with its own read call.",
-                            target.display()
-                        ),
-                    });
-                }
+                decision => decision,
+            };
+            // ADR 024: under read-only, ask and workspace-write, a command that only
+            // reads inside the workspace runs without a question. ADR 025: where an
+            // allow rule answers the question, it also answers it for an `exec`
+            // script whose other commands only read or are allowed by a rule. Deny
+            // rules and disallowedTools were settled above; under auto a script that
+            // only reads still goes to the reviewer, which applies ADR 024's rule
+            // after its reserved check.
+            if matches!(decision, Decision::Allow)
+                || matches!(policy.preset, PermissionPreset::FullAccess)
+            {
+                return Ok(decision);
             }
-        }
-        let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk));
-        };
-        let rules = match rules {
-            Ok(rules) => rules,
-            Err(error) => {
+            let read_only = matches!(
+                policy.preset,
+                PermissionPreset::ReadOnly
+                    | PermissionPreset::Ask
+                    | PermissionPreset::WorkspaceWrite
+            );
+            let allows: Vec<CommandRule> = if matches!(decision, Decision::Ask { .. }) {
+                rules
+                    .iter()
+                    .filter(|rule| rule.decision == CommandRuleDecision::Allow)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !read_only && allows.is_empty() {
+                return Ok(decision);
+            }
+            let Some(by_rule) = self.script_admission(call, risk, allows, cancel).await? else {
+                return Ok(decision);
+            };
+            if !by_rule && !read_only {
+                return Ok(decision);
+            }
+            if self.state.get().version != dispatched.version {
+                if attempt + 1 < MAX_POLICY_RETRIES {
+                    continue;
+                }
                 return Ok(Decision::Deny {
-                    reason: format!("Command rules could not be read: {error}"),
+                    reason: "Permission policy changed repeatedly during evaluation".into(),
                 });
             }
-        };
-        // ADR 025 D3: a deny rule is tried against every separated segment as
-        // written and, when the read-only rule can read the script, against
-        // each command's words as the shell reads them, split again at
-        // whitespace, so quoting or escaping a word does not hide a command.
-        let shell_words = read_only_command::script_words(command).unwrap_or_default();
-        if let Some(rule) = rules.iter().find(|rule| {
-            rule.decision == CommandRuleDecision::Deny
-                && (command
-                    .split(COMMAND_SEPARATORS)
-                    .flat_map(|segment| segment.split(['{', '}']))
-                    .any(|segment| denies(rule, &segment.split_whitespace().collect::<Vec<_>>()))
-                    || shell_words.iter().any(|words| {
-                        denies(
-                            rule,
-                            &words
-                                .iter()
-                                .flat_map(|word| word.split_whitespace())
-                                .collect::<Vec<_>>(),
-                        )
-                    }))
-        }) {
-            let matching = match rule.matching {
-                CommandMatch::Exact => "exact",
-                CommandMatch::Prefix => "prefix",
-            };
-            return Ok(Decision::Deny {
-                reason: format!(
-                    "Command denied by command rule `{}` ({matching})",
-                    rule.command
-                ),
-            });
+            return Ok(Decision::Allow);
         }
-        let has_explicit_cwd = call
-            .input
-            .get("cwd")
-            .is_some_and(|value| !value.is_null() && value.as_str().is_none_or(|s| !s.trim().is_empty()));
-        let decision = match decide(&policy, name, risk) {
-            Decision::Ask { .. }
-                if !has_explicit_cwd
-                    && !command.contains(COMMAND_SEPARATORS)
-                    && rules.iter().any(|rule| {
-                        rule.decision == CommandRuleDecision::Allow && matches(rule, command)
-                    }) =>
-            {
-                Decision::Allow
-            }
-            decision => decision,
-        };
-        // ADR 024: under read-only, ask and workspace-write, a command that only
-        // reads inside the workspace runs without a question. ADR 025: where an
-        // allow rule answers the question, it also answers it for an `exec`
-        // script whose other commands only read or are allowed by a rule. Deny
-        // rules and disallowedTools were settled above; under auto a script that
-        // only reads still goes to the reviewer, which applies ADR 024's rule
-        // after its reserved check.
-        if matches!(decision, Decision::Allow)
-            || matches!(policy.preset, PermissionPreset::FullAccess)
-        {
-            return Ok(decision);
-        }
-        let read_only = matches!(
-            policy.preset,
-            PermissionPreset::ReadOnly | PermissionPreset::Ask | PermissionPreset::WorkspaceWrite
-        );
-        let allows: Vec<CommandRule> = if matches!(decision, Decision::Ask { .. }) {
-            rules
-                .iter()
-                .filter(|rule| rule.decision == CommandRuleDecision::Allow)
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !read_only && allows.is_empty() {
-            return Ok(decision);
-        }
-        let Some(by_rule) = self.script_admission(call, risk, allows, cancel).await? else {
-            return Ok(decision);
-        };
-        if !by_rule && !read_only {
-            return Ok(decision);
-        }
-        if self.state.get().version != dispatched.version {
-            return Box::pin(self.decide(call, risk, cancel)).await;
-        }
-        Ok(Decision::Allow)
+        unreachable!("bounded loop always returns on final attempt")
     }
 
     /// The workspace and home a script check reads `call` with: `call` is an
@@ -831,6 +880,7 @@ impl Permission {
     async fn resolve_target(
         &self,
         category: Risk,
+        access: FileAccess,
         path: Option<&str>,
         home: Option<PathBuf>,
         facts: bool,
@@ -848,7 +898,7 @@ impl Permission {
         let Some(path) = path.filter(|_| resolvable) else {
             return Ok(None);
         };
-        if self.state.get().policy.preset.file_access() == FileAccess::Unrestricted {
+        if access == FileAccess::Unrestricted {
             return Ok(None);
         }
         let (cwd, path) = (self.cwd.clone(), path.to_owned());
@@ -873,11 +923,12 @@ impl Permission {
     /// entry keeps the per-target shape [`Self::resolve_target`] returns.
     async fn resolve_read_paths(
         &self,
+        access: FileAccess,
         paths: Vec<String>,
         home: Option<PathBuf>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Option<Result<(PathBuf, PathBuf), String>>>, HostError> {
-        if self.state.get().policy.preset.file_access() == FileAccess::Unrestricted {
+        if access == FileAccess::Unrestricted {
             return Ok(paths.into_iter().map(|_| None).collect());
         }
         let resolvable: Vec<Option<String>> = paths

@@ -79,7 +79,7 @@ impl DynPlugin for ExecutionSettingsPlugin {
                         },
                         "additionalProperties": false
                     }),
-                    user_only: Vec::new(),
+                    user_only: vec!["/sandbox".into(), "/network".into()],
                 },
             )?;
             let host = ExecutionSettingsHost(Arc::new(Storage { settings }));

@@ -121,33 +121,35 @@ impl ProvidersPanel {
         }
         if let Ok(providers) = providers {
             self.providers = providers;
-            if let Some(form) = &mut self.form
-                && let Some(entry) = self.providers.iter().find(|p| p.id == form.provider_id)
-            {
-                let failed = matches!(form.message, Some(Err(_)));
-                let edited = !form.api_key.text().is_empty()
-                    || form.base_url.text().trim() != form.original_base_url;
-                if failed && form.version != Some(entry.version) {
-                    form.message = Some(Err(t(
-                        "Provider changed; review the retained draft and press Apply again",
-                    )
-                    .into()));
-                }
-                form.connected = entry.status == "connected";
-                form.enabled = entry.enabled;
-                form.version = Some(entry.version);
-                form.original_base_url = entry.base_url.clone().unwrap_or_default();
-                if !failed && !edited {
-                    form.base_url = LineInput::new(&form.original_base_url);
-                }
-                if form.name.take().is_some() {
-                    form.active = 2;
-                }
-                form.api_key_preview = entry.api_key_preview.clone();
+            if let Some(form) = &mut self.form {
                 form.busy = false;
-                let row_count = form.rows().len();
-                if row_count > 0 {
-                    form.active = form.active.min(row_count - 1);
+                if let Some(entry) = self.providers.iter().find(|p| p.id == form.provider_id) {
+                    let failed = matches!(form.message, Some(Err(_)));
+                    let edited = !form.api_key.text().is_empty()
+                        || form.base_url.text().trim() != form.original_base_url;
+                    if failed && form.version != Some(entry.version) {
+                        form.message = Some(Err(t(
+                            "Provider changed; review the retained draft and press Apply again",
+                        )
+                        .into()));
+                    }
+                    form.connected = entry.status == "connected";
+                    form.enabled = entry.enabled;
+                    form.version = Some(entry.version);
+                    form.original_base_url = entry.base_url.clone().unwrap_or_default();
+                    if !failed && !edited {
+                        form.base_url = LineInput::new(&form.original_base_url);
+                    }
+                    if form.name.take().is_some() {
+                        form.active = 2;
+                    }
+                    form.api_key_preview = entry.api_key_preview.clone();
+                    let row_count = form.rows().len();
+                    if row_count > 0 {
+                        form.active = form.active.min(row_count - 1);
+                    }
+                } else if form.name.is_none() {
+                    form.message = Some(Err(t("Provider was removed").into()));
                 }
             }
         }
@@ -323,6 +325,9 @@ impl ProvidersPanel {
             return Effect::None;
         }
         if key.mods == Modifiers::CTRL && key.code == KeyCode::Char('r') {
+            if form.name.is_some() {
+                return Effect::None;
+            }
             form.busy = true;
             return Effect::Refresh;
         }

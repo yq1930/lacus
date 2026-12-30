@@ -463,6 +463,16 @@ impl EvaluateCandidatesHandler {
                             // command that mutated tracked files (e.g. lockfiles or
                             // snapshots) is surfaced honestly before `apply`.
                             uncommitted = git_has_uncommitted(path).await;
+                            let mut outcome = outcome;
+                            if uncommitted && outcome.passed {
+                                outcome.passed = false;
+                                if !outcome.output_excerpt.is_empty() {
+                                    outcome.output_excerpt.push('\n');
+                                }
+                                outcome.output_excerpt.push_str(
+                                    "[REJECTED] Verification command left uncommitted tracked file mutations.",
+                                );
+                            }
                             Some(outcome)
                         }
                     }
@@ -499,7 +509,7 @@ impl EvaluateCandidatesHandler {
 
         let passing_count = reports
             .iter()
-            .filter(|r| r.verify.as_ref().is_some_and(|v| v.passed))
+            .filter(|r| !r.uncommitted && r.verify.as_ref().is_some_and(|v| v.passed))
             .count();
         let candidate_is_actionable = |r: &CandidateReport| {
             !r.uncommitted && (r.commits > 0 || !r.files_changed.is_empty())
@@ -565,10 +575,10 @@ impl EvaluateCandidatesHandler {
         for (rank, &idx) in ranked_indices.iter().enumerate() {
             let report = &reports[idx];
             let status = match &report.verify {
-                Some(v) if v.passed => format!("PASS ({} ms)", v.duration_ms),
                 Some(v) if report.uncommitted => {
                     format!("REJECTED: UNCOMMITTED FILES ({} ms)", v.duration_ms)
                 }
+                Some(v) if v.passed => format!("PASS ({} ms)", v.duration_ms),
                 Some(v) if report.commits == 0 && report.files_changed.is_empty() => {
                     format!("REJECTED: NO COMMITTED CHANGES ({} ms)", v.duration_ms)
                 }
@@ -672,7 +682,10 @@ impl EvaluateCandidatesHandler {
             ranked_indices
                 .iter()
                 .copied()
-                .find(|&i| candidate_is_actionable(&reports[i]))
+                .find(|&i| {
+                    candidate_is_actionable(&reports[i])
+                        && (!run_verify || reports[i].verify.as_ref().is_some_and(|v| v.passed))
+                })
                 .map(|i| reports[i].branch.as_str())
         };
         let mut structured = serde_json::Map::new();
@@ -891,6 +904,11 @@ impl EvaluateCandidatesHandler {
                 .trim()
                 .to_owned()
         };
+        if !current_branch.is_empty() && winner == current_branch {
+            return err_result(format!(
+                "Refused to merge winner branch `{winner}`: it is already the currently checked-out branch."
+            ));
+        }
         let leader_rel_prefix = tokio::fs::canonicalize(&self.cwd)
             .await
             .ok()
@@ -959,35 +977,61 @@ impl EvaluateCandidatesHandler {
         {
             cleanup_targets.push(winner.clone());
         }
+        let mut cleanup_failed = Vec::new();
         for target_branch in cleanup_targets {
             // Safety invariant: only ever delete Lacus-created `lacus/*` branches,
             // and never force-remove worktrees outside `<product home>/worktrees`
             // (or the main repository root itself).
             if let Some(wt_path) = worktrees_by_branch.get(&target_branch) {
-                let allowed = match (&canonical_managed, tokio::fs::canonicalize(wt_path).await) {
-                    (Some(managed), Ok(canonical_wt)) => {
-                        canonical_wt != *managed
-                            && canonical_wt.starts_with(managed)
-                            && canonical_repo
-                                .as_ref()
-                                .is_none_or(|repo| canonical_wt != *repo)
+                if !wt_path.exists() {
+                    let has_parent_dir = wt_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                    let managed_lex = !has_parent_dir
+                        && (self.managed_worktrees.as_deref().is_some_and(|managed| {
+                            wt_path != managed && wt_path.starts_with(managed)
+                        }) || canonical_managed.as_deref().is_some_and(|managed| {
+                            wt_path != managed && wt_path.starts_with(managed)
+                        }));
+                    if !managed_lex {
+                        cleanup_failed.push(target_branch);
+                        continue;
                     }
-                    _ => false,
-                };
-                if !allowed {
-                    continue;
-                }
-                if target_branch == winner && git_has_uncommitted(wt_path).await {
-                    continue;
-                }
-                let mut rm = git_workspace::git(&repo_root);
-                rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
-                if git_workspace::run(rm, WORKTREE_REMOVE_TIMEOUT)
-                    .await
-                    .is_ok()
-                    && let Some(parent) = wt_path.parent()
-                {
-                    let _ = tokio::fs::remove_dir(parent).await;
+                    let mut prune = git_workspace::git(&repo_root);
+                    prune.args(["worktree", "prune"]);
+                    let _ = git_workspace::run(prune, GIT_TIMEOUT).await;
+                } else {
+                    let allowed = match (&canonical_managed, tokio::fs::canonicalize(wt_path).await) {
+                        (Some(managed), Ok(canonical_wt)) => {
+                            canonical_wt != *managed
+                                && canonical_wt.starts_with(managed)
+                                && canonical_repo
+                                    .as_ref()
+                                    .is_none_or(|repo| canonical_wt != *repo)
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        cleanup_failed.push(target_branch);
+                        continue;
+                    }
+                    if target_branch == winner && git_has_uncommitted(wt_path).await {
+                        cleanup_failed.push(target_branch);
+                        continue;
+                    }
+                    let mut rm = git_workspace::git(&repo_root);
+                    rm.args(["worktree", "remove", "--force", "--"]).arg(wt_path);
+                    if git_workspace::run(rm, WORKTREE_REMOVE_TIMEOUT)
+                        .await
+                        .is_ok()
+                        && let Some(parent) = wt_path.parent()
+                        && let Some(managed) = canonical_managed.as_deref()
+                        && tokio::fs::canonicalize(parent)
+                            .await
+                            .is_ok_and(|cp| cp != managed && cp.starts_with(managed))
+                    {
+                        let _ = tokio::fs::remove_dir(parent).await;
+                    }
                 }
             }
             let mut del = git_workspace::git(&repo_root);
@@ -995,6 +1039,8 @@ impl EvaluateCandidatesHandler {
             del.args(["branch", flag, "--", &target_branch]);
             if git_workspace::run(del, GIT_TIMEOUT).await.is_ok() {
                 cleaned.push(target_branch);
+            } else {
+                cleanup_failed.push(target_branch);
             }
         }
 
@@ -1010,6 +1056,9 @@ impl EvaluateCandidatesHandler {
         structured.insert("mergedBranch".into(), json!(winner));
         structured.insert("mergedFiles".into(), json!(merged_files));
         structured.insert("cleanedBranches".into(), json!(cleaned));
+        if !cleanup_failed.is_empty() {
+            structured.insert("cleanupFailed".into(), json!(cleanup_failed));
+        }
         ToolResult {
             content: ToolContent::Blocks(vec![ContentBlock::Text { text: summary }]),
             structured_content: Some(structured),

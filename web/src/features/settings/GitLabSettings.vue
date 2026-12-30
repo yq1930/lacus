@@ -23,15 +23,16 @@ function origin(address: string): string | undefined {
 }
 
 const address = computed(() => url.value.trim())
+const trimmedToken = computed(() => token.value.trim())
 /** The saved token goes only to the address it was saved for. */
 const keepsToken = computed(() => snapshot.value?.tokenSet === true && address.value !== "" && origin(address.value) === origin(snapshot.value.url))
-const dirty = computed(() => snapshot.value !== undefined && (address.value !== snapshot.value.url || token.value !== ""))
+const dirty = computed(() => snapshot.value !== undefined && (address.value !== snapshot.value.url || trimmedToken.value !== ""))
 const configuredHost = computed(() => {
   const saved = snapshot.value?.url ?? ""
   return URL.canParse(saved) ? new URL(saved).host : ""
 })
 const problem = computed(() => {
-  if (address.value === "") return token.value === "" ? "" : s("Enter the GitLab address.", "请填写 GitLab 地址。")
+  if (address.value === "") return trimmedToken.value === "" ? "" : s("Enter the GitLab address.", "请填写 GitLab 地址。")
   return /^https?:\/\/[^/]/i.test(address.value) && URL.canParse(address.value) ? "" : s("Enter a complete URL, including http:// or https://.", "请填写完整的网址，包含 http:// 或 https://。")
 })
 bindSettingsDirty(dirty)
@@ -63,8 +64,8 @@ async function save(): Promise<void> {
   error.value = ""
   saved.value = false
   try {
-    const document = address.value === "" ? {} : { url: address.value, ...(token.value === "" ? {} : { token: token.value }) }
-    const clear = current.tokenSet && token.value === "" && !keepsToken.value ? ["/token"] : []
+    const document = address.value === "" ? {} : { url: address.value, ...(trimmedToken.value === "" ? {} : { token: trimmedToken.value }) }
+    const clear = current.tokenSet && trimmedToken.value === "" && !keepsToken.value ? ["/token"] : []
     const next = await connection.client.call("settings.edit", { source: "gitlab", scope: "user", expectedRevision: current.revision, document, clear }, readGitLabSettings)
     if (!mounted) return
     apply(next)

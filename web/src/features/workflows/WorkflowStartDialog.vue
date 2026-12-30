@@ -32,6 +32,7 @@ async function open(target: WorkflowDefinition, workspace: string, reportTo: Ses
   report.value = reportTo !== undefined
   starting.value = false
   error.value = ""
+  ime.composing.value = false
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
   form.value?.querySelector<HTMLElement>("textarea, button[type=submit]")?.focus()
@@ -83,8 +84,8 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog workflow-start" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
-    <form ref="form" @submit.prevent="start">
+  <dialog ref="dialog" class="ui-dialog workflow-start" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <form ref="form" @keydown="ime.onFormKeydown" @submit.prevent="start">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ t("workflows.startTitle", { name: definition?.name ?? "" }) }}</h2></header>
       <div class="workflow-fields">
         <label v-for="parameter in definition?.parameters ?? []" :key="parameter.name">
@@ -95,7 +96,7 @@ defineExpose({ open })
         <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
       </div>
       <footer class="ui-dialog-footer">
-        <button type="button" class="ui-button" data-variant="secondary" @click="close">{{ t("common.cancel") }}</button>
+        <button type="button" class="ui-button" data-variant="secondary" :disabled="starting" @click="close">{{ t("common.cancel") }}</button>
         <button type="submit" class="ui-button" data-variant="primary" :disabled="starting || connection.phase !== 'connected'">{{ t("workflows.run") }}</button>
       </footer>
     </form>

@@ -518,6 +518,19 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
                 .take(RETAINED_TERMINAL_RUNS)
                 .map(|run| run.run_id.clone()),
         );
+        // Always retain the latest canonical scheduled window run as the
+        // scheduling watermark so bursts of manual `run_now` executions never
+        // evict the last completed window and cause duplicate runs or false misses.
+        if let Some(watermark) = own
+            .iter()
+            .filter_map(|run| canonical_instant(&run.window).map(|at| (at, run)))
+            .max_by(|(a_at, a_run), (b_at, b_run)| {
+                a_at.cmp(b_at).then_with(|| a_run.run_id.cmp(&b_run.run_id))
+            })
+            .map(|(_, run)| run.run_id.clone())
+        {
+            keep.insert(watermark);
+        }
     }
     let mut references: HashSet<String> = document
         .jobs

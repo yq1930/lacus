@@ -1,4 +1,4 @@
-import { computed, ref, watch } from "vue"
+import { computed, onScopeDispose, ref, watch } from "vue"
 import { defineStore } from "pinia"
 import { readAck, readCreate, readRenamedTitle, readSummaries } from "../rpc/read"
 import { obj, str } from "../rpc/read-core"
@@ -47,11 +47,17 @@ export const useSessionsStore = defineStore("sessions", () => {
    * it again at once instead of at their next minute's read. A read tells no one, so pages never set each
    * other off.
    */
-  const peers = typeof BroadcastChannel === "function" ? new BroadcastChannel(PEERS_CHANNEL) : undefined
+  let peers = typeof BroadcastChannel === "function" ? new BroadcastChannel(PEERS_CHANNEL) : undefined
   let peerRead: ReturnType<typeof setTimeout> | undefined
   peers?.addEventListener("message", () => {
     clearTimeout(peerRead)
     peerRead = setTimeout(() => { if (useConnectionStore().phase === "connected") void refresh(true) }, 150)
+  })
+  onScopeDispose(() => {
+    clearTimeout(peerRead)
+    peerRead = undefined
+    peers?.close()
+    peers = undefined
   })
   /** Tells the other pages that the directory changed here. */
   function announce(): void {
@@ -238,11 +244,21 @@ export const useSessionsStore = defineStore("sessions", () => {
     cleanupDeletedUi(sessionId)
   }
 
+  function cleanupArchivedUi(sessionId: string): void {
+    const ui = useUiStore()
+    ui.markRead(sessionId)
+    if (ui.splitSessionId === sessionId) ui.closeSplit()
+    if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+  }
+
   async function setArchived(sessionId: string, archived: boolean): Promise<void> {
     await refreshing
     await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
     announce()
-    if (archived) forget(sessionId)
+    if (archived) {
+      forget(sessionId)
+      cleanupArchivedUi(sessionId)
+    }
     await refresh(true)
   }
 
@@ -268,7 +284,10 @@ export const useSessionsStore = defineStore("sessions", () => {
     await runBatched(sessionIds, async (sessionId) => {
       try {
         await useConnectionStore().client.call("session.archive", { sessionId, archived }, readAck)
-        if (archived) forget(sessionId)
+        if (archived) {
+          forget(sessionId)
+          cleanupArchivedUi(sessionId)
+        }
         result.done.push(sessionId)
       } catch (cause) { result.error ??= cause instanceof Error ? cause.message : String(cause) }
     })

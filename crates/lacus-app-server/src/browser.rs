@@ -1646,12 +1646,13 @@ fn remote_text(value: &Value) -> String {
 
 const SNAPSHOT_SCRIPT: &str = r#"(() => {
   const clean = (value) => (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
+  const safeValue = (node) => (node.tagName === "INPUT" && node.type === "password" ? "" : node.value);
   const controls = [];
   for (const el of document.querySelectorAll('a[href], button, input, textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"]')) {
     const box = el.getBoundingClientRect();
     if (box.width === 0 && box.height === 0) continue;
     const kind = el.tagName.toLowerCase() + (el.tagName === "INPUT" ? `[${el.type}]` : "");
-    const label = clean(el.getAttribute("aria-label") || el.innerText || el.value || el.placeholder || el.title || el.name).slice(0, 80);
+    const label = clean(el.getAttribute("aria-label") || el.innerText || safeValue(el) || el.placeholder || el.title || el.name).slice(0, 80);
     controls.push(label ? `${kind} "${label}"` : kind);
     if (controls.length >= 60) break;
   }
@@ -1660,7 +1661,8 @@ const SNAPSHOT_SCRIPT: &str = r#"(() => {
 
 const FIND_SCRIPT: &str = r#"(selector, label, action) => {
   const clean = (value) => (typeof value === "string" ? value : "").replace(/\s+/g, " ").trim();
-  const names = (node) => [node.getAttribute("aria-label"), node.innerText, node.value, node.placeholder, node.title, node.name].map((name) => clean(name).toLowerCase());
+  const safeValue = (node) => (node.tagName === "INPUT" && node.type === "password" ? "" : node.value);
+  const names = (node) => [node.getAttribute("aria-label"), node.innerText, safeValue(node), node.placeholder, node.title, node.name].map((name) => clean(name).toLowerCase());
   const visible = (node) => { const box = node.getBoundingClientRect(); return box.width > 0 || box.height > 0; };
   let el = null;
   if (selector) {
@@ -1675,7 +1677,7 @@ const FIND_SCRIPT: &str = r#"(selector, label, action) => {
   }
   if (!el) return null;
   el.scrollIntoView({ block: "center", inline: "center" });
-  const name = clean(el.getAttribute("aria-label") || el.innerText || el.value || el.placeholder || el.title || el.name).slice(0, 80);
+  const name = clean(el.getAttribute("aria-label") || el.innerText || safeValue(el) || el.placeholder || el.title || el.name).slice(0, 80);
   const description = el.tagName.toLowerCase() + (name ? ` "${name}"` : "");
   if (action === "click") {
     el.click();

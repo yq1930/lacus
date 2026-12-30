@@ -858,6 +858,7 @@ pub(crate) fn convert(
             | ProviderKind::OpenaiChat
             | ProviderKind::OpenaiResponses
             | ProviderKind::Xai
+            | ProviderKind::XaiResponses
             | ProviderKind::Gemini
     ) && reasoning_disabled
     {
@@ -1645,7 +1646,7 @@ fn reasoning_explicitly_disabled(
     let namespace = match kind {
         ProviderKind::OpenaiChat | ProviderKind::OpenaiResponses => "openai",
         ProviderKind::OpenaiCompatible => preset.unwrap_or("openai"),
-        ProviderKind::Xai => "xai",
+        ProviderKind::Xai | ProviderKind::XaiResponses => "xai",
         ProviderKind::Gemini => "google",
         _ => return false,
     };
@@ -1666,7 +1667,7 @@ fn reasoning_explicitly_disabled(
                     == Some("disabled")
                 || values.get("enable_thinking").and_then(Value::as_bool) == Some(false)
         }
-        ProviderKind::OpenaiResponses | ProviderKind::Xai => {
+        ProviderKind::OpenaiResponses | ProviderKind::Xai | ProviderKind::XaiResponses => {
             values.get("reasoningEffort").and_then(Value::as_str) == Some("none")
         }
         ProviderKind::Gemini => {

@@ -845,6 +845,11 @@ impl SessionState {
             Action::Click => {
                 let (window, point, target) = self.target(&app, &input).await?;
                 let count = input.count.unwrap_or(1);
+                if !(1..=3).contains(&count) {
+                    return Err(format!(
+                        "click count must be between 1 and 3 (got {count})."
+                    ));
+                }
                 blocking(move || platform::click(&window, point, count)).await??;
                 format!("Clicked {target}.")
             }
@@ -951,7 +956,12 @@ impl SessionState {
     }
 
     fn latest(&self, app: &AppInfo) -> Option<Arc<Window>> {
-        self.windows.lock().unwrap().get(&app.bundle_id).cloned()
+        self.windows
+            .lock()
+            .unwrap()
+            .get(&app.bundle_id)
+            .filter(|window| window.app.pid == app.pid)
+            .cloned()
     }
 
     /// Element `number` of the app's latest list: that list's window, the

@@ -819,6 +819,7 @@ impl Part {
                         request_id: data.request_id.clone(),
                         request: data.request.clone(),
                     });
+                    state.content = None;
                     state.streamed = None;
                 }
             }
@@ -1106,10 +1107,11 @@ impl Part {
         }
         let call = state.call.clone().expect("a checked turn has a call");
         let content = match state.content.as_ref() {
-            Some((_, content)) => content.clone(),
-            None => state
+            Some((request_id, content)) if *request_id == call.request_id => content.clone(),
+            _ => state
                 .streamed
                 .as_ref()
+                .filter(|(id, _)| *id == call.request_id)
                 .map(|(_, parts)| parts.clone())
                 .unwrap_or_default(),
         };
@@ -1139,8 +1141,7 @@ impl Part {
         };
         let content = match state.content.as_ref() {
             Some((request_id, content)) if *request_id == call.request_id => content.clone(),
-            Some(_) => return Some("no_text"),
-            None => match state
+            _ => match state
                 .streamed
                 .as_ref()
                 .filter(|(id, _)| *id == call.request_id)

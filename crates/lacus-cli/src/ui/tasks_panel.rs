@@ -200,6 +200,7 @@ impl TasksPanel {
                 .any(|task| matches!(task.kind, TaskKind::Workflow(_)) && task.id == detail.task.id)
         {
             self.detail = None;
+            self.from_card = false;
             self.gone = true;
             self.set_tasks(snapshot);
             return;
@@ -383,7 +384,7 @@ impl TasksPanel {
             TaskKind::Member(_) if task.finished.is_some() => DetailBody::Result,
             TaskKind::Member(MemberTarget::Starting) => {
                 return Effect::Notice(
-                    t("Agent is starting; no member Session to stop yet").into(),
+                    t("Agent is starting; no member Session to open yet").into(),
                 );
             }
             TaskKind::Member(MemberTarget::Provider) => {
