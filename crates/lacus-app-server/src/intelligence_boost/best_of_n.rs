@@ -385,20 +385,49 @@ impl EvaluateCandidatesHandler {
                 };
                 let verify = match (&verify_cmd, &wt_path) {
                     (Some(cmd), Some(path)) => {
-                        let verify_cwd = leader_rel
-                            .as_ref()
-                            .map(|rel| path.join(rel))
-                            .filter(|sub| sub.is_dir())
-                            .unwrap_or_else(|| path.clone());
-                        let mut outcome =
-                            run_verify_command(&verify_cwd, cmd, timeout, &cancel).await;
-                        // Candidates with uncommitted changes or zero committed
-                        // changes cannot pass objective verification: merging
-                        // their branch would lose uncommitted edits or be a no-op.
                         if uncommitted || (commits == 0 && files_changed.is_empty()) {
-                            outcome.passed = false;
+                            // Short-circuit invalid candidates instead of burning
+                            // up to 300s executing `verifyCommand` on a candidate
+                            // that cannot pass objective verification.
+                            Some(VerifyOutcome {
+                                passed: false,
+                                exit_code: None,
+                                duration_ms: 0,
+                                zero_test_false_pass: false,
+                                hides_failure: false,
+                                timed_out: false,
+                                output_excerpt: if uncommitted {
+                                    "Skipped verification: candidate worktree has uncommitted changes."
+                                        .into()
+                                } else {
+                                    "Skipped verification: candidate branch has no committed changes."
+                                        .into()
+                                },
+                            })
+                        } else {
+                            let verify_cwd = leader_rel
+                                .as_ref()
+                                .map(|rel| path.join(rel))
+                                .filter(|sub| sub.is_dir())
+                                .unwrap_or_else(|| path.clone());
+                            let outcome =
+                                run_verify_command(&verify_cwd, cmd, timeout, &cancel).await;
+                            // Clean untracked artifacts produced solely by `verifyCommand`
+                            // (e.g. `.pytest_cache`, `__pycache__`, `*.tsbuildinfo`,
+                            // `coverage/`) when tracked files remain clean so `apply`
+                            // does not reject a verified winner.
+                            let mut tracked_cmd = git_workspace::git(path);
+                            tracked_cmd.args(["status", "--porcelain", "--untracked-files=no"]);
+                            let tracked_clean = git_workspace::run(tracked_cmd, GIT_TIMEOUT)
+                                .await
+                                .is_ok_and(|out| out.trim().is_empty());
+                            if tracked_clean && git_has_uncommitted(path).await {
+                                let mut clean_cmd = git_workspace::git(path);
+                                clean_cmd.args(["clean", "-fd"]);
+                                let _ = git_workspace::run(clean_cmd, GIT_TIMEOUT).await;
+                            }
+                            Some(outcome)
                         }
-                        Some(outcome)
                     }
                     _ => None,
                 };

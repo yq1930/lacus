@@ -192,22 +192,18 @@ impl HooksRuntime {
     ) {
         let owner = self.clone();
         self.tasks.spawn(async move {
-            let (token, bridge) = owner.linked_cancel(&cancel);
-            if token.is_cancelled() || cancel.is_cancelled() || owner.cancel.is_cancelled() {
-                bridge.abort();
+            let linked = owner.linked_cancel(&cancel);
+            if linked.token.is_cancelled() || cancel.is_cancelled() || owner.cancel.is_cancelled() {
                 return;
             }
-            let _ = owner.run_one(&handler, stdin, &token).await;
-            bridge.abort();
+            let _ = owner.run_one(&handler, stdin, &linked.token).await;
         });
     }
 
     /// A child of the runtime's token that also follows the caller's token.
-    /// The bridge task is aborted by its caller once the hook run finishes.
-    fn linked_cancel(
-        &self,
-        cancel: &CancellationToken,
-    ) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    /// Dropping `LinkedCancel` cancels the child token and aborts the bridge
+    /// task so cancelling/dropping the caller future never leaks tasks.
+    fn linked_cancel(&self, cancel: &CancellationToken) -> LinkedCancel {
         let token = self.cancel.child_token();
         let bridge = token.clone();
         let caller = cancel.clone();
@@ -218,7 +214,7 @@ impl HooksRuntime {
                 _ = bridge.cancelled() => {}
             }
         });
-        (token, handle)
+        LinkedCancel { token, handle }
     }
 
     /// `UserPromptSubmit` at an operator-input entry (A.6.2): the entry waits
@@ -253,17 +249,17 @@ impl HooksRuntime {
         // running commands are terminated and every handler answers by its
         // `onFailure` (§1, A.5). The linked token cancels each command so it
         // still finishes `tree.terminate().await` before this call returns.
-        let (token, bridge) = self.linked_cancel(cancel);
+        let linked = self.linked_cancel(cancel);
         if self.cancel.is_cancelled() {
-            bridge.abort();
             return Ok(unfinished_prompt(&matching));
         }
         if cancel.is_cancelled() {
-            bridge.abort();
             return Err(interrupted());
         }
-        let decisions = self.run_prompt_handlers(&matching, &payload, &token).await;
-        bridge.abort();
+        let decisions = self
+            .run_prompt_handlers(&matching, &payload, &linked.token)
+            .await;
+        drop(linked);
         if self.cancel.is_cancelled() {
             return Ok(unfinished_prompt(&matching));
         }
@@ -1161,8 +1157,13 @@ impl View {
             EventKind::InputDeleted(data) => {
                 // A withdrawn input ends without being consumed: the queue
                 // writes input/deleted for an input it still holds
-                // (input_queue.rs). It must not stay an operator input.
+                // (input_queue.rs). It must not stay an operator input or
+                // consume a Stop follow-up slot.
                 self.operator_inputs.remove(&data.input_id);
+                if self.follow_up_input.as_deref() == Some(data.input_id.as_str()) {
+                    self.follow_up_input = None;
+                    self.follow_ups = self.follow_ups.saturating_sub(1);
+                }
             }
             EventKind::TurnStart(_) => {
                 self.started = true;
@@ -1287,6 +1288,30 @@ impl Pending {
     }
 }
 
+struct LinkedCancel {
+    token: CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+impl Drop for LinkedCancel {
+    fn drop(&mut self) {
+        self.token.cancel();
+        self.handle.abort();
+    }
+}
+
+struct ActiveJobGuard<'a> {
+    slot: &'a Mutex<Option<(u64, CancellationToken)>>,
+    trigger: u64,
+}
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(t, _)| *t == self.trigger) {
+            *slot = None;
+        }
+    }
+}
+
 struct Branch {
     runtime: Arc<HooksRuntime>,
     timeline: Arc<Timeline>,
@@ -1297,6 +1322,9 @@ struct Branch {
     jobs: mpsc::UnboundedSender<Job>,
     /// Commands answering an approval, by approval id.
     pending: Pending,
+    /// Currently running `PostToolUse` / `Stop` drain job so a newer interrupt
+    /// or operator input cancels stale hooks immediately instead of stalling `drain`.
+    active_job: Mutex<Option<(u64, CancellationToken)>>,
     cancel: CancellationToken,
     /// The part's task tracker: the drain loop and each approval's commands.
     tasks: TaskTracker,
@@ -1351,10 +1379,22 @@ impl Branch {
         if !FOLLOWED_EVENTS.contains(&event.kind.key()) {
             return;
         }
-        let job = {
+        let (job, interrupted_seq) = {
             let mut view = self.view.lock().unwrap();
-            view.fold(event).map(|job| self.with_aliases(&view, job))
+            let prev_interrupted = view.interrupted;
+            let job = view.fold(event).map(|job| self.with_aliases(&view, job));
+            let interrupted = (view.interrupted > prev_interrupted).then_some(event.sequence);
+            (job, interrupted)
         };
+        if let Some(seq) = interrupted_seq {
+            let mut active = self.active_job.lock().unwrap();
+            if let Some((trigger, token)) = active.as_ref()
+                && seq > *trigger
+            {
+                token.cancel();
+                *active = None;
+            }
+        }
         match &event.kind {
             EventKind::ApprovalRespond(ApprovalRespondData { approval_id, .. })
             | EventKind::ApprovalCancelled(ApprovalCancelledData { approval_id, .. }) => {
@@ -1458,6 +1498,19 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return;
         };
+        let job_cancel = {
+            let view = self.view.lock().unwrap();
+            if view.interrupted > trigger {
+                return;
+            }
+            let token = self.cancel.child_token();
+            *self.active_job.lock().unwrap() = Some((trigger, token.clone()));
+            token
+        };
+        let _active_guard = ActiveJobGuard {
+            slot: &self.active_job,
+            trigger,
+        };
         let mut tasks = Vec::new();
         for call in calls {
             let matching = handlers(
@@ -1479,7 +1532,7 @@ impl Branch {
                 json!({"content": call.content, "is_error": call.is_error}),
             );
             let runtime = self.runtime.clone();
-            let cancel = self.cancel.clone();
+            let cancel = job_cancel.clone();
             tasks.push(async move {
                 let runs = runtime.run(&matching, &payload, &cancel).await;
                 let context: Vec<String> = runs
@@ -1529,9 +1582,22 @@ impl Branch {
         if matching.is_empty() {
             return;
         }
+        let job_cancel = {
+            let view = self.view.lock().unwrap();
+            if view.interrupted > trigger {
+                return;
+            }
+            let token = self.cancel.child_token();
+            *self.active_job.lock().unwrap() = Some((trigger, token.clone()));
+            token
+        };
+        let _active_guard = ActiveJobGuard {
+            slot: &self.active_job,
+            trigger,
+        };
         let mut payload = self.runtime.payload(HookEvent::Stop, &self.branch_id);
         payload.insert("stop_hook_active".into(), Value::Bool(from_follow_up));
-        let runs = self.runtime.run(&matching, &payload, &self.cancel).await;
+        let runs = self.runtime.run(&matching, &payload, &job_cancel).await;
         let outputs: Vec<StopOutput> = runs.iter().map(stop_output).collect();
         // A Stop block with an empty reason writes no follow-up (A.4); name
         // the handler and the event, in the fields `report` uses, so the
@@ -1933,6 +1999,7 @@ impl DynPlugin for HooksBranchPlugin {
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),
+                active_job: Mutex::new(None),
                 cancel: ctx.cancellation_token(),
                 tasks: tracker.clone(),
             });

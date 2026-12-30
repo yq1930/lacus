@@ -2,6 +2,7 @@ import { computed, type ComputedRef, type Ref } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
+import { soloWindow } from "../../desktop"
 import { replyWords } from "../../reply-words"
 import { goalCall, goalJudge, goalObjective, parseGoalRequest, type Goal } from "../../goal"
 import { parseLoopRequest } from "../../repeat"
@@ -85,7 +86,7 @@ export function useSessionCommands(options: {
       copy: copyLastReply,
       diff: () => panes.show(sessionId(), "changes"),
       export: (words: string) => askExport(words.trim()),
-      workflow: connection.supports("runtime.list") || connection.supports("workflow.list") ? workflow : undefined,
+      workflow: !soloWindow && (connection.supports("runtime.list") || connection.supports("workflow.list")) ? workflow : undefined,
     }
   })
 

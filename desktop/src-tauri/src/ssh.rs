@@ -557,7 +557,7 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
     }
     let payload = Payload::new(app)?;
     let run = ssh.runs.fetch_add(1, Ordering::AcqRel) + 1;
-    let (connected, url) = {
+    let (connected, url, in_flight_pids) = {
         let host = host.clone();
         let ssh_ref = ssh.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -567,6 +567,8 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
         .await
         .map_err(|error| error.to_string())??
     };
+    let _holder_guard = InFlightPidGuard::adopt(&ssh.in_flight_children, in_flight_pids[0]);
+    let _forward_guard = InFlightPidGuard::adopt(&ssh.in_flight_children, in_flight_pids[1]);
     let changed = || format!("{} 在连接时被删除或修改了，请重新连接。", host.name);
     let origin = connected.origin.clone();
     let label = format!("{PREFIX}{}", host.id);
@@ -599,6 +601,8 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
         }
         links.insert(host.id.clone(), connected)
     };
+    drop(_forward_guard);
+    drop(_holder_guard);
     if let Some(mut replaced) = replaced {
         // A link opened meanwhile reaches the same remote service: only its
         // own ssh processes end.
@@ -1014,7 +1018,12 @@ fn remote_paths(build: &str) -> String {
     format!("d=\"$HOME/.lacus/server/{build}\"; h=\"$HOME/.lacus/home\"")
 }
 
-fn probe(host: &Host, build: &str, quitting: &std::sync::atomic::AtomicBool) -> Result<Probe, Failure> {
+fn probe(
+    host: &Host,
+    build: &str,
+    in_flight: &Mutex<HashSet<u32>>,
+    quitting: &std::sync::atomic::AtomicBool,
+) -> Result<Probe, Failure> {
     let mut child = remote(
         host,
         &format!(
@@ -1026,12 +1035,14 @@ fn probe(host: &Host, build: &str, quitting: &std::sync::atomic::AtomicBool) -> 
     .stderr(Stdio::piped())
     .spawn()
     .map_err(|error| format!("无法运行 ssh：{error}"))?;
+    let mut child_guard = InFlightPidGuard::track(in_flight, child.id());
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = std::thread::spawn(move || read_tail(stdout, OUTPUT_LIMIT));
     let stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
-    let status = wait_timeout(&mut child, PROBE_TIMEOUT, quitting)
-        .map_err(|error| format!("无法连接 {}：{error}", host.name))?;
+    let status = wait_timeout(&mut child, PROBE_TIMEOUT, quitting);
+    child_guard.disarm();
+    let status = status.map_err(|error| format!("无法连接 {}：{error}", host.name))?;
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
     if !status.success() {
@@ -1060,6 +1071,7 @@ fn install(
     host: &Host,
     payload: &Payload,
     probe: &Probe,
+    in_flight: &Mutex<HashSet<u32>>,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> Result<(), Failure> {
     let build = &payload.build;
@@ -1073,6 +1085,7 @@ fn install(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("无法读取要复制的后端：{error}"))?;
+    let mut source_guard = InFlightPidGuard::track(in_flight, source.id());
     let stdout = source.stdout.take().expect("piped stdout");
     let stderr = source.stderr.take().expect("piped stderr");
     let source_stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
@@ -1086,20 +1099,27 @@ fn install(
         Err(error) => {
             let _ = source.kill();
             let _ = source.wait();
+            source_guard.disarm();
             let _ = source_stderr.join();
             return Err(format!("无法运行 ssh：{error}"));
         }
     };
+    let mut ssh_guard = InFlightPidGuard::track(in_flight, ssh.id());
     let ssh_stderr = ssh.stderr.take().expect("piped stderr");
     let ssh_stderr = std::thread::spawn(move || read_tail(ssh_stderr, OUTPUT_LIMIT));
     let deadline = Instant::now() + INSTALL_TIMEOUT;
     let ssh_status = match wait_until(&mut ssh, deadline, quitting) {
-        Ok(Some(status)) => status,
+        Ok(Some(status)) => {
+            ssh_guard.disarm();
+            status
+        }
         Ok(None) => {
             let _ = ssh.kill();
             let _ = ssh.wait();
+            ssh_guard.disarm();
             let _ = source.kill();
             let _ = source.wait();
+            source_guard.disarm();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             if quitting.load(Ordering::Acquire) {
@@ -1114,8 +1134,10 @@ fn install(
         Err(error) => {
             let _ = ssh.kill();
             let _ = ssh.wait();
+            ssh_guard.disarm();
             let _ = source.kill();
             let _ = source.wait();
+            source_guard.disarm();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             return Err(format!("无法运行 ssh：{error}"));
@@ -1125,6 +1147,7 @@ fn install(
         let source_failed = matches!(source.try_wait(), Ok(Some(status)) if !status.success());
         let _ = source.kill();
         let _ = source.wait();
+        source_guard.disarm();
         let source_stderr = source_stderr.join().unwrap_or_default();
         let ssh_stderr = ssh_stderr.join().unwrap_or_default();
         if source_failed {
@@ -1140,10 +1163,14 @@ fn install(
         ));
     }
     let source_status = match wait_until(&mut source, deadline, quitting) {
-        Ok(Some(status)) => status,
+        Ok(Some(status)) => {
+            source_guard.disarm();
+            status
+        }
         Ok(None) => {
             let _ = source.kill();
             let _ = source.wait();
+            source_guard.disarm();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             if quitting.load(Ordering::Acquire) {
@@ -1157,6 +1184,7 @@ fn install(
         Err(error) => {
             let _ = source.kill();
             let _ = source.wait();
+            source_guard.disarm();
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             return Err(format!("无法打包要复制的后端：{error}"));
@@ -1313,17 +1341,22 @@ fn stop_remote_with_cancel(
 
 /// Probes the host, copies the backend when this build is not there yet,
 /// holds the remote workspace and forwards its port to the same number here.
-fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link, Url), Failure> {
+fn connect(
+    ssh: &Ssh,
+    host: &Host,
+    payload: &Payload,
+    run: u64,
+) -> Result<(Link, Url, [u32; 2]), Failure> {
     let quitting = &ssh.quitting;
     if quitting.load(Ordering::Acquire) {
         return Err("应用正在退出。".into());
     }
-    let probe = probe(host, &payload.build, quitting)?;
+    let probe = probe(host, &payload.build, &ssh.in_flight_children, quitting)?;
     if quitting.load(Ordering::Acquire) {
         return Err("应用正在退出。".into());
     }
     if !probe.installed {
-        install(host, payload, &probe, quitting)?;
+        install(host, payload, &probe, &ssh.in_flight_children, quitting)?;
     }
     if quitting.load(Ordering::Acquire) {
         return Err("应用正在退出。".into());
@@ -1367,7 +1400,7 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
                 return Err("应用正在退出。".into());
             }
             match answering(&mut forward, &mut forward_guard, port, quitting) {
-                Ok(()) => Ok(forward),
+                Ok(()) => Ok((forward, forward_guard.release_tracked())),
                 Err(error) => {
                     forward_guard.disarm();
                     stop_children([&mut forward]);
@@ -1377,16 +1410,20 @@ fn connect(ssh: &Ssh, host: &Host, payload: &Payload, run: u64) -> Result<(Link,
         })
     };
     match forwarded {
-        Ok(forward) => Ok((
-            Link {
-                run,
-                holder,
-                forward,
-                build: payload.build.clone(),
-                origin: url.origin().ascii_serialization(),
-            },
-            url,
-        )),
+        Ok((forward, forward_pid)) => {
+            let holder_pid = holder_guard.release_tracked();
+            Ok((
+                Link {
+                    run,
+                    holder,
+                    forward,
+                    build: payload.build.clone(),
+                    origin: url.origin().ascii_serialization(),
+                },
+                url,
+                [holder_pid, forward_pid],
+            ))
+        }
         Err(error) => {
             holder_guard.disarm();
             stop_children([&mut holder]);
@@ -1500,6 +1537,21 @@ impl<'a> InFlightPidGuard<'a> {
             registry,
             pid: Some(pid),
         }
+    }
+
+    /// Takes ownership of an already-tracked PID so it stays registered until
+    /// this guard is dropped.
+    fn adopt(registry: &'a Mutex<HashSet<u32>>, pid: u32) -> Self {
+        Self {
+            registry,
+            pid: Some(pid),
+        }
+    }
+
+    /// Releases the guard without removing the PID from the registry, handing
+    /// tracking responsibility to the caller.
+    fn release_tracked(mut self) -> u32 {
+        self.pid.take().expect("tracked pid")
     }
 
     fn disarm(&mut self) {

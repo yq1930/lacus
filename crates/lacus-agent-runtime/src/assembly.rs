@@ -1031,7 +1031,7 @@ impl DynPlugin for SessionScopePlugin {
                 mounted: owner.mounted.clone(),
                 copies: owner.copies.clone(),
             });
-            let mut handed = Handed {
+            let handed = Handed {
                 required: vec![ctx.plugin(crate::parts::PartMounter {
                     site: site.clone(),
                     required: true,
@@ -1041,13 +1041,20 @@ impl DynPlugin for SessionScopePlugin {
                     required: false,
                 })],
             };
+            // Record the mounted PartMounters before awaiting extension creation
+            // so a cancellation during extension startup still tracks them.
+            *owner.handed.lock().unwrap() = handed;
             let extension = owner.extension.lock().unwrap().take();
             if let Some(extension) = extension {
                 let cancel = ctx.cancellation_token();
                 let created = tokio::select! {
                     created = (extension.configure)(owner.loader.create_instance(ctx, &extension.group)) => created
                         .map_err(|error| ErrorKind::PluginFailed(loader_error(error).into()))?,
-                    _ = cancel.cancelled() => return Ok(Effect::Done),
+                    _ = cancel.cancelled() => {
+                        return Err(rutis::Error::from(ErrorKind::PluginFailed(
+                            "session initialization cancelled".into(),
+                        )));
+                    }
                 };
                 let extension_rows: HashSet<String> = created
                     .report
@@ -1065,7 +1072,7 @@ impl DynPlugin for SessionScopePlugin {
                     .collect();
                 AgentError::aggregate(failures)
                     .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-                handed.required.extend(
+                owner.handed.lock().unwrap().required.extend(
                     owner
                         .loader
                         .instance_rows(created.view.instance())
@@ -1074,7 +1081,6 @@ impl DynPlugin for SessionScopePlugin {
                         .map(|(_, view)| view),
                 );
             }
-            *owner.handed.lock().unwrap() = handed;
             Ok(Effect::Done)
         })
     }

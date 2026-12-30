@@ -385,6 +385,10 @@ fn run_terminal(host: Box<dyn SessionPort>, surroundings: Env) -> i32 {
             }
             dirty = false;
             last_frame = Some(Instant::now());
+            if let Some(jump) = app.jump.take() {
+                apply_jump(full, &app, jump);
+                dirty = true;
+            }
         } else if settled || reflow {
             resize = None;
             let size = terminal.size();
@@ -1693,7 +1697,13 @@ impl App {
             changed = true;
         }
         let finished = match &self.clipboard {
-            Some(ClipboardRead::Native(read)) => read.try_recv().ok(),
+            Some(ClipboardRead::Native(read)) => match read.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("clipboard read failed".into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
             Some(ClipboardRead::Terminal(read)) if read.expired(now) => {
                 Some(Err("the terminal did not answer".into()))
             }

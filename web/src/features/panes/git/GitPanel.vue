@@ -998,8 +998,15 @@ watch(() => props.sessionId, () => {
   syncing.value = undefined
 }, { flush: "sync" })
 watch(treeFilterVisible, (shown) => { if (!shown) treeFilter.value = "" })
+let panelActive = true
+let dirtyWhileInactive = false
+
 watch(() => connection.phase, (phase) => {
   if (phase === "connected") {
+    if (!panelActive) {
+      dirtyWhileInactive = true
+      return
+    }
     void refresh()
   } else {
     ++generation
@@ -1014,13 +1021,27 @@ watch(treeMode, (available) => {
     diffs.value = {}
     resetHistory()
     ++diffGeneration
-  } else if (connection.phase === "connected") void refresh()
+  } else if (connection.phase === "connected") {
+    if (!panelActive) {
+      dirtyWhileInactive = true
+      return
+    }
+    void refresh()
+  }
 })
 watch(() => git.logAvailable, (available) => {
   if (!available) resetHistory()
 })
 // A run may commit, push or open the pull request; read again once it ends.
-watch(running, (now, before) => { if (before && !now) void refresh() })
+watch(running, (now, before) => {
+  if (before && !now) {
+    if (!panelActive) {
+      dirtyWhileInactive = true
+      return
+    }
+    void refresh()
+  }
+})
 function startTimer(): void {
   if (timer !== undefined) return
   timer = setInterval(() => {
@@ -1128,13 +1149,18 @@ async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }
 }
 onMounted(startTimer)
 onActivated(() => {
+  panelActive = true
   startTimer()
   const directory = cwd.value
   if (directory === undefined || connection.phase !== "connected") return
   const currentRevision = changesRevisionOf(directory)
-  if (seenChangesDirectory !== directory || currentRevision !== seenChangesRevision) void refresh()
+  if (dirtyWhileInactive || seenChangesDirectory !== directory || currentRevision !== seenChangesRevision) {
+    dirtyWhileInactive = false
+    void refresh()
+  }
 })
 onDeactivated(() => {
+  panelActive = false
   stopTimer()
   clearTimeout(copiedCommitTimer)
   copiedCommitTimer = undefined

@@ -483,15 +483,29 @@ pub async fn execute_image(
     if cancel.is_cancelled() {
         return Err("Image request was cancelled".into());
     }
+    struct AbortGuard {
+        signal: AbortSignal,
+        bridge: tokio::task::JoinHandle<()>,
+    }
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.signal.abort();
+            self.bridge.abort();
+        }
+    }
     let route = route_for(connection);
     let network = effective_network(&connection.network);
     let transport = build_transport(&network);
-    let download_transport = build_transport(&network);
+    let download_transport = transport.clone();
     let (base_url, query) = split_query(&connection.base_url);
     let fetch_fn = fetch(transport, &network, query);
     let (signal, bridge) = build_abort_signal(&cancel);
+    let _abort_guard = AbortGuard {
+        signal: signal.clone(),
+        bridge,
+    };
 
-    let outcome = match route {
+    match route {
         BackendRoute::OpenRouter => {
             execute_openrouter(
                 &base_url,
@@ -529,9 +543,7 @@ pub async fn execute_image(
                 .map_err(|error| error.to_string())?;
             decode_aimux_result(result)
         }
-    };
-    bridge.abort();
-    outcome
+    }
 }
 
 fn normalize_google_model_id(model_id: &str) -> String {
@@ -618,7 +630,7 @@ fn build_aimux_image_model(
             let provider = create_black_forest_labs(BlackForestLabsProviderSettings {
                 base_url: non_empty_base,
                 api_key: Some(Resolvable::Value(String::new())),
-                headers: Some(no_credential("authorization")),
+                headers: Some(no_credential("x-key")),
                 fetch: Some(fetch_fn),
                 ..BlackForestLabsProviderSettings::default()
             })

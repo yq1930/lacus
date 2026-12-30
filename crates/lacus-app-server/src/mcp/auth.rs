@@ -804,18 +804,23 @@ impl McpAuth {
         if self.stopping.is_cancelled() {
             return Err(Refusal::Unavailable);
         }
-        let response = tokio::select! {
-            biased;
-            response = oauth::token(
+        // Once a rotating refresh token request is in flight, do not drop it on
+        // daemon shutdown: wait up to 15s for it to finish and persist the new
+        // tokens to `mcp-oauth.json` before reporting unavailability so the
+        // rotated refresh token is never lost.
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            oauth::token(
                 &self.http,
                 &endpoint,
                 &client,
                 &resource,
                 oauth::Grant::Refresh(&refresh_token),
                 &scopes,
-            ) => response,
-            _ = self.stopping.cancelled() => return Err(Refusal::Unavailable),
-        };
+            ),
+        )
+        .await
+        .map_err(|_| Refusal::Unavailable)?;
         let result = match response {
             Ok(mut tokens) => {
                 tokens.refresh_token.get_or_insert(refresh_token);

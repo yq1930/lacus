@@ -393,7 +393,17 @@ pub(super) fn apply(
             if config.top_k.is_some() {
                 return Err(error(request, "config.topK", "not supported by Bedrock"));
             }
-            if providers.is_some() {
+            if providers.is_some_and(|p| {
+                p.openai.is_some()
+                    || p.openai_compatible.is_some()
+                    || p.anthropic.is_some()
+                    || p.gemini.is_some()
+                    || p.deepseek.is_some()
+                    || p.moonshotai.is_some()
+                    || p.xai.is_some()
+                    || p.zenmux.is_some()
+                    || p.aihubmix.is_some()
+            }) {
                 return Err(error(
                     request,
                     "config.providerOptions",

@@ -41,7 +41,7 @@ export default (invalidDefinitionGuidance: string = RECOVERY) => definePlugin({
         try {
           reply = await owner.call({ ...request.data, caller: {
             sessionId: call.sessionId, branchId: call.branchId, callId: call.callId, cwd: call.config.cwd,
-          } })
+          } }, () => cancelled)
         } catch (error) {
           if (closed) return { content: unloadingAfterCall, isError: true }
           throw error

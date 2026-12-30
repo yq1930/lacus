@@ -35,14 +35,14 @@ pub(super) fn metadata(
     };
     Ok(match protocol {
         ModelProtocol::Bedrock => match (
-            string("signature")?,
-            string("redactedData")?.or(string("redactedContent")?),
+            continuation("signature")?,
+            continuation("redactedData")?.or(continuation("redactedContent")?),
         ) {
             (Some(signature), None) => Some(ContentMetadata::Bedrock {
                 signature: Some(signature),
             }),
             (None, Some(data)) => Some(ContentMetadata::BedrockRedacted { data }),
-            (None, None) => Some(ContentMetadata::Bedrock { signature: None }),
+            (None, None) => None,
             _ => {
                 return Err(HostError::failed(
                     "Bedrock thinking cannot be both signed and redacted",
@@ -150,7 +150,10 @@ pub(super) fn update(part: &mut MessagePart, incoming: Option<ContentMetadata>) 
                     summary_index,
                     phase,
                 },
-            ) if old_id == item_id => {
+            ) if old_id == item_id || item_id.is_empty() => {
+                if item_id.is_empty() {
+                    *item_id = old_id.clone();
+                }
                 *encrypted_content = encrypted_content.take().or_else(|| old_encrypted.clone());
                 *summary_index = summary_index.or(*old_index);
                 *phase = phase.take().or_else(|| old_phase.clone());

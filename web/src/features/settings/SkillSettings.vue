@@ -199,15 +199,19 @@ function resetInstall(): void {
   dialogError.value = ""
 }
 function openInstall(): void {
+  if (!busy.value) resetInstall()
   if (!connection.supports("skills.preview")) mode.value = "package"
   ime.composing.value = false
   dialogError.value = ""
   if (installDialog.value && !installDialog.value.open) installDialog.value.showModal()
 }
+function onInstallClose(): void {
+  ime.composing.value = false
+  if (!busy.value) resetInstall()
+}
 function closeInstall(): void {
   if (busy.value) return
   installDialog.value?.close()
-  resetInstall()
 }
 /** Closes the dialog after an installation and reads what it changed. */
 async function installed(refresh: () => Promise<void>): Promise<void> {
@@ -383,7 +387,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel="ime.cancel($event, closeInstall)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <dialog ref="installDialog" class="ui-dialog" data-size="lg" aria-labelledby="skill-install-title" @cancel="ime.cancel($event, closeInstall)" @close="onInstallClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <header class="ui-dialog-header">
         <div><h2 id="skill-install-title" class="ui-dialog-title">{{ s('Add skills', '添加技能') }}</h2></div>
         <button class="ui-icon-button ui-dialog-close" type="button" data-variant="close" data-size="sm" :aria-label="s('Close', '关闭')" :disabled="busy" @click="closeInstall"><X aria-hidden="true" /></button>

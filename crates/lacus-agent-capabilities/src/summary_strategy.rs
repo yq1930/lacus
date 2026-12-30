@@ -1775,17 +1775,38 @@ fn build_pruned_compaction_supplement(
             let excerpt: String = if let Some(pos) = raw.find("Key failure lines:") {
                 raw[pos..].chars().take(320).collect()
             } else {
-                raw.lines()
-                    .rev()
+                let signal_lines: Vec<&str> = raw
+                    .lines()
+                    .filter(|line| {
+                        let lower = line.trim().to_ascii_lowercase();
+                        !lower.is_empty()
+                            && (lower.contains("error[")
+                                || lower.starts_with("error:")
+                                || lower.contains(": error:")
+                                || lower.contains("failed")
+                                || lower.contains("assertionerror")
+                                || lower.contains("panicked at")
+                                || lower.starts_with("--> ")
+                                || lower.contains("typeerror:")
+                                || lower.contains("syntaxerror:"))
+                    })
                     .take(4)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-                    .chars()
-                    .take(320)
-                    .collect()
+                    .collect();
+                if !signal_lines.is_empty() {
+                    signal_lines.join(" | ").chars().take(320).collect()
+                } else {
+                    raw.lines()
+                        .rev()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                        .chars()
+                        .take(320)
+                        .collect()
+                }
             };
             if !excerpt.trim().is_empty() {
                 let label = paired.map(|(n, _)| n).unwrap_or(tool_use_id);

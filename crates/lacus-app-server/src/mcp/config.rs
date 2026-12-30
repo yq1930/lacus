@@ -1213,7 +1213,10 @@ pub(crate) fn merge_secret(config: &mut McpServerSettings, secret: &McpSecretEnt
                 *url = value.clone();
             }
             if let Some(values) = &secret.headers {
-                headers.extend(values.clone());
+                for (name, value) in values {
+                    headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+                    headers.insert(name.clone(), value.clone());
+                }
             }
             if let Some(value) = &secret.auth {
                 *auth = Some(value.clone());
@@ -1267,9 +1270,9 @@ pub(crate) fn strip_secret(config: &mut McpServerSettings, secret: &McpSecretEnt
                 *url = public_url(url);
             }
             if let Some(values) = &secret.headers {
-                for name in values.keys() {
-                    headers.remove(name);
-                }
+                headers.retain(|existing, _| {
+                    !values.keys().any(|name| existing.eq_ignore_ascii_case(name))
+                });
             }
             if secret.auth.is_some() {
                 *auth = None;
@@ -1528,10 +1531,11 @@ impl Origin<'_> {
             Self::User => false,
             Self::Plugin => true,
             Self::Workspace { overlay } => overlay.is_none_or(|overlay| {
-                overlay
-                    .headers
-                    .as_ref()
-                    .is_none_or(|headers| !headers.contains_key(name))
+                overlay.headers.as_ref().is_none_or(|headers| {
+                    !headers
+                        .keys()
+                        .any(|existing| existing.eq_ignore_ascii_case(name))
+                })
             }),
         }
     }

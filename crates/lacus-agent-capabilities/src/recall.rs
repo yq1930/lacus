@@ -1331,17 +1331,37 @@ impl<'a> Narrative<'a> {
             return None;
         }
         let summary_lower = summary.to_lowercase();
-        if words.iter().all(|w| summary_lower.contains(w.as_str())) {
+        let missing_words: Vec<&String> = words
+            .iter()
+            .filter(|w| !summary_lower.contains(w.as_str()))
+            .collect();
+        if missing_words.is_empty() {
             return None;
         }
         let full = self.full(thing);
-        let full_lower = full.to_lowercase();
-        let hit_byte = words
+        let body = self.body(thing);
+        let body_lower = body.to_lowercase();
+        let id = self.events[thing.origin].id.as_str();
+        let head_chars = heading(thing, id, self.events[thing.origin].create_at)
+            .chars()
+            .count()
+            + 1;
+        let char_pos = if let Some(hit_byte) = missing_words
             .iter()
-            .filter_map(|w| full_lower.find(w.as_str()))
-            .min()?;
-        // Map byte offset in lowercased string safely to character offset in `full`.
-        let char_pos = full_lower[..hit_byte].chars().count();
+            .filter_map(|w| body_lower.find(w.as_str()))
+            .min()
+            .or_else(|| words.iter().filter_map(|w| body_lower.find(w.as_str())).min())
+        {
+            head_chars + body_lower[..hit_byte].chars().count()
+        } else {
+            let full_lower = full.to_lowercase();
+            let hit_byte = missing_words
+                .iter()
+                .filter_map(|w| full_lower.find(w.as_str()))
+                .min()
+                .or_else(|| words.iter().filter_map(|w| full_lower.find(w.as_str())).min())?;
+            full_lower[..hit_byte].chars().count()
+        };
         let total_chars = full.chars().count();
         let start_char = char_pos.saturating_sub(45);
         let end_char = (char_pos + 115).min(total_chars);

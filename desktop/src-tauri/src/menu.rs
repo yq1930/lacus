@@ -153,6 +153,13 @@ pub fn handle(app: &AppHandle, event: MenuEvent) {
     match event.id().as_ref() {
         RELOAD => {
             if let Some(window) = front() {
+                if window.label().starts_with(crate::ssh::PREFIX)
+                    && !window.url().ok().is_some_and(|url| {
+                        app.state::<Arc<Desktop>>().ssh.allows(window.label(), &url)
+                    })
+                {
+                    return;
+                }
                 let _ = window.reload();
             }
         }

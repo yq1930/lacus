@@ -315,6 +315,11 @@ pub fn open_remote(
             {
                 return true;
             }
+            // Never launch the system browser for dead local SSH tunnel URLs
+            // (e.g. pressing Cmd+R in a disconnected SSH window).
+            if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+                return false;
+            }
             open_external(&navigation, url);
             false
         })

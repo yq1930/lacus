@@ -292,7 +292,11 @@ struct WaiterGuard<'a> {
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            self.waiters.lock().unwrap().table.remove(&key);
+            self.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .table
+                .remove(&key);
         }
     }
 }
@@ -325,6 +329,14 @@ impl Questions {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
         let key = (context.branch_id, context.request_id, call.id);
+        // Declare `guard` BEFORE `answer` so if this future is dropped externally,
+        // `answer` drops first (closing the oneshot channel so a concurrent
+        // `respond()` observes send failure instead of falsely acknowledging it),
+        // and then `guard` removes the waiter entry.
+        let mut guard = WaiterGuard {
+            waiters: &self.waiters,
+            key: None,
+        };
         let (sender, mut answer) = oneshot::channel();
         {
             let mut waiters = self.waiters.lock().unwrap();
@@ -344,11 +356,8 @@ impl Questions {
                     sender,
                 },
             );
+            guard.key = Some(key.clone());
         }
-        let mut guard = WaiterGuard {
-            waiters: &self.waiters,
-            key: Some(key.clone()),
-        };
         let answered = tokio::select! {
             biased;
             answered = &mut answer => answered,
@@ -409,7 +418,13 @@ impl Questions {
             },
         };
         let waiter = waiters.table.remove(&key).expect("checked entry");
-        let _ = waiter.sender.send(answered);
+        if waiter.sender.send(answered).is_err() {
+            return Err(RpcError::app(
+                -32000,
+                "question_not_pending",
+                "No ask_user call is waiting for this answer",
+            ));
+        }
         Ok(json!({}))
     }
 }

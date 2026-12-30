@@ -149,6 +149,32 @@ impl Agent {
         }
         let owner = self.clone();
         tokio::spawn(async move {
+            struct BuildingGuard {
+                owner: Agent,
+                id: String,
+                send: Option<watch::Sender<Option<Result<Session>>>>,
+            }
+            impl Drop for BuildingGuard {
+                fn drop(&mut self) {
+                    if let Some(send) = self.send.take() {
+                        self.owner
+                            .0
+                            .entries
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&self.id);
+                        send.send_replace(Some(Err(AgentError::fault(
+                            "session build",
+                            "session build task panicked",
+                        ))));
+                    }
+                }
+            }
+            let mut guard = BuildingGuard {
+                owner: owner.clone(),
+                id: id.clone(),
+                send: Some(send),
+            };
             let mut created = false;
             let mut result = async {
                 let placement = owner.0.placement.clone();
@@ -214,7 +240,9 @@ impl Agent {
             if result.is_err() {
                 owner.0.entries.lock().unwrap().remove(&id);
             }
-            send.send_replace(Some(result));
+            if let Some(send) = guard.send.take() {
+                send.send_replace(Some(result));
+            }
         });
         loop {
             if let Some(value) = recv.borrow().clone() {

@@ -276,6 +276,15 @@ impl Timeline {
     ) -> Result<Appended> {
         let _append = AppendGuard::enter()?;
         let _commit = self.0.commit.lock().unwrap();
+        {
+            let data = self.0.data.lock().unwrap();
+            if let Some(error) = &data.failure {
+                return Err(error.clone());
+            }
+            if data.closing {
+                return Err(AgentError::Closed(self.0.key.branch_id.clone()));
+            }
+        }
         if let Some(id) = &data.submission_id
             && let Some(input) = self.submission(id)?
         {
@@ -453,12 +462,17 @@ impl Timeline {
         if let Err(error) = result {
             data.failure = Some(error.clone());
             let published = data.published;
+            data.allocated = published;
             let reader_active = data.reader_active;
             data.hot
                 .retain(|r| reader_active && r.event.sequence <= published);
             data.closed = true;
             self.0.changed.send_replace((published, true));
             drop(data);
+            self.0.submissions.lock().unwrap().retain(|_, entry| match entry {
+                Submission::Input(input) => input.sequence <= published,
+                Submission::Ambiguous => true,
+            });
             self.0.faults.report(error);
             return;
         }

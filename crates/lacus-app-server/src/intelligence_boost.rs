@@ -1236,7 +1236,8 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     model_changed.then(|| state.active_model.clone());
                                 let need_head = was_fresh_task
                                     || (matches!(&event.kind, EventKind::TurnStart(_))
-                                        && state.task_base_head.is_none());
+                                        && (state.task_base_head.is_none()
+                                            || state.task_baseline_dirty.is_none()));
                                 let capture_base_head =
                                     need_head.then_some(state.turn_start_seq);
                                 let mid_turn = state.mid_turn_escalation_snapshot(&event);
@@ -1350,6 +1351,7 @@ struct BranchFold {
     is_member: bool,
     task_base_head: Option<String>,
     task_baseline_dirty: Option<BTreeMap<String, [u8; 32]>>,
+    task_observed_fingerprints: BTreeMap<String, [u8; 32]>,
     last_seq: u64,
     turn_start_seq: u64,
     interrupted_seq: u64,
@@ -1410,6 +1412,7 @@ impl BranchFold {
             is_member,
             task_base_head: None,
             task_baseline_dirty: None,
+            task_observed_fingerprints: BTreeMap::new(),
             last_seq: 0,
             turn_start_seq: 0,
             interrupted_seq: 0,
@@ -1704,6 +1707,7 @@ struct TurnTelemetry {
     task_last_failed_was_test: bool,
     task_edited_test_file: bool,
     task_had_passing_test_run: bool,
+    task_had_exec_or_external_mutation: bool,
     last_exec_satisfied_verify: bool,
     consecutive_build_failures: u8,
     consecutive_test_failures: u8,
@@ -1731,6 +1735,7 @@ struct TurnAuditSnapshot {
     needs_post_edit_verification: bool,
     needs_test_run: bool,
     task_had_passing_test_run: bool,
+    task_had_exec_or_external_mutation: bool,
     last_exec_satisfied_verify: bool,
     consecutive_exec_failures: u8,
     last_exec_failed: Option<String>,
@@ -1969,6 +1974,7 @@ impl BranchFold {
                 if std::mem::take(&mut self.reset_task_on_next_turn) {
                     self.task_base_head = None;
                     self.task_baseline_dirty = None;
+                    self.task_observed_fingerprints.clear();
                     self.gate_follow_ups = 0;
                     self.critic_follow_ups = 0;
                     self.last_critic_seq = 0;
@@ -1995,6 +2001,8 @@ impl BranchFold {
                     let task_last_failed_was_test = self.turn.task_last_failed_was_test;
                     let task_edited_test_file = self.turn.task_edited_test_file;
                     let task_had_passing_test_run = self.turn.task_had_passing_test_run;
+                    let task_had_exec_or_external_mutation =
+                        self.turn.task_had_exec_or_external_mutation;
                     let last_exec_satisfied_verify = self.turn.last_exec_satisfied_verify;
                     let consecutive_build_failures = self.turn.consecutive_build_failures;
                     let consecutive_test_failures = self.turn.consecutive_test_failures;
@@ -2013,6 +2021,7 @@ impl BranchFold {
                         task_last_failed_was_test,
                         task_edited_test_file,
                         task_had_passing_test_run,
+                        task_had_exec_or_external_mutation,
                         last_exec_satisfied_verify,
                         consecutive_build_failures,
                         consecutive_test_failures,
@@ -2145,6 +2154,7 @@ impl BranchFold {
                             }
                         }
                         "exec" => {
+                            self.turn.task_had_exec_or_external_mutation = true;
                             let command = call
                                 .input
                                 .get("command")
@@ -2198,6 +2208,7 @@ impl BranchFold {
                             self.goal_updated_in_turn = true;
                         }
                         "evaluate_candidates" if !is_error => {
+                            self.turn.task_had_exec_or_external_mutation = true;
                             if let Some(files) = item
                                 .result
                                 .structured_content
@@ -2230,6 +2241,7 @@ impl BranchFold {
                 }
             }
             EventKind::ExecEnded(data) => {
+                self.turn.task_had_exec_or_external_mutation = true;
                 self.ended_bg_execs.insert(data.task_id.clone());
                 let (command, started_seq) = self
                     .pending_bg_execs
@@ -2260,6 +2272,7 @@ impl BranchFold {
                 self.collaboration_result_ids.insert(event.id.clone());
                 if let Some(activity) = &data.activity {
                     if activity.shared_cwd {
+                        self.turn.task_had_exec_or_external_mutation = true;
                         let invalidate_verify = !activity.verified_after_last_edit;
                         for raw_path in &activity.edited_files {
                             self.record_external_code_edit(
@@ -2437,6 +2450,7 @@ impl BranchFold {
             needs_post_edit_verification,
             needs_test_run: self.turn.task_last_failed_was_test || self.turn.task_edited_test_file,
             task_had_passing_test_run: self.turn.task_had_passing_test_run,
+            task_had_exec_or_external_mutation: self.turn.task_had_exec_or_external_mutation,
             last_exec_satisfied_verify: self.turn.last_exec_satisfied_verify,
             consecutive_exec_failures: self.turn.consecutive_exec_failures,
             last_exec_failed: self.turn.task_last_exec_failed.clone(),
@@ -2699,50 +2713,98 @@ impl BranchOwner {
         if !self.is_member && is_learning_handoff(&self.settings, &snapshot, &self.stop).await {
             return;
         }
-        if !self.is_member && (snapshot.total_tool_calls > 0 || !snapshot.task_code_files.is_empty())
+        if !self.is_member
+            && (snapshot.task_had_exec_or_external_mutation || !snapshot.task_code_files.is_empty())
         {
-            let baseline_dirty = self.state.lock().unwrap().task_baseline_dirty.clone();
-            let discovered_files = discover_and_backfill_git_edits(
-                Path::new(&self.cwd),
-                baseline_dirty.as_ref(),
-                &mut snapshot,
-                &self.stop,
-            )
-            .await;
-            if !discovered_files.is_empty() {
+            let (baseline_dirty, observed_fingerprints, last_critic_seq) = {
+                let state = self.state.lock().unwrap();
+                (
+                    state.task_baseline_dirty.clone(),
+                    state.task_observed_fingerprints.clone(),
+                    state.last_critic_seq,
+                )
+            };
+            let (discovered_files, refreshed_files, next_fingerprints, cleared_fingerprints) =
+                discover_and_backfill_git_edits(
+                    Path::new(&self.cwd),
+                    baseline_dirty.as_ref(),
+                    &observed_fingerprints,
+                    &mut snapshot,
+                    &self.stop,
+                )
+                .await;
+            if !discovered_files.is_empty()
+                || !refreshed_files.is_empty()
+                || !next_fingerprints.is_empty()
+                || !cleared_fingerprints.is_empty()
+            {
                 let mut state = self.state.lock().unwrap();
                 if state.turn_start_seq == snapshot.turn_start_seq {
-                    for path in discovered_files {
-                        state.turn.task_code_files.insert(path);
+                    for path in cleared_fingerprints {
+                        state.task_observed_fingerprints.remove(&path);
                     }
-                    if !snapshot.last_exec_satisfied_verify {
+                    for (path, fp) in next_fingerprints {
+                        state.task_observed_fingerprints.insert(path, fp);
+                    }
+                    for path in &discovered_files {
+                        state.turn.task_code_files.insert(path.clone());
+                    }
+                    let had_external_mutation =
+                        !discovered_files.is_empty() || !refreshed_files.is_empty();
+                    if had_external_mutation && !snapshot.last_exec_satisfied_verify {
                         state.turn.task_last_edit_seq =
                             state.turn.task_last_edit_seq.max(snapshot.trigger_seq);
+                    }
+                    if had_external_mutation && last_critic_seq > 0 {
+                        snapshot.post_critic_edit = true;
                     }
                 }
             }
             // Re-verify tracked stubs against disk so files reverted via `git checkout`
-            // or fixed via `exec` do not linger as ghost blockers in Stage A.
+            // or fixed via `exec` do not linger as ghost blockers in Stage A, while
+            // never flagging pre-existing stub markers elsewhere in the file.
             if !snapshot.introduced_stubs.is_empty() {
-                let cwd = Path::new(&self.cwd);
-                let mut cleared_paths = Vec::new();
-                snapshot.introduced_stubs.retain(|(path, _)| {
-                    let full = cwd.join(path);
-                    let Ok(content) = std::fs::read_to_string(&full) else {
-                        cleared_paths.push(path.clone());
-                        return false;
-                    };
-                    let still_has_stub = content.lines().any(|l| detect_stub_marker(l).is_some());
-                    if !still_has_stub {
-                        cleared_paths.push(path.clone());
+                let cwd = PathBuf::from(&self.cwd);
+                let tracked_input = std::mem::take(&mut snapshot.introduced_stubs);
+                let verified = tokio::task::spawn_blocking(move || {
+                    let mut remaining = Vec::new();
+                    let mut cleared_paths = Vec::new();
+                    for (path, mut tracked_sigs) in tracked_input {
+                        let full = cwd.join(&path);
+                        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                            cleared_paths.push(path);
+                            continue;
+                        };
+                        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+                            remaining.push((path, tracked_sigs));
+                            continue;
+                        }
+                        let Ok(content) = std::fs::read_to_string(&full) else {
+                            cleared_paths.push(path);
+                            continue;
+                        };
+                        let file_sigs: HashSet<String> = content
+                            .lines()
+                            .filter_map(detect_stub_marker)
+                            .collect();
+                        tracked_sigs.retain(|sig| file_sigs.contains(sig));
+                        if tracked_sigs.is_empty() {
+                            cleared_paths.push(path);
+                        } else {
+                            remaining.push((path, tracked_sigs));
+                        }
                     }
-                    still_has_stub
-                });
-                if !cleared_paths.is_empty() {
-                    let mut state = self.state.lock().unwrap();
-                    if state.turn_start_seq == snapshot.turn_start_seq {
-                        for path in cleared_paths {
-                            state.turn.introduced_stubs.remove(&path);
+                    (remaining, cleared_paths)
+                })
+                .await;
+                if let Ok((remaining, cleared_paths)) = verified {
+                    snapshot.introduced_stubs = remaining;
+                    if !cleared_paths.is_empty() {
+                        let mut state = self.state.lock().unwrap();
+                        if state.turn_start_seq == snapshot.turn_start_seq {
+                            for path in cleared_paths {
+                                state.turn.introduced_stubs.remove(&path);
+                            }
                         }
                     }
                 }
@@ -3008,6 +3070,16 @@ impl BranchOwner {
             {
                 gaps.push(
                     "The turn ended after executing tool calls without a visible final reply to the user. Provide a concise final summary of what was changed and verified."
+                        .to_owned(),
+                );
+            } else if !self.is_member
+                && regular_gate_allowed
+                && snapshot.total_tool_calls > 0
+                && snapshot.running_verify_bg_cmds.is_empty()
+                && looks_like_dangling_intent(&snapshot.reply_text, snapshot.task_code_files.is_empty())
+            {
+                gaps.push(
+                    "Your turn ended right after announcing the next action instead of executing it. Execute the planned tool call(s) now, verify the result, and then provide your final completed summary."
                         .to_owned(),
                 );
             }
@@ -4042,8 +4114,15 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     if cargo_all_ignored {
         return true;
     }
-    // Node built-in test runner (`# pass 0` with no positive pass line).
-    let node_zero_pass = lower.lines().any(|line| line.trim() == "# pass 0");
+    // Node built-in test runner (`# pass 0` with no positive `# pass N` line).
+    let node_has_positive_pass = lower.lines().any(|line| {
+        line.trim()
+            .strip_prefix("# pass ")
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    let node_zero_pass =
+        lower.lines().any(|line| line.trim() == "# pass 0") && !node_has_positive_pass;
     if node_zero_pass {
         return true;
     }
@@ -4311,7 +4390,10 @@ pub(crate) fn shell_hides_failure_with_files(
         let effective_verify = chain_has_verify || seg_has_verify;
         let next_non_empty = segments[idx + 1..]
             .iter()
-            .find(|(s, _)| !s.trim().is_empty())
+            .find(|(s, _)| {
+                let t = s.trim();
+                !t.is_empty() && !t.starts_with('#')
+            })
             .map(|(s, _)| s.trim());
         if effective_verify {
             // `verify_cmd || fallback` or `verify_cmd && next || fallback`
@@ -4651,7 +4733,7 @@ pub(crate) enum VerifyTier {
     TestRun,
 }
 
-fn normalize_task_path(raw: &str, cwd: &str) -> String {
+pub(crate) fn normalize_task_path(raw: &str, cwd: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
     let cwd_norm = cwd.trim_end_matches(['/', '\\']).replace('\\', "/");
     let stripped = if !cwd_norm.is_empty()
@@ -4987,7 +5069,7 @@ async fn resolve_git_dirty_fingerprints(
     let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
         .await
         .ok()?;
-    let mut dirty = BTreeMap::new();
+    let mut entries = Vec::new();
     let mut untracked = BTreeSet::new();
     let mut parts = out.split('\0');
     while let Some(entry) = parts.next() {
@@ -4996,18 +5078,122 @@ async fn resolve_git_dirty_fingerprints(
         }
         let status = &entry[..2];
         if let Some(rel) = repo_rel_to_cwd_rel(&entry[3..], &prefix) {
-            let hash = fingerprint_worktree_file(&cwd.join(&rel));
             if status == "??" {
                 untracked.insert(rel.clone());
             }
-            dirty.insert(rel, hash);
+            entries.push(rel);
         }
         // Renames/copies in `-z` format emit a second NUL-delimited path.
         if status.starts_with('R') || status.starts_with('C') {
             let _ = parts.next();
         }
     }
+    let cwd_owned = cwd.to_path_buf();
+    let dirty = tokio::task::spawn_blocking(move || {
+        let mut map = BTreeMap::new();
+        for rel in entries {
+            let hash = fingerprint_worktree_file(&cwd_owned.join(&rel));
+            map.insert(rel, hash);
+        }
+        map
+    })
+    .await
+    .ok()?;
     Some((dirty, untracked))
+}
+
+/// Detects the common agentic failure mode where a model finishes inspecting
+/// files and ends the turn with a short announcement of the next tool action
+/// (e.g. "Now I'll edit `src/auth.rs`:") instead of actually invoking the tool.
+fn looks_like_dangling_intent(reply: &str, no_code_edits_yet: bool) -> bool {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 600 {
+        return false;
+    }
+    if trimmed.contains('?') || trimmed.contains('？') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const BLOCK_OR_ASK_PHRASES: &[&str] = &[
+        "cannot ",
+        "can't ",
+        "unable to",
+        "blocked",
+        "need your",
+        "please confirm",
+        "please provide",
+        "would you like",
+        "let me know",
+        "无法",
+        "不能",
+        "需要你",
+        "请确认",
+        "请提供",
+        "阻塞",
+    ];
+    if BLOCK_OR_ASK_PHRASES.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    let last_line = trimmed
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    let last_lower = last_line.to_ascii_lowercase();
+    let ends_with_colon = last_line.ends_with(':') || last_line.ends_with('：');
+    const COLON_INTENT_MARKERS: &[&str] = &[
+        "let me ",
+        "now i'll ",
+        "now i will ",
+        "i'll now ",
+        "i will now ",
+        "next, i'll ",
+        "next i'll ",
+        "i'm going to ",
+        "接下来我",
+        "下面我",
+        "现在我来",
+        "让我",
+        "我先",
+        "我去",
+    ];
+    if ends_with_colon && COLON_INTENT_MARKERS.iter().any(|m| last_lower.contains(m)) {
+        return true;
+    }
+    if no_code_edits_yet && trimmed.chars().count() <= 320 {
+        const UNFULFILLED_ACTION_MARKERS: &[&str] = &[
+            "let me edit",
+            "let me update",
+            "let me fix",
+            "let me run",
+            "let me check",
+            "let me apply",
+            "now i'll edit",
+            "now i'll fix",
+            "now i'll update",
+            "now i'll run",
+            "i'll now edit",
+            "i'll now fix",
+            "i'll now run",
+            "i will now edit",
+            "i will now fix",
+            "接下来我修改",
+            "接下来我来修改",
+            "下面我来修改",
+            "现在我来修改",
+            "让我修改",
+            "让我运行",
+            "我去修改",
+        ];
+        if UNFULFILLED_ACTION_MARKERS
+            .iter()
+            .any(|m| last_lower.contains(m))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn is_learning_handoff(
@@ -5039,49 +5225,53 @@ async fn is_learning_handoff(
 async fn discover_and_backfill_git_edits(
     cwd: &Path,
     baseline_dirty: Option<&BTreeMap<String, [u8; 32]>>,
+    observed_fingerprints: &BTreeMap<String, [u8; 32]>,
     snapshot: &mut TurnAuditSnapshot,
     cancel: &CancellationToken,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>, BTreeMap<String, [u8; 32]>, Vec<String>) {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let current_status = resolve_git_dirty_fingerprints(cwd, cancel).await;
     let current_dirty = current_status.as_ref().map(|(fp, _)| fp);
     let current_untracked = current_status.as_ref().map(|(_, u)| u);
-    if let Some(current_dirty) = current_dirty {
+    // Only discover *new* dirty worktree files when we have a pre-task dirty
+    // baseline AND the task actually executed commands/external mutations;
+    // otherwise a read-only turn in a dirty repo would misattribute user WIP.
+    if let (Some(base), Some(current_dirty)) = (baseline_dirty, current_dirty)
+        && snapshot.task_had_exec_or_external_mutation
+    {
         for (path, hash) in current_dirty {
-            // Skip files whose pre-task WIP fingerprint is completely unchanged;
-            // still discover files that were already dirty before the task if
-            // their content changed during this task.
-            if baseline_dirty.is_some_and(|base| base.get(path) == Some(hash)) {
+            if base.get(path) == Some(hash) {
                 continue;
             }
             if is_code_or_config_path(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
                 discovered.insert(path.clone());
             }
         }
-    }
-    if let Some(base_head) = snapshot
-        .task_base_head
-        .as_deref()
-        .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
-        && let Some(prefix) = resolve_git_prefix(cwd, cancel).await
-    {
-        let mut cmd = crate::git_workspace::git(cwd);
-        cmd.args(["diff", "--name-only", "-z", base_head, "--", "."]);
-        if let Ok(out) = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel).await {
-            for raw in out.split('\0') {
-                if let Some(path) = repo_rel_to_cwd_rel(raw, &prefix)
-                    && baseline_dirty.is_none_or(|base| {
+        if let Some(base_head) = snapshot
+            .task_base_head
+            .as_deref()
+            .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
+            && let Some(prefix) = resolve_git_prefix(cwd, cancel).await
+        {
+            let mut cmd = crate::git_workspace::git(cwd);
+            cmd.args(["diff", "--name-only", "-z", base_head, "--", "."]);
+            if let Ok(out) =
+                crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel).await
+            {
+                for raw in out.split('\0') {
+                    if let Some(path) = repo_rel_to_cwd_rel(raw, &prefix) {
                         let unchanged = base.get(&path).is_some_and(|old| {
                             current_dirty
-                                .and_then(|cur| cur.get(&path))
+                                .get(&path)
                                 .is_some_and(|cur| cur == old)
                         });
-                        !unchanged
-                    })
-                    && is_code_or_config_path(&path)
-                    && !critic_tools::is_sensitive_path(Path::new(&path))
-                {
-                    discovered.insert(path);
+                        if !unchanged
+                            && is_code_or_config_path(&path)
+                            && !critic_tools::is_sensitive_path(Path::new(&path))
+                        {
+                            discovered.insert(path);
+                        }
+                    }
                 }
             }
         }
@@ -5096,31 +5286,67 @@ async fn discover_and_backfill_git_edits(
             newly_discovered.push(path);
         }
     }
-    if !newly_discovered.is_empty() && !snapshot.last_exec_satisfied_verify {
+
+    // Track current fingerprints of all task files and detect already-edited
+    // files that were subsequently mutated or reverted via `exec`.
+    let mut next_fingerprints = BTreeMap::new();
+    let mut changed_existing_paths = Vec::new();
+    let mut cleared_fingerprints = Vec::new();
+    if let Some(current_dirty) = current_dirty {
+        for path in &snapshot.task_code_files {
+            if let Some(fp) = current_dirty.get(path) {
+                next_fingerprints.insert(path.clone(), *fp);
+                if snapshot.task_had_exec_or_external_mutation
+                    && observed_fingerprints
+                        .get(path)
+                        .is_some_and(|prev| prev != fp)
+                {
+                    changed_existing_paths.push(path.clone());
+                }
+            } else if observed_fingerprints.contains_key(path) {
+                cleared_fingerprints.push(path.clone());
+                if snapshot.task_had_exec_or_external_mutation {
+                    changed_existing_paths.push(path.clone());
+                }
+            }
+        }
+    }
+    if (!newly_discovered.is_empty() || !changed_existing_paths.is_empty())
+        && !snapshot.last_exec_satisfied_verify
+    {
         snapshot.needs_post_edit_verification = true;
     }
 
-    // Backfill missing diffs for files modified via `exec`, `evaluate_candidates`,
-    // or a shared-cwd subagent so Critic sees actual changes (including new
-    // untracked files that `git diff` alone does not print).
+    // Backfill missing diffs AND refresh stale diffs for files mutated or
+    // reverted via `exec` so Critic always audits the true current workspace state.
     let existing_diffs: BTreeSet<String> =
         snapshot.file_diffs.iter().map(|(p, _)| p.clone()).collect();
-    let missing_paths: Vec<String> = snapshot
+    let mut paths_to_diff: Vec<String> = snapshot
         .task_code_files
         .iter()
         .filter(|p| !existing_diffs.contains(*p) && !critic_tools::is_sensitive_path(Path::new(p)))
         .take(MAX_TASK_FILE_DIFFS.saturating_sub(existing_diffs.len()))
         .cloned()
         .collect();
-    if missing_paths.is_empty() {
-        return newly_discovered;
+    for path in &changed_existing_paths {
+        if !paths_to_diff.contains(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
+            paths_to_diff.push(path.clone());
+        }
+    }
+    if paths_to_diff.is_empty() {
+        return (
+            newly_discovered,
+            changed_existing_paths,
+            next_fingerprints,
+            cleared_fingerprints,
+        );
     }
     let base_ref = snapshot
         .task_base_head
         .as_deref()
         .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or("HEAD");
-    for rel in missing_paths {
+    for rel in paths_to_diff {
         let mut diff_cmd = crate::git_workspace::git(cwd);
         diff_cmd.args(["diff", base_ref, "--no-color", "--", &rel]);
         if let Ok(raw_diff) =
@@ -5129,9 +5355,19 @@ async fn discover_and_backfill_git_edits(
             let safe = critic_tools::filter_sensitive_diff_hunks(&raw_diff);
             let trimmed = safe.trim();
             if !trimmed.is_empty() {
-                snapshot
-                    .file_diffs
-                    .push((rel, clip_chars(trimmed, MAX_PER_FILE_DIFF_CHARS)));
+                let clipped = clip_chars(trimmed, MAX_PER_FILE_DIFF_CHARS);
+                if let Some((_, existing)) = snapshot.file_diffs.iter_mut().find(|(p, _)| p == &rel)
+                {
+                    *existing = clipped;
+                } else {
+                    snapshot.file_diffs.push((rel, clipped));
+                }
+                continue;
+            }
+            if !current_untracked.is_some_and(|u| u.contains(&rel)) {
+                // File was reverted cleanly back to base_ref; drop stale diff so
+                // Critic does not audit edits that no longer exist on disk.
+                snapshot.file_diffs.retain(|(p, _)| p != &rel);
                 continue;
             }
         }
@@ -5157,12 +5393,20 @@ async fn discover_and_backfill_git_edits(
             if text.lines().count() > 100 {
                 excerpt.push_str("... (use critic_read_file for remaining lines)\n");
             }
-            snapshot
-                .file_diffs
-                .push((rel, clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS)));
+            let clipped = clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS);
+            if let Some((_, existing)) = snapshot.file_diffs.iter_mut().find(|(p, _)| p == &rel) {
+                *existing = clipped;
+            } else {
+                snapshot.file_diffs.push((rel, clipped));
+            }
         }
     }
-    newly_discovered
+    (
+        newly_discovered,
+        changed_existing_paths,
+        next_fingerprints,
+        cleared_fingerprints,
+    )
 }
 
 fn strip_leading_command_wrappers(segment: &str) -> &str {
@@ -5832,8 +6076,13 @@ pub(crate) fn classify_verification_command(
             }
             if let Some(sub) = subcmd {
                 if sub == "test"
+                    || sub == "tests"
                     || sub.starts_with("test:")
+                    || sub.starts_with("test-")
+                    || sub.starts_with("test_")
                     || sub.ends_with(":test")
+                    || sub.ends_with("-test")
+                    || sub.ends_with("_test")
                     || matches!(sub, "vitest" | "jest" | "spec" | "e2e")
                 {
                     if listing_only_test {
@@ -5864,6 +6113,12 @@ pub(crate) fn classify_verification_command(
                     continue;
                 }
             }
+        }
+        if tokens.first().copied() == Some("node") && tokens.iter().any(|t| *t == "--test") {
+            if listing_only_test {
+                continue;
+            }
+            return Some(VerifyTier::TestRun);
         }
         if TEST_RUNNERS.iter().any(|runner| {
             lower == *runner

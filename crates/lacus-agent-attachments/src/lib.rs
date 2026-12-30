@@ -171,12 +171,29 @@ impl DynPlugin for AttachmentsPlugin {
                                 if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
                                     return Err(too_large());
                                 }
+                                if cancel.is_cancelled() {
+                                    return Err(RpcError::app(
+                                        -32000,
+                                        "service_reloading",
+                                        "Attachment request cancelled",
+                                    ));
+                                }
                                 let bytes =
                                     lacus_agent_runtime::spawn_blocking(move || {
                                         STANDARD.decode(encoded)
                                     })
                                     .await
-                                    .map_err(|error| invalid(error.to_string()))?
+                                    .map_err(|error| {
+                                        if cancel.is_cancelled() {
+                                            RpcError::app(
+                                                -32000,
+                                                "service_reloading",
+                                                "Attachment request cancelled",
+                                            )
+                                        } else {
+                                            RpcError::wire(-32603, error.to_string())
+                                        }
+                                    })?
                                     .map_err(|_| invalid("Attachment PDF is not valid base64"))?;
                                 if !bytes.starts_with(b"%PDF-") {
                                     return Err(invalid("Attachment is not a PDF"));
@@ -187,6 +204,13 @@ impl DynPlugin for AttachmentsPlugin {
                                 if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {
                                     return Err(too_large());
                                 }
+                                if cancel.is_cancelled() {
+                                    return Err(RpcError::app(
+                                        -32000,
+                                        "service_reloading",
+                                        "Attachment request cancelled",
+                                    ));
+                                }
                                 let (bytes, extension) =
                                     lacus_agent_runtime::spawn_blocking(move || {
                                         let bytes = STANDARD.decode(encoded).map_err(|_| {
@@ -196,7 +220,17 @@ impl DynPlugin for AttachmentsPlugin {
                                         Ok::<_, &'static str>((bytes, extension))
                                     })
                                     .await
-                                    .map_err(|error| invalid(error.to_string()))?
+                                    .map_err(|error| {
+                                        if cancel.is_cancelled() {
+                                            RpcError::app(
+                                                -32000,
+                                                "service_reloading",
+                                                "Attachment request cancelled",
+                                            )
+                                        } else {
+                                            RpcError::wire(-32603, error.to_string())
+                                        }
+                                    })?
                                     .map_err(invalid)?;
                                 let Some(extension) = extension else {
                                     return Err(invalid(

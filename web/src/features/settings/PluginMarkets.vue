@@ -56,6 +56,13 @@ function open(): void {
   dialogError.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
 }
+function onClose(): void {
+  ime.composing.value = false
+  if (!adding.value) {
+    text.value = ""
+    dialogError.value = ""
+  }
+}
 function close(): void {
   if (adding.value) return
   dialog.value?.close()
@@ -114,7 +121,7 @@ onBeforeUnmount(() => {
       <p v-else class="settings-panel settings-empty" role="status">{{ s('No marketplaces added.', '还没有添加市场。') }}</p>
     </template>
 
-    <dialog ref="dialog" class="ui-dialog" data-size="md" aria-labelledby="market-add-title" aria-describedby="market-add-note" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <dialog ref="dialog" class="ui-dialog" data-size="md" aria-labelledby="market-add-title" aria-describedby="market-add-note" @cancel="ime.cancel($event, close)" @close="onClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <form class="settings-form" @keydown="ime.onFormKeydown" @submit.prevent="submit">
         <header class="ui-dialog-header">
           <div>

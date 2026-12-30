@@ -531,7 +531,9 @@ fn tilde(first: u32, groups: &[Vec<u32>], mods: Modifiers) -> Outcome {
 /// Kitty `CSI code[:shifted[:base]] ; mods[:event] ; text u`. Releases are
 /// dropped: the composer acts on presses and repeats only.
 fn kitty(groups: &[Vec<u32>]) -> Outcome {
-    let code = groups.first().and_then(|g| g.first()).copied().unwrap_or(0);
+    let key_group = groups.first();
+    let code = key_group.and_then(|g| g.first()).copied().unwrap_or(0);
+    let shifted = key_group.and_then(|g| g.get(1)).copied().filter(|&s| s != 0);
     let mod_group = groups.get(1);
     let mods = mod_group
         .and_then(|g| g.first())
@@ -542,7 +544,17 @@ fn kitty(groups: &[Vec<u32>]) -> Outcome {
     if event == 3 {
         return Outcome::Ignored;
     }
-    unicode_key(code, mods)
+    let resolved = if mods.contains(Modifiers::SHIFT)
+        && !mods.contains(Modifiers::CTRL)
+        && !mods.contains(Modifiers::ALT)
+        && let Some(shifted) = shifted
+        && !matches!(code, 13 | 9 | 27 | 127 | 8)
+    {
+        shifted
+    } else {
+        code
+    };
+    unicode_key(resolved, mods)
 }
 
 fn unicode_key(code: u32, mods: Modifiers) -> Outcome {

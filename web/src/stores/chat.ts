@@ -180,6 +180,12 @@ type Channel = {
   suggested?: string
   /** Set once a `throttled` refusal was reported; later ones stay quiet. */
   throttleNoted: boolean
+  /** Locally adopted model/effort/serviceTier changes not yet persisted as a `context-configured` event, preserved across `readOlder()` rebuilds. */
+  adoptedConfig?: {
+    model?: { value: ModelId }
+    reasoningEffort?: { value: string | undefined }
+    serviceTier?: { value: string | undefined }
+  }
 }
 
 const HISTORY_PAGE = 256
@@ -235,18 +241,21 @@ export const useChatStore = defineStore("chat", () => {
     adoptModel(sessionId, model) {
       const channel = channels.get(sessionId)
       if (channel === undefined) return
+      channel.adoptedConfig = { ...channel.adoptedConfig, model: { value: model } }
       channel.main.projection.model = model
       flush(channel)
     },
     adoptEffort(sessionId, effort) {
       const channel = channels.get(sessionId)
       if (channel === undefined) return
+      channel.adoptedConfig = { ...channel.adoptedConfig, reasoningEffort: { value: effort } }
       channel.main.projection.reasoningEffort = effort
       flush(channel)
     },
     adoptServiceTier(sessionId, serviceTier) {
       const channel = channels.get(sessionId)
       if (channel === undefined) return
+      channel.adoptedConfig = { ...channel.adoptedConfig, serviceTier: { value: serviceTier } }
       channel.main.projection.serviceTier = serviceTier
       flush(channel)
     },
@@ -601,6 +610,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.dirty.branches = false
     channel.history = undefined
     channel.olderRequest = undefined
+    channel.adoptedConfig = undefined
     channel.queued = []
     channel.historyQueue = []
     channel.main.queued = []
@@ -879,6 +889,9 @@ export const useChatStore = defineStore("chat", () => {
 
   function applyFact(channel: Channel, branchId: string, branch: BranchStream, event: SessionEvent, visible = true): boolean {
     if (!branch.projection.apply(event, visible)) return false
+    if (branchId === MAIN_BRANCH && event.content.kind === "context-configured") {
+      channel.adoptedConfig = undefined
+    }
     if (event.content.kind === "turn-end" || (event.content.kind === "model-end" && branch.progress?.requestId === event.content.requestId)) {
       branch.progress = undefined
     }
@@ -1020,6 +1033,9 @@ export const useChatStore = defineStore("chat", () => {
       projection.autoReviews = main.projection.autoReviews
       for (const event of state) projection.apply(event, false)
       for (const event of events) projection.apply(event)
+      if (channel.adoptedConfig?.model !== undefined) projection.model = channel.adoptedConfig.model.value
+      if (channel.adoptedConfig?.reasoningEffort !== undefined) projection.reasoningEffort = channel.adoptedConfig.reasoningEffort.value
+      if (channel.adoptedConfig?.serviceTier !== undefined) projection.serviceTier = channel.adoptedConfig.serviceTier.value
       if (main.progress !== undefined) projection.restoreProgress(main.progress)
       projection.cursor = main.projection.cursor
       main.projection = projection

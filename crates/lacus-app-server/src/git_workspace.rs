@@ -521,6 +521,17 @@ async fn validate_repo_path(root: &str, path: &str) -> Result<PathBuf, RpcError>
         .map_err(|error| RpcError::app(-32000, "git_failed", error.to_string()))?
 }
 
+fn escape_git_apply_glob(path: &str) -> String {
+    let mut escaped = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// A single-file unified diff may only name `target` in every file header.
 fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
     let invalid = |message: String| RpcError::invalid(message);
@@ -529,7 +540,8 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
     let mut in_hunk = false;
     let mut saw_header = false;
     let mut saw_target = false;
-    for line in patch.lines() {
+    let mut lines = patch.lines().peekable();
+    while let Some(line) = lines.next() {
         if line.starts_with("@@") {
             let (old, new) = parse_hunk_counts(line)
                 .ok_or_else(|| invalid("patch contains a malformed hunk header".into()))?;
@@ -548,6 +560,17 @@ fn validate_patch_targets(patch: &str, target: &str) -> Result<(), RpcError> {
             }
             saw_target = true;
             continue;
+        }
+        // Even inside an overcounted hunk (`--recount` ignores declared counts),
+        // a `--- ` line immediately followed by `+++ ` starts a new file header
+        // in `git apply` and must be validated against `target`.
+        if in_hunk
+            && line.starts_with("--- ")
+            && lines.peek().is_some_and(|next| next.starts_with("+++ "))
+        {
+            in_hunk = false;
+            old_remaining = 0;
+            new_remaining = 0;
         }
         if in_hunk {
             match line.as_bytes().first().copied() {
@@ -1553,7 +1576,6 @@ impl GitWorkspace {
                 "--unidiff-zero",
                 "--cached",
                 "--recount",
-                "-",
             ],
             ApplyPatchMode::Unstage => &[
                 "apply",
@@ -1562,7 +1584,6 @@ impl GitWorkspace {
                 "--cached",
                 "--reverse",
                 "--recount",
-                "-",
             ],
             ApplyPatchMode::Discard => &[
                 "apply",
@@ -1570,12 +1591,15 @@ impl GitWorkspace {
                 "--unidiff-zero",
                 "--reverse",
                 "--recount",
-                "-",
             ],
         };
+        let include_glob = escape_git_apply_glob(&relative_text);
+        let include_arg = format!("--include={include_glob}");
         let mut command = git(dir);
         command.args(["-c", "core.quotepath=false"]);
         command.args(args);
+        command.arg(&include_arg);
+        command.arg("-");
         let mut input = request.patch;
         if !input.ends_with('\n') {
             input.push('\n');

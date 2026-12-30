@@ -31,11 +31,6 @@ const unavailable = computed(() => notHeld.value || (draft.value !== undefined &
 function textOf(item: QueuedInput): string {
   return item.text
 }
-function skillBlocksOf(item: QueuedInput): Array<Record<string, unknown>> {
-  return item.user.content
-    .filter((block, index) => isLoadedSkillBlock(block, index))
-    .map((block) => ({ ...block }))
-}
 function attachmentCount(item: QueuedInput): number {
   return item.user.content.filter((block) => block.type !== "text").length
 }
@@ -172,13 +167,19 @@ async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   }
 }
 
+function editableContentOf(item: QueuedInput): Array<Record<string, unknown>> {
+  return item.user.content
+    .filter((block, index) => !isLoadedSkillBlock(block, index))
+    .map((block) => ({ ...block }))
+}
+
 async function moveItem(index: number, delta: -1 | 1): Promise<void> {
   const targetIndex = index + delta
   if (busy.value || !props.editable || draft.value !== undefined || targetIndex < 0 || targetIndex >= props.items.length) return
   const first = props.items[index]!
   const second = props.items[targetIndex]!
-  const firstPayload = { content: first.user.content.map((block) => ({ ...block })) }
-  const secondPayload = { content: second.user.content.map((block) => ({ ...block })) }
+  const firstPayload = { content: editableContentOf(first) }
+  const secondPayload = { content: editableContentOf(second) }
   const sessionId = props.sessionId
   busy.value = true
   let rollbackId: string | undefined
@@ -188,7 +189,7 @@ async function moveItem(index: number, delta: -1 | 1): Promise<void> {
       if (!unmounted) toast.push({ tone: "info", title: t("queue.notHeld") })
       return
     }
-    rollbackId = res1.inputId
+    rollbackId = res1.inputId ?? first.id
     const res2 = await chat.editQueuedInput(sessionId, second.id, firstPayload)
     if (res2.status !== "edited") {
       if (rollbackId !== undefined) {
@@ -211,21 +212,11 @@ function mergeContent(items: readonly QueuedInput[]): Array<Record<string, unkno
   const attachments = items.flatMap((item) =>
     item.user.content.filter((block) => block.type !== "text").map((block) => ({ ...block })),
   )
-  const seenSkills = new Set<string>()
-  const skills: Array<Record<string, unknown>> = []
-  for (const item of items) {
-    for (const block of skillBlocksOf(item)) {
-      const key = typeof block.text === "string" ? block.text : ""
-      if (key !== "" && !seenSkills.has(key)) {
-        seenSkills.add(key)
-        skills.push(block)
-      }
-    }
-  }
+  // Keep loaded Skill blocks out so `$skill:` references are cleanly re-evaluated
+  // by SkillSubmitCheck instead of being duplicated on edit.
   return [
     ...(texts.length > 0 ? [{ type: "text", text: texts.join("\n\n") }] : []),
     ...attachments,
-    ...skills,
   ]
 }
 

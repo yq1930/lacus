@@ -1251,23 +1251,6 @@ impl CollaborationSession {
                         "reasoningEffort must be one of low, medium, high, or max",
                     ));
                 }
-                if role.is_some() || reasoning_effort.is_some() {
-                    if let Some(branch) = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .branches
-                        .get_mut(&context.branch_id)
-                    {
-                        branch.pending_request_hints.insert(
-                            call_id.clone(),
-                            RequestHints {
-                                role,
-                                reasoning_effort,
-                            },
-                        );
-                    }
-                }
                 let target = match (agent_id, session_id, profile) {
                     (Some(agent_id), None, None) => match defined::name(&agent_id) {
                         Some(name) => match self.defined(name, &cancel).await {
@@ -1296,6 +1279,23 @@ impl CollaborationSession {
                         ));
                     }
                 };
+                if role.is_some() || reasoning_effort.is_some() {
+                    if let Some(branch) = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .branches
+                        .get_mut(&context.branch_id)
+                    {
+                        branch.pending_request_hints.insert(
+                            call_id.clone(),
+                            RequestHints {
+                                role,
+                                reasoning_effort,
+                            },
+                        );
+                    }
+                }
                 (
                     EventKind::CollaborationRequest(CollaborationRequestData {
                         turn_id,
@@ -3499,6 +3499,7 @@ async fn outcome(
         );
     }
     collected.reverse();
+    let member_cwd = session.config().cwd.clone();
     let mut current_turn: Option<String> = None;
     let mut text = String::new();
     let mut last_non_empty_text = String::new();
@@ -3561,18 +3562,20 @@ async fn outcome(
                                     call.input.get("path").and_then(serde_json::Value::as_str)
                                 })
                             {
-                                edited_files.insert(path.to_owned());
-                                if crate::intelligence_boost::is_code_or_config_path(path) {
+                                let norm =
+                                    crate::intelligence_boost::normalize_task_path(path, &member_cwd);
+                                edited_files.insert(norm.clone());
+                                if crate::intelligence_boost::is_code_or_config_path(&norm) {
                                     last_edit_seq = event.sequence;
-                                    if crate::intelligence_boost::is_test_file_path(path) {
+                                    if crate::intelligence_boost::is_test_file_path(&norm) {
                                         needs_test_run = true;
                                     }
                                 }
                                 let diags = extract_post_edit_diagnostic_lines(&item.result);
                                 if diags.is_empty() {
-                                    file_diagnostics.remove(path);
+                                    file_diagnostics.remove(&norm);
                                 } else {
-                                    file_diagnostics.insert(path.to_owned(), diags);
+                                    file_diagnostics.insert(norm, diags);
                                 }
                             }
                         }
@@ -3625,14 +3628,17 @@ async fn outcome(
                                         &out_text,
                                     )
                                 {
-                                    if crate::intelligence_boost::is_code_or_config_path(&ext_path)
-                                    {
+                                    let norm = crate::intelligence_boost::normalize_task_path(
+                                        &ext_path,
+                                        &member_cwd,
+                                    );
+                                    if crate::intelligence_boost::is_code_or_config_path(&norm) {
                                         last_edit_seq = last_edit_seq.max(event.sequence);
-                                        if crate::intelligence_boost::is_test_file_path(&ext_path) {
+                                        if crate::intelligence_boost::is_test_file_path(&norm) {
                                             needs_test_run = true;
                                         }
                                     }
-                                    edited_files.insert(ext_path);
+                                    edited_files.insert(norm);
                                 }
                                 let tier =
                                     crate::intelligence_boost::classify_verification_command(
@@ -3657,16 +3663,19 @@ async fn outcome(
                                         None => "FAIL".to_owned(),
                                     }
                                 } else {
-                                    let is_real_verify = tier.is_some()
-                                        && !crate::intelligence_boost::is_zero_test_false_pass(
+                                    let zero_test =
+                                        crate::intelligence_boost::is_zero_test_false_pass(
                                             full_cmd,
                                             &out_text,
-                                        )
-                                        && !crate::intelligence_boost::shell_hides_failure_with_files(
+                                        );
+                                    let hides_failure =
+                                        crate::intelligence_boost::shell_hides_failure_with_files(
                                             full_cmd,
                                             &edited_files,
                                             false,
                                         );
+                                    let is_real_verify =
+                                        tier.is_some() && !zero_test && !hides_failure;
                                     let satisfies_tier = !needs_test_run
                                         || matches!(
                                             tier,
@@ -3676,11 +3685,24 @@ async fn outcome(
                                         last_verify_failed = false;
                                         last_pass_exec_seq =
                                             last_pass_exec_seq.max(event.sequence);
+                                        if matches!(
+                                            tier,
+                                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                        ) && event.sequence >= last_edit_seq
+                                        {
+                                            needs_test_run = false;
+                                        }
                                         if event.sequence >= last_edit_seq {
                                             file_diagnostics.clear();
                                         }
                                     }
-                                    "PASS".to_owned()
+                                    if zero_test {
+                                        "PASS - 0 TESTS".to_owned()
+                                    } else if hides_failure {
+                                        "UNVERIFIED WRAPPER".to_owned()
+                                    } else {
+                                        "PASS".to_owned()
+                                    }
                                 };
                                 exec_runs.push(format!("[{status}] `{cmd}`"));
                             }
@@ -3716,13 +3738,15 @@ async fn outcome(
                 for ext_path in
                     crate::intelligence_boost::extract_externally_modified_paths(&out_text)
                 {
-                    if crate::intelligence_boost::is_code_or_config_path(&ext_path) {
+                    let norm =
+                        crate::intelligence_boost::normalize_task_path(&ext_path, &member_cwd);
+                    if crate::intelligence_boost::is_code_or_config_path(&norm) {
                         last_edit_seq = last_edit_seq.max(event.sequence);
-                        if crate::intelligence_boost::is_test_file_path(&ext_path) {
+                        if crate::intelligence_boost::is_test_file_path(&norm) {
                             needs_test_run = true;
                         }
                     }
-                    edited_files.insert(ext_path);
+                    edited_files.insert(norm);
                 }
                 let tier = crate::intelligence_boost::classify_verification_command(
                     &full_cmd,
@@ -3744,16 +3768,17 @@ async fn outcome(
                         None => "FAIL bg".to_owned(),
                     }
                 } else {
-                    let is_real_verify = tier.is_some()
-                        && !crate::intelligence_boost::is_zero_test_false_pass(
-                            &full_cmd,
-                            &out_text,
-                        )
-                        && !crate::intelligence_boost::shell_hides_failure_with_files(
+                    let zero_test = crate::intelligence_boost::is_zero_test_false_pass(
+                        &full_cmd,
+                        &out_text,
+                    );
+                    let hides_failure =
+                        crate::intelligence_boost::shell_hides_failure_with_files(
                             &full_cmd,
                             &edited_files,
                             false,
                         );
+                    let is_real_verify = tier.is_some() && !zero_test && !hides_failure;
                     let satisfies_tier = !needs_test_run
                         || matches!(
                             tier,
@@ -3764,11 +3789,24 @@ async fn outcome(
                     if is_real_verify && satisfies_tier && started_seq > 0 {
                         last_verify_failed = false;
                         last_pass_exec_seq = last_pass_exec_seq.max(started_seq);
+                        if matches!(
+                            tier,
+                            Some(crate::intelligence_boost::VerifyTier::TestRun)
+                        ) && started_seq >= last_edit_seq
+                        {
+                            needs_test_run = false;
+                        }
                         if started_seq >= last_edit_seq {
                             file_diagnostics.clear();
                         }
                     }
-                    "PASS bg".to_owned()
+                    if zero_test {
+                        "PASS - 0 TESTS bg".to_owned()
+                    } else if hides_failure {
+                        "UNVERIFIED WRAPPER bg".to_owned()
+                    } else {
+                        "PASS bg".to_owned()
+                    }
                 };
                 exec_runs.push(format!("[{status}] `{cmd}`"));
             }

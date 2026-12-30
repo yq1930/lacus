@@ -111,6 +111,7 @@ pub struct Composer {
     history: Vec<String>,
     history_index: Option<usize>,
     saved_draft: String,
+    saved_tokens: Vec<(std::ops::Range<usize>, Token)>,
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
@@ -132,6 +133,7 @@ impl Composer {
             history,
             history_index: None,
             saved_draft: String::new(),
+            saved_tokens: Vec::new(),
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
@@ -230,6 +232,7 @@ impl Composer {
         self.tokens.clear();
         self.history_index = None;
         self.saved_draft.clear();
+        self.saved_tokens.clear();
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
@@ -835,6 +838,18 @@ impl Composer {
             }
             if !browsing {
                 self.saved_draft = self.area.text().to_owned();
+                let mut elements: Vec<_> = self.area.elements().to_vec();
+                elements.sort_by_key(|e| e.range.start);
+                self.saved_tokens = elements
+                    .into_iter()
+                    .filter_map(|element| {
+                        self.tokens
+                            .iter()
+                            .find(|token| token.id == element.id)
+                            .cloned()
+                            .map(|token| (element.range, token))
+                    })
+                    .collect();
                 self.saved_shell = self.shell;
                 self.history_index = Some(self.history.len() - 1);
             } else if let Some(index) = self.history_index.filter(|i| *i > 0) {
@@ -854,10 +869,34 @@ impl Composer {
             _ => {
                 self.history_index = None;
                 let saved = std::mem::take(&mut self.saved_draft);
+                let saved_tokens = std::mem::take(&mut self.saved_tokens);
                 self.shell = self.saved_shell.take();
                 self.area.set_text(&saved);
-                self.area.set_cursor(saved.len());
                 self.tokens.clear();
+                // Restore token elements from back to front so earlier byte ranges
+                // stay valid, then renumber to rebuild styled labels.
+                for (range, mut token) in saved_tokens.into_iter().rev() {
+                    if range.start <= range.end && range.end <= self.area.text().len() {
+                        let display = (token.file.is_some() && token.block.is_none()).then(|| {
+                            Line::from(Span::styled(
+                                token.label.clone(),
+                                Style::default().add_modifier(Modifier::BOLD),
+                            ))
+                        });
+                        token.id = self.area.replace_range_with_element(
+                            range,
+                            &token.buffer,
+                            TOKEN_KIND,
+                            display,
+                        );
+                        self.tokens.push(token);
+                    }
+                }
+                self.tokens.reverse();
+                if !self.tokens.is_empty() {
+                    self.renumber();
+                }
+                self.area.set_cursor(self.area.text().len());
             }
         }
         true

@@ -145,6 +145,10 @@ impl ProvidersPanel {
                 }
                 form.api_key_preview = entry.api_key_preview.clone();
                 form.busy = false;
+                let row_count = form.rows().len();
+                if row_count > 0 {
+                    form.active = form.active.min(row_count - 1);
+                }
             }
         }
         let preselect = None;
@@ -324,6 +328,9 @@ impl ProvidersPanel {
         }
         let rows = form.rows();
         let count = rows.len();
+        if count > 0 {
+            form.active = form.active.min(count - 1);
+        }
         let edited = match rows.get(form.active) {
             Some(Field::Name) => form.name.as_mut().is_some_and(|name| name.handle_key(key)),
             Some(Field::BaseUrl) => form.base_url.handle_key(key),

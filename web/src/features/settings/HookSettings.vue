@@ -222,15 +222,21 @@ function open(row?: HookRow): void {
   dialogError.value = ""
   if (editor.value && !editor.value.open) editor.value.showModal()
 }
-function finishEditing(): void {
+function onEditorClose(): void {
   draft.value = undefined
   editing.value = undefined
   original.value = ""
+  dialogError.value = ""
+  ime.composing.value = false
+}
+function finishEditing(): void {
+  onEditorClose()
   editor.value?.close()
 }
 async function closeEditor(): Promise<void> {
-  if (busy.value) return
+  if (busy.value || unmounted) return
   if (draft.value !== undefined && JSON.stringify(draft.value) !== original.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
+  if (unmounted) return
   finishEditing()
 }
 /**
@@ -305,15 +311,21 @@ function openSource(): void {
   dialogError.value = ""
   if (source.value && !source.value.open) source.value.showModal()
 }
-function finishSource(): void {
+function onSourceClose(): void {
   clearSourceCopied()
   text.value = ""
   textOriginal.value = ""
+  dialogError.value = ""
+  ime.composing.value = false
+}
+function finishSource(): void {
+  onSourceClose()
   source.value?.close()
 }
 async function closeSource(): Promise<void> {
-  if (busy.value) return
+  if (busy.value || unmounted) return
   if (text.value !== textOriginal.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
+  if (unmounted) return
   finishSource()
 }
 async function saveSource(): Promise<void> {
@@ -530,7 +542,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="hook-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onEditorClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>
@@ -584,7 +596,7 @@ onBeforeUnmount(() => {
       </template>
     </dialog>
 
-    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel="ime.cancel($event, closeSource)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <dialog ref="source" class="ui-dialog" data-size="lg" aria-labelledby="hook-source-title" @cancel="ime.cancel($event, closeSource)" @close="onSourceClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <header class="ui-dialog-header">
         <div>
           <h2 id="hook-source-title" class="ui-dialog-title">{{ s('Edit hooks as JSON', '用 JSON 编辑钩子') }}</h2>

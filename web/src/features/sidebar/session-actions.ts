@@ -2,7 +2,7 @@ import { ref } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
-import { openSessionWindow } from "../../desktop"
+import { closeDesktopWindow, openSessionWindow, soloWindow } from "../../desktop"
 import type { TranslationKey } from "../../i18n"
 import type { SessionSummary } from "../../rpc/protocol"
 import { sessionName, useSessionsStore } from "../../stores/sessions"
@@ -66,7 +66,10 @@ export function useSessionActions() {
       }
       cleanDisposed(session.sessionId, kind)
       if (ui.lastSessionId === session.sessionId) ui.lastSessionId = undefined
-      if (route.params.sessionId === session.sessionId) await router.replace({ name: "chat-new", query: { cwd: session.cwd } })
+      if (route.params.sessionId === session.sessionId) {
+        if (soloWindow) await closeDesktopWindow().catch(() => undefined)
+        else await router.replace({ name: "chat-new", query: { cwd: session.cwd } })
+      }
       if (kind === "archive") {
         toast.push({
           tone: "success",

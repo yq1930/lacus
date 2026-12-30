@@ -887,8 +887,9 @@ impl OauthView {
 }
 
 /// The callback must carry exactly the attempt's `state` and come from the
-/// listener's origin.
-fn state_matches(callback: &str, authorization_url: &str, origin: &str) -> bool {
+/// Matches a pasted callback URL against the attempt's `authorization_url` and
+/// exact `redirect_uri` (scheme/host/port/path) plus its OAuth `state`.
+fn state_matches(callback: &str, authorization_url: &str, redirect_uri: &str) -> bool {
     fn query(url: &str) -> Vec<(String, String)> {
         let Some((_, q)) = url.split_once('?') else {
             return Vec::new();
@@ -912,10 +913,24 @@ fn state_matches(callback: &str, authorization_url: &str, origin: &str) -> bool 
         .filter(|(k, _)| k == "state")
         .map(|(_, v)| v)
         .collect();
-    callback.starts_with(&format!("{origin}/auth/callback?"))
-        && want.len() == 1
-        && !want[0].is_empty()
-        && got == want
+    let expected_prefix = if redirect_uri.contains('?') {
+        redirect_uri.to_owned()
+    } else if redirect_uri.ends_with("/auth/callback") || redirect_uri.matches('/').count() >= 3 {
+        format!("{redirect_uri}?")
+    } else {
+        format!("{redirect_uri}/auth/callback?")
+    };
+    let same_endpoint = match (url::Url::parse(callback), url::Url::parse(redirect_uri)) {
+        (Ok(cb), Ok(rd)) => {
+            cb.scheme() == rd.scheme()
+                && cb.host_str() == rd.host_str()
+                && cb.port_or_known_default() == rd.port_or_known_default()
+                && (cb.path() == rd.path()
+                    || (rd.path() == "/" && cb.path() == "/auth/callback"))
+        }
+        _ => callback.starts_with(&expected_prefix),
+    };
+    same_endpoint && want.len() == 1 && !want[0].is_empty() && got == want
 }
 
 /// `name · email`, whichever the account carries, else its subject.
@@ -962,18 +977,18 @@ pub(crate) fn count(n: u64) -> String {
 }
 
 /// Whether a pasted callback URL belongs to the attempt that issued
-/// `authorization_url`: same redirect origin and the attempt's `state`.
+/// `authorization_url`: same redirect endpoint and the attempt's `state`.
 pub fn callback_matches(callback: &str, authorization_url: &str) -> bool {
     let redirect = authorization_url
         .split_once('?')
-        .map(|(_, q)| q)
+        .map(|(_, q)| q.split('#').next().unwrap_or(""))
         .into_iter()
         .flat_map(|q| q.split('&'))
         .filter_map(|pair| pair.split_once('='))
         .find(|(k, _)| *k == "redirect_uri")
         .map(|(_, v)| percent_decode(v));
     match redirect {
-        Some(uri) => state_matches(callback, authorization_url, origin_of(&uri)),
+        Some(uri) => state_matches(callback, authorization_url, &uri),
         None => false,
     }
 }
@@ -1000,12 +1015,6 @@ fn percent_decode(text: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn origin_of(redirect_uri: &str) -> &str {
-    redirect_uri
-        .strip_suffix("/auth/callback")
-        .unwrap_or(redirect_uri)
 }
 
 #[cfg(test)]

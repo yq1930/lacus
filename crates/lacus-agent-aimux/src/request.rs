@@ -1500,14 +1500,20 @@ fn continuation(
     let (namespace, fields) = match (kind, metadata) {
         (ProviderKind::Bedrock, ContentMetadata::Bedrock { signature }) if thinking => {
             match signature {
-                Some(signature) => ("bedrock", json!({"signature":signature})),
-                None => {
+                Some(signature) if !signature.is_empty() => {
+                    ("bedrock", json!({"signature":signature}))
+                }
+                _ => {
                     warn_dropped(kind);
                     return Ok(false);
                 }
             }
         }
         (ProviderKind::Bedrock, ContentMetadata::BedrockRedacted { data }) if thinking => {
+            if data.is_empty() {
+                warn_dropped(kind);
+                return Ok(false);
+            }
             // The canonical namespace key; the model also reads the older
             // `redactedData` spelling, which reaches the wire in another form.
             ("bedrock", json!({"redactedContent":data}))
@@ -1544,7 +1550,7 @@ fn continuation(
                 return Ok(false);
             }
             let mut options = serde_json::Map::from_iter([("itemId".into(), json!(item_id))]);
-            if let Some(encrypted) = encrypted_content {
+            if let Some(encrypted) = encrypted_content.as_deref().filter(|s| !s.is_empty()) {
                 options.insert("reasoningEncryptedContent".into(), json!(encrypted));
             }
             ("xai", Value::Object(options))
@@ -1566,7 +1572,7 @@ fn continuation(
                 return Ok(false);
             }
             let mut options = serde_json::Map::from_iter([("itemId".into(), json!(item_id))]);
-            if let Some(encrypted) = encrypted_content {
+            if let Some(encrypted) = encrypted_content.as_deref().filter(|s| !s.is_empty()) {
                 options.insert("reasoningEncryptedContent".into(), json!(encrypted));
             }
             if let Some(index) = summary_index {

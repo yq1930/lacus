@@ -663,6 +663,7 @@ async function initTerminal(): Promise<void> {
   terminal.loadAddon(fit)
   terminal.attachCustomKeyEventHandler((event) => {
     if (event.isComposing || event.keyCode === 229) return true
+    if ((event.altKey && !event.metaKey && !event.ctrlKey) || event.getModifierState?.("AltGraph")) return true
     const tabMod = shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
     if (tabMod && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) return false
     if (event.type === "keydown" && isSelectionShortcut(event) && selection.value !== "") {

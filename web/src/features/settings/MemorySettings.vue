@@ -227,11 +227,17 @@ function setDraftScope(scope: Scope): void {
   dialogError.value = ""
 }
 
-function finishEditing(): void {
+function onEditorClose(): void {
   draft.value = undefined
   original.value = ""
   creating.value = false
   previewMode.value = false
+  dialogError.value = ""
+  ime.composing.value = false
+}
+
+function finishEditing(): void {
+  onEditorClose()
   editor.value?.close()
 }
 
@@ -406,7 +412,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel="ime.cancel($event, closeEditor)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
+    <dialog ref="editor" class="ui-dialog" data-size="lg" aria-labelledby="memory-editor-title" @cancel="ime.cancel($event, closeEditor)" @close="onEditorClose" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
       <template v-if="draft">
         <header class="ui-dialog-header">
           <div>

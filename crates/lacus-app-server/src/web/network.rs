@@ -1075,10 +1075,18 @@ async fn send_once(
         // via `open_tunnel(proxy, ip, port)` (while keeping HTTP `Host` and TLS
         // SNI as `&host`) so DNS rebinding / split-horizon cannot bypass SSRF
         // validation through a proxy.
+        let proxy_is_loopback = proxy.is_some_and(|p| {
+            let proxy_host = hostname(p);
+            proxy_host == "localhost"
+                || proxy_host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| effective_ip(ip).is_loopback())
+        });
         let use_host_tunnel = if proxy.is_some() && is_tunnel_hostname(&host) {
             match &resolved {
                 Ok(ips) => {
-                    let all_benchmark = !ips.is_empty()
+                    let all_benchmark = proxy_is_loopback
+                        && !ips.is_empty()
                         && ips.iter().all(|ip| BENCHMARK_V4.matches(effective_ip(*ip)));
                     if all_benchmark {
                         true

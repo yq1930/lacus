@@ -830,7 +830,7 @@ fn repair_tool_json_input(
 
     let candidate = no_trailing_commas.trim();
     if candidate.starts_with('{')
-        && candidate.ends_with("}}")
+        && candidate.ends_with('}')
         && let Some(trimmed_brace) = candidate.strip_suffix('}')
         && let Some(map) = try_parse(trimmed_brace)
     {
@@ -868,6 +868,12 @@ fn escape_unescaped_json_control_chars(text: &str) -> String {
                     '\n' => out.push_str("\\n"),
                     '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
+                    '\u{0008}' => out.push_str("\\b"),
+                    '\u{000c}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 => {
+                        use std::fmt::Write;
+                        let _ = write!(out, "\\u{:04x}", c as u32);
+                    }
                     _ => out.push(ch),
                 }
             }

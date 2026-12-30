@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowLeftRight, Download, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
 import { shortcutText } from "../../app/shortcuts"
+import { soloWindow } from "../../desktop"
 import BrandMark from "../../components/BrandMark.vue"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
@@ -499,7 +500,7 @@ watch(() => props.sessionId, () => {
   contextUsage.value = view.value?.contextUsage
 })
 watch(() => [props.sessionId, view.value?.status, view.value?.running] as const, async ([, status, running]) => {
-  if (status !== "ready" || running || !view.value?.methods.includes("session.context.usage")) return
+  if (!active.value || status !== "ready" || running || !view.value?.methods.includes("session.context.usage")) return
   try {
     await readContext()
   } catch { /* the meter keeps its last reading; /usage reports the failure */ }
@@ -528,10 +529,10 @@ async function readUsageReport(): Promise<void> {
   } catch { /* the report popover shows its own read failures */ }
 }
 watch(() => [props.sessionId, view.value?.status, usageReportAvailable.value] as const, ([, status, available]) => {
-  if (status === "ready" && available) void readUsageReport()
+  if (active.value && status === "ready" && available) void readUsageReport()
 }, { immediate: true })
 watch(() => view.value?.running, (running, before) => {
-  if (before === true && running === false && usageReportAvailable.value) void readUsageReport()
+  if (active.value && before === true && running === false && usageReportAvailable.value) void readUsageReport()
 })
 
 /** Per-session USD soft budget guardrail: warns once at 80% and once at 100% per budget cap. */
@@ -997,7 +998,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
     />
     <div class="chat-page-top">
       <header class="session-header" data-tauri-drag-region="deep">
-        <button v-if="ui.shellMode === 'compact'" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
+        <button v-if="ui.shellMode === 'compact' && !soloWindow" class="ui-icon-button session-nav" data-variant="ghost" data-size="md" type="button" :aria-label="t('sidebar.openMenu')" @click="ui.drawerOpen = true"><Menu aria-hidden="true" /></button>
         <div class="session-heading">
           <SessionTitleMenu v-if="!split && summary" :session-id="sessionId" :title="title" />
           <h1 v-else data-route-heading tabindex="-1" :title="title">{{ title }}</h1>
@@ -1067,7 +1068,7 @@ async function setPermission(preset: PermissionPreset): Promise<void> {
       @retry="retryTurn"
       @cancel-auto-recovery="cancelAutoRecovery(sessionId, MAIN_BRANCH)"
       @compact-and-retry="compactAndRetry"
-      @open-providers="router.push({ name: 'settings-providers' })"
+      @open-providers="!soloWindow && router.push({ name: 'settings-providers' })"
       @stop-shell="stopShell"
       @dismiss-shell="(runId) => shellRuns.dismiss(sessionId, runId)"
     />

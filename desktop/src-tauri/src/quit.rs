@@ -145,6 +145,9 @@ pub fn confirm_close(app: &AppHandle, label: &str) -> bool {
     if running == 0 {
         return false;
     }
+    if desktop.quit.asking.lock().unwrap().as_deref() == Some(label) {
+        return true;
+    }
     if !desktop
         .quit
         .closing
@@ -224,14 +227,20 @@ pub fn request(app: &AppHandle, stop: Stop) {
             confirm.into(),
             "取消".into(),
         ));
-    // A sheet on the window in front (excluding the auto-hiding Quick Entry
-    // popup, which hides on focus loss and would bury the modal sheet and
-    // deadlock `asking`), else on the main window brought forward.
+    // A sheet on the window in front (excluding Quick Entry and windows that
+    // already have a close confirmation sheet open; for local service restarts,
+    // never attach to an SSH window so `clear_local` always clears `asking`),
+    // else on the main window brought forward.
+    let closing_labels = desktop.quit.closing.lock().unwrap().clone();
     let parent = app
         .webview_windows()
         .into_values()
         .find(|window| {
-            window.label() != crate::quick::LABEL && window.is_focused().unwrap_or(false)
+            let label = window.label();
+            label != crate::quick::LABEL
+                && !closing_labels.contains(label)
+                && (!matches!(stop, Stop::Restart) || window::shows_workspace(label))
+                && window.is_focused().unwrap_or(false)
         })
         .or_else(|| {
             if let Some(quick) = app.get_webview_window(crate::quick::LABEL) {

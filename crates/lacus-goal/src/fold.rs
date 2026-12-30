@@ -795,21 +795,104 @@ pub fn decide_turn_end(fold: &Fold, limit: u64) -> Option<Decision> {
 
 fn is_transient_goal_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("429")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("529")
-        || lower.contains("overloaded")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests")
-        || lower.contains("error decoding response body")
-        || lower.contains("connection reset")
-        || lower.contains("timed out")
-        || lower.contains("stream closed")
-        || lower.contains("upstream_error")
-        || lower.contains("bad_gateway")
-        || lower.contains("gateway_timeout")
+    let permanent = [
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "invalid api key",
+        "authentication",
+        "invalid_request",
+        "invalid request",
+        "bad request",
+        "context_length",
+        "context length",
+        "maximum context",
+        "insufficient_quota",
+        "billing",
+        "payment required",
+        "model_not_found",
+        "model not found",
+        "not_found",
+        "unsupported",
+        "permission denied",
+    ];
+    if permanent.iter().any(|needle| lower.contains(needle))
+        || has_http_status_code(&lower, "400")
+        || has_http_status_code(&lower, "401")
+        || has_http_status_code(&lower, "403")
+        || has_http_status_code(&lower, "404")
+    {
+        return false;
+    }
+    has_http_status_code(&lower, "429")
+        || has_http_status_code(&lower, "500")
+        || has_http_status_code(&lower, "502")
+        || has_http_status_code(&lower, "503")
+        || has_http_status_code(&lower, "504")
+        || has_http_status_code(&lower, "529")
+        || [
+            "overloaded",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "internal server error",
+            "service unavailable",
+            "temporarily unavailable",
+            "error decoding response body",
+            "failed to read response body",
+            "connection reset",
+            "connection closed",
+            "broken pipe",
+            "unexpected eof",
+            "socket hang up",
+            "without message_stop",
+            "delivered nothing for",
+            "timed out",
+            "timeout",
+            "stream closed",
+            "upstream_error",
+            "bad_gateway",
+            "gateway_timeout",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn has_http_status_code(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + code.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            let prefix = lower[..idx].trim_end_matches(|c: char| matches!(c, ' ' | ':' | '=' | '(' | '['));
+            if prefix.ends_with("http")
+                || prefix.ends_with("status")
+                || prefix.ends_with("code")
+                || prefix.ends_with("error")
+            {
+                return true;
+            }
+            let suffix = lower[end..].trim_start();
+            if suffix.starts_with("bad request")
+                || suffix.starts_with("unauthorized")
+                || suffix.starts_with("forbidden")
+                || suffix.starts_with("not found")
+                || suffix.starts_with("too many requests")
+                || suffix.starts_with("internal server error")
+                || suffix.starts_with("bad gateway")
+                || suffix.starts_with("service unavailable")
+                || suffix.starts_with("gateway timeout")
+                || suffix.starts_with("overloaded")
+            {
+                return true;
+            }
+        }
+        start = end;
+    }
+    false
 }
 
 /// The decision for a `stop/interrupt {scope: turn}` at `sequence`.

@@ -222,6 +222,7 @@ function openComposerMenu(menu: "mode" | "model" | "attach" | "cycleEffort", dry
 
 /** Cycles to the next Session waiting on the operator or unread, waiting first and most recent first. */
 function nextAttentionSession(dry = false): boolean {
+  if (soloWindow) return false
   const byRecency = (left: { updatedAt: number }, right: { updatedAt: number }): number => right.updatedAt - left.updatedAt
   const waiting = sessions.listed.filter((session) => stateOf(session) === "waiting").sort(byRecency)
   const unread = sessions.listed.filter((session) => stateOf(session) === "unread").sort(byRecency)

@@ -84,7 +84,7 @@ export default definePlugin({
     }
 
     const owner: WorkflowRuns = {
-      async call(request: RunRequest) {
+      async call(request: RunRequest, cancelled: () => boolean = () => false) {
         try {
           return await workflow.track(async (): Promise<RunReply> => {
             if (request.action === 'list') {
@@ -93,7 +93,7 @@ export default definePlugin({
             }
             let result: Run
             if (request.action === 'start') {
-              result = await workflow.start({ ...request, cwd: request.caller.cwd }, () => false)
+              result = await workflow.start({ ...request, cwd: request.caller.cwd }, cancelled)
               const value = { run_id: result.run_id, status: result.state, stages: result.stages }
               return { content: `${JSON.stringify(value)}\nThe result arrives as a report input.`, structured: value }
             }

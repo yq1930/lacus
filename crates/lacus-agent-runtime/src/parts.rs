@@ -499,18 +499,34 @@ impl DynPlugin for PartMounter {
                 })
             };
             let registry = site.registry.clone();
-            ctx.effect(move || async move {
+            let cleanup_cancel = cancel.clone();
+            let cleanup_registry = registry.clone();
+            let follow_slot = Arc::new(tokio::sync::Mutex::new(Some(follow)));
+            let effect_follow = follow_slot.clone();
+            if let Err(error) = ctx.effect(move || async move {
+                cleanup_cancel.cancel();
+                let seen = match effect_follow.lock().await.take() {
+                    Some(handle) => match handle.await {
+                        Ok(seen) => seen,
+                        Err(error) => {
+                            tracing::warn!(%error, "a part mounter's follow task ended abnormally");
+                            HashMap::new()
+                        }
+                    },
+                    None => HashMap::new(),
+                };
+                cleanup_registry.shared.detach(id);
+                unmount(seen.into_values().flatten()).await
+            }) {
                 cancel.cancel();
-                let seen = match follow.await {
-                    Ok(seen) => seen,
-                    Err(error) => {
-                        tracing::warn!(%error, "a part mounter's follow task ended abnormally");
-                        HashMap::new()
-                    }
+                let seen = match follow_slot.lock().await.take() {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => HashMap::new(),
                 };
                 registry.shared.detach(id);
-                unmount(seen.into_values().flatten()).await
-            })?;
+                let _ = unmount(seen.into_values().flatten()).await;
+                return Err(error);
+            }
             let mut opened = site.mounted.lock().unwrap();
             if self.required {
                 opened.required.extend(waiting);

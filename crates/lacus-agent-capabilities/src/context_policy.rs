@@ -1589,7 +1589,7 @@ impl ContextPolicy {
                 start
             }
         };
-        let large: Vec<&ToolResultEntry<'_>> = if recall {
+        let mut large: Vec<&ToolResultEntry<'_>> = if recall {
             candidates
                 .iter()
                 .filter(|entry| {
@@ -1603,12 +1603,13 @@ impl ContextPolicy {
         } else {
             Vec::new()
         };
+        large.sort_by_key(|entry| (entry.is_error == Some(true), entry.index));
         let previous_start = page
             .positions
             .iter()
             .find(|position| earlier(branches, position, &start))
             .cloned();
-        let secondary: Vec<&ToolResultEntry<'_>> = if recall {
+        let mut secondary: Vec<&ToolResultEntry<'_>> = if recall {
             match previous_start {
                 Some(previous_start) => candidates
                     .iter()
@@ -1624,7 +1625,8 @@ impl ContextPolicy {
         } else {
             Vec::new()
         };
-        let tertiary: Vec<&ToolResultEntry<'_>> = if recall {
+        secondary.sort_by_key(|entry| (entry.is_error == Some(true), entry.index));
+        let mut tertiary: Vec<&ToolResultEntry<'_>> = if recall {
             candidates
                 .iter()
                 .filter(|entry| {
@@ -1638,6 +1640,7 @@ impl ContextPolicy {
         } else {
             Vec::new()
         };
+        tertiary.sort_by_key(|entry| (entry.is_error == Some(true), entry.index));
         // Tier 3b: Single-turn long chains (30–100+ tool calls in one turn) never
         // satisfy `earlier(..., &start)`. Reclaim stale 4KB–12KB current-turn
         // results outside the most recent 10 tool steps, pruning non-errors first
@@ -4321,7 +4324,82 @@ fn pruned_text_body(
         }
         return format!("{prefix}{clipped_highlights}");
     }
+    if is_error == Some(true)
+        && let Some(extracted) = extract_high_signal_error_excerpt(text, budget.max(256))
+    {
+        return format!("{prefix}{extracted}");
+    }
     format!("{prefix}{}", truncate_middle(text, budget.max(256)))
+}
+
+fn is_high_signal_error_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("error[")
+        || lower.starts_with("error:")
+        || lower.contains(": error:")
+        || lower.contains("failed")
+        || lower.contains("assertionerror")
+        || lower.contains("assertion `")
+        || lower.contains("panicked at")
+        || lower.starts_with("traceback")
+        || lower.starts_with("--> ")
+        || lower.contains("typeerror:")
+        || lower.contains("syntaxerror:")
+        || lower.contains("referenceerror:")
+        || lower.contains("exception:")
+        || lower.contains("undefined reference")
+}
+
+fn extract_high_signal_error_excerpt(text: &str, budget: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut selected = Vec::new();
+    let mut signal_bytes = 0usize;
+    let signal_budget = (budget * 2 / 3).max(200);
+    let mut include_next = false;
+    for line in &lines {
+        let hit = is_high_signal_error_line(line);
+        if hit || include_next {
+            include_next = hit;
+            let trimmed_end = line.trim_end();
+            if trimmed_end.is_empty() {
+                continue;
+            }
+            let clipped: String = trimmed_end.chars().take(240).collect();
+            if signal_bytes + clipped.len() + 1 > signal_budget {
+                break;
+            }
+            signal_bytes += clipped.len() + 1;
+            selected.push(clipped);
+            if selected.len() >= 18 {
+                break;
+            }
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let signals = format!("Key error lines:\n{}", selected.join("\n"));
+    let tail_budget = budget.saturating_sub(signals.len() + 24);
+    if tail_budget >= 160 {
+        let tail_lines: Vec<&str> = lines
+            .iter()
+            .rev()
+            .take(8)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let tail = truncate_middle(&tail_lines.join("\n"), tail_budget);
+        if !tail.trim().is_empty() {
+            return Some(format!("{signals}\n\nTail:\n{tail}"));
+        }
+    }
+    Some(signals)
 }
 
 fn pruned_part(

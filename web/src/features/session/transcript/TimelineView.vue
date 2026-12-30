@@ -6,6 +6,7 @@ import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX,
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
+import { soloWindow } from "../../../desktop"
 import { LINK_CONTEXT } from "../../../components/link-context"
 import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
@@ -1893,7 +1894,7 @@ onBeforeUnmount(() => {
                     <button type="button" class="ui-icon-button error-copy" data-variant="ghost" data-size="xs" :aria-label="t('timeline.copyError')" v-tooltip="t('timeline.copyError')" @click="copyErrorText(entry.row.text)">
                       <Copy aria-hidden="true" />
                     </button>
-                    <button v-if="classified.kind === 'auth'" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('openProviders')">
+                    <button v-if="classified.kind === 'auth' && !soloWindow" type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="emit('openProviders')">
                       <SlidersHorizontal aria-hidden="true" />{{ t("timeline.openProviders") }}
                     </button>
                     <template v-if="!running && quotable && entry.row.turnEnd !== undefined && entry.row.turnEnd === continuableTurn">

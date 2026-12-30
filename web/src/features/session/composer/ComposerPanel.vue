@@ -9,6 +9,7 @@ import { linkMentions, unlinkMentions, type FileMention } from "../../../mention
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, estimateTextTokens, formatShare, formatTokens, formatUsd } from "./usage-format"
 import { copyText } from "../../../clipboard"
+import { soloWindow } from "../../../desktop"
 import { recentlyComposing, useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
 import { useChatStore } from "../../../stores/chat"
@@ -1028,12 +1029,12 @@ function builtInCommands(): CommandEntry[] {
     { category: "model", name: "permissions", available: props.permission !== undefined && props.variant !== "panel" },
     { category: "session", name: "lines", available: props.openLines !== undefined },
     { category: "session", name: "plan", available: props.planMode !== undefined },
-    { category: "session", name: "new", available: true },
-    { category: "session", name: "clear", available: true },
-    { category: "session", name: "resume", available: true },
+    { category: "session", name: "new", available: !soloWindow },
+    { category: "session", name: "clear", available: !soloWindow },
+    { category: "session", name: "resume", available: !soloWindow },
     { category: "session", name: "context", available: contextShown.value || props.sessionCommands?.usage !== undefined },
     { category: "session", name: "help", available: true },
-    ...Object.keys(SETTINGS_COMMANDS).map((name) => ({ category: "settings", name, available: name !== "output-style" || connection.supports("settings.view") })),
+    ...Object.keys(SETTINGS_COMMANDS).map((name) => ({ category: "settings", name, available: !soloWindow && (name !== "output-style" || connection.supports("settings.view")) })),
   ]
 }
 
@@ -1624,6 +1625,10 @@ async function runCommand(name: string, palette = false): Promise<void> {
   else if (name === "plan") await togglePlan()
   else if (name === "lines") props.openLines?.()
   else if (name === "new" || name === "clear") {
+    if (soloWindow) {
+      giveBack()
+      return
+    }
     try {
       const activeId = props.sessionId ?? (typeof route.params.sessionId === "string" ? route.params.sessionId : undefined)
       const cwd = activeId === undefined ? undefined : sessions.byId.get(activeId)?.cwd
@@ -1638,16 +1643,25 @@ async function runCommand(name: string, palette = false): Promise<void> {
   else if (name === "retry") { if (await props.sessionCommands?.retry?.("") === false) giveBack() }
   else if (name === "compact" || name === "usage" || name === "fork") { if (await props.sessionCommands?.[name]?.() === false) giveBack() }
   else if (name === "status" || name === "diff" || name === "tasks" || name === "workflow" || name === "rewind") props.sessionCommands?.[name]?.()
-  else if (name === "resume") ui.switcherOpen = true
-  else if (name === "help") ui.shortcutsOpen = true
+  else if (name === "resume") {
+    if (soloWindow) giveBack()
+    else ui.switcherOpen = true
+  } else if (name === "help") ui.shortcutsOpen = true
   else if (name === "context") {
     if (contextMenu.value) contextMenu.value.open()
     else if (await props.sessionCommands?.usage?.() === false) giveBack()
-  } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) await openSettings(name, giveBack)
+  } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) {
+    if (soloWindow) giveBack()
+    else await openSettings(name, giveBack)
+  }
 }
 
 /** Opens the Settings page a command names, as Claude Code's `/config`, `/mcp` and the like open theirs; a failed navigation gives the command back. */
 async function openSettings(name: string, giveBack: () => void): Promise<void> {
+  if (soloWindow) {
+    giveBack()
+    return
+  }
   const page = SETTINGS_COMMANDS[name]
   try {
     await router.push(page ? `/settings/${page}` : "/settings")

@@ -168,7 +168,14 @@ pub(crate) async fn question(
                 .map(|(index, question)| {
                     let selection = content.get(&format!("q{index}"));
                     let selected: Vec<String> = match selection {
-                        None => Vec::new(),
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::String(value))
+                            if !question.multi_select
+                                && value.is_empty()
+                                && !question.options.iter().any(|choice| choice.label.is_empty()) =>
+                        {
+                            Vec::new()
+                        }
                         Some(Value::String(value)) if !question.multi_select => vec![value.clone()],
                         Some(Value::Array(values)) if question.multi_select => values
                             .iter()
