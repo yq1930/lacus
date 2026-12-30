@@ -225,7 +225,8 @@ async function loadTerminals(sessionId: string): Promise<void> {
     if (seq === sessionSeq && sessionId === props.sessionId) error.value = message(cause)
     return
   }
-  if (!panelActive.value || seq !== sessionSeq || sessionId !== props.sessionId) {
+  if (seq !== sessionSeq || sessionId !== props.sessionId) return
+  if (!panelActive.value) {
     needsReload = true
     return
   }
@@ -239,6 +240,17 @@ async function loadTerminals(sessionId: string): Promise<void> {
     offered = sessionId
   }
 }
+
+watch(() => props.sessionId, () => {
+  ++sessionSeq
+  loadedSession = undefined
+  needsReload = false
+  exitDismissed.value = undefined
+  error.value = ""
+  opening.value = false
+  reopening.value = false
+  cancelRename()
+})
 
 watch(cwd, (dir) => {
   if (dir === undefined || connection.phase !== "connected") return
@@ -261,14 +273,6 @@ watch(() => [props.sessionId, connection.phase === "connected"] as const, ([sess
   }
   void loadTerminals(sessionId)
 }, { immediate: true })
-watch(() => props.sessionId, () => {
-  ++sessionSeq
-  exitDismissed.value = undefined
-  error.value = ""
-  opening.value = false
-  reopening.value = false
-  cancelRename()
-})
 
 async function reopenTerminal(target?: TerminalSummary): Promise<void> {
   const sessionId = props.sessionId
@@ -388,7 +392,7 @@ onMounted(() => {
 })
 onActivated(() => {
   panelActive.value = true
-  if (needsReload) {
+  if (needsReload && connection.phase === "connected") {
     needsReload = false
     void loadTerminals(props.sessionId)
   }

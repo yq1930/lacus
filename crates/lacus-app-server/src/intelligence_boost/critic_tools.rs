@@ -834,8 +834,16 @@ async fn tool_read_file_at_ref(
     let end = requested_end
         .min(start.saturating_add(MAX_READ_LINES - 1))
         .min(total);
+    if start > total {
+        return (
+            format!(
+                "File: {rel_str} @ {git_ref} has {total} lines; requested startLine {start} is past EOF."
+            ),
+            false,
+        );
+    }
     let mut out = format!("File: {rel_str} @ {git_ref} (lines {start}-{end} of {total})\n");
-    if start <= total && start <= end {
+    if start <= end {
         for (idx, line) in lines[(start - 1)..end].iter().enumerate() {
             out.push_str(&format!("{:>5} | {}\n", start + idx, line));
             if out.len() >= MAX_READ_CHARS {

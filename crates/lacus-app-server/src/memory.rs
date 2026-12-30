@@ -1568,15 +1568,32 @@ impl ToolHandler for MemoryTool {
 
 fn parse_ymd_days(ymd: &str) -> Option<u64> {
     let mut parts = ymd.trim().split('-');
-    let y: u64 = parts.next()?.parse().ok()?;
-    let m: u64 = parts.next()?.parse().ok()?;
-    let d: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1970..=9999).contains(&y) || !(1..=12).contains(&m) {
         return None;
     }
-    y.checked_mul(366)?
-        .checked_add(m.checked_mul(31)?)?
-        .checked_add(d)
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if d == 0 || d > max_day {
+        return None;
+    }
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let m_u64 = u64::from(m);
+    let doy = (153 * (if m_u64 > 2 { m_u64 - 3 } else { m_u64 + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    u64::try_from(days).ok()
 }
 
 /// Branch part that refreshes `lacus/memory/index` whenever memories or memory

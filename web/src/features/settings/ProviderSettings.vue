@@ -7,6 +7,7 @@ import { settingsMessages } from "../../i18n/settings"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
 import { configured, isAccount, matchesProvider, useProviderManagement } from "./providers"
+import { reloadSettingsOnReconnect } from "./context"
 import type { ModelId } from "../../rpc/protocol"
 
 const { t } = useI18n({ messages: settingsMessages })
@@ -36,15 +37,22 @@ const providers = computed(() => allProviders.value.filter((provider) => {
 const defaultModel = ref<ModelId>()
 const defaultProviderId = computed(() => defaultModel.value?.providerId)
 let mounted = true
+let defaultSeq = 0
 async function loadDefault(): Promise<void> {
   if (typeof models.defaultFor !== "function") return
+  const seq = ++defaultSeq
   const value = await models.defaultFor("").catch(() => undefined)
-  if (mounted) defaultModel.value = value
+  if (mounted && seq === defaultSeq) defaultModel.value = value
 }
-onMounted(() => {
-  if (typeof models.load === "function") void models.load().catch(() => undefined)
-  void loadDefault()
-})
+async function loadModelMeta(): Promise<void> {
+  if (connection.phase !== "connected") return
+  await Promise.all([
+    typeof models.load === "function" ? models.load(models.providers === undefined, false).catch(() => undefined) : Promise.resolve(),
+    loadDefault(),
+  ])
+}
+reloadSettingsOnReconnect(connection, loadModelMeta)
+onMounted(() => { void loadModelMeta() })
 onBeforeUnmount(() => { mounted = false })
 </script>
 

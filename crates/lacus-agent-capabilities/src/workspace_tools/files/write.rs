@@ -199,7 +199,9 @@ fn prepare(
         let binding = match binding {
             WriteBinding::None => {
                 return done(failed(
-                    "Read the existing file before overwriting it so its encoding and line endings can be preserved.",
+                    format!(
+                        "Read the existing file before overwriting it so its encoding and line endings can be preserved. Call the `read` tool on `{display}` first (`grep`/`glob`/`exec` do not establish a file binding)."
+                    ),
                     json!({ "code": "text_binding_required" }),
                 ));
             }

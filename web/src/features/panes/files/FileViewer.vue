@@ -1278,16 +1278,29 @@ function clearPendingWork(fromDeactivate: boolean): void {
   ++diffSeq
   diffLoading.value = false
 }
+let viewerActive = false
+let staleGitChanges = false
 onMounted(() => {
+  viewerActive = true
   attachListeners()
   observeBreadcrumb()
   void nextTick(updateCrumbFit)
+  if (git.changesAvailable && cwd.value !== undefined && git.changesFor(cwd.value) === undefined) {
+    void git.changes(cwd.value).catch(() => undefined)
+  }
 })
 onActivated(() => {
   unmounted = false
+  viewerActive = true
   attachListeners()
   observeBreadcrumb()
   void nextTick(updateCrumbFit)
+  if (staleGitChanges) {
+    staleGitChanges = false
+    if (git.changesAvailable && cwd.value !== undefined && git.changesFor(cwd.value) === undefined) {
+      void git.changes(cwd.value).catch(() => undefined)
+    }
+  }
   if (interruptedDraftDiff) {
     interruptedDraftDiff = false
     recomputeDraftDiff()
@@ -1307,6 +1320,7 @@ onActivated(() => {
   }
 })
 onDeactivated(() => {
+  viewerActive = false
   clearPendingWork(true)
   detachListeners()
   closeOutline()
@@ -1315,6 +1329,7 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   unmounted = true
+  viewerActive = false
   clearPendingWork(false)
   detachListeners()
   crumbObserver?.disconnect()
@@ -1330,12 +1345,22 @@ watch([fileMode, diffStaged, changesRevision, relativePath, cwd, gitChanges, edi
     if (fileMode.value === "diff") fileMode.value = "code"
     return
   }
-  if (fileMode.value === "diff" && diffAvailable.value) void loadGitDiff()
+  if (fileMode.value === "diff" && diffAvailable.value) {
+    if (!viewerActive) {
+      interruptedDiff = true
+      return
+    }
+    void loadGitDiff()
+  }
 })
 watch([cwd, () => git.changesAvailable, changesRevision], ([root, available]) => {
   if (!available || root === undefined || git.changesFor(root) !== undefined) return
+  if (!viewerActive) {
+    staleGitChanges = true
+    return
+  }
   void git.changes(root).catch(() => undefined)
-}, { immediate: true })
+})
 watch(() => props.file.target?.seq, () => { codeJump.value = undefined })
 watch(() => props.file.path, () => {
   fileMode.value = "code"

@@ -411,10 +411,11 @@ function createStore(app: App): Store {
     present,
     scope: effectScope(true),
   }
+  const flushPending = (): void => {
+    if (store.timer !== undefined || store.dirty.size > 0 || store.deleted.size > 0) writeStored(store)
+  }
+  let removeWindowListeners: (() => void) | undefined
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    const flushPending = (): void => {
-      if (store.timer !== undefined || store.dirty.size > 0 || store.deleted.size > 0) writeStored(store)
-    }
     const onStorage = (event: StorageEvent): void => {
       if (event.key !== null && event.key !== STORAGE_KEY) return
       const previous = { ...store.persisted }
@@ -435,14 +436,19 @@ function createStore(app: App): Store {
     window.addEventListener("storage", onStorage)
     window.addEventListener("pagehide", flushPending)
     window.addEventListener("beforeunload", flushPending)
-    if (typeof app.onUnmount === "function") {
-      app.onUnmount(() => {
-        flushPending()
-        window.removeEventListener("storage", onStorage)
-        window.removeEventListener("pagehide", flushPending)
-        window.removeEventListener("beforeunload", flushPending)
-      })
+    removeWindowListeners = () => {
+      window.removeEventListener("storage", onStorage)
+      window.removeEventListener("pagehide", flushPending)
+      window.removeEventListener("beforeunload", flushPending)
     }
+  }
+  if (typeof app.onUnmount === "function") {
+    app.onUnmount(() => {
+      flushPending()
+      store.scope.stop()
+      store.stops.clear()
+      removeWindowListeners?.()
+    })
   }
   return store
 }
@@ -464,12 +470,14 @@ export function useComposerDrafts() {
         if (stored !== undefined) hydrateDraft(draft, stored)
         drafts.set(key, draft)
         const current = draft
-        const stop = store!.scope.run(() => watch(
-          () => [current.text, current.mentions, current.pastes, current.files] as const,
-          () => persistDraft(store!, key, current),
-          { deep: true, flush: "sync" },
-        ))
-        if (stop !== undefined) store!.stops.set(key, stop)
+        if (store!.scope.active) {
+          const stop = store!.scope.run(() => watch(
+            () => [current.text, current.mentions, current.pastes, current.files] as const,
+            () => persistDraft(store!, key, current),
+            { deep: true, flush: "sync" },
+          ))
+          if (stop !== undefined) store!.stops.set(key, stop)
+        }
       }
       return draft
     },

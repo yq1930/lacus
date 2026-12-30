@@ -299,7 +299,7 @@ impl Fold {
             && looped.wake.is_none()
             && looped.retry_at().is_none()
         {
-            if !self.pending_queues.is_empty() {
+            if self.open || !self.pending_queues.is_empty() {
                 return Decision::Wait(Some(expires));
             }
             return Decision::End(End::Unscheduled);

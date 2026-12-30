@@ -258,9 +258,12 @@ impl PluginsPanel {
             }
         } else {
             if let Some(error) = &self.error {
-                for row in wrap_words(error, inner) {
-                    footer.insert(0, fg(&row, &p.danger));
-                }
+                footer.splice(
+                    0..0,
+                    wrap_words(error, inner)
+                        .into_iter()
+                        .map(|row| fg(&row, &p.danger)),
+                );
             }
             let budget = rows.saturating_sub(2 + 2 + footer.len()).max(1);
             footer.truncate(rows.saturating_sub(2 + 2 + budget.min(list.len())));

@@ -725,13 +725,22 @@ impl McpServer {
 
     /// Fetch every page; reject cycles/duplicate names instead of publishing a partial set.
     pub async fn tools(self: &Arc<Self>, cancel: &CancellationToken) -> Result<Vec<McpTool>> {
+        const MAX_TOOL_PAGES: usize = 64;
+        const MAX_DISCOVERED_TOOLS: usize = 2048;
         let owner = self.clone();
         self.run(cancel, move |cancel| async move {
             let mut cursor = None;
             let mut cursors = BTreeSet::new();
             let mut names = BTreeSet::new();
             let mut tools = Vec::new();
+            let mut pages = 0usize;
             loop {
+                pages += 1;
+                if pages > MAX_TOOL_PAGES {
+                    return Err(McpServerError::InvalidResponse(format!(
+                        "tools/list exceeded the maximum of {MAX_TOOL_PAGES} pages"
+                    )));
+                }
                 let params = PaginatedRequestParams::default().with_cursor(cursor);
                 let request = ClientRequest::ListToolsRequest(ListToolsRequest::with_param(params));
                 let ServerResult::ListToolsResult(page) = owner.request(request, &cancel).await?
@@ -741,6 +750,11 @@ impl McpServer {
                     ));
                 };
                 for tool in page.tools {
+                    if tools.len() >= MAX_DISCOVERED_TOOLS {
+                        return Err(McpServerError::InvalidResponse(format!(
+                            "tools/list exceeded the maximum of {MAX_DISCOVERED_TOOLS} tools"
+                        )));
+                    }
                     if tool.name.is_empty() {
                         return Err(McpServerError::InvalidResponse(
                             "a tool name must not be empty".into(),

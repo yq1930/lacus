@@ -286,7 +286,11 @@ impl ModelsPanel {
 
     /// A paste goes into the filter.
     pub fn paste(&mut self, text: &str) {
+        let before = self.list.selected_id();
         self.list.paste(text);
+        if self.view == View::Models && self.list.selected_id() != before {
+            self.rebuild(None);
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {

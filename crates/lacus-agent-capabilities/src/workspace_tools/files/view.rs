@@ -145,6 +145,9 @@ pub(crate) fn view(
         .map_err(|error| io_error(&error, input))?;
     let truncated = bytes.len() as u64 > TEXT_MAX_BYTES;
     bytes.truncate(TEXT_MAX_BYTES as usize);
+    if !utf16 && bytes.contains(&0) {
+        return Ok(binary(reply));
+    }
     let mut body = bytes
         .get(codec::bom_bytes(resolved.bom).len()..)
         .unwrap_or_default();

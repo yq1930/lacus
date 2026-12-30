@@ -662,12 +662,93 @@ impl Server {
         let pre_workspace_time = Instant::now();
         let mut workspace_changed = false;
         for (other_uri, prev_len, prev_mtime, prev_hash, prev_version) in other_uris {
+            if cancel.is_cancelled() {
+                return Err(LspError::cancelled());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
             let Some(other_path) = Url::parse(&other_uri).ok().and_then(|u| u.to_file_path().ok())
             else {
                 continue;
             };
-            match std::fs::metadata(&other_path) {
-                Err(_) => {
+            enum ReconcileDisk {
+                Close,
+                Skip,
+                Unchanged {
+                    len: Option<u64>,
+                    mtime: Option<std::time::SystemTime>,
+                },
+                Changed {
+                    text: String,
+                    hash: [u8; 32],
+                    len: Option<u64>,
+                    mtime: Option<std::time::SystemTime>,
+                },
+            }
+            let handle = tokio::task::spawn_blocking(move || {
+                use std::io::{ErrorKind, Read as _};
+                let meta = match std::fs::metadata(&other_path) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return ReconcileDisk::Close,
+                    Err(_) => return ReconcileDisk::Skip,
+                };
+                if !meta.is_file() || meta.len() > super::MAX_DOCUMENT_BYTES {
+                    return ReconcileDisk::Close;
+                }
+                let cur_len = Some(meta.len());
+                let cur_mtime = meta.modified().ok();
+                if cur_len == prev_len && cur_mtime == prev_mtime {
+                    return ReconcileDisk::Unchanged {
+                        len: cur_len,
+                        mtime: cur_mtime,
+                    };
+                }
+                let file = match std::fs::File::open(&other_path) {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return ReconcileDisk::Close,
+                    Err(_) => return ReconcileDisk::Skip,
+                };
+                let mut bytes = Vec::with_capacity(
+                    (meta.len().min(super::MAX_DOCUMENT_BYTES) as usize).min(256 * 1024),
+                );
+                if file
+                    .take(super::MAX_DOCUMENT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .is_err()
+                {
+                    return ReconcileDisk::Skip;
+                }
+                if bytes.len() as u64 > super::MAX_DOCUMENT_BYTES {
+                    return ReconcileDisk::Close;
+                }
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return ReconcileDisk::Close;
+                };
+                let new_hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                if new_hash == prev_hash {
+                    ReconcileDisk::Unchanged {
+                        len: cur_len,
+                        mtime: cur_mtime,
+                    }
+                } else {
+                    ReconcileDisk::Changed {
+                        text,
+                        hash: new_hash,
+                        len: cur_len,
+                        mtime: cur_mtime,
+                    }
+                }
+            });
+            let disk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(LspError::cancelled()),
+                () = sleep_until(deadline) => break,
+                res = handle => res.unwrap_or(ReconcileDisk::Skip),
+            };
+            match disk {
+                ReconcileDisk::Skip => {}
+                ReconcileDisk::Close => {
                     documents.remove(&other_uri);
                     self.diagnostics
                         .lock()
@@ -682,58 +763,55 @@ impl Server {
                         .await;
                     workspace_changed = true;
                 }
-                Ok(meta) => {
-                    let cur_len = Some(meta.len());
-                    let cur_mtime = meta.modified().ok();
-                    if cur_len != prev_len || cur_mtime != prev_mtime {
-                        if let Ok(bytes) = std::fs::read(&other_path)
-                            && let Ok(text) = String::from_utf8(bytes)
-                        {
-                            let new_hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-                            if new_hash != prev_hash {
-                                let next_version = prev_version.saturating_add(1);
-                                let other_key = diagnostics_key(&other_uri);
-                                let rev = self.cached_diagnostics_rev(&other_key);
-                                let sync_time = Instant::now();
-                                if self
-                                    .notify_before(
-                                        "textDocument/didChange",
-                                        json!({
-                                            "textDocument": { "uri": other_uri, "version": next_version },
-                                            "contentChanges": [{ "text": text }],
-                                        }),
-                                        Some(deadline),
-                                    )
-                                    .await
-                                    .is_ok()
-                                {
-                                    // Notify didSave too so checkOnSave servers
-                                    // (e.g. rust-analyzer) re-run cross-file checks.
-                                    let _ = self
-                                        .notify_before(
-                                            "textDocument/didSave",
-                                            json!({
-                                                "textDocument": { "uri": other_uri },
-                                                "text": text,
-                                            }),
-                                            Some(deadline),
-                                        )
-                                        .await;
-                                    if let Some(doc) = documents.get_mut(&other_uri) {
-                                        doc.version = next_version;
-                                        doc.hash = new_hash;
-                                        doc.synced_at_rev = rev;
-                                        doc.synced_at_time = sync_time;
-                                        doc.disk_len = cur_len;
-                                        doc.disk_mtime = cur_mtime;
-                                    }
-                                    workspace_changed = true;
-                                }
-                            } else if let Some(doc) = documents.get_mut(&other_uri) {
-                                doc.disk_len = cur_len;
-                                doc.disk_mtime = cur_mtime;
-                            }
+                ReconcileDisk::Unchanged { len, mtime } => {
+                    if let Some(doc) = documents.get_mut(&other_uri) {
+                        doc.disk_len = len;
+                        doc.disk_mtime = mtime;
+                    }
+                }
+                ReconcileDisk::Changed {
+                    text,
+                    hash: new_hash,
+                    len: cur_len,
+                    mtime: cur_mtime,
+                } => {
+                    let next_version = prev_version.saturating_add(1);
+                    let other_key = diagnostics_key(&other_uri);
+                    let rev = self.cached_diagnostics_rev(&other_key);
+                    let sync_time = Instant::now();
+                    if self
+                        .notify_before(
+                            "textDocument/didChange",
+                            json!({
+                                "textDocument": { "uri": other_uri, "version": next_version },
+                                "contentChanges": [{ "text": text }],
+                            }),
+                            Some(deadline),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        // Notify didSave too so checkOnSave servers
+                        // (e.g. rust-analyzer) re-run cross-file checks.
+                        let _ = self
+                            .notify_before(
+                                "textDocument/didSave",
+                                json!({
+                                    "textDocument": { "uri": other_uri },
+                                    "text": text,
+                                }),
+                                Some(deadline),
+                            )
+                            .await;
+                        if let Some(doc) = documents.get_mut(&other_uri) {
+                            doc.version = next_version;
+                            doc.hash = new_hash;
+                            doc.synced_at_rev = rev;
+                            doc.synced_at_time = sync_time;
+                            doc.disk_len = cur_len;
+                            doc.disk_mtime = cur_mtime;
                         }
+                        workspace_changed = true;
                     }
                 }
             }
@@ -1581,12 +1659,25 @@ fn parse_workspace_symbol(item: &Value) -> Option<WorkspaceSymbol> {
 
 /// Normalizes a file URI to a canonical string key so percent-encoding case
 /// differences (`%E4` from Rust's `url` vs `%e4` from `vscode-uri` servers)
-/// always match for CJK and space-containing workspace paths.
+/// and Windows drive-letter casing / `\\?\` verbatim prefixes always match.
 fn diagnostics_key(uri: &str) -> String {
     if let Ok(parsed) = Url::parse(uri)
         && let Ok(path) = parsed.to_file_path()
     {
-        return path.to_string_lossy().into_owned();
+        let raw = path.to_string_lossy();
+        let trimmed = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_owned))
+            .unwrap_or_else(|| raw.into_owned());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            return trimmed.to_lowercase();
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            return trimmed;
+        }
     }
     uri.to_owned()
 }

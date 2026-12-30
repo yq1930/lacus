@@ -1030,6 +1030,9 @@ struct Request {
     approvals_open: bool,
     /// Settlement decided by the leader side instead of the member's work.
     settle: Option<CollaborationOutcome>,
+    /// Cancels an in-flight transient retry backoff sleep when the leader
+    /// cancels or closes the member.
+    cancel_retry: CancellationToken,
     done: watch::Sender<bool>,
 }
 #[derive(Default)]
@@ -2146,6 +2149,9 @@ impl CollaborationSession {
                     .collaboration
                     .member(&self.session_id, &data.agent_id, &data.session_id)
                     .await?;
+                if let Some(req) = self.state.lock().unwrap().requests.get(&data.session_id) {
+                    req.cancel_retry.cancel();
+                }
                 let _ = peer.session.stop("main", CANCELLED.into()).await;
                 Ok(delivered(&peer, None, Some(cancel)))
             }
@@ -2154,6 +2160,9 @@ impl CollaborationSession {
                     .collaboration
                     .member(&self.session_id, &data.agent_id, &data.session_id)
                     .await?;
+                if let Some(req) = self.state.lock().unwrap().requests.get(&data.session_id) {
+                    req.cancel_retry.cancel();
+                }
                 let working = self.in_flight(&data.session_id);
                 let _ = peer.session.stop("main", CANCELLED.into()).await;
                 if let Some(mut done) = working {
@@ -2310,6 +2319,7 @@ impl CollaborationSession {
                     input_seq: 0,
                     approvals_open: true,
                     settle: None,
+                    cancel_retry: CancellationToken::new(),
                     done: watch::channel(false).0,
                 },
             );
@@ -2466,6 +2476,7 @@ impl CollaborationSession {
         };
         let session = request.session.clone();
         let mut min_seq = request.input_seq;
+        let cancel_retry = request.cancel_retry.clone();
         let member = member.clone();
         let op_id = data.op_event_id.clone();
         let abort = branch.abort.clone();
@@ -2496,6 +2507,7 @@ impl CollaborationSession {
                             if let Ok(cutoff) = result
                                 && member_retries < MAX_TRANSIENT_MEMBER_RETRIES
                                 && !abort.is_cancelled()
+                                && !cancel_retry.is_cancelled()
                                 && !session.is_closing()
                                 && this
                                     .state
@@ -2520,7 +2532,15 @@ impl CollaborationSession {
                                     "Subagent turn hit transient error; auto-retrying"
                                 );
                                 tokio::select! {
+                                    biased;
                                     _ = abort.cancelled() => return,
+                                    _ = cancel_retry.cancelled() => {
+                                        if let Some(req) = this.state.lock().unwrap().requests.get_mut(&member) {
+                                            req.settle.get_or_insert(CollaborationOutcome::Cancelled {
+                                                reason: CANCELLED.into(),
+                                            });
+                                        }
+                                    }
                                     _ = tokio::time::sleep(delay) => {}
                                 }
                                 // Re-verify cancellation/settlement after backoff sleep so a
@@ -2530,7 +2550,8 @@ impl CollaborationSession {
                                 if abort.is_cancelled() {
                                     return;
                                 }
-                                let can_retry = !session.is_closing()
+                                let can_retry = !cancel_retry.is_cancelled()
+                                    && !session.is_closing()
                                     && this
                                         .state
                                         .lock()
@@ -2551,6 +2572,19 @@ impl CollaborationSession {
                                         min_seq = retried.sequence;
                                         last_seq = session.sequence("main").unwrap_or(retried.sequence);
                                         last_progress = std::time::Instant::now();
+                                        if cancel_retry.is_cancelled() || abort.is_cancelled() {
+                                            if cancel_retry.is_cancelled()
+                                                && let Some(req) =
+                                                    this.state.lock().unwrap().requests.get_mut(&member)
+                                            {
+                                                req.settle.get_or_insert(
+                                                    CollaborationOutcome::Cancelled {
+                                                        reason: CANCELLED.into(),
+                                                    },
+                                                );
+                                            }
+                                            let _ = session.stop("main", CANCELLED.into()).await;
+                                        }
                                         continue 'watch_member;
                                     }
                                 }

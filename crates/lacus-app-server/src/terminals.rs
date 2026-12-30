@@ -267,11 +267,17 @@ struct OpenState {
     terminals: HashMap<String, Arc<Terminal>>,
     closed: bool,
     pending_opens: usize,
+    next_open_token: u64,
+    /// Tracks in-flight `start()` calls by `(token -> (owner, cancelled))` so
+    /// `close_owned(owner)` cancels concurrent opens whose PTY spawn has not
+    /// inserted into `terminals` yet.
+    in_flight_opens: HashMap<u64, (String, bool)>,
 }
 
 struct OpenReservation<'a> {
     open: &'a Mutex<OpenState>,
     drained: &'a Notify,
+    token: u64,
     active: bool,
 }
 
@@ -282,6 +288,7 @@ impl Drop for OpenReservation<'_> {
                 .open
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight_opens.remove(&self.token);
             state.pending_opens = state.pending_opens.saturating_sub(1);
             if state.pending_opens == 0 {
                 self.drained.notify_waiters();
@@ -348,7 +355,7 @@ impl Terminals {
             .ok_or_else(unknown)
     }
 
-    fn reserve(&self) -> Result<OpenReservation<'_>, RpcError> {
+    fn reserve(&self, owner: &str) -> Result<OpenReservation<'_>, RpcError> {
         let mut state = self.open.lock().unwrap();
         if state.closed {
             return Err(closed());
@@ -361,9 +368,13 @@ impl Terminals {
             ));
         }
         state.pending_opens += 1;
+        state.next_open_token = state.next_open_token.wrapping_add(1);
+        let token = state.next_open_token;
+        state.in_flight_opens.insert(token, (owner.to_owned(), false));
         Ok(OpenReservation {
             open: &self.open,
             drained: &self.drained,
+            token,
             active: true,
         })
     }
@@ -407,7 +418,7 @@ impl Terminals {
         {
             return Err(RpcError::invalid("title must be 1 to 100 characters"));
         }
-        let mut reservation = self.reserve()?;
+        let mut reservation = self.reserve(&request.owner)?;
         struct SpawnCancelGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
         impl SpawnCancelGuard {
             fn disarm(&mut self) {
@@ -489,7 +500,11 @@ impl Terminals {
         let id = uuid::Uuid::new_v4().to_string();
         let was_closed = {
             let mut state = self.open.lock().unwrap();
-            if state.closed {
+            let owner_cancelled = state
+                .in_flight_opens
+                .remove(&reservation.token)
+                .is_some_and(|(_, cancelled)| cancelled);
+            if state.closed || owner_cancelled {
                 true
             } else {
                 state.terminals.insert(id.clone(), terminal.clone());
@@ -630,6 +645,32 @@ impl Terminals {
             .ok_or_else(unknown)?;
         terminal.end().await;
         reply(json!({}))
+    }
+
+    pub(crate) async fn close_owned(&self, owner: &str) {
+        let owned: Vec<Arc<Terminal>> = {
+            let mut state = self
+                .open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (open_owner, cancelled) in state.in_flight_opens.values_mut() {
+                if open_owner == owner {
+                    *cancelled = true;
+                }
+            }
+            let ids: Vec<String> = state
+                .terminals
+                .iter()
+                .filter(|(_, terminal)| terminal.owner == owner)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.terminals.remove(&id))
+                .collect()
+        };
+        for terminal in owned {
+            terminal.end().await;
+        }
     }
 
     async fn close_all(&self) {
@@ -853,6 +894,14 @@ impl DynPlugin for TerminalsPlugin {
             ctx.effect(move || async move {
                 owner.close_all().await;
                 Ok(())
+            })?;
+            let deleted_terminals = terminals.clone();
+            ctx.on::<crate::agents::SessionDeleted>(move |event, _| {
+                let terminals = deleted_terminals.clone();
+                async move {
+                    terminals.close_owned(&event.session_id).await;
+                    Ok(None)
+                }
             })?;
             ctx.provide_at(
                 self.names.clone(),

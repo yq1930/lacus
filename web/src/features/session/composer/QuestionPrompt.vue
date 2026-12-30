@@ -206,8 +206,10 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
+let active = false
+
 function attach(): void {
-  if (listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  if (!active || listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
   window.addEventListener("keydown", onKeydown)
   listening = true
 }
@@ -219,11 +221,18 @@ function detach(): void {
 }
 
 onMounted(() => {
+  active = true
   attach()
   if (props.keyboard === true) takeFocus(card.value)
 })
-onActivated(attach)
-onDeactivated(detach)
+onActivated(() => {
+  active = true
+  attach()
+})
+onDeactivated(() => {
+  active = false
+  detach()
+})
 watch(() => props.keyboard, (keyboard) => { if (keyboard === false) detach(); else attach() })
 // The next question replaces the controls focus was on; it moves to that question's choice, or its first option.
 watch(step, () => {
@@ -243,6 +252,7 @@ watch(step, () => {
 })
 onBeforeUnmount(() => {
   unmounted = true
+  active = false
   detach()
   const { branchId, requestId, callId } = props.question
   if (chat.views[props.sessionId]?.questions.some((ask) => ask.branchId === branchId && ask.requestId === requestId && ask.callId === callId) !== true) drafts.forget(draftKey.value)
@@ -352,7 +362,7 @@ async function send(decline: boolean): Promise<void> {
   error.value = ""
   try {
     await chat.answerQuestion(props.sessionId, props.question, decline ? undefined : answers())
-    if (!unmounted && draftKey.value === key) target.sent = true
+    target.sent = true
   } catch (cause) {
     if (!unmounted && draftKey.value === key) {
       error.value = cause instanceof RpcError && cause.appError === "question_not_pending" ? t("question.notPending") : cause instanceof Error && cause.message ? cause.message : t("question.failed")

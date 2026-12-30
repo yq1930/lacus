@@ -10,7 +10,7 @@ use quick_xml::{
 };
 use std::{
     collections::HashMap,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek},
     sync::Arc,
 };
 
@@ -95,7 +95,14 @@ pub fn office_extension(bytes: &[u8]) -> Option<&'static str> {
     if !bytes.starts_with(ZIP_MAGIC) {
         return None;
     }
-    let main = Package::open(bytes)
+    office_extension_from_reader(Cursor::new(bytes))
+}
+
+/// Sniffs whether a seekable ZIP stream is an Office Open XML package by
+/// reading only the ZIP Central Directory and `_rels/.rels` (bounded by
+/// `RELS_MAX_BYTES`), avoiding full-file allocation for non-Office ZIP archives.
+pub(super) fn office_extension_from_reader<R: Read + Seek>(reader: R) -> Option<&'static str> {
+    let main = Package::open_reader(reader)
         .ok()?
         .related("", "officeDocument")
         .ok()??;
@@ -117,15 +124,21 @@ pub(super) fn extract(office: Office, bytes: &[u8]) -> Result<OfficeText, String
     }
 }
 
-struct Package<'a> {
-    archive: zip::ZipArchive<Cursor<&'a [u8]>>,
+struct Package<R: Read + Seek> {
+    archive: zip::ZipArchive<R>,
     inflated: u64,
 }
 
-impl<'a> Package<'a> {
+impl<'a> Package<Cursor<&'a [u8]>> {
     fn open(bytes: &'a [u8]) -> Result<Self, String> {
-        let archive = zip::ZipArchive::new(Cursor::new(bytes))
-            .map_err(|_| "it is not a valid Office file".to_owned())?;
+        Self::open_reader(Cursor::new(bytes))
+    }
+}
+
+impl<R: Read + Seek> Package<R> {
+    fn open_reader(reader: R) -> Result<Self, String> {
+        let archive =
+            zip::ZipArchive::new(reader).map_err(|_| "it is not a valid Office file".to_owned())?;
         Ok(Self {
             archive,
             inflated: 0,
@@ -517,7 +530,7 @@ struct Shape {
     item: Option<(String, usize)>,
 }
 
-fn word(package: &mut Package<'_>) -> Result<OfficeText, String> {
+fn word(package: &mut Package<Cursor<&[u8]>>) -> Result<OfficeText, String> {
     let document = package.main_part("word/document.xml")?;
     let xml = package
         .part(&document)?
@@ -772,7 +785,7 @@ struct WordStyle {
 
 /// Paragraph styles by id that make a heading or a list item.
 fn word_styles(
-    package: &mut Package<'_>,
+    package: &mut Package<Cursor<&[u8]>>,
     part: &str,
 ) -> Result<HashMap<String, WordStyle>, String> {
     let mut styles = HashMap::new();
@@ -857,7 +870,7 @@ struct Numbering {
 }
 
 impl Numbering {
-    fn read(package: &mut Package<'_>, part: &str) -> Result<Self, String> {
+    fn read(package: &mut Package<Cursor<&[u8]>>, part: &str) -> Result<Self, String> {
         let mut numbering = Self::default();
         let Some(xml) = package.part(part)? else {
             return Ok(numbering);
@@ -1153,7 +1166,7 @@ fn chinese(value: u64) -> String {
     text
 }
 
-fn excel(package: &mut Package<'_>) -> Result<OfficeText, String> {
+fn excel(package: &mut Package<Cursor<&[u8]>>) -> Result<OfficeText, String> {
     let workbook = package.main_part("xl/workbook.xml")?;
     let xml = package
         .part(&workbook)?
@@ -1404,7 +1417,7 @@ fn sheet_rows(
     Ok((rows, truncated))
 }
 
-fn shared_strings(package: &mut Package<'_>, part: &str) -> Result<Vec<Arc<str>>, String> {
+fn shared_strings(package: &mut Package<Cursor<&[u8]>>, part: &str) -> Result<Vec<Arc<str>>, String> {
     let mut strings: Vec<String> = Vec::new();
     let Some(xml) = package.part(part)? else {
         return Ok(Vec::new());
@@ -1446,7 +1459,7 @@ enum Clock {
 }
 
 /// How each cell style (`s`, an index into `cellXfs`) shows a number.
-fn clock_styles(package: &mut Package<'_>, part: &str) -> Result<Vec<Clock>, String> {
+fn clock_styles(package: &mut Package<Cursor<&[u8]>>, part: &str) -> Result<Vec<Clock>, String> {
     let mut styles = Vec::new();
     let Some(xml) = package.part(part)? else {
         return Ok(styles);
@@ -1618,7 +1631,7 @@ fn column_name(mut column: usize) -> String {
     name.iter().rev().collect()
 }
 
-fn powerpoint(package: &mut Package<'_>) -> Result<OfficeText, String> {
+fn powerpoint(package: &mut Package<Cursor<&[u8]>>) -> Result<OfficeText, String> {
     let presentation = package.main_part("ppt/presentation.xml")?;
     let xml = package
         .part(&presentation)?

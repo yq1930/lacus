@@ -1428,7 +1428,36 @@ impl AgentLoop {
                                 &source.request,
                                 turn.consecutive_max_tokens_retries,
                             );
-                            if request.calls.is_empty() && request.started.is_empty() && !request.has_text {
+                            if request.calls.is_empty()
+                                && request.started.is_empty()
+                                && !request.has_text
+                                && source.recovery.is_some()
+                            {
+                                // The previous request already ran compaction recovery;
+                                // never reuse its stale `source` (which still carries
+                                // `recovery: Some(...)` and pre-compaction `through`).
+                                // Rebuild cleanly from `event.sequence` only when we can
+                                // actually escalate `max_tokens` or step down reasoning.
+                                let can_step_down = next_max.is_none()
+                                    && step_down_request_reasoning(
+                                        &mut (*source.request).clone(),
+                                    );
+                                if next_max.is_some() || can_step_down {
+                                    turn.max_tokens_override = next_max;
+                                    if can_step_down {
+                                        turn.reasoning_step_downs =
+                                            turn.reasoning_step_downs.saturating_add(1).min(2);
+                                    }
+                                    turn.consecutive_max_tokens_retries += 1;
+                                    turn.total_max_tokens_retries += 1;
+                                    self.binding.release(&request.id);
+                                    self.next_model(turn, None, event.sequence)?;
+                                    recovered = true;
+                                }
+                            } else if request.calls.is_empty()
+                                && request.started.is_empty()
+                                && !request.has_text
+                            {
                                 if let Some(next_max) = next_max {
                                     let req = Arc::make_mut(&mut source.request);
                                     req.config.get_or_insert_default().max_tokens = Some(next_max);
@@ -1657,6 +1686,8 @@ impl AgentLoop {
 const LOOP_GUARD_WINDOW: usize = 20;
 const LOOP_GUARD_HINT_FAILURES: usize = 2;
 const LOOP_GUARD_TARGET_HINT_FAILURES: usize = 3;
+const LOOP_GUARD_PRECONDITION_HINT_FAILURES: usize = 2;
+const LOOP_GUARD_PRECONDITION_STOP_FAILURES: usize = 4;
 const LOOP_GUARD_STOP_FAILURES: usize = 4;
 const LOOP_GUARD_HARD_STOP_FAILURES: usize = 6;
 const LOOP_GUARD_CROSS_TOOL_FAILURES: usize = 3;
@@ -1667,11 +1698,12 @@ const LOOP_TARGET_KEY_CHARS: usize = 120;
 
 /// The recent tool calls of one branch's running loop, used to detect retry
 /// spirals, cross-tool edit↔exec stagnation, and pre-execution hard circuit-breaks.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LoopGuard {
     recent: VecDeque<LoopRecord>,
 }
 
+#[derive(Clone)]
 struct LoopRecord {
     tool: String,
     args: String,
@@ -1684,6 +1716,18 @@ struct LoopRecord {
 
 fn is_shell_tool(name: &str) -> bool {
     matches!(name, "exec" | "execute")
+}
+
+fn is_file_precondition_error(error_head: &str) -> bool {
+    matches!(
+        error_head,
+        "code:text_binding_required" | "code:file_modified_since_read"
+    )
+}
+
+fn is_synthetic_loop_skip(body_text: &str) -> bool {
+    body_text.starts_with("[LOOP_GUARD] Circuit-breaker blocked ")
+        || body_text.starts_with("Skipped: an earlier edit/write to ")
 }
 
 fn shares_target(a: &[String], b: &[String]) -> bool {
@@ -1782,7 +1826,82 @@ impl LoopGuard {
                 call.name
             ));
         }
+        if matches!(call.name.as_str(), "edit" | "write") {
+            let mut precondition_failures = 0usize;
+            for record in self.recent.iter().rev() {
+                if !record.is_error && matches!(record.tool.as_str(), "read" | "edit" | "write") {
+                    break;
+                }
+                if record.is_error
+                    && matches!(record.tool.as_str(), "edit" | "write")
+                    && is_file_precondition_error(&record.error_head)
+                {
+                    precondition_failures += 1;
+                }
+            }
+            if precondition_failures >= LOOP_GUARD_PRECONDITION_STOP_FAILURES {
+                return Some(format!(
+                    "[LOOP_GUARD] Circuit-breaker blocked `{}` before execution: {precondition_failures} recent `edit`/`write` calls failed because the target files were not read (or changed since last read). Call the `read` tool first (you can pass `paths: [...]` to read multiple files in one call; `grep`/`glob`/`exec` do not establish a file binding) before calling `{}` again.",
+                    call.name, call.name
+                ));
+            }
+        }
         None
+    }
+
+    /// Records a single completed call into the guard's sliding window without
+    /// mutating the result, used inside a batch so earlier waves (e.g. a
+    /// successful `read`) can clear circuit-breakers for later waves in the
+    /// same batch.
+    pub(crate) fn record_outcome(&mut self, call: &ToolCall, item: &ToolCallResult) {
+        let is_error = item.result.is_error == Some(true);
+        let body_text = result_text(&item.result.content);
+        if is_error && is_synthetic_loop_skip(&body_text) {
+            return;
+        }
+        let args = hash_text(&canonical_args(&call.input));
+        let target_keys = extract_target_keys(&call.input);
+        let error_head = if is_error {
+            item.result
+                .structured_content
+                .as_ref()
+                .and_then(|map| map.get("code"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|code| !code.trim().is_empty())
+                .map(|code| format!("code:{code}"))
+                .unwrap_or_else(|| normalized_error_head(&body_text))
+        } else {
+            String::new()
+        };
+        let zero_progress = if !is_error {
+            if matches!(call.name.as_str(), "grep" | "glob")
+                && (body_text.starts_with("Matched 0 ")
+                    || body_text.starts_with("0 files")
+                    || body_text.trim() == "No files matched.")
+            {
+                Some("empty_search")
+            } else if call.name == "read" && body_text.starts_with("[Unchanged since previous read")
+            {
+                Some("unchanged_read")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let output = hash_text(&serde_json::to_string(&item.result.content).unwrap_or_default());
+        self.recent.push_back(LoopRecord {
+            tool: call.name.clone(),
+            args,
+            target_keys,
+            is_error,
+            error_head,
+            output,
+            zero_progress,
+        });
+        if self.recent.len() > LOOP_GUARD_WINDOW {
+            self.recent.pop_front();
+        }
     }
 
     pub(crate) fn apply_batch(&mut self, calls: &[ToolCall], results: &mut [ToolCallResult]) {
@@ -1792,10 +1911,10 @@ impl LoopGuard {
             };
             let is_error = item.result.is_error == Some(true);
             let body_text = result_text(&item.result.content);
-            // Never feed synthetic circuit-breaker blocks back into `self.recent`:
-            // doing so would overwrite `last_error.error_head` with the synthetic
-            // banner and let every alternating retry bypass the breaker.
-            if is_error && body_text.starts_with("[LOOP_GUARD] Circuit-breaker blocked ") {
+            // Never feed synthetic circuit-breaker blocks or batch-skip stubs
+            // back into `self.recent`: doing so overwrites `last_error.error_head`
+            // and breaks repeated-failure tracking.
+            if is_error && is_synthetic_loop_skip(&body_text) {
                 continue;
             }
             let args = hash_text(&canonical_args(&call.input));
@@ -1938,6 +2057,28 @@ impl LoopGuard {
                 0
             };
             let exact_failures = consec_failures.max(window_exact_failures);
+            let cross_target_precondition_failures = if is_error
+                && matches!(call.name.as_str(), "edit" | "write")
+                && is_file_precondition_error(&error_head)
+            {
+                let mut count = 1usize;
+                for record in self.recent.iter().rev() {
+                    if !record.is_error
+                        && matches!(record.tool.as_str(), "read" | "edit" | "write")
+                    {
+                        break;
+                    }
+                    if record.is_error
+                        && matches!(record.tool.as_str(), "edit" | "write")
+                        && is_file_precondition_error(&record.error_head)
+                    {
+                        count += 1;
+                    }
+                }
+                count
+            } else {
+                0
+            };
             let recent_empty_searches = if zero_progress == Some("empty_search") {
                 1 + self
                     .recent
@@ -1982,6 +2123,10 @@ impl LoopGuard {
                     "[LOOP_GUARD] `{}` on `{target_label}` has failed {window_target_failures} times with the same error. Stop retrying minor argument tweaks; re-inspect the target state or explain the blocker to the user.",
                     call.name
                 ))
+            } else if cross_target_precondition_failures >= LOOP_GUARD_PRECONDITION_STOP_FAILURES {
+                Some(format!(
+                    "[LOOP_GUARD] {cross_target_precondition_failures} consecutive `edit`/`write` calls failed without a current file read binding. Stop calling `edit`/`write` immediately; call the `read` tool first (batch multiple files with `paths: [...]`; `grep`/`glob`/`exec` do not establish a binding)."
+                ))
             } else if cross_tool_exec_spiral >= LOOP_GUARD_CROSS_TOOL_FAILURES {
                 Some(format!(
                     "[LOOP_GUARD] Edit-then-exec stagnation detected: `{}` has failed {cross_tool_exec_spiral} times with the same underlying error despite intermediate edits. Pause patching: re-read the full failing symbol, its callers/types, and the complete error trace, form a new root-cause hypothesis, and verify your assumptions before editing again.",
@@ -1994,6 +2139,10 @@ impl LoopGuard {
                 let count = consec_repeats.max(window_repeats);
                 Some(format!(
                     "[LOOP_GUARD] The same tool call returned identical output {count} times. Stop repeating it immediately; change your approach or explain the blocker to the user."
+                ))
+            } else if cross_target_precondition_failures >= LOOP_GUARD_PRECONDITION_HINT_FAILURES {
+                Some(format!(
+                    "[Hint] {cross_target_precondition_failures} recent `edit`/`write` calls failed because the target files were not read first (or changed since last read). Call the `read` tool on all target files (you can pass `paths: [...]` in one call) before issuing further edits; `grep`/`glob`/`exec` do not establish a file binding."
                 ))
             } else if exact_failures >= LOOP_GUARD_HINT_FAILURES {
                 Some(format!(

@@ -1663,8 +1663,19 @@ fn build_pruned_compaction_supplement(
             break;
         }
         let raw = tool_content_all_text(content);
+        let is_known_readonly = paired.is_some_and(|(name, _)| {
+            matches!(name, "read" | "ls" | "view" | "grep" | "glob" | "lsp" | "search")
+        });
         let is_file_mutation = paired.is_some_and(|(name, _)| matches!(name, "edit" | "write"));
-        if is_error != Some(true) && (is_file_mutation || structured_content.is_some()) {
+        let has_mutation_structured = structured_content.is_some_and(|map| {
+            map.contains_key("diff")
+                || map.contains_key("replacementCount")
+                || map.contains_key("bytesWritten")
+        });
+        if is_error != Some(true)
+            && !is_known_readonly
+            && (is_file_mutation || has_mutation_structured)
+        {
             let path = structured_content
                 .and_then(|map| map.get("path").and_then(serde_json::Value::as_str))
                 .or_else(|| {

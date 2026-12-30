@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileDiff, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
@@ -355,7 +355,30 @@ function onFilterKeydown(event: KeyboardEvent): void {
 const requestedChanges = new Set<string>()
 let revealSeq = 0
 let unmounted = false
-onBeforeUnmount(() => { unmounted = true })
+let treeActive = false
+let staleGitChanges = false
+onMounted(() => {
+  treeActive = true
+  if (git.changesAvailable && props.root !== "" && git.changesFor(props.root) === undefined) {
+    void loadGitChanges(props.root)
+  }
+})
+onActivated(() => {
+  treeActive = true
+  if (staleGitChanges) {
+    staleGitChanges = false
+    if (git.changesAvailable && props.root !== "" && git.changesFor(props.root) === undefined) {
+      void loadGitChanges(props.root)
+    }
+  }
+})
+onDeactivated(() => {
+  treeActive = false
+})
+onBeforeUnmount(() => {
+  unmounted = true
+  treeActive = false
+})
 
 /** Reads Git changes on demand (again when `force`), silently leaving non-Git folders uncolored. */
 async function loadGitChanges(root: string, force = false): Promise<void> {
@@ -370,17 +393,32 @@ async function loadGitChanges(root: string, force = false): Promise<void> {
   }
 }
 
+const changesRevision = computed(() => {
+  const root = props.root
+  return root === "" ? 0 : git.changesRevision[root.replace(/\\/g, "/").replace(/\/+$/, "")] ?? 0
+})
+
 watch(
   () => [props.sessionId, props.root, git.changesAvailable] as const,
   ([, root, available]) => {
-    if (available) void loadGitChanges(root)
+    if (!available || root === "") return
+    if (!treeActive) {
+      staleGitChanges = true
+      return
+    }
+    void loadGitChanges(root)
   },
-  { immediate: true },
 )
 watch(
-  () => git.changesFor(props.root),
-  (changes) => {
-    if (changes === undefined && git.changesAvailable && props.root !== "") void loadGitChanges(props.root)
+  () => [git.changesFor(props.root), changesRevision.value] as const,
+  ([changes]) => {
+    if (changes === undefined && git.changesAvailable && props.root !== "") {
+      if (!treeActive) {
+        staleGitChanges = true
+        return
+      }
+      void loadGitChanges(props.root)
+    }
   },
 )
 

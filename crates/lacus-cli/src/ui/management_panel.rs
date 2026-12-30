@@ -244,6 +244,9 @@ impl ManagementPanel {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.detail.is_some() || self.confirming.is_some() || self.busy {
+            return;
+        }
         self.list.paste(text);
         self.refresh_hint();
     }
@@ -480,8 +483,11 @@ impl ManagementPanel {
                 source: entry.source.clone(),
             });
         }
-        // Space toggles as Enter does, as in `/settings > Execution`.
-        let key = if matches!(key.code, KeyCode::Char(' ')) {
+        // Space toggles as Enter does when the filter is empty, as in `/settings > Execution`.
+        let key = if matches!(key.code, KeyCode::Char(' '))
+            && key.mods.0 == 0
+            && self.list.filter_is_empty()
+        {
             KeyEvent::new(KeyCode::Enter, key.mods)
         } else {
             key

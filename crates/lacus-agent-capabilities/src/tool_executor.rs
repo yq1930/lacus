@@ -446,24 +446,12 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 }
                                             }
                                         }
-                                        let prechecked: Vec<Option<String>> = {
+                                        let mut batch_guard = {
                                             let state = worker.state.lock().unwrap();
-                                            batch
-                                                .calls
-                                                .iter()
-                                                .map(|call| state.guard.precheck(call))
-                                                .collect()
+                                            state.guard.clone()
                                         };
                                         let mut ordered: Vec<Option<ToolCallResult>> =
                                             vec![None; count];
-                                        for (idx, blocked) in prechecked.iter().enumerate() {
-                                            if let Some(reason) = blocked {
-                                                ordered[idx] = Some(ToolCallResult {
-                                                    call_id: batch.calls[idx].id.clone(),
-                                                    result: ToolResult::error(reason.clone()),
-                                                });
-                                            }
-                                        }
                                         let mut errors = Vec::new();
                                         let mut failed_write_paths: std::collections::HashSet<String> =
                                             std::collections::HashSet::new();
@@ -488,6 +476,23 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 index += 1;
                                                 continue;
                                             }
+                                            if let Some(reason) =
+                                                batch_guard.precheck(&batch.calls[index])
+                                            {
+                                                if let Some((key, _)) = batch_write_target(
+                                                    &batch.calls[index],
+                                                    workspace.as_deref(),
+                                                    home.as_deref(),
+                                                ) {
+                                                    failed_write_paths.insert(key);
+                                                }
+                                                ordered[index] = Some(ToolCallResult {
+                                                    call_id: batch.calls[index].id.clone(),
+                                                    result: ToolResult::error(reason),
+                                                });
+                                                index += 1;
+                                                continue;
+                                            }
                                             let next_stop = (index..count)
                                                 .find(|&i| {
                                                     ordered[i].is_some()
@@ -499,6 +504,10 @@ impl DynPlugin for ToolExecutorPlugin {
                                                         .is_some_and(|(key, _)| {
                                                             failed_write_paths.contains(&key)
                                                         })
+                                                        || (i > index
+                                                            && batch_guard
+                                                                .precheck(&batch.calls[i])
+                                                                .is_some())
                                                 })
                                                 .unwrap_or(count);
                                             if let Some((segment, limit)) =
@@ -541,6 +550,14 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     ordered[call_index] = Some(result);
                                                     errors.extend(failures);
                                                 }
+                                                for call_index in index..(index + len) {
+                                                    if let Some(res) = ordered[call_index].as_ref() {
+                                                        batch_guard.record_outcome(
+                                                            &batch.calls[call_index],
+                                                            res,
+                                                        );
+                                                    }
+                                                }
                                                 index += len;
                                             } else {
                                                 let call = batch.calls[index].clone();
@@ -561,6 +578,10 @@ impl DynPlugin for ToolExecutorPlugin {
                                                 {
                                                     failed_write_paths.insert(key);
                                                 }
+                                                batch_guard.record_outcome(
+                                                    &batch.calls[call_index],
+                                                    &result,
+                                                );
                                                 ordered[call_index] = Some(result);
                                                 errors.extend(failures);
                                                 index += 1;

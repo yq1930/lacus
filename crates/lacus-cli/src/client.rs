@@ -363,23 +363,35 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
         },
     };
     match Client::open(&connection, false).await {
-        Ok(mut client) => {
-            let version = client.hello().await?;
-            let different_version =
-                start && server.embedded && version != env!("CARGO_PKG_VERSION");
-            let different_executable = start
-                && server.embedded
-                && desktop_managed
-                && !executable_matches(binary, client.executable(), client.executable_identity());
-            if !different_version && !different_executable {
-                let _ = std::fs::remove_file(&startup_note);
-                return Ok(Some(client));
+        Ok(mut client) => match client.hello().await {
+            Ok(version) => {
+                let different_version =
+                    start && server.embedded && version != env!("CARGO_PKG_VERSION");
+                let different_executable = start
+                    && server.embedded
+                    && desktop_managed
+                    && !executable_matches(
+                        binary,
+                        client.executable(),
+                        client.executable_identity(),
+                    );
+                if !different_version && !different_executable {
+                    let _ = std::fs::remove_file(&startup_note);
+                    return Ok(Some(client));
+                }
+                // Fall through to the serialized `acquire_start_lock` path before
+                // shutting down or replacing an outdated daemon so concurrent CLI
+                // processes do not race `shutdown` against a freshly launched one.
+                drop(client);
             }
-            // Fall through to the serialized `acquire_start_lock` path before
-            // shutting down or replacing an outdated daemon so concurrent CLI
-            // processes do not race `shutdown` against a freshly launched one.
-            drop(client);
-        }
+            Err(error) if start && is_hello_disconnect(&error) => {
+                // The existing daemon closed the socket mid-handshake (e.g. a
+                // concurrent CLI is restarting it). Fall through to the
+                // serialized lock path instead of aborting this CLI call.
+                drop(client);
+            }
+            Err(error) => return Err(error),
+        },
         Err(error) if missing(&error) => {}
         Err(error) => return Err(error.into()),
     }
@@ -390,21 +402,36 @@ pub async fn connect_inner(options: &Options, start: bool) -> Result<Option<Clie
     // whether a winner daemon is already serving before spawning another one.
     #[cfg(unix)]
     let _start_lock = acquire_start_lock(&native_home).await;
-    match Client::open(&connection, false).await {
-        Ok(mut client) => {
-            let version = client.hello().await?;
-            let different_version = server.embedded && version != env!("CARGO_PKG_VERSION");
-            let different_executable = server.embedded
-                && desktop_managed
-                && !executable_matches(binary, client.executable(), client.executable_identity());
-            if !different_version && !different_executable {
-                let _ = std::fs::remove_file(&startup_note);
-                return Ok(Some(client));
-            }
-            shutdown(client).await?;
+    const HELLO_DISCONNECT_RETRIES: usize = 20;
+    for attempt in 0..=HELLO_DISCONNECT_RETRIES {
+        match Client::open(&connection, false).await {
+            Ok(mut client) => match client.hello().await {
+                Ok(version) => {
+                    let different_version =
+                        server.embedded && version != env!("CARGO_PKG_VERSION");
+                    let different_executable = server.embedded
+                        && desktop_managed
+                        && !executable_matches(
+                            binary,
+                            client.executable(),
+                            client.executable_identity(),
+                        );
+                    if !different_version && !different_executable {
+                        let _ = std::fs::remove_file(&startup_note);
+                        return Ok(Some(client));
+                    }
+                    shutdown(client).await?;
+                    break;
+                }
+                Err(error) if is_hello_disconnect(&error) && attempt < HELLO_DISCONNECT_RETRIES => {
+                    drop(client);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if missing(&error) => break,
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if missing(&error) => {}
-        Err(error) => return Err(error.into()),
     }
     if !binary.is_file() {
         return Err(if server.embedded {
@@ -608,6 +635,17 @@ fn missing(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
     ) || cfg!(windows) && error.raw_os_error() == Some(231)
+}
+
+fn is_hello_disconnect(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io_err| {
+        matches!(
+            io_err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+        )
+    })
 }
 
 #[cfg(test)]

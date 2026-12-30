@@ -1020,9 +1020,11 @@ struct SessionState {
     settings: Arc<SettingsService>,
     cwd: String,
     servers: Arc<Mutex<HashMap<(String, PathBuf), ServerSlot>>>,
-    /// Negative cache of extensions whose background warmup found no usable LSP
-    /// server, preventing repeated spawn attempts on every single edit.
-    unavailable_warmup: Mutex<HashMap<String, Instant>>,
+    /// Negative cache of `(extension, project_root)` pairs whose background
+    /// warmup found no usable LSP server, preventing repeated spawn attempts on
+    /// every single edit while allowing sibling monorepo packages with local
+    /// language servers to warm up independently.
+    unavailable_warmup: Mutex<HashMap<(String, PathBuf), Instant>>,
     closing: CancellationToken,
     inflight: TaskTracker,
 }
@@ -1349,11 +1351,12 @@ impl SessionState {
             });
 
         if !has_matching_warm {
+            let warmup_key = (extension.clone(), project_root.clone());
             let recently_unavailable = self
                 .unavailable_warmup
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .get(&extension)
+                .get(&warmup_key)
                 .is_some_and(|at| at.elapsed() < WARMUP_NEGATIVE_TTL);
             if !recently_unavailable {
                 // Silently warm up a matching installed LSP server in the background
@@ -1492,11 +1495,12 @@ impl SessionState {
         let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
             return;
         };
+        let warmup_key = (extension.to_owned(), root.to_path_buf());
         let Ok(Some((id, config))) = select_in_root(document, &plugins.document, extension, Some(root)) else {
             self.unavailable_warmup
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(extension.to_owned(), Instant::now());
+                .insert(warmup_key, Instant::now());
             return;
         };
         let slot_key = (id.clone(), root.to_path_buf());
@@ -1536,14 +1540,14 @@ impl SessionState {
                     self.unavailable_warmup
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .insert(extension.to_owned(), Instant::now());
+                        .insert(warmup_key, Instant::now());
                 }
             }
             Err(_) => {
                 self.unavailable_warmup
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(extension.to_owned(), Instant::now());
+                    .insert(warmup_key, Instant::now());
             }
         }
     }
@@ -2048,8 +2052,8 @@ fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String 
                 .ok()
                 .and_then(|url| url.to_file_path().ok())
                 .map(|path| {
-                    path.strip_prefix(root)
-                        .unwrap_or(&path)
+                    strip_root_prefix(&path, root)
+                        .unwrap_or_else(|| strip_verbatim_prefix(&path))
                         .to_string_lossy()
                         .replace('\\', "/")
                 })
@@ -2172,7 +2176,7 @@ fn listing(locations: &[Location], root: &Path) -> String {
             Url::parse(&location.uri)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
-                .filter(|p| p.starts_with(root))
+                .filter(|p| strip_root_prefix(p, root).is_some())
                 .and_then(|file_path| {
                     let lines_opt = file_cache.entry(file_path.clone()).or_insert_with(|| {
                         let meta = std::fs::metadata(&file_path).ok()?;
@@ -2216,15 +2220,60 @@ fn listing(locations: &[Location], root: &Path) -> String {
     lines.join("\n")
 }
 
+/// Strips the Windows extended-length verbatim prefix (`\\?\` or `\\?\UNC\`)
+/// so paths from `fs::canonicalize` compare cleanly against `Url::to_file_path`.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Strips `root` from `path` even when `root` came from Windows `canonicalize`
+/// (`\\?\C:\...`) and `path` came from an LSP URI (`C:\...` or `c:\...`).
+fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    let clean_path = strip_verbatim_prefix(path);
+    let clean_root = strip_verbatim_prefix(root);
+    if let Ok(rel) = clean_path.strip_prefix(&clean_root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let path_comps: Vec<Component<'_>> = clean_path.components().collect();
+        let root_comps: Vec<Component<'_>> = clean_root.components().collect();
+        if path_comps.len() >= root_comps.len()
+            && path_comps
+                .iter()
+                .zip(root_comps.iter())
+                .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+        {
+            let mut rel = PathBuf::new();
+            for comp in &path_comps[root_comps.len()..] {
+                rel.push(comp.as_os_str());
+            }
+            return Some(rel);
+        }
+    }
+    None
+}
+
 /// A `file:` URI as a workspace-relative or absolute path; any other URI
 /// as it is.
 fn shown(uri: &str, root: &Path) -> String {
     let Some(path) = Url::parse(uri).ok().and_then(|url| url.to_file_path().ok()) else {
         return uri.to_owned();
     };
-    match path.strip_prefix(root) {
-        Ok(relative) => relative.display().to_string(),
-        Err(_) => path.display().to_string(),
+    match strip_root_prefix(&path, root) {
+        Some(relative) => relative.display().to_string(),
+        None => strip_verbatim_prefix(&path).display().to_string(),
     }
 }
 

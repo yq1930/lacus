@@ -59,9 +59,10 @@ pub(super) static PARSE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
 /// Known binary extensions, refused once the head shows the content is not an
 /// image.
 pub(super) const BINARY_EXTENSIONS: &[&str] = &[
-    "zip", "gz", "tar", "bz2", "xz", "7z", "rar", "exe", "dll", "so", "dylib", "bin", "wasm",
-    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "class", "pyc", "pyo", "o", "obj", "a",
-    "lib", "ttf", "otf", "woff", "woff2", "eot", "ico", "sqlite", "db",
+    "zip", "jar", "war", "ear", "apk", "ipa", "whl", "vsix", "epub", "gz", "tar", "bz2", "xz",
+    "7z", "rar", "exe", "dll", "so", "dylib", "bin", "wasm", "pdf", "doc", "docx", "xls", "xlsx",
+    "ppt", "pptx", "class", "pyc", "pyo", "o", "obj", "a", "lib", "ttf", "otf", "woff", "woff2",
+    "eot", "ico", "sqlite", "db",
 ];
 
 pub(super) fn definition() -> Value {
@@ -1273,9 +1274,12 @@ fn read_text(
             .as_deref()
             .is_some_and(|ext| BINARY_EXTENSIONS.contains(&ext))
     {
-        if let Ok(bytes) = read_all(&mut file, OFFICE_MAX_BYTES, display, cancel)? {
-            if let Some(office) = office::office_extension(&bytes).and_then(Office::from_extension)
-            {
+        let _ = file.seek(SeekFrom::Start(0));
+        if let Some(office) =
+            office::office_extension_from_reader(&mut file).and_then(Office::from_extension)
+        {
+            let _ = file.seek(SeekFrom::Start(0));
+            if let Ok(bytes) = read_all(&mut file, OFFICE_MAX_BYTES, display, cancel)? {
                 return done(read_office(
                     &mut file,
                     &path,

@@ -525,7 +525,9 @@ fn prepare(
     };
     let Some(binding) = binding else {
         return done(failed(
-            "Read the file before editing it so its encoding and line endings can be preserved.",
+            format!(
+                "Read the file before editing it so its encoding and line endings can be preserved. Call the `read` tool on `{display}` first (`grep`/`glob`/`exec` do not establish a file binding)."
+            ),
             json!({ "code": "text_binding_required" }),
         ));
     };

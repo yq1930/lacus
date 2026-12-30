@@ -52,11 +52,13 @@ export const useEnvironmentsStore = defineStore("environments", () => {
     if (!connection.supports("environment.list")) return Promise.resolve()
     if (refreshing !== undefined) return refreshing
     const mySeq = ++seq
-    refreshing = connection.client.call("environment.list", {}, readList)
+    let current!: Promise<void>
+    current = connection.client.call("environment.list", {}, readList)
       .then((environments) => { if (mySeq === seq) list.value = environments })
       .catch(() => { /* the list stays as it was */ })
-      .finally(() => { refreshing = undefined })
-    return refreshing
+      .finally(() => { if (refreshing === current) refreshing = undefined })
+    refreshing = current
+    return current
   }
 
   /** The environment a Session in `cwd` starts in: the folder's own, or its main worktree's. */
@@ -66,15 +68,17 @@ export const useEnvironmentsStore = defineStore("environments", () => {
   }
 
   async function save(environment: Environment): Promise<Environment> {
-    ++seq
     const saved = await useConnectionStore().client.call("environment.save", environment, (value) => readEnvironment(value, "environment.save"))
+    ++seq
+    refreshing = undefined
     list.value = [...list.value.filter((other) => other.folder !== saved.folder), saved]
     return saved
   }
 
   async function remove(folder: string): Promise<void> {
-    ++seq
     await useConnectionStore().client.call("environment.delete", { folder }, () => undefined)
+    ++seq
+    refreshing = undefined
     list.value = list.value.filter((other) => other.folder !== folder)
   }
 

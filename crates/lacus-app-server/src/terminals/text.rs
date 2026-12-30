@@ -482,6 +482,7 @@ impl Screen {
 
 /// Puts the zero-width `ch` with the character before `col`, if any.
 fn join(cells: &mut [Cell], col: usize, ch: char) {
+    const MAX_JOINED_BYTES: usize = 64;
     let Some(mut at) = col.checked_sub(1).filter(|at| *at < cells.len()) else {
         return;
     };
@@ -491,7 +492,15 @@ fn join(cells: &mut [Cell], col: usize, ch: char) {
         };
         at = head;
     }
-    let mut joined = String::new();
+    let existing_bytes = match &cells[at] {
+        Cell::Char(c) => c.len_utf8(),
+        Cell::Joined(s) => s.len(),
+        Cell::Tail | Cell::Pad => 0,
+    };
+    if existing_bytes + ch.len_utf8() > MAX_JOINED_BYTES {
+        return;
+    }
+    let mut joined = String::with_capacity(existing_bytes + ch.len_utf8());
     cells[at].push_to(&mut joined);
     joined.push(ch);
     cells[at] = Cell::Joined(joined.into());

@@ -108,6 +108,19 @@ impl Event for UnloadedSessionDeleted {
     type Value = ();
 }
 
+/// Broadcast on the process root whenever a Session is permanently deleted
+/// (whether it was loaded or unloaded), so process-scoped resources owned by
+/// that Session (such as PTY terminals) can be torn down without interfering
+/// with idle unloads or page reloads.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionDeleted {
+    pub session_id: String,
+}
+impl Event for SessionDeleted {
+    const NAME: &'static str = "agent/session-deleted";
+    type Value = ();
+}
+
 /// Agent-scoped operations fail before any Session is involved.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentOpError {
@@ -1944,6 +1957,14 @@ impl AgentIndex {
             });
             if let Err(error) = root.parallel(announcement).await {
                 tracing::warn!(%error, session_id = id, "Deletion of an unloaded Session was not announced");
+            }
+        }
+        if deleted && let Some((_, root)) = self.loader.get() {
+            let announcement = Arc::new(SessionDeleted {
+                session_id: id.to_owned(),
+            });
+            if let Err(error) = root.parallel(announcement).await {
+                tracing::warn!(%error, session_id = id, "Session deletion was not announced");
             }
         }
         Ok(deleted)
