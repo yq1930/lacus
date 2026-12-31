@@ -43,9 +43,12 @@ impl FileTools {
             .lock(&path, &cancel)
             .await
             .map_err(|_| failed("The save was cancelled"))?;
-        tokio::task::spawn_blocking(move || replace(&path, &text, expected.as_deref(), &cancel))
-            .await
-            .map_err(|error| failed(error.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            let _lock = _lock;
+            replace(&path, &text, expected.as_deref(), &cancel)
+        })
+        .await
+        .map_err(|error| failed(error.to_string()))?
     }
 }
 

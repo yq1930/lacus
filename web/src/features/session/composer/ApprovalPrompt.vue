@@ -470,8 +470,9 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 let listening = false
+let active = false
 function attach(): void {
-  if (listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  if (!active || listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
   const now = performance.now()
   const continuous = lastApprovalHadQueue && now - lastApprovedAt < CONTINUOUS_APPROVAL_MS
   keysFrom = now + (continuous ? CONTINUOUS_KEY_GRACE_MS : KEY_GRACE_MS)
@@ -487,12 +488,19 @@ function detach(): void {
 }
 
 onMounted(() => {
+  active = true
   attach()
   if (props.keyboard !== false) takeFocus(card.value)
   if (isMember.value) void loadMember()
 })
-onActivated(attach)
-onDeactivated(detach)
+onActivated(() => {
+  active = true
+  attach()
+})
+onDeactivated(() => {
+  active = false
+  detach()
+})
 
 /** Closing the feedback field takes the focused field away; focus goes back to the card. */
 function closeFeedback(): void {
@@ -502,6 +510,7 @@ function closeFeedback(): void {
 }
 watch(() => props.request.requestId, () => { feedbackComposing.value = false })
 onBeforeUnmount(() => {
+  active = false
   unmounted = true
   ++memberLoadSeq
   ++writeReadSeq

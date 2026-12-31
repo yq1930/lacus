@@ -91,6 +91,8 @@ function toggleDiffExpand(id: string): void {
   expandedDiffs.value = { ...expandedDiffs.value, [id]: expandedDiffs.value[id] !== true }
 }
 
+let unmounted = false
+
 async function approveAllSafe(): Promise<void> {
   if (batchProgress.value !== undefined) return
   const snapshot = [...safeApprovals.value]
@@ -99,30 +101,51 @@ async function approveAllSafe(): Promise<void> {
   let succeeded = 0
   let failed = 0
   // Every approval of the batch is busy from the start, so a single action cannot answer one beside it.
-  for (const item of snapshot) setBusy(item.id, true)
+  const locked = new Set(snapshot.map((item) => item.id))
+  for (const id of locked) setBusy(id, true)
   try {
     for (const item of snapshot) {
+      if (unmounted || !ui.attentionDockOpen) break
+      const stillPending = chat.views[item.sessionId]?.approvals.some(
+        (approval) => approval.branchId === item.approval.branchId && approval.requestId === item.approval.requestId,
+      )
+      if (!stillPending) {
+        locked.delete(item.id)
+        setBusy(item.id, false)
+        if (batchProgress.value !== undefined) {
+          batchProgress.value = { done: batchProgress.value.done + 1, total: snapshot.length }
+        }
+        continue
+      }
       try {
         await chat.respond(item.sessionId, item.approval, "allow")
         succeeded++
       } catch {
         failed++
       } finally {
-        setBusy(item.id, false)
-        if (batchProgress.value !== undefined) {
-          batchProgress.value = { done: batchProgress.value.done + 1, total: snapshot.length }
+        locked.delete(item.id)
+        if (!unmounted) {
+          setBusy(item.id, false)
+          if (batchProgress.value !== undefined) {
+            batchProgress.value = { done: batchProgress.value.done + 1, total: snapshot.length }
+          }
         }
       }
     }
-    if (failed === 0 && succeeded > 0) {
-      toast.push({ tone: "success", title: t("attention.batchApproved", { count: succeeded }, succeeded) })
-    } else if (succeeded > 0) {
-      toast.push({ tone: "info", title: t("attention.batchPartial", { succeeded, failed }) })
-    } else if (failed > 0) {
-      toast.push({ tone: "danger", title: t("attention.actionFailed") })
+    if (!unmounted) {
+      if (failed === 0 && succeeded > 0) {
+        toast.push({ tone: "success", title: t("attention.batchApproved", { count: succeeded }, succeeded) })
+      } else if (succeeded > 0) {
+        toast.push({ tone: "info", title: t("attention.batchPartial", { succeeded, failed }) })
+      } else if (failed > 0) {
+        toast.push({ tone: "danger", title: t("attention.actionFailed") })
+      }
     }
   } finally {
-    batchProgress.value = undefined
+    if (!unmounted) {
+      for (const id of locked) setBusy(id, false)
+      batchProgress.value = undefined
+    }
   }
 }
 
@@ -171,7 +194,8 @@ watch(() => ui.attentionDockOpen, async (open) => {
 
 onDeactivated(() => close())
 onBeforeUnmount(() => {
-  if (dialog.value?.open === true) dialog.value.close()
+  unmounted = true
+  close()
 })
 
 function onCancel(event: Event): void {
@@ -234,15 +258,17 @@ async function runItemAction(id: string, work: () => Promise<void>, successTitle
   setBusy(id, true)
   try {
     await work()
-    if (successTitle !== undefined) toast.push({ tone: "success", title: successTitle })
+    if (!unmounted && successTitle !== undefined) toast.push({ tone: "success", title: successTitle })
   } catch (cause) {
-    toast.push({
-      tone: "danger",
-      title: t("attention.actionFailed"),
-      description: cause instanceof Error ? cause.message : String(cause),
-    })
+    if (!unmounted) {
+      toast.push({
+        tone: "danger",
+        title: t("attention.actionFailed"),
+        description: cause instanceof Error ? cause.message : String(cause),
+      })
+    }
   } finally {
-    setBusy(id, false)
+    if (!unmounted) setBusy(id, false)
   }
 }
 

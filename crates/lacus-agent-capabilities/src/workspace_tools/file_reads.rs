@@ -655,9 +655,6 @@ impl FileReads {
                                 .to_string_lossy()
                                 .into_owned();
                             deleted.push((path, old_stat, old_rev, old_established, display));
-                            if changed.len() + deleted.len() >= MAX_REPORTED {
-                                break;
-                            }
                             continue;
                         }
                         Err(_) => continue,
@@ -683,9 +680,6 @@ impl FileReads {
                         .to_string_lossy()
                         .into_owned();
                     changed.push((path, old_rev, now_stat, display));
-                    if changed.len() + deleted.len() >= MAX_REPORTED {
-                        break;
-                    }
                 }
                 (changed, deleted, unchanged)
             })
@@ -743,6 +737,7 @@ impl FileReads {
             display_paths.push(format!("{display} (deleted)"));
         }
         display_paths.sort();
+        display_paths.truncate(MAX_REPORTED);
         display_paths
     }
     /// Whether the unchanged large file at `stat` already has the requested

@@ -88,6 +88,7 @@ function clearCopied(): void {
 
 function close(force = false): void {
   if (saving.value && !force) return
+  saving.value = false
   ++generation
   clearCopied()
   dialog.value?.close()
@@ -191,7 +192,7 @@ async function save(): Promise<void> {
   } catch (cause) {
     if (!unmounted) toast.push({ tone: "danger", title: t("export.saveFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    saving.value = false
+    if (!unmounted && request === generation) saving.value = false
   }
 }
 

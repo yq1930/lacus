@@ -2503,8 +2503,9 @@ fn parse_brave(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {
     if obj.get("type").and_then(Value::as_str) != Some("search") {
         return Err(bad());
     }
-    let Some(web) = obj.get("web") else {
-        return Ok(Vec::new());
+    let web = match obj.get("web") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(web) => web,
     };
     let results = web
         .as_object()
@@ -2523,8 +2524,8 @@ fn parse_brave(value: &Value, key: &str) -> Result<Vec<Hit>, WebError> {
             .and_then(Value::as_str)
             .ok_or_else(bad)?;
         let description = match item_obj.get("description") {
+            None | Some(Value::Null) => "",
             Some(v) => v.as_str().ok_or_else(bad)?,
-            None => "",
         };
         let url = parse_url(raw_url).map_err(|_| bad())?;
         if redact(url.as_str(), Some(key)) != url.as_str() {

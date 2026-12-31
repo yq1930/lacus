@@ -86,7 +86,8 @@ export function useTimelineFind(options: Options) {
 
   watch(query, (value) => {
     clearTimeout(typing)
-    if (value === "") term.value = ""
+    typing = undefined
+    if (value === "" || value === term.value) term.value = value
     else typing = setTimeout(() => { term.value = value }, 120)
   })
 
@@ -310,7 +311,12 @@ export function useTimelineFind(options: Options) {
     if (selected !== undefined && selected !== query.value) {
       query.value = selected
       clearTimeout(typing)
+      typing = undefined
       term.value = selected
+    } else {
+      clearTimeout(typing)
+      typing = undefined
+      if (term.value !== query.value) term.value = query.value
     }
     if (open.value) return
     open.value = true
@@ -321,6 +327,10 @@ export function useTimelineFind(options: Options) {
   /** Closes the bar; what it opened for the current match stays open, where the reader is. */
   function close(): void {
     open.value = false
+    clearTimeout(typing)
+    typing = undefined
+    if (paintFrame !== 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(paintFrame)
+    paintFrame = 0
     observer?.disconnect()
     observer = undefined
     navigation++
@@ -344,7 +354,9 @@ export function useTimelineFind(options: Options) {
 
   onBeforeUnmount(() => {
     clearTimeout(typing)
-    cancelAnimationFrame(paintFrame)
+    typing = undefined
+    if (paintFrame !== 0 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(paintFrame)
+    paintFrame = 0
     observer?.disconnect()
     clearMatches(owner)
   })

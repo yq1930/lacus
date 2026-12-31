@@ -954,6 +954,9 @@ struct Op {
     request: bool,
     /// Covered by a `stop/interrupt`: no result input.
     suppressed: bool,
+    /// Explicitly closed by leader `agent(action: "close")`: skip redundant
+    /// worktree settlement and `<lacus-agent-report>` steer in `adopt()`.
+    closed_by_leader: bool,
     delivered: bool,
     written: bool,
     /// Cause of a refusal, handed to the waiting tool call with `delivered`.
@@ -1122,6 +1125,7 @@ impl CollaborationSession {
                     turn_id: turn_id.to_owned(),
                     request,
                     suppressed: false,
+                    closed_by_leader: false,
                     delivered: false,
                     written: false,
                     detail: None,
@@ -1978,6 +1982,7 @@ impl CollaborationSession {
             turn_id,
             request,
             suppressed: false,
+            closed_by_leader: false,
             delivered: false,
             written: false,
             detail: None,
@@ -2191,8 +2196,18 @@ impl CollaborationSession {
                     .collaboration
                     .member(&self.session_id, &data.agent_id, &data.session_id)
                     .await?;
-                if let Some(req) = self.state.lock().unwrap().requests.get(&data.session_id) {
-                    req.cancel_retry.cancel();
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(req) = state.requests.get(&data.session_id) {
+                        req.cancel_retry.cancel();
+                        let req_branch = req.branch.clone();
+                        let req_op = req.op.clone();
+                        if let Some(branch) = state.branches.get_mut(&req_branch)
+                            && let Some(op) = branch.ops.get_mut(&req_op)
+                        {
+                            op.closed_by_leader = true;
+                        }
+                    }
                 }
                 let working = self.in_flight(&data.session_id);
                 let _ = peer.session.stop("main", CANCELLED.into()).await;
@@ -2809,15 +2824,15 @@ impl CollaborationSession {
         result_id: &str,
         data: &CollaborationResultData,
     ) -> lacus_agent_runtime::Result<()> {
-        let (suppressed, summary, overlapping_files, active_siblings) = {
+        let (suppressed, closed_by_leader, summary, overlapping_files, active_siblings) = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
                 return Ok(());
             };
-            let suppressed = branch
-                .ops
-                .remove(&data.request_event_id)
-                .is_none_or(|op| op.suppressed || branch.closing);
+            let op = branch.ops.remove(&data.request_event_id);
+            let closed_by_leader = op.as_ref().is_some_and(|op| op.closed_by_leader);
+            let suppressed =
+                op.is_none_or(|op| op.suppressed || op.closed_by_leader || branch.closing);
             let summary = branch
                 .activity_summaries
                 .remove(&data.request_event_id)
@@ -2855,8 +2870,11 @@ impl CollaborationSession {
             if active_siblings.is_empty() {
                 branch.member_edited_files.clear();
             }
-            (suppressed, summary, overlapping, active_siblings)
+            (suppressed, closed_by_leader, summary, overlapping, active_siblings)
         };
+        if closed_by_leader {
+            return Ok(());
+        }
         if suppressed {
             let _ = self.settle_worktree(&data.session_id).await;
             return Ok(());
@@ -3282,7 +3300,7 @@ async fn member_has_in_flight_tool(session: &Session) -> bool {
                 flags: Vec::new(),
                 event_id: None,
                 predicate: None,
-                limit: NonZeroU64::MIN,
+                limit: NonZeroU64::new(64).expect("nonzero limit"),
                 offset: 0,
             },
         )
@@ -3290,10 +3308,40 @@ async fn member_has_in_flight_tool(session: &Session) -> bool {
     else {
         return false;
     };
-    matches!(
-        reply.events.first().map(|event| &event.kind),
-        Some(EventKind::ToolCall(_) | EventKind::ToolStart(_) | EventKind::ExecStarted(_))
-    )
+    let mut ended_execs: BTreeSet<&str> = BTreeSet::new();
+    let mut completed_calls: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for event in &reply.events {
+        match &event.kind {
+            EventKind::TurnEnd(_) => break,
+            EventKind::ExecEnded(data) => {
+                ended_execs.insert(data.task_id.as_str());
+            }
+            EventKind::ExecStarted(data) => {
+                if !ended_execs.contains(data.task_id.as_str()) {
+                    return true;
+                }
+            }
+            EventKind::ToolResult(data) => {
+                for item in &data.results {
+                    completed_calls.insert((data.request_id.as_str(), item.call_id.as_str()));
+                }
+            }
+            EventKind::ToolStart(data) => {
+                if !completed_calls.contains(&(data.request_id.as_str(), data.call_id.as_str())) {
+                    return true;
+                }
+            }
+            EventKind::ToolCall(data) => {
+                if data.calls.iter().any(|call| {
+                    !completed_calls.contains(&(data.request_id.as_str(), call.id.as_str()))
+                }) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 async fn read_page(

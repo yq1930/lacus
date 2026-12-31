@@ -196,6 +196,9 @@ pub(super) fn apply(
                     "requires a concrete reasoning effort",
                 ));
             }
+            if fields.get("reasoningEffort").and_then(Value::as_str) == Some("none") {
+                fields.remove("reasoningSummary");
+            }
             if *kind == ProviderKind::XaiResponses {
                 fields.insert("store".into(), json!(false));
             }
@@ -221,6 +224,9 @@ pub(super) fn apply(
                 if let Some(tier) = &openai.service_tier {
                     fields.insert("serviceTier".into(), json!(tier));
                 }
+            }
+            if fields.get("reasoningEffort").and_then(Value::as_str) == Some("none") {
+                fields.remove("reasoningSummary");
             }
             if generic.is_some_and(|r| r.enabled.is_some())
                 && !providers

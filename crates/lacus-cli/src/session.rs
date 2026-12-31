@@ -657,6 +657,7 @@ async fn wait_turn(
                     }
                     reader.prompt("Loading member action... [n deny] ")?;
                     prompted = true;
+                    rule_stage = false;
                     continue;
                 }
                 display.record(&format!(
@@ -685,6 +686,7 @@ async fn wait_turn(
                     "Deny this member action? [N] "
                 })?;
                 prompted = true;
+                rule_stage = false;
                 continue;
             }
             display.record(&format!(
@@ -773,7 +775,7 @@ async fn wait_turn(
                     }
                     display.record("[stopping] Waiting for resource settlement")?;
                     code = 130;
-                    approvals.clear(); prompted = false;
+                    approvals.clear(); prompted = false; rule_stage = false;
                     questions.interrupt(client, session_id).await?;
                     stop = Some(client.send("session.stop", json!({"sessionId":session_id,"branchId":"main","reason":"CLI interrupted"})).await?);
                     continue;
@@ -809,11 +811,11 @@ async fn wait_turn(
                         let allow = !rule_stage && matches!(answer.as_deref(), Some("y" | "yes"));
                         if approval.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
                             if answer.as_deref() == Some("r") && matches!(&approval.member, Some(Err(error)) if error.retryable()) {
-                                approval.member = None; approvals.push_front(approval); prompted = false; continue;
+                                approval.member = None; approvals.push_front(approval); prompted = false; rule_stage = false; continue;
                             }
                             if allow {
                                 if !matches!(approval.member, Some(Ok(_))) {
-                                    approvals.push_front(approval); prompted = false; continue;
+                                    approvals.push_front(approval); prompted = false; rule_stage = false; continue;
                                 }
                                 let id = client.send(lacus_agent_types::MEMBER_APPROVAL_GET, json!({"sessionId":session_id,"branchId":approval.branch_id,"requestId":approval.request_id})).await?;
                                 member_reads.insert(id, (approval.branch_id.clone(), approval.request_id.clone(), true));
@@ -825,6 +827,7 @@ async fn wait_turn(
                         }
                         approval_replies.insert(client.send("approval.respond", json!({"sessionId":session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":if allow {"allow"} else {"deny"}})).await?);
                         prompted = false;
+                        rule_stage = false;
                     } else if let Some(text) = &line {
                         if text.starts_with('!') {
                             if shell.is_some() {
@@ -981,6 +984,7 @@ async fn wait_turn(
                 settled = Some(barrier.sequence);
                 approvals.clear();
                 prompted = false;
+                rule_stage = false;
             }
             Message::Response { id, result }
                 if rule_write.as_ref().is_some_and(|write| write.call == id) =>
@@ -1020,6 +1024,7 @@ async fn wait_turn(
                             approval_replies
                                 .insert(client.send(answer.method, answer.params).await?);
                             prompted = false;
+                            rule_stage = false;
                         }
                     }
                     Err(error) => {
@@ -1027,6 +1032,7 @@ async fn wait_turn(
                         if current {
                             approvals.front_mut().expect("unanswered approval").once = true;
                             prompted = false;
+                            rule_stage = false;
                         }
                     }
                 }
@@ -1069,6 +1075,7 @@ async fn wait_turn(
                 }
                 if index == 0 {
                     prompted = false;
+                    rule_stage = false;
                     println!();
                 }
             }
@@ -1115,6 +1122,7 @@ async fn wait_turn(
                     });
                     if current {
                         prompted = false;
+                        rule_stage = false;
                         println!();
                         display.record("[approval cancelled]")?;
                     }
@@ -1146,6 +1154,7 @@ async fn wait_turn(
                                 println!();
                             }
                             prompted = false;
+                            rule_stage = false;
                         }
                         approval_replies.insert(client.send("approval.respond", json!({"sessionId":session_id,"branchId":approval.branch_id,"requestId":approval.request_id,"decision":"deny"})).await?);
                         display.record("Member request ended")?;

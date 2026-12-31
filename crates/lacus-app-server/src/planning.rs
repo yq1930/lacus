@@ -495,25 +495,62 @@ impl Planning {
     }
 
     /// Switches `branch` to `preset` from its dispatched policy, keeping the
+    /// tool lists, retrying transient CAS conflicts. When `expected` is set,
+    /// aborts without modifying the policy if the branch is no longer in that
+    /// preset. Returns whether an update was written.
+    async fn set_preset_if(
+        &self,
+        branch: &str,
+        expected: Option<PermissionPreset>,
+        preset: PermissionPreset,
+    ) -> Result<bool, RpcError> {
+        const MAX_CAS_RETRIES: usize = 4;
+        for attempt in 0..MAX_CAS_RETRIES {
+            let line = self.tree.get(branch)?;
+            let state = line
+                .get::<PermissionState>()
+                .ok_or_else(RpcError::reloading)?;
+            if let Some(expected) = expected
+                && state.policy.preset != expected
+            {
+                return Ok(false);
+            }
+            if state.policy.preset == preset {
+                return Ok(false);
+            }
+            match line
+                .service::<Permission>()?
+                .update(
+                    state.version,
+                    PermissionPolicy {
+                        preset,
+                        ..state.policy
+                    },
+                )
+                .await
+            {
+                Ok(_) => return Ok(true),
+                Err(PermissionUpdateError::Conflict { current })
+                    if attempt + 1 < MAX_CAS_RETRIES =>
+                {
+                    let mut dispatched = line.dispatch_watch();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        dispatched.wait_for(|d| d.sequence >= current || d.failure.is_some()),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(error) => return Err(permission_error(error)),
+            }
+        }
+        unreachable!("CAS retry loop always returns on final attempt")
+    }
+
+    /// Switches `branch` to `preset` from its dispatched policy, keeping the
     /// tool lists.
     async fn set_preset(&self, branch: &str, preset: PermissionPreset) -> Result<(), RpcError> {
-        let line = self.tree.get(branch)?;
-        let state = line
-            .get::<PermissionState>()
-            .ok_or_else(RpcError::reloading)?;
-        if state.policy.preset == preset {
-            return Ok(());
-        }
-        line.service::<Permission>()?
-            .update(
-                state.version,
-                PermissionPolicy {
-                    preset,
-                    ..state.policy
-                },
-            )
-            .await
-            .map_err(permission_error)?;
+        let _ = self.set_preset_if(branch, None, preset).await?;
         Ok(())
     }
 
@@ -552,18 +589,12 @@ impl Planning {
         if !state.active {
             return Ok(false);
         }
-        let read_only = self
-            .tree
-            .get(branch)?
-            .get::<PermissionState>()
-            .is_some_and(|current| current.policy.preset == PermissionPreset::ReadOnly);
-        let mut restored = false;
-        if let Some(restore) = state.restore
-            && read_only
-        {
-            self.set_preset(branch, restore).await?;
-            restored = true;
-        }
+        let restored = if let Some(restore) = state.restore {
+            self.set_preset_if(branch, Some(PermissionPreset::ReadOnly), restore)
+                .await?
+        } else {
+            false
+        };
         if let Err(error) = self.tree.input(branch.to_owned(), plan_off()).await {
             if restored {
                 let _ = self.set_preset(branch, PermissionPreset::ReadOnly).await;

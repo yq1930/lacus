@@ -1247,15 +1247,23 @@ impl TimelineTree {
             source,
             ancestor: None,
         };
-        context
+        let mut marked = false;
+        let append = context
             .timeline()
             .append_registered(EventKind::BranchEnd(data.clone()).into(), |_| {
                 if context.ended() {
                     return Err(AgentError::BranchEnded(id.into()));
                 }
                 context.mark_ended();
+                marked = true;
                 Ok(())
-            })?;
+            });
+        if let Err(error) = append {
+            if marked {
+                context.clear_ended();
+            }
+            return Err(error);
+        }
         loop {
             let notified = self.end_notify.notified();
             tokio::pin!(notified);
@@ -1429,6 +1437,7 @@ impl TimelineTree {
             source: source.clone(),
             ancestor: Some(ancestor.into()),
         };
+        let mut marked = false;
         let sequence =
             context
                 .timeline()
@@ -1437,12 +1446,18 @@ impl TimelineTree {
                         return Err(AgentError::BranchEnded(id.into()));
                     }
                     context.mark_ended();
+                    marked = true;
                     Ok(())
                 });
         let sequence = match sequence {
             Ok(event) => event.sequence,
-            Err(AgentError::BranchEnded(_)) => return self.wait_ended(id).await,
-            Err(error) => return Err(error),
+            Err(AgentError::BranchEnded(_)) if !marked => return self.wait_ended(id).await,
+            Err(error) => {
+                if marked {
+                    context.clear_ended();
+                }
+                return Err(error);
+            }
         };
         self.close_and_record(id, sequence, data).await
     }
@@ -1887,7 +1902,8 @@ impl TimelineTreeControl for TimelineTree {
                 return Err(AgentError::Closed(parent.clone()));
             }
             let mut ready = None;
-            let _ =
+            let mut reserved_id = None;
+            let append =
                 timeline.append_registered(EventKind::BranchCreate(original).into(), |event| {
                     let EventKind::BranchCreate(final_data) = &event.kind else {
                         unreachable!("before preserves kind")
@@ -1927,7 +1943,7 @@ impl TimelineTreeControl for TimelineTree {
                         }
                         above = node.info.parent.clone();
                     }
-                    ready = Some(self.reserve(
+                    let receiver = self.reserve(
                         &mut state,
                         TimelineInfo {
                             id: final_data.branch.clone(),
@@ -1936,9 +1952,24 @@ impl TimelineTreeControl for TimelineTree {
                             create_anchor: Some(event.sequence),
                             source: Some(final_data.source.clone()),
                         },
-                    )?);
+                    )?;
+                    reserved_id = Some(final_data.branch.clone());
+                    ready = Some(receiver);
                     Ok(())
-                })?;
+                });
+            if let Err(error) = append {
+                if let Some(id) = reserved_id {
+                    let mut state = self.state.lock().unwrap();
+                    if state
+                        .nodes
+                        .get(&id)
+                        .is_some_and(|node| !node.started && node.context.is_none())
+                    {
+                        state.nodes.remove(&id);
+                    }
+                }
+                return Err(error);
+            }
             tokio::select! {
                 result = Self::await_branch(ready.expect("committed branch reservation")) => result,
                 _ = admission.cancelled() => Err(AgentError::Cancelled(

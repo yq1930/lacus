@@ -1677,6 +1677,9 @@ function saveReadingPlace(): void {
 
 /** Stops timers, speech and previews that cannot continue while the view is away. */
 function releaseTransient(): void {
+  pressing = false
+  handMove = undefined
+  touchY = undefined
   if (reading.value !== undefined) {
     stopSpeaking()
     reading.value = undefined

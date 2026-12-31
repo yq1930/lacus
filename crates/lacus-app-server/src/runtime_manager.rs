@@ -489,18 +489,25 @@ pub struct RuntimeService {
     record: tokio::sync::Mutex<()>,
     ctx: Ctx,
     stop: CancellationToken,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// `(closed, handles)`: once `closed` is set during unload, no new tasks are spawned.
+    tasks: Mutex<(bool, Vec<tokio::task::JoinHandle<()>>)>,
 }
 impl RuntimeService {
     fn index(kind: Kind) -> usize {
         kind as usize
     }
-    /// Keeps a background installation task, pruning finished ones first so
-    /// the list cannot grow without bound.
-    fn track_task(&self, task: tokio::task::JoinHandle<()>) {
+    /// Spawns and tracks a background installation task unless shutdown has closed the tracker.
+    fn spawn_task<F>(&self, fut: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let mut tasks = self.tasks.lock().unwrap();
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task);
+        if tasks.0 || self.stop.is_cancelled() {
+            return false;
+        }
+        tasks.1.retain(|task| !task.is_finished());
+        tasks.1.push(tokio::spawn(fut));
+        true
     }
     /// Every runtime's status.
     pub fn list(&self) -> Vec<RuntimeEntry> {
@@ -584,6 +591,9 @@ impl RuntimeService {
         // let a second call commit its own plan and command after this one
         // reserved the transition, and the transition would be lost.
         let step = {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
             let mut states = self.states.lock().unwrap();
             let changed = self.plans.lock().unwrap()[index].source != fresh.source;
             let step = match &mut states[index] {
@@ -620,23 +630,28 @@ impl RuntimeService {
         match step {
             Step::Busy | Step::Keep => Ok(()),
             Step::Acquire => {
-                let task = tokio::spawn(async move {
+                let spawned = self.spawn_task(async move {
                     let mut guard = AcquiringGuard::new(service.clone(), index);
-                    let state = service
-                        .acquired(kind)
-                        .await
-                        .unwrap_or_else(|| State::Acquiring);
+                    let state = service.acquired(kind).await.unwrap_or_else(|| {
+                        if service.stop.is_cancelled() {
+                            State::Off
+                        } else {
+                            State::Acquiring
+                        }
+                    });
                     let terminal = !matches!(&state, State::Acquiring);
                     service.states.lock().unwrap()[index] = state;
                     if terminal {
                         guard.disarm();
                     }
                 });
-                self.track_task(task);
+                if !spawned {
+                    self.states.lock().unwrap()[index] = State::Off;
+                }
                 Ok(())
             }
             Step::Restart(disposed, acquire) => {
-                let task = tokio::spawn(async move {
+                let spawned = self.spawn_task(async move {
                     let mut guard = AcquiringGuard::new(service.clone(), index);
                     if let Some(disposed) = disposed
                         && let Err(error) = disposed.dispose().await
@@ -644,10 +659,15 @@ impl RuntimeService {
                         tracing::warn!(runtime = kind.name(), %error, "runtime command withdrawal failed");
                     }
                     let state = if acquire {
-                        service
-                            .acquired(kind)
-                            .await
-                            .unwrap_or_else(|| State::Acquiring)
+                        service.acquired(kind).await.unwrap_or_else(|| {
+                            if service.stop.is_cancelled() {
+                                State::Off
+                            } else {
+                                State::Acquiring
+                            }
+                        })
+                    } else if service.stop.is_cancelled() {
+                        State::Off
                     } else {
                         service.provide(kind)
                     };
@@ -657,7 +677,9 @@ impl RuntimeService {
                         guard.disarm();
                     }
                 });
-                self.track_task(task);
+                if !spawned {
+                    self.states.lock().unwrap()[index] = State::Off;
+                }
                 Ok(())
             }
         }
@@ -1640,12 +1662,16 @@ impl DynPlugin for RuntimeManagerPlugin {
                 record: tokio::sync::Mutex::new(()),
                 ctx: ctx.clone(),
                 stop: CancellationToken::new(),
-                tasks: Mutex::new(Vec::new()),
+                tasks: Mutex::new((false, Vec::new())),
             });
             let owned = service.clone();
             ctx.effect(move || async move {
                 owned.stop.cancel();
-                let tasks = std::mem::take(&mut *owned.tasks.lock().unwrap());
+                let tasks = {
+                    let mut guard = owned.tasks.lock().unwrap();
+                    guard.0 = true;
+                    std::mem::take(&mut guard.1)
+                };
                 for task in tasks {
                     let _ = task.await;
                 }

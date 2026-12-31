@@ -2378,7 +2378,11 @@ impl HostPlatform {
     /// The directory the persistent shell owns: `<home>/.lacus/exec`.
     pub fn exec_root(&self) -> PathBuf {
         let root = self.home.join(EXEC_DIRECTORY);
-        std::fs::canonicalize(&root).unwrap_or(root)
+        std::fs::canonicalize(&root).unwrap_or_else(|_| {
+            std::fs::canonicalize(&self.home)
+                .map(|home| home.join(EXEC_DIRECTORY))
+                .unwrap_or(root)
+        })
     }
 
     /// Removes `path`, one persistent shell output directory below

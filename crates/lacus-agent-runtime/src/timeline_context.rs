@@ -272,6 +272,9 @@ impl TimelineContext {
     pub fn mark_ended(&self) {
         self.ended.store(true, Ordering::Release);
     }
+    pub fn clear_ended(&self) {
+        self.ended.store(false, Ordering::Release);
+    }
     /// Whether this line's `branch/end` has committed.
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)

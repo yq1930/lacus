@@ -877,17 +877,11 @@ impl Composer {
                 // stay valid, then renumber to rebuild styled labels.
                 for (range, mut token) in saved_tokens.into_iter().rev() {
                     if range.start <= range.end && range.end <= self.area.text().len() {
-                        let display = (token.file.is_some() && token.block.is_none()).then(|| {
-                            Line::from(Span::styled(
-                                token.label.clone(),
-                                Style::default().add_modifier(Modifier::BOLD),
-                            ))
-                        });
                         token.id = self.area.replace_range_with_element(
                             range,
                             &token.buffer,
                             TOKEN_KIND,
-                            display,
+                            Some(token_line(&token.label)),
                         );
                         self.tokens.push(token);
                     }

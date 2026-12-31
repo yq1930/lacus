@@ -338,7 +338,9 @@ impl Worker {
             .get_mut(session_id)
             .expect("routed observation");
         if observation.state == MemberConversationState::Loading {
-            observation.live.push(notice);
+            if !matches!(notice, Notice::Progress(_)) {
+                observation.live.push(notice);
+            }
             return;
         }
         observation.apply(notice);

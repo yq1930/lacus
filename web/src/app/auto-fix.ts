@@ -5,6 +5,7 @@ import { MAIN_BRANCH } from "../rpc/protocol"
 import { useChatStore } from "../stores/chat"
 import { useConnectionStore } from "../stores/connection"
 import { useGitStore } from "../stores/git"
+import { SubmitUnconfirmed } from "../stores/session-calls"
 import { sessionName, useSessionsStore } from "../stores/sessions"
 import { adopt, onStoredElsewhere } from "../stores/storage-sync"
 import { useToastStore } from "../stores/toast"
@@ -107,7 +108,15 @@ export function useCiFix() {
     const checks = failed.map((check) => check.name).join(t("autoFix.separator"))
     const message = await prompt(sessionId, pullRequest, checks)
     if (canSubmit !== undefined && !canSubmit()) return false
-    await chat.submit(sessionId, MAIN_BRANCH, message)
+    try {
+      await chat.submit(sessionId, MAIN_BRANCH, message)
+    } catch (cause) {
+      if (cause instanceof SubmitUnconfirmed) {
+        const current = watched.value[sessionId]
+        if (current !== undefined) watched.value = { ...watched.value, [sessionId]: { ...current, handled: signature(failed) } }
+      }
+      throw cause
+    }
     const current = watched.value[sessionId]
     if (current !== undefined) watched.value = { ...watched.value, [sessionId]: { ...current, handled: signature(failed) } }
     return true
@@ -119,6 +128,7 @@ export function useCiFix() {
 /** Runs the rounds while some Session is watched. */
 export function useAutoFix(): void {
   const { t } = useI18n()
+  const chat = useChatStore()
   const connection = useConnectionStore()
   const sessions = useSessionsStore()
   const git = useGitStore()
@@ -127,6 +137,20 @@ export function useAutoFix(): void {
   let timer: ReturnType<typeof setTimeout> | undefined
   let busy = false
   let unmounted = false
+
+  function isSessionBusy(sessionId: string): boolean {
+    const session = sessions.byId.get(sessionId)
+    if (session?.running) return true
+    const view = chat.views[sessionId]
+    if (view === undefined) return (session?.pendingApprovals ?? 0) > 0
+    return view.running
+      || view.sessionRunning
+      || view.criticActive !== undefined
+      || view.approvals.length > 0
+      || view.questions.length > 0
+      || view.reviews.length > 0
+      || (view.status !== "ready" && (session?.pendingApprovals ?? 0) > 0)
+  }
 
   const enabled = computed(() => Object.keys(watched.value).length > 0 && connection.phase === "connected" && connection.supports("git.pr"))
 
@@ -148,7 +172,7 @@ export function useAutoFix(): void {
           if (sessions.loaded) setAutoFix(sessionId, false)
           continue
         }
-        if (session.running) continue
+        if (isSessionBusy(sessionId)) continue
         const view = await git.pullRequest(session.cwd).catch(() => undefined)
         if (unmounted || !enabled.value) break
         if (view?.available !== true || view.pullRequest === null) continue
@@ -161,7 +185,7 @@ export function useAutoFix(): void {
         const sig = failed === undefined ? undefined : signature(failed)
         if (failed === undefined || sig === watched.value[sessionId]?.handled) continue
         const live = sessions.byId.get(sessionId)
-        if (live === undefined || live.archived === true || live.running) continue
+        if (live === undefined || live.archived === true || isSessionBusy(sessionId)) continue
         try {
           const sent = await requestFix(
             sessionId,
@@ -175,7 +199,7 @@ export function useAutoFix(): void {
                 && watched.value[sessionId]?.handled !== sig
                 && currentSession !== undefined
                 && currentSession.archived !== true
-                && !currentSession.running
+                && !isSessionBusy(sessionId)
             },
           )
           if (!sent) continue

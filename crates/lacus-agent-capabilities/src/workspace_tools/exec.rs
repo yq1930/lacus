@@ -2882,6 +2882,14 @@ pub struct ExecProcess {
     /// Set when HostPlatform sandboxed the command.
     isolation: Option<Isolation>,
 }
+impl Drop for ExecProcess {
+    fn drop(&mut self) {
+        self.stop_pumps.cancel();
+        for handle in self.pumps.drain(..) {
+            handle.abort();
+        }
+    }
+}
 impl ExecProcess {
     /// Waits for the root exit, the total deadline or an output failure;
     /// cancel safe, terminates nothing. An exit already there wins.
@@ -3557,6 +3565,7 @@ async fn run_process(
         biased;
         observed = process.next() => Some(observed),
         _ = cancel.cancelled() => {
+            let wall = process.wall_time_ms();
             if let Err(error) = process.terminate().await {
                 let settled = process.close().await;
                 return Ok((terminate_failed(&error, &settled), None));
@@ -3565,8 +3574,22 @@ async fn run_process(
             if let Some(failure) = &settled.failure {
                 return Ok((offload_failed(failure), None));
             }
+            let mut fields = json!({
+                "type": "finished",
+                "status": "cancelled",
+                "outputBytes": settled.output_bytes,
+                "outputTruncated": settled.truncated,
+                "wallTimeMs": wall,
+                "timeoutMs": request.timeout_ms,
+            });
+            if let Some(path) = &settled.output_path {
+                fields["outputPath"] = path.clone().into();
+            }
             return Ok((
-                ToolResult::error(settled_content(&settled, Some("Command cancelled."))),
+                ToolResult {
+                    structured_content: Some(request.structured(fields)),
+                    ..ToolResult::error(settled_content(&settled, Some("Command cancelled.")))
+                },
                 None,
             ));
         }

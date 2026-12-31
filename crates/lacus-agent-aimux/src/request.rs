@@ -1131,8 +1131,8 @@ fn assistant_message<'a>(
             let mut tool_input_index = 0usize;
             for (index, part) in parts.iter().enumerate() {
                 let path = format!("{path}[{index}]");
-                let later_encrypted = *kind == ProviderKind::OpenaiResponses
-                    && later_encrypted(&parts[index + 1..], part);
+                let has_sibling_encrypted = *kind == ProviderKind::OpenaiResponses
+                    && sibling_encrypted(parts, part);
                 let mut provider_options = None;
                 let include = continuation(
                     request,
@@ -1140,7 +1140,7 @@ fn assistant_message<'a>(
                     &path,
                     part,
                     &mut provider_options,
-                    later_encrypted,
+                    has_sibling_encrypted,
                 )?;
                 match part {
                     MessagePart::Text { text, .. } if include => {
@@ -1597,36 +1597,36 @@ fn continuation(
     Ok(true)
 }
 
-/// Whether a later part of the same assistant message continues the same
-/// OpenAI reasoning item with encrypted content. The Responses endpoint takes
-/// the item's summary parts together, so an earlier summary-only part belongs
-/// in the request even though it cannot continue the item by itself; a lone
-/// unsigned part cannot, and is left out.
-fn later_encrypted(rest: &[MessagePart], part: &MessagePart) -> bool {
+/// Whether another part of the same assistant message carries encrypted
+/// content for the same OpenAI reasoning item. The Responses endpoint takes
+/// the item's summary parts together, so a summary-only part belongs in the
+/// request even when it appears before or after the encrypted sibling; a lone
+/// unsigned part cannot continue the item, and is left out.
+fn sibling_encrypted(parts: &[MessagePart], part: &MessagePart) -> bool {
     let item_id = match part {
         MessagePart::Thinking {
             provider_metadata:
                 Some(ContentMetadata::OpenaiResponses {
                     item_id,
-                    encrypted_content: None,
+                    encrypted_content,
                     ..
                 }),
             ..
-        } => item_id,
+        } if encrypted_content.as_ref().is_none_or(String::is_empty) => item_id,
         _ => return false,
     };
-    rest.iter().any(|part| {
+    parts.iter().any(|candidate| {
         matches!(
-            part,
+            candidate,
             MessagePart::Thinking {
                 provider_metadata:
                     Some(ContentMetadata::OpenaiResponses {
-                        item_id: later,
+                        item_id: sibling_id,
                         encrypted_content: Some(encrypted),
                         ..
                     }),
                 ..
-            } if later == item_id && !encrypted.is_empty()
+            } if sibling_id == item_id && !encrypted.is_empty()
         )
     })
 }

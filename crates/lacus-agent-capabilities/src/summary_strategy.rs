@@ -1770,6 +1770,7 @@ fn build_pruned_compaction_supplement(
         let mut in_single = false;
         let mut in_double = false;
         let mut escaped = false;
+        let mut param_depth = 0usize;
         let mut has_errexit = false;
         let mut has_pipefail = false;
         while let Some(ch) = chars.next() {
@@ -1793,9 +1794,39 @@ fn build_pruned_compaction_supplement(
                 cur.push(ch);
                 continue;
             }
+            if !in_single {
+                if ch == '$' && chars.peek() == Some(&'{') {
+                    param_depth += 1;
+                    cur.push(ch);
+                    cur.push(chars.next().unwrap());
+                    continue;
+                }
+                if ch == '}' && param_depth > 0 {
+                    param_depth -= 1;
+                    cur.push(ch);
+                    continue;
+                }
+            }
             if !in_single && !in_double {
+                if ch == '#'
+                    && param_depth == 0
+                    && (cur.is_empty()
+                        || cur.chars().last().is_some_and(char::is_whitespace))
+                {
+                    for skipped in chars.by_ref() {
+                        if skipped == '\n' {
+                            segments.push((std::mem::take(&mut cur), ';'));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 match ch {
-                    '|' if chars.peek() == Some(&'|') => return false,
+                    '|' if chars.peek() == Some(&'|') => {
+                        chars.next();
+                        segments.push((std::mem::take(&mut cur), 'O'));
+                        continue;
+                    }
                     '|' => {
                         if chars.peek() == Some(&'&') {
                             chars.next();
@@ -1827,8 +1858,28 @@ fn build_pruned_compaction_supplement(
         if !cur.trim().is_empty() {
             segments.push((cur, '\0'));
         }
+        let has_dry_run_flag = |args: &[&str]| -> bool {
+            args.iter().any(|t| {
+                matches!(
+                    *t,
+                    "--no-run"
+                        | "--collect-only"
+                        | "--co"
+                        | "--list"
+                        | "--list-tests"
+                        | "--list-only"
+                        | "--dry-run"
+                )
+            })
+        };
         let mut found_verify = false;
+        let mut prev_conn = '\0';
         for (idx, (raw_seg, conn)) in segments.iter().enumerate() {
+            let preceded_by_or = prev_conn == 'O';
+            prev_conn = *conn;
+            if preceded_by_or {
+                continue;
+            }
             let seg = raw_seg.trim();
             if seg.is_empty() || seg.starts_with('#') {
                 continue;
@@ -1890,20 +1941,115 @@ fn build_pruned_compaction_supplement(
             }
             let rest = &tokens[pos + 1..];
             let seg_is_verify = match base {
-                "cargo" => rest.iter().any(|t| matches!(*t, "test" | "check" | "clippy" | "build")),
+                "cargo" => {
+                    let sub = rest
+                        .iter()
+                        .copied()
+                        .find(|t| !t.starts_with('-') && !t.starts_with('+'));
+                    matches!(sub, Some("test" | "check" | "clippy" | "build" | "nextest"))
+                        && !has_dry_run_flag(rest)
+                }
                 "pytest" | "vitest" | "jest" | "tsc" | "vue-tsc" | "mypy" | "pyright"
-                | "ruff" | "eslint" => true,
-                "go" => rest.first().is_some_and(|t| matches!(*t, "test" | "build" | "vet")),
+                | "ruff" | "eslint" => !has_dry_run_flag(rest),
+                "go" => {
+                    let is_go_test = rest.first().copied() == Some("test");
+                    let is_go_verify =
+                        rest.first().is_some_and(|t| matches!(*t, "test" | "build" | "vet"));
+                    is_go_verify
+                        && !has_dry_run_flag(rest)
+                        && !(is_go_test
+                            && rest
+                                .iter()
+                                .any(|t| *t == "-c" || *t == "-list" || t.starts_with("-list=")))
+                }
                 "npm" | "pnpm" | "yarn" | "bun" => {
-                    rest.iter().any(|t| matches!(*t, "test" | "build" | "typecheck" | "lint" | "check"))
+                    let mut i = 0usize;
+                    while i < rest.len() {
+                        let t = rest[i];
+                        if matches!(
+                            t,
+                            "--prefix" | "--filter" | "--dir" | "--cwd" | "-C" | "-F"
+                        ) || (base == "npm" && t == "-w")
+                        {
+                            i += 2;
+                        } else if t.starts_with('-') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if rest.get(i).copied() == Some("run") {
+                        i += 1;
+                        while i < rest.len() && rest[i].starts_with('-') {
+                            i += 1;
+                        }
+                    }
+                    let sub = rest.get(i).copied();
+                    sub.is_some_and(|s| {
+                        matches!(s, "test" | "build" | "typecheck" | "lint" | "check")
+                            || s.starts_with("test:")
+                            || s.starts_with("build:")
+                            || s.starts_with("typecheck:")
+                            || s.starts_with("lint:")
+                            || s.starts_with("check:")
+                    }) && !has_dry_run_flag(&rest[i..])
                 }
-                "python" | "python3" | "uv" => {
-                    rest.iter().any(|t| matches!(*t, "pytest" | "unittest"))
+                "python" | "python3" => {
+                    rest.windows(2).any(|w| {
+                        w[0] == "-m" && matches!(w[1], "pytest" | "unittest" | "mypy" | "pyright")
+                    }) && !has_dry_run_flag(rest)
                 }
-                "make" => rest.iter().any(|t| matches!(*t, "test" | "check" | "build")),
+                "uv" => {
+                    let mut i = 0usize;
+                    while i < rest.len() && rest[i].starts_with('-') {
+                        i += 1;
+                    }
+                    let is_run = rest.get(i).copied() == Some("run");
+                    let tail = if is_run { &rest[i + 1..] } else { &[] };
+                    let target = tail
+                        .iter()
+                        .copied()
+                        .find(|t| !t.starts_with('-'));
+                    (matches!(
+                        target,
+                        Some("pytest" | "unittest" | "mypy" | "pyright" | "ruff")
+                    ) || tail.windows(2).any(|w| {
+                        w[0] == "-m" && matches!(w[1], "pytest" | "unittest" | "mypy" | "pyright")
+                    })) && !has_dry_run_flag(tail)
+                }
+                "make" => {
+                    let mut i = 0usize;
+                    let mut hit = false;
+                    while i < rest.len() {
+                        let t = rest[i];
+                        if matches!(t, "-f" | "-C" | "-j" | "-I" | "-o" | "-W") {
+                            i += 2;
+                            continue;
+                        }
+                        if t.starts_with('-') || t.contains('=') {
+                            i += 1;
+                            continue;
+                        }
+                        if matches!(t, "test" | "check" | "build") {
+                            hit = true;
+                        }
+                        i += 1;
+                    }
+                    hit && !has_dry_run_flag(rest)
+                }
                 _ => false,
             };
             if seg_is_verify {
+                // In POSIX shell, `&&` and `||` share left-to-right precedence:
+                // `cargo test && echo ok || true` swallows a test failure.
+                let mut chain_idx = idx;
+                while let Some((_, chain_conn)) = segments.get(chain_idx) {
+                    match *chain_conn {
+                        'O' => return false,
+                        '&' | '|' => chain_idx += 1,
+                        _ => break,
+                    }
+                }
                 if *conn == '|' && !has_pipefail {
                     return false;
                 }
@@ -1935,16 +2081,45 @@ fn build_pruned_compaction_supplement(
                 .and_then(|rest| rest.trim().parse::<u64>().ok())
                 .is_some_and(|n| n > 0)
         });
-        if cargo_has_pass || node_has_pass {
+        let mut go_has_pass = lower.lines().any(|line| line.trim_start().starts_with("--- pass:"));
+        if !go_has_pass {
+            let mut prev_warn_no_tests = false;
+            for line in lower.lines() {
+                let trimmed = line.trim();
+                if trimmed.contains("testing: warning: no tests to run") {
+                    prev_warn_no_tests = true;
+                    continue;
+                }
+                let is_go_ok = trimmed.starts_with("ok\t") || trimmed.starts_with("ok  ");
+                if is_go_ok
+                    && !prev_warn_no_tests
+                    && !trimmed.contains("[no test files]")
+                    && !trimmed.contains("[no tests to run]")
+                {
+                    go_has_pass = true;
+                    break;
+                }
+                if !trimmed.is_empty() {
+                    prev_warn_no_tests = false;
+                }
+            }
+        }
+        if cargo_has_pass || node_has_pass || go_has_pass {
             return false;
         }
         lower.contains("running 0 tests")
+            || lower
+                .lines()
+                .any(|line| line.contains("test result: ok. 0 passed; 0 failed;"))
             || lower.lines().any(|line| line.trim() == "# pass 0")
             || lower.contains("collected 0 items")
             || lower.contains("no tests ran")
             || lower.contains("no test files found")
             || lower.contains("no tests found")
             || lower.contains("ran 0 tests")
+            || lower.contains("[no test files]")
+            || lower.contains("[no tests to run]")
+            || lower.contains("testing: warning: no tests to run")
             || lower.match_indices("0 tests run").any(|(idx, _)| {
                 !lower[..idx]
                     .chars()

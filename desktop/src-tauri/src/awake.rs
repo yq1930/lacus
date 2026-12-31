@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
 };
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 /// The windows holding an assertion and the `caffeinate` process, while one
 /// runs.
@@ -60,6 +60,8 @@ impl KeepAwake {
     /// lets it go when Lacus exits without releasing it.
     pub async fn set_window(
         &self,
+        app: &AppHandle,
+        desktop: &Desktop,
         label: String,
         active: bool,
         epoch: Option<String>,
@@ -67,6 +69,12 @@ impl KeepAwake {
     ) -> io::Result<()> {
         let (start, stopped, starting) = {
             let mut state = self.0.lock().unwrap();
+            if desktop.service.workspace().is_none() {
+                return Ok(());
+            }
+            if active && app.get_webview_window(&label).is_none() {
+                return Ok(());
+            }
             if let (Some(epoch), Some(seq)) = (epoch, seq) {
                 let entry = state.window_seq.entry(label.clone()).or_default();
                 if entry.0.as_ref() == Some(&epoch) {
@@ -85,6 +93,9 @@ impl KeepAwake {
                 state.child = None;
             }
             let was_holding = !state.active_windows.is_empty();
+            state
+                .active_windows
+                .retain(|existing| app.get_webview_window(existing).is_some());
             if active {
                 state.active_windows.insert(label);
             } else {
@@ -117,7 +128,13 @@ impl KeepAwake {
                     {
                         let mut state = self.0.lock().unwrap();
                         state.starting = false;
-                        if !state.active_windows.is_empty() && state.child.is_none() {
+                        state
+                            .active_windows
+                            .retain(|existing| app.get_webview_window(existing).is_some());
+                        if desktop.service.workspace().is_some()
+                            && !state.active_windows.is_empty()
+                            && state.child.is_none()
+                        {
                             state.child = child.take();
                         }
                         if let Some(starting) = starting {
@@ -169,6 +186,7 @@ impl KeepAwake {
         let child = {
             let mut state = self.0.lock().unwrap();
             state.active_windows.clear();
+            state.window_seq.clear();
             state.child.take()
         };
         if let Some(child) = child {
@@ -183,6 +201,7 @@ impl KeepAwake {
         let child = {
             let mut state = self.0.lock().unwrap();
             state.active_windows.clear();
+            state.window_seq.clear();
             state.child.take()
         };
         if let Some(child) = child {
@@ -213,7 +232,7 @@ pub async fn keep_awake(
     }
     state
         .awake
-        .set_window(window.label().to_owned(), active, epoch, seq)
+        .set_window(window.app_handle(), &state, window.label().to_owned(), active, epoch, seq)
         .await
         .map_err(|error| error.to_string())
 }

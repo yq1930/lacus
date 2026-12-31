@@ -399,9 +399,32 @@ impl Worktrees {
             state.probes.insert(directory.clone(), receiver.clone());
             let owner = self.clone();
             self.tasks.spawn(async move {
+                struct ProbeGuard {
+                    owner: Arc<Worktrees>,
+                    directory: Option<PathBuf>,
+                }
+                impl Drop for ProbeGuard {
+                    fn drop(&mut self) {
+                        if let Some(directory) = self.directory.take() {
+                            let owner = self.owner.clone();
+                            if let Ok(mut state) = owner.state.try_lock() {
+                                state.probes.remove(&directory);
+                            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    owner.state.lock().await.probes.remove(&directory);
+                                });
+                            }
+                        }
+                    }
+                }
+                let mut guard = ProbeGuard {
+                    owner: owner.clone(),
+                    directory: Some(directory.clone()),
+                };
                 let result = owner.discover(&directory).await;
                 sender.send_replace(Some(result));
                 owner.state.lock().await.probes.remove(&directory);
+                guard.directory = None;
             });
             receiver
         };
@@ -656,16 +679,20 @@ impl Worktrees {
                 env,
             })
             .map_err(failed)?;
-        let mut stdout = tree.stdout().take(METADATA_LIMIT + 1);
-        let mut stderr = tree.stderr().take(16 * 1024);
+        let stdout = tree.stdout().take(METADATA_LIMIT + 1);
+        let stderr = tree.stderr().take(16 * 1024);
         let mut output = Vec::new();
         let mut errors = Vec::new();
         let read = async {
-            tokio::try_join!(
-                stdout.read_to_end(&mut output),
-                stderr.read_to_end(&mut errors)
-            )
-            .map_err(failed)?;
+            {
+                let mut stdout = stdout;
+                let mut stderr = stderr;
+                tokio::try_join!(
+                    stdout.read_to_end(&mut output),
+                    stderr.read_to_end(&mut errors)
+                )
+                .map_err(failed)?;
+            }
             if output.len() as u64 > METADATA_LIMIT {
                 return Err(HostError::failed("Git metadata exceeds the path limit"));
             }

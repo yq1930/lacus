@@ -196,8 +196,9 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
+let active = false
 function attach(): void {
-  if (listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
+  if (!active || listening || props.keyboard === false || typeof window === "undefined" || typeof window.addEventListener !== "function") return
   window.addEventListener("keydown", onKeydown)
   listening = true
 }
@@ -209,16 +210,22 @@ function detach(): void {
 }
 
 onMounted(() => {
+  active = true
   attach()
   if (props.keyboard === true) takeFocus(card.value)
 })
-onActivated(attach)
+onActivated(() => {
+  active = true
+  attach()
+})
 onDeactivated(() => {
+  active = false
   detach()
   clearTimeout(flashTimer)
   flashTimer = undefined
 })
 onBeforeUnmount(() => {
+  active = false
   unmounted = true
   detach()
   clearTimeout(flashTimer)

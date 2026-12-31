@@ -1422,10 +1422,9 @@ struct BranchFold {
     pending_repeat_run_ids: HashSet<String>,
     /// Set when the applied input starting the next turn is a `/loop` tick.
     next_turn_is_repeat_run: bool,
-    /// Event ID of a mid-turn `InputMode::Append` escalation rescue that has
-    /// not yet been consumed by the model, so `TurnEnd` Stage 0 never lets an
-    /// unconsumed mid-turn rescue swallow the failure fingerprint.
-    pending_unconsumed_escalation: Option<String>,
+    /// Unconsumed mid-turn `Append` escalation `(input_id, failure_fingerprint)`
+    /// that has not yet been acknowledged by `InputConsumed` or `InputDeleted`.
+    pending_unconsumed_escalation: Option<(String, Option<String>)>,
     /// Set when a new queued operator prompt is applied so the next `turn/start`
     /// starts a fresh task audit scope without wiping an in-flight turn.
     reset_task_on_next_turn: bool,
@@ -1795,6 +1794,7 @@ struct TurnAuditSnapshot {
     task_total_tool_calls: usize,
     turn_is_repeat_run: bool,
     has_unconsumed_escalation: bool,
+    unconsumed_escalation_fingerprint: Option<String>,
     reply_text: String,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
@@ -1929,6 +1929,7 @@ impl BranchFold {
                     }
                 } else if data.user.is_none() {
                     let mut own_boost_msg = false;
+                    let mut member_task_summary: Option<String> = None;
                     for block in &data.blocks {
                         let InputBlock::Raw { text, .. } = block;
                         if text.starts_with(VERIFICATION_GATE_OPEN) {
@@ -1952,11 +1953,49 @@ impl BranchFold {
                             self.escalation_follow_ups =
                                 self.escalation_follow_ups.saturating_add(1);
                             if data.effective_mode() == InputMode::Append {
-                                self.pending_unconsumed_escalation = Some(event.id.clone());
+                                self.pending_unconsumed_escalation = Some((
+                                    event.id.clone(),
+                                    self.turn.task_last_exec_failed.clone(),
+                                ));
+                            }
+                        } else if self.is_member && text.starts_with("<lacus-agent-message ") {
+                            let summary = extract_agent_message_summary(text);
+                            if !summary.is_empty() {
+                                member_task_summary = Some(summary);
                             }
                         }
                     }
-                    if !own_boost_msg && data.effective_mode() == InputMode::Queue {
+                    if let Some(summary) = member_task_summary {
+                        self.cancel_active_audit();
+                        match data.effective_mode() {
+                            InputMode::Queue => {
+                                self.pending_queued_operator_inputs
+                                    .insert(event.id.clone(), summary);
+                                if !self.turn.active {
+                                    self.operator_input_seq = event.sequence;
+                                }
+                            }
+                            InputMode::Steer | InputMode::Append => {
+                                if self.recent_operator_prompts.len() >= MAX_RECENT_OPERATOR_PROMPTS
+                                {
+                                    self.recent_operator_prompts.pop_front();
+                                }
+                                self.recent_operator_prompts.push_back(summary);
+                                if !self.turn.active {
+                                    self.operator_input_seq = event.sequence;
+                                    self.reset_task_on_next_turn = true;
+                                } else if data.effective_mode() == InputMode::Steer {
+                                    self.gate_follow_ups = 0;
+                                    self.critic_follow_ups = 0;
+                                    self.last_critic_issues = None;
+                                    self.post_critic_hard_gate_used = false;
+                                    self.spec_probe_follow_ups = 0;
+                                    self.last_escalation_fingerprint = None;
+                                    self.last_mid_turn_attempt_fingerprint = None;
+                                }
+                            }
+                        }
+                    } else if !own_boost_msg && data.effective_mode() == InputMode::Queue {
                         self.pending_non_operator_queues.insert(event.id.clone());
                     }
                 }
@@ -1965,13 +2004,21 @@ impl BranchFold {
                 self.pending_queued_operator_inputs.remove(&data.input_id);
                 self.pending_non_operator_queues.remove(&data.input_id);
                 self.pending_repeat_run_ids.remove(&data.input_id);
-                if self.pending_unconsumed_escalation.as_deref() == Some(data.input_id.as_str()) {
+                if self
+                    .pending_unconsumed_escalation
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &data.input_id)
+                {
                     self.pending_unconsumed_escalation = None;
                 }
             }
             EventKind::InputConsumed(data) => {
                 self.pending_non_operator_queues.remove(&data.input_id);
-                if self.pending_unconsumed_escalation.as_deref() == Some(data.input_id.as_str()) {
+                if self
+                    .pending_unconsumed_escalation
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &data.input_id)
+                {
                     self.pending_unconsumed_escalation = None;
                 }
             }
@@ -2566,6 +2613,10 @@ impl BranchFold {
             task_total_tool_calls: self.turn.task_total_tool_calls,
             turn_is_repeat_run: self.turn.turn_is_repeat_run,
             has_unconsumed_escalation: self.pending_unconsumed_escalation.is_some(),
+            unconsumed_escalation_fingerprint: self
+                .pending_unconsumed_escalation
+                .as_ref()
+                .and_then(|(_, fp)| fp.clone()),
             reply_text: self.turn.reply_text.clone(),
             gate_follow_ups: self.gate_follow_ups,
             critic_follow_ups: self.critic_follow_ups,
@@ -2756,6 +2807,9 @@ impl BranchOwner {
                             state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
                             state.last_mid_turn_attempt_fingerprint =
                                 snapshot.last_exec_failed.clone();
+                            if let Some((_, ref mut fp)) = state.pending_unconsumed_escalation {
+                                *fp = snapshot.last_exec_failed.clone();
+                            }
                         }
                     }
                     Err(error) => {
@@ -2942,9 +2996,27 @@ impl BranchOwner {
 
         // Stage 0: Auto-Escalation Root-Cause Rescue when the agent stalls on
         // repeated consecutive command/verification failures after editing code.
-        // If a mid-turn `Append` rescue was never consumed before `TurnEnd`, do
-        // not let its pre-recorded fingerprint or follow-up count suppress a
-        // proper queued Stage 0 rescue turn.
+        // If a mid-turn `Append` rescue already diagnosed this exact failure and
+        // is still waiting in Loop's pending buffer unconsumed, trigger a queued
+        // turn directly so Loop delivers the existing diagnosis with zero extra
+        // LLM call and no duplicated rescue text.
+        let unconsumed_matches_failure = snapshot
+            .unconsumed_escalation_fingerprint
+            .as_deref()
+            .is_some_and(|fp| Some(fp) == snapshot.last_exec_failed.as_deref());
+        if config.effective_auto_escalation()
+            && !self.is_member
+            && !snapshot.task_code_files.is_empty()
+            && unconsumed_matches_failure
+            && snapshot.escalation_follow_ups < 3
+        {
+            let body = format!(
+                "{ESCALATION_RESCUE_OPEN}\nThe independent root-cause diagnosis appended above has not been acted on yet. Follow that verified root cause, revert any diverged patch edits if recommended, apply the clean fix, and re-run verification before concluding.\n</lacus-escalation-rescue>"
+            );
+            self.submit_followup(snapshot.turn_start_seq, snapshot.trigger_seq, body)
+                .await;
+            return;
+        }
         let escalation_fingerprint_matches = snapshot.last_exec_failed.as_deref()
             == snapshot.last_escalation_fingerprint.as_deref()
             && !snapshot.has_unconsumed_escalation;
@@ -4575,12 +4647,99 @@ fn is_swallowing_fallback(stage: &str) -> bool {
     false
 }
 
+/// Strips POSIX shell `#...` comments that begin at a word boundary outside
+/// quotes and `${...}` parameter expansions, while preserving `\n` boundaries.
+fn strip_shell_comments(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut param_depth = 0usize;
+    let mut at_word_start = true;
+    while let Some(ch) = chars.next() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            at_word_start = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            out.push(ch);
+            escaped = true;
+            at_word_start = false;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            at_word_start = false;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            at_word_start = false;
+            continue;
+        }
+        if !in_single {
+            if ch == '$' && chars.peek() == Some(&'{') {
+                param_depth += 1;
+                out.push(ch);
+                out.push(chars.next().unwrap());
+                at_word_start = false;
+                continue;
+            }
+            if ch == '}' && param_depth > 0 {
+                param_depth -= 1;
+                out.push(ch);
+                at_word_start = false;
+                continue;
+            }
+        }
+        if !in_single && !in_double && param_depth == 0 && ch == '#' && at_word_start {
+            for skipped in chars.by_ref() {
+                if skipped == '\n' {
+                    out.push('\n');
+                    at_word_start = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        if !in_single && !in_double {
+            at_word_start = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')');
+        } else {
+            at_word_start = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_agent_message_summary(text: &str) -> String {
+    let Some(start) = text.find("<lacus-agent-message") else {
+        return String::new();
+    };
+    let after_tag = &text[start..];
+    let Some(open_end) = after_tag.find('>') else {
+        return String::new();
+    };
+    let body = &after_tag[open_end + 1..];
+    let body = body
+        .split("</lacus-agent-message>")
+        .next()
+        .unwrap_or(body)
+        .trim();
+    clip_chars(body, 600)
+}
+
 pub(crate) fn shell_hides_failure_with_files(
     command: &str,
     edited_files: &BTreeSet<String>,
     assume_verify: bool,
 ) -> bool {
-    let cleaned = strip_heredoc_bodies(command);
+    let cleaned = strip_shell_comments(&strip_heredoc_bodies(command));
     let segments = split_shell_segments_with_connectors(&cleaned);
     let mut has_errexit = false;
     let mut has_pipefail = false;
@@ -5280,7 +5439,7 @@ fn is_exploratory_read_command(command: &str) -> bool {
         })
     };
     let mut saw_any = false;
-    let cleaned = strip_heredoc_bodies(command);
+    let cleaned = strip_shell_comments(&strip_heredoc_bodies(command));
     for (raw_seg, _) in split_shell_segments_with_connectors(&cleaned) {
         let ungrouped = raw_seg
             .trim()
@@ -6316,7 +6475,7 @@ pub(crate) fn classify_verification_command(
     ];
 
     let mut best: Option<VerifyTier> = None;
-    let cleaned_command = strip_heredoc_bodies(command);
+    let cleaned_command = strip_shell_comments(&strip_heredoc_bodies(command));
     let mut prev_conn = ShellConn::None;
     for (raw_seg, conn) in split_shell_segments_with_connectors(&cleaned_command) {
         let preceded_by_or = prev_conn == ShellConn::Or;

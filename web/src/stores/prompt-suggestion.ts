@@ -56,14 +56,28 @@ export const usePromptSuggestionStore = defineStore("prompt-suggestion", () => {
     const ticket = ++seq
     saving.value = true
     error.value = ""
-    const run = Promise.resolve()
-      .then(() => useConnectionStore().client.call("settings.update", { source: "prompt-suggestion", scope: "user", expectedRevision: current.revision, document: { enabled, maxChars: current.maxChars } }, readPromptSuggestionSetting))
-      .then((next) => { if (ticket === seq) setting.value = next })
-      .catch((cause: unknown) => { if (ticket === seq) error.value = cause instanceof Error ? cause.message : String(cause) })
-      .finally(() => {
+    const run = (async () => {
+      const client = useConnectionStore().client
+      try {
+        try {
+          const next = await client.call("settings.update", { source: "prompt-suggestion", scope: "user", expectedRevision: current.revision, document: { enabled, maxChars: current.maxChars } }, readPromptSuggestionSetting)
+          if (ticket === seq) setting.value = next
+        } catch (cause) {
+          if (!(cause instanceof RpcError && cause.appError === "settings_conflict")) throw cause
+          const latest = await client.call("settings.read", { source: "prompt-suggestion", scope: "user" }, readPromptSuggestionSetting)
+          if (ticket !== seq) return
+          setting.value = latest
+          if (latest.enabled === enabled) return
+          const retried = await client.call("settings.update", { source: "prompt-suggestion", scope: "user", expectedRevision: latest.revision, document: { enabled, maxChars: latest.maxChars } }, readPromptSuggestionSetting)
+          if (ticket === seq) setting.value = retried
+        }
+      } catch (cause: unknown) {
+        if (ticket === seq) error.value = cause instanceof Error ? cause.message : String(cause)
+      } finally {
         if (ticket === seq) saving.value = false
         pending = undefined
-      })
+      }
+    })()
     pending = run
     await run
   }

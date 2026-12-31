@@ -106,6 +106,21 @@ export const useGitStore = defineStore("git", () => {
 
   /** Matches the App Server's `git.inspect` per-request path cap (`MAX_PATHS = 200`). */
   const MAX_INSPECT_PATHS = 200
+  const placeSeq = new Map<string, number>()
+
+  function bumpPlace(path: string): number {
+    const next = (placeSeq.get(path) ?? 0) + 1
+    placeSeq.set(path, next)
+    return next
+  }
+
+  function forgetPlace(path: string): void {
+    bumpPlace(path)
+    if (places.value[path] !== undefined) {
+      const { [path]: _, ...rest } = places.value
+      places.value = rest
+    }
+  }
 
   /** Looks up the directories not known yet (or refreshes them when `force` is true); batches by the server cap. */
   async function inspect(paths: readonly string[], force = false): Promise<void> {
@@ -115,8 +130,12 @@ export const useGitStore = defineStore("git", () => {
     try {
       for (let i = 0; i < targets.length; i += MAX_INSPECT_PATHS) {
         const chunk = targets.slice(i, i + MAX_INSPECT_PATHS)
+        const startSeq = new Map(chunk.map((path) => [path, placeSeq.get(path) ?? 0]))
         const found = await connection.client.call("git.inspect", { paths: chunk }, readPlaces)
-        places.value = { ...places.value, ...Object.fromEntries(found.map((place) => [place.path, place])) }
+        const fresh = found.filter((place) => (placeSeq.get(place.path) ?? 0) === (startSeq.get(place.path) ?? 0))
+        if (fresh.length > 0) {
+          places.value = { ...places.value, ...Object.fromEntries(fresh.map((place) => [place.path, place])) }
+        }
       }
     } catch {
       // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
@@ -139,9 +158,11 @@ export const useGitStore = defineStore("git", () => {
   }
 
   async function status(cwd: string): Promise<GitStatus> {
+    const startSeq = placeSeq.get(cwd) ?? 0
     const found = await connection.client.call("git.status", { cwd }, readGitStatus)
     const known = places.value[cwd]
-    if (known !== undefined && known.branch !== found.branch) {
+    if ((placeSeq.get(cwd) ?? 0) === startSeq && known !== undefined && known.branch !== found.branch) {
+      bumpPlace(cwd)
       const { branch: _, ...rest } = known
       places.value = { ...places.value, [cwd]: found.branch === undefined ? rest : { ...rest, branch: found.branch } }
     }
@@ -207,15 +228,15 @@ export const useGitStore = defineStore("git", () => {
 
   async function createWorktree(cwd: string, branch: string): Promise<CreatedWorktree> {
     const created = await connection.client.call("git.worktree.create", { cwd, branch }, readCreatedWorktree, 150_000)
+    bumpPlace(created.path)
     places.value = { ...places.value, [created.path]: { path: created.path, root: created.path, main: places.value[cwd]?.main ?? cwd, branch: created.branch } }
     return created
   }
 
   async function removeWorktree(path: string): Promise<void> {
     await connection.client.call("git.worktree.remove", { path }, readAck, 150_000)
-    const { [path]: _, ...rest } = places.value
-    places.value = rest
+    forgetPlace(path)
   }
 
-  return { places, changedByRoot, changesRevision, changesFor, changeStatus, repoPath, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
+  return { places, changedByRoot, changesRevision, changesFor, changeStatus, repoPath, available, changesAvailable, discardAvailable, applyPatchAvailable, logAvailable, inspect, forgetPlace, linkedMain, status, pullRequest, jobLogs, createWorktree, removeWorktree, changes, diff, stage, unstage, discard, applyPatch, commit, log, show }
 })

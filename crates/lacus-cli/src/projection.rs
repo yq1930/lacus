@@ -1127,11 +1127,20 @@ impl Projection {
         if progress.thinking.is_empty() {
             return;
         }
-        let index = self.open_thinking(request_id);
-        let thought = &self.thinking_rows[request_id];
-        if thought.written.chars().count() as u64 != progress.thinking_offset {
+        if !self.request_starts.contains_key(request_id)
+            || self.assistant_rows.contains_key(request_id)
+        {
             return;
         }
+        let written_chars = self
+            .thinking_rows
+            .get(request_id)
+            .map_or(0, |thought| thought.written.chars().count() as u64);
+        if written_chars != progress.thinking_offset {
+            return;
+        }
+        let index = self.open_thinking(request_id);
+        let thought = &self.thinking_rows[request_id];
         let text = format!("{}{}", thought.written, progress.thinking);
         self.row(index).text = text;
     }

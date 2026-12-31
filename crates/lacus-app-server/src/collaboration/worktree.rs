@@ -9,8 +9,11 @@
 
 use crate::git_workspace::{Failure, git, run, worktree_path};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
 
 /// A checkout or removal of a large repository takes a while.
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -23,6 +26,9 @@ const SLUG_LIMIT: usize = 24;
 /// `<product home>/worktrees`, where members' worktrees are made.
 pub(super) struct MemberWorktrees {
     dir: PathBuf,
+    /// Per-worktree lock serializing `settle`, `restore`, and `discard` on the
+    /// same worktree root so concurrent lifecycle paths cannot race `git worktree`.
+    locks: StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
 }
 
 /// A worktree made for a member.
@@ -61,7 +67,18 @@ pub(super) enum Settled {
 
 impl MemberWorktrees {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            locks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock_for(&self, root: &Path) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(root.to_path_buf())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
     }
 
     async fn dir(&self) -> PathBuf {
@@ -113,6 +130,8 @@ impl MemberWorktrees {
     /// nothing in the worktree is the member's. `leader` is the directory
     /// it was made from.
     pub async fn discard(&self, made: &Made, leader: &Path) {
+        let lock = self.lock_for(&made.root);
+        let _guard = lock.lock().await;
         let mut command = git(leader);
         command
             .args(["worktree", "remove", "--force", "--"])
@@ -189,6 +208,8 @@ impl MemberWorktrees {
         let Some(root) = self.root_of(member, leader).await else {
             return Ok(None);
         };
+        let lock = self.lock_for(&root);
+        let _guard = lock.lock().await;
         if tokio::fs::try_exists(&root).await.unwrap_or(false) {
             return Ok(None);
         }
@@ -242,7 +263,10 @@ impl MemberWorktrees {
     /// removed, with its branch. `None` when the member has no worktree of
     /// its own or it is gone.
     pub async fn settle(&self, member: &Path, leader: &Path) -> Option<Settled> {
-        let (branch, detached, root) = self.checkout(member, leader).await?;
+        let root = self.root_of(member, leader).await?;
+        let lock = self.lock_for(&root);
+        let _guard = lock.lock().await;
+        let (branch, detached) = worktree_branch(&root).await?;
         let unreadable = |error: String| Settled::Unreadable {
             root: root.clone(),
             branch: branch.clone(),
@@ -329,11 +353,25 @@ impl MemberWorktrees {
         }
         let branch_kept = if detached {
             false
-        } else {
+        } else if branch.starts_with(PREFIX) {
             let mut delete = git(leader);
             delete.args(["branch", "-d", "--", &branch]);
             run(delete, GIT_TIMEOUT).await.is_err()
+        } else {
+            true
         };
+        if let Some(name) = root
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .and_then(|leaf| leaf.strip_prefix("lacus-"))
+        {
+            let managed = format!("{PREFIX}{name}");
+            if detached || managed != branch {
+                let mut delete = git(leader);
+                delete.args(["branch", "-d", "--", &managed]);
+                let _ = run(delete, GIT_TIMEOUT).await;
+            }
+        }
         Some(Settled::Removed {
             branch,
             branch_kept,

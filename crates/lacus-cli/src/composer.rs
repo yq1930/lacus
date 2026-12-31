@@ -972,10 +972,13 @@ pub async fn edit(
                 screen.draw(draft, size, notice.as_deref(), completion.as_ref())?;
                 continue;
             },
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if completion.is_some() && decoder.bytes == b"\x1b" && decoder.paste.is_none() => {
-                completion = None;
-                dismissed = true;
-                screen.draw(draft, size, notice.as_deref(), None)?;
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)), if decoder.bytes == b"\x1b" && decoder.paste.is_none() => {
+                decoder.bytes.clear();
+                if completion.is_some() {
+                    completion = None;
+                    dismissed = true;
+                    screen.draw(draft, size, notice.as_deref(), None)?;
+                }
                 continue;
             },
             bytes = input.read_bytes() => bytes?,

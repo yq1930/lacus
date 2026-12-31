@@ -160,11 +160,11 @@ fn read_only_tool_definitions(allow_ref_param: bool) -> Vec<ToolDefinition> {
 /// single-shot completion if tools are disabled or unsupported by the model.
 pub(super) async fn run_tool_enabled_audit(
     auxiliary: &Arc<AuxiliaryModelHost>,
-    params: ToolAuditParams,
+    mut params: ToolAuditParams,
     cancel: CancellationToken,
 ) -> Result<ToolAuditOutcome, AuxiliaryError> {
     let deadline = Instant::now() + params.total_timeout;
-    let initial_prompt_text = params.initial_prompt;
+    let initial_prompt_text = std::mem::take(&mut params.initial_prompt);
     let initial_user = Message {
         role: Role::User,
         content: MessageContent::Parts(vec![MessagePart::Text {
@@ -176,53 +176,15 @@ pub(super) async fn run_tool_enabled_audit(
     };
 
     if !params.enable_tools || params.max_tool_rounds == 0 {
-        let reply = run_single_shot(
+        let reply = run_single_shot_with_retry(
             auxiliary,
-            &params.model,
-            &params.system_prompt,
+            &params,
             vec![initial_user],
-            params.max_output_tokens,
-            &params.session_id,
-            &params.reasoning_effort,
+            initial_prompt_text,
             deadline,
-            cancel.clone(),
+            cancel,
         )
         .await?;
-        if reply.text.trim().is_empty()
-            && !params.reasoning_effort.eq_ignore_ascii_case("low")
-            && deadline
-                .checked_duration_since(Instant::now())
-                .is_some_and(|rem| rem >= Duration::from_secs(6))
-        {
-            if let Ok(retried) = run_single_shot(
-                auxiliary,
-                &params.model,
-                &params.system_prompt,
-                vec![Message {
-                    role: Role::User,
-                    content: MessageContent::Parts(vec![MessagePart::Text {
-                        provider_metadata: None,
-                        text: initial_prompt_text,
-                        start_time: None,
-                        end_time: None,
-                    }]),
-                }],
-                params.max_output_tokens,
-                &params.session_id,
-                "low",
-                deadline,
-                cancel,
-            )
-            .await
-                && !retried.text.trim().is_empty()
-            {
-                return Ok(ToolAuditOutcome {
-                    text: retried.text,
-                    stop_reason: retried.stop_reason,
-                    tool_steps: 0,
-                });
-            }
-        }
         return Ok(ToolAuditOutcome {
             text: reply.text,
             stop_reason: reply.stop_reason,
@@ -285,14 +247,11 @@ pub(super) async fn run_tool_enabled_audit(
                     && error.code != AuxiliaryErrorCode::Cancelled
                     && !cancel.is_cancelled() =>
             {
-                let fallback = run_single_shot(
+                let fallback = run_single_shot_with_retry(
                     auxiliary,
-                    &params.model,
-                    &params.system_prompt,
+                    &params,
                     messages,
-                    params.max_output_tokens,
-                    &params.session_id,
-                    &params.reasoning_effort,
+                    initial_prompt_text,
                     deadline,
                     cancel,
                 )
@@ -715,6 +674,60 @@ fn trim_oldest_tool_results_if_needed(messages: &mut [Message], max_total_chars:
     }
 }
 
+async fn run_single_shot_with_retry(
+    auxiliary: &Arc<AuxiliaryModelHost>,
+    params: &ToolAuditParams,
+    messages: Vec<Message>,
+    initial_prompt_text: String,
+    deadline: Instant,
+    cancel: CancellationToken,
+) -> Result<AuxiliaryReply, AuxiliaryError> {
+    let reply = run_single_shot(
+        auxiliary,
+        &params.model,
+        &params.system_prompt,
+        messages,
+        params.max_output_tokens,
+        &params.session_id,
+        &params.reasoning_effort,
+        deadline,
+        cancel.clone(),
+    )
+    .await?;
+    if reply.text.trim().is_empty()
+        && !params.reasoning_effort.eq_ignore_ascii_case("low")
+        && deadline
+            .checked_duration_since(Instant::now())
+            .is_some_and(|rem| rem >= Duration::from_secs(6))
+    {
+        if let Ok(retried) = run_single_shot(
+            auxiliary,
+            &params.model,
+            &params.system_prompt,
+            vec![Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: initial_prompt_text,
+                    start_time: None,
+                    end_time: None,
+                }]),
+            }],
+            params.max_output_tokens,
+            &params.session_id,
+            "low",
+            deadline,
+            cancel,
+        )
+        .await
+            && !retried.text.trim().is_empty()
+        {
+            return Ok(retried);
+        }
+    }
+    Ok(reply)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_single_shot(
     auxiliary: &Arc<AuxiliaryModelHost>,
@@ -890,14 +903,53 @@ async fn tool_read_file_at_ref(
     let mut out = format!("File: {rel_str} @ {git_ref} (lines {start}-{end} of {total})\n");
     if start <= end {
         for (idx, line) in lines[(start - 1)..end].iter().enumerate() {
-            out.push_str(&format!("{:>5} | {}\n", start + idx, line));
-            if out.len() >= MAX_READ_CHARS {
-                out.push_str("... [truncated at character limit]\n");
+            if !append_clipped_line(
+                &mut out,
+                start + idx,
+                line,
+                MAX_READ_CHARS,
+                "... [truncated at character limit]\n",
+            ) {
                 break;
             }
         }
     }
     (out, false)
+}
+
+fn append_clipped_line(
+    out: &mut String,
+    line_num: usize,
+    line: &str,
+    max_bytes: usize,
+    notice: &str,
+) -> bool {
+    if out.len() >= max_bytes {
+        out.push_str(notice);
+        return false;
+    }
+    let prefix = format!("{line_num:>5} | ");
+    let remaining = max_bytes.saturating_sub(out.len());
+    if prefix.len() + line.len() + 1 <= remaining {
+        out.push_str(&prefix);
+        out.push_str(line);
+        out.push('\n');
+        return true;
+    }
+    if remaining <= prefix.len() + 1 && !line.is_empty() {
+        out.push_str(notice);
+        return false;
+    }
+    let avail = remaining.saturating_sub(prefix.len() + 1);
+    let mut cut = avail.min(line.len());
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    out.push_str(&prefix);
+    out.push_str(&line[..cut]);
+    out.push('\n');
+    out.push_str(notice);
+    false
 }
 
 fn canonical_root(cwd: &Path) -> Result<PathBuf, String> {
@@ -1103,12 +1155,15 @@ fn tool_read_file(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<S
     }
     let mut out = format!("File `{display_path}` (lines {start}-{end} of {total}):\n");
     for idx in (start - 1)..end {
-        let entry = format!("{:>5} | {}\n", idx + 1, lines[idx]);
-        if out.len() + entry.len() > MAX_READ_CHARS {
-            out.push_str("... (truncated at 12KB budget)\n");
+        if !append_clipped_line(
+            &mut out,
+            idx + 1,
+            lines[idx],
+            MAX_READ_CHARS,
+            "... (truncated at 12KB budget)\n",
+        ) {
             break;
         }
-        out.push_str(&entry);
     }
     Ok(out)
 }
