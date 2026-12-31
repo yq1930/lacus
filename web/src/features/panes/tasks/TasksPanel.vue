@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ArrowDown, ChevronDown, ChevronUp, Copy, RefreshCw, Search, Square, SquareTerminal, Terminal, Wrench } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { RpcError } from "../../../rpc/client"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
@@ -37,7 +38,8 @@ const outputError = ref("")
 const stopError = ref("")
 const unavailable = ref(false)
 const reading = ref(false)
-const stopping = ref(false)
+const stoppingKeys = ref<Set<string>>(new Set())
+let unmounted = false
 const outputBox = ref<HTMLElement>()
 const following = ref(true)
 const now = ref(Date.now())
@@ -69,6 +71,10 @@ const selected = computed(() => tasks.value.find((task) => key(task) === selecte
 const detailTask = computed(() => {
   const current = selected.value
   return current !== undefined && filteredTasks.value.some((task) => key(task) === key(current)) ? current : undefined
+})
+const stopping = computed(() => {
+  const task = detailTask.value
+  return task !== undefined && stoppingKeys.value.has(`${props.sessionId}:${key(task)}`)
 })
 const detailOutput = computed(() => selected.value?.finish ? selected.value.finish.result.text : output.value)
 const outputSpans = computed(() => detailOutput.value === "" ? [] : parseAnsi(detailOutput.value))
@@ -166,11 +172,11 @@ function branchName(branchId: string): string {
 }
 function invalidate(): void { ++generation; clearTimeout(timer) }
 function active(): boolean {
-  return shown.value && !!selected.value && !selected.value.finish && canRead.value && connection.phase === "connected" && !unavailable.value && outputError.value === ""
+  return shown.value && !!detailTask.value && !detailTask.value.finish && canRead.value && connection.phase === "connected" && !unavailable.value && outputError.value === ""
 }
 async function poll(): Promise<void> {
   if (inFlightGeneration === generation || !active()) return
-  const task = selected.value!
+  const task = detailTask.value!
   const sessionId = props.sessionId
   const request = generation
   inFlightGeneration = request
@@ -196,7 +202,11 @@ async function poll(): Promise<void> {
 watch(tasks, (items) => {
   if (!items.some((task) => key(task) === selectedKey.value)) selectedKey.value = items[0] ? key(items[0]) : ""
 }, { immediate: true })
-watch([selectedKey, () => props.sessionId, () => selected.value?.finish, () => connection.phase, canRead], (next, previous) => {
+watch(filteredTasks, (items) => {
+  if (items.length === 0) return
+  if (!items.some((task) => key(task) === selectedKey.value)) selectedKey.value = key(items[0]!)
+}, { immediate: true })
+watch([selectedKey, () => props.sessionId, () => detailTask.value?.finish, () => connection.phase, canRead], (next, previous) => {
   invalidate()
   if (next[0] !== previous?.[0] || next[1] !== previous?.[1]) { output.value = ""; stopError.value = "" }
   if (next[0] !== previous?.[0]) { outputQuery.value = ""; outputMatchIndex.value = 0 }
@@ -215,17 +225,25 @@ function retryHistory(): void {
   for (const [branchId] of incomplete.value) chat.retryLine(props.sessionId, branchId)
 }
 async function stop(): Promise<void> {
-  const task = selected.value
-  if (!task || task.finish || stopping.value || connection.phase !== "connected") return
+  const task = detailTask.value
+  if (!task || task.finish || connection.phase !== "connected") return
   const sessionId = props.sessionId
+  const taskKey = `${sessionId}:${key(task)}`
+  if (stoppingKeys.value.has(taskKey)) return
   const request = generation
   if (!await confirm.value?.open(t("tasks.stopConfirm", { command: task.label }), { confirmLabel: t("tasks.stop") })) return
-  if (request !== generation || selected.value?.finish || connection.phase !== "connected") return
-  stopping.value = true
+  if (unmounted || request !== generation || detailTask.value?.finish || connection.phase !== "connected" || stoppingKeys.value.has(taskKey)) return
+  stoppingKeys.value = new Set(stoppingKeys.value).add(taskKey)
   stopError.value = ""
   try { await chat.stopTask(sessionId, task.branchId, task.taskId) }
-  catch (cause) { if (request === generation) stopError.value = cause instanceof Error ? cause.message : String(cause) }
-  finally { stopping.value = false }
+  catch (cause) { if (!unmounted && request === generation) stopError.value = cause instanceof Error ? cause.message : String(cause) }
+  finally {
+    if (!unmounted) {
+      const next = new Set(stoppingKeys.value)
+      next.delete(taskKey)
+      stoppingKeys.value = next
+    }
+  }
 }
 function elapsed(task: SessionTask): string {
   return formatElapsedSeconds(Math.max(0, (task.finish?.at ?? now.value) - task.startedAt), locale.value)
@@ -309,7 +327,10 @@ function stepMatch(step: 1 | -1): void {
 }
 
 function onSearchKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Escape") event.stopPropagation?.()
+    return
+  }
   if (event.key === "Escape") {
     if (outputQuery.value !== "") {
       event.preventDefault?.()
@@ -364,6 +385,7 @@ onDeactivated(() => {
   invalidate()
 })
 onBeforeUnmount(() => {
+  unmounted = true
   shown.value = false
   stopTicker()
   invalidate()

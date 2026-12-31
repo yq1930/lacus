@@ -727,6 +727,14 @@ impl ContextPreparation {
         let Some(usage) = last_usage(events) else {
             return Ok(None);
         };
+        let value = &usage.usage;
+        if !value.prompt_tokens.is_finite()
+            || value.prompt_tokens <= 0.
+            || value.prompt_tokens
+                < value.cache_read_tokens.unwrap_or(0.) + value.cache_write_tokens.unwrap_or(0.)
+        {
+            return Ok(None);
+        }
         let Some((call, _)) = last_call(events, &usage.request_id) else {
             return Ok(None);
         };
@@ -790,6 +798,14 @@ impl ContextPreparation {
         let Some(usage) = last_usage(events) else {
             return Ok(None);
         };
+        let value = &usage.usage;
+        if !value.prompt_tokens.is_finite()
+            || value.prompt_tokens <= 0.
+            || value.prompt_tokens
+                < value.cache_read_tokens.unwrap_or(0.) + value.cache_write_tokens.unwrap_or(0.)
+        {
+            return Ok(None);
+        }
         let Some(call) = last_call(events, &usage.request_id) else {
             return Ok(None);
         };
@@ -870,14 +886,18 @@ impl ContextPreparation {
             history.extend(projected.history);
             state = Some(projected.state);
         }
-        let messages = history
+        let messages: Vec<_> = history
             .into_iter()
             .map(|entry| entry.message.clone())
             .collect();
-        let count = model.count_tokens(&ModelRequest {
-            messages,
-            ..ModelRequest::new(&request.provider_id, &request.model_id, Vec::new())
-        });
+        let count = if messages.is_empty() {
+            0.
+        } else {
+            model.count_tokens(&ModelRequest {
+                messages,
+                ..ModelRequest::new(&request.provider_id, &request.model_id, Vec::new())
+            })
+        };
         Ok(Some(usage.usage.prompt_tokens + count))
     }
 

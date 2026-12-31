@@ -1854,6 +1854,7 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             run_quick_checker(
                 "python3",
                 &[
+                    "-I",
                     "-c",
                     "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])",
                 ],
@@ -1864,16 +1865,17 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             .await
         }
         ".js" | ".mjs" | ".cjs" => {
-            run_quick_checker("node", &["--check"], file, "javascript", SYNTAX_CHECK_TIMEOUT).await
+            run_quick_checker("node", &["--check", "--"], file, "javascript", SYNTAX_CHECK_TIMEOUT).await
         }
         ".sh" | ".bash" => {
-            run_quick_checker("bash", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await
+            run_quick_checker("bash", &["-n", "--"], file, "shell", SYNTAX_CHECK_TIMEOUT).await
         }
-        ".zsh" => run_quick_checker("zsh", &["-n"], file, "shell", SYNTAX_CHECK_TIMEOUT).await,
+        ".zsh" => run_quick_checker("zsh", &["-n", "--"], file, "shell", SYNTAX_CHECK_TIMEOUT).await,
         ".toml" => {
             run_quick_checker(
                 "python3",
                 &[
+                    "-I",
                     "-c",
                     "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\ntomllib.load(open(sys.argv[1],'rb'))",
                 ],
@@ -1887,6 +1889,7 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             run_quick_checker(
                 "python3",
                 &[
+                    "-I",
                     "-c",
                     "import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\nwith open(sys.argv[1], encoding='utf-8') as f:\n list(yaml.safe_load_all(f))",
                 ],
@@ -1896,11 +1899,33 @@ async fn quick_syntax_check(file: &Path, extension: &str, text: &str) -> Option<
             )
             .await
         }
-        ".go" => run_quick_checker("gofmt", &["-e"], file, "go", SYNTAX_CHECK_TIMEOUT).await,
-        ".rb" => run_quick_checker("ruby", &["-c"], file, "ruby", SYNTAX_CHECK_TIMEOUT).await,
-        ".php" => run_quick_checker("php", &["-l"], file, "php", SYNTAX_CHECK_TIMEOUT).await,
+        ".go" => run_quick_checker("gofmt", &["-e", "--"], file, "go", SYNTAX_CHECK_TIMEOUT).await,
+        ".rb" => run_quick_checker("ruby", &["-c", "--"], file, "ruby", SYNTAX_CHECK_TIMEOUT).await,
+        ".php" => run_quick_checker("php", &["-l", "-f"], file, "php", SYNTAX_CHECK_TIMEOUT).await,
         _ => None,
     }
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+                // Keep draining stdout/stderr until EOF so the child never blocks on a full pipe.
+            }
+        }
+    }
+    buf
 }
 
 async fn run_quick_checker(
@@ -1910,18 +1935,44 @@ async fn run_quick_checker(
     label: &str,
     timeout: Duration,
 ) -> Option<String> {
+    const MAX_CHECKER_OUTPUT_BYTES: usize = 64 * 1024;
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .arg(file)
+        .current_dir(std::env::temp_dir())
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONSTARTUP")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()?;
-    if output.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, async {
+        let stdout_fut = async {
+            match stdout_pipe {
+                Some(pipe) => read_bounded_stream(pipe, MAX_CHECKER_OUTPUT_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let stderr_fut = async {
+            match stderr_pipe {
+                Some(pipe) => read_bounded_stream(pipe, MAX_CHECKER_OUTPUT_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let (status, stdout_bytes, stderr_bytes) =
+            tokio::join!(child.wait(), stdout_fut, stderr_fut);
+        (status.ok(), stdout_bytes, stderr_bytes)
+    })
+    .await
+    .ok()?;
+    let status = status?;
+    if status.success() {
         return None;
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let mut lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -1930,7 +1981,7 @@ async fn run_quick_checker(
         .collect();
     let stdout;
     if lines.is_empty() {
-        stdout = String::from_utf8_lossy(&output.stdout);
+        stdout = String::from_utf8_lossy(&stdout_bytes);
         lines = stdout
             .lines()
             .map(str::trim)

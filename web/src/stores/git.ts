@@ -15,6 +15,7 @@ export const useGitStore = defineStore("git", () => {
   const applyPatchAvailable = computed(() => connection.supports("git.applyPatch"))
   const logAvailable = computed(() => connection.supports("git.log") && connection.supports("git.show"))
   const asking = new Set<string>()
+  const pendingForce = new Set<string>()
   /** Each directory's changed files by workspace-relative path, refreshed whenever `changes(cwd)` succeeds. */
   const changedByRoot = ref<Record<string, Readonly<Record<string, string>>>>({})
   /** Per-scope (staged vs unstaged/untracked) status maps so AM/MD/RM/CM diffs keep exact scope status. */
@@ -124,7 +125,13 @@ export const useGitStore = defineStore("git", () => {
 
   /** Looks up the directories not known yet (or refreshes them when `force` is true); batches by the server cap. */
   async function inspect(paths: readonly string[], force = false): Promise<void> {
-    const targets = [...new Set(paths)].filter((path) => path !== "" && (force || places.value[path] === undefined) && !asking.has(path))
+    const unique = [...new Set(paths)].filter((path) => path !== "")
+    if (force) {
+      for (const path of unique) {
+        if (asking.has(path)) pendingForce.add(path)
+      }
+    }
+    const targets = unique.filter((path) => (force || places.value[path] === undefined) && !asking.has(path))
     if (!available.value || targets.length === 0) return
     for (const path of targets) asking.add(path)
     try {
@@ -140,7 +147,14 @@ export const useGitStore = defineStore("git", () => {
     } catch {
       // Best effort, as its callers do not wait for it: the paths stay unknown and are asked about again.
     } finally {
-      for (const path of targets) asking.delete(path)
+      const retry: string[] = []
+      for (const path of targets) {
+        asking.delete(path)
+        if (pendingForce.delete(path)) retry.push(path)
+      }
+      if (retry.length > 0 && available.value && connection.phase === "connected") {
+        void inspect(retry, true)
+      }
     }
   }
 
@@ -148,6 +162,16 @@ export const useGitStore = defineStore("git", () => {
     if (phase === "connected" && previous !== undefined && previous !== "connected") {
       const known = Object.keys(places.value)
       if (known.length > 0) void inspect(known, true)
+      const roots = [...new Set([...Object.keys(changedByRoot.value), ...Object.keys(changesRevision.value)])]
+      if (roots.length > 0) {
+        const nextRevisions = { ...changesRevision.value }
+        for (const root of roots) nextRevisions[root] = (nextRevisions[root] ?? 0) + 1
+        changesRevision.value = nextRevisions
+        changedByRoot.value = {}
+        stagedByRoot.value = {}
+        unstagedByRoot.value = {}
+        repoPathByRoot.value = {}
+      }
     }
   })
 

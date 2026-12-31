@@ -1333,6 +1333,11 @@ async function openWorkFile(path: string): Promise<void> {
   }
 }
 
+function openWorkChanges(): void {
+  if (props.sessionId === undefined || !detailAvailable.value) return
+  panes.show(props.sessionId, "changes")
+}
+
 const speechAvailable = readAloudSupported()
 /** The turn summary whose reply is being read aloud. */
 const reading = ref<string>()
@@ -1560,6 +1565,7 @@ async function toEnd(): Promise<void> {
 function jumpToLatest(): void {
   ++markerJumpSeq
   lastAdjacentJump = undefined
+  lastErrorJump = undefined
   following.value = true
   cancelEndFrame()
   void toEnd()
@@ -1838,6 +1844,7 @@ onBeforeUnmount(() => {
               @set-items-expanded="setItemsExpanded"
               @open-image="imagePreview?.open($event)"
               @open-file="openWorkFile"
+              @open-changes="openWorkChanges"
             />
             <div v-else-if="entry.kind === 'chapter'" class="timeline-chapter">
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>

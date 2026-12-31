@@ -316,6 +316,7 @@ function isConflicted(relative: string): boolean {
 }
 
 async function openMemberFile(member: SessionMember, file: TouchedFile): Promise<void> {
+  const sessionId = props.sessionId
   try {
     if (member.worktree) {
       const memberCwd = member.sessionId === undefined ? undefined : sessions.byId.get(member.sessionId)?.cwd
@@ -327,16 +328,19 @@ async function openMemberFile(member: SessionMember, file: TouchedFile): Promise
         await openWorkspacePath(target, true)
         return
       }
-      panes.openMember(props.sessionId, member.requestId)
+      if (!active || props.sessionId !== sessionId) return
+      panes.openMember(sessionId, member.requestId)
       return
     }
-    const opened = await fileStore.open(props.sessionId, file.path)
+    const opened = await fileStore.open(sessionId, file.path)
+    if (!active || props.sessionId !== sessionId) return
     if (!opened) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: file.path })
       return
     }
-    panes.open(props.sessionId, "files")
+    panes.open(sessionId, "files")
   } catch (cause) {
+    if (!active || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }

@@ -330,6 +330,9 @@ fn effective_ip(ip: IpAddr) -> IpAddr {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return IpAddr::V4(v4);
             }
+            if v6.is_loopback() || v6.is_unspecified() {
+                return IpAddr::V6(v6);
+            }
             let octets = v6.octets();
             if octets[..12].iter().all(|&b| b == 0) {
                 return IpAddr::V4(Ipv4Addr::new(

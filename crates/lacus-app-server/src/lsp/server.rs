@@ -596,19 +596,38 @@ impl Server {
     }
 
     fn store_diagnostics(&self, key: String, version: Option<u64>, items: Vec<Diagnostic>) {
+        const MAX_DIAGNOSTICS_URIS: usize = 512;
         let revision = self.diagnostics_clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.diagnostics
+        let mut diagnostics = self
+            .diagnostics
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(
-                key,
-                CachedDiagnostics {
-                    revision,
-                    version,
-                    received_at: Instant::now(),
-                    items,
-                },
-            );
+            .unwrap_or_else(|error| error.into_inner());
+        diagnostics.insert(
+            key,
+            CachedDiagnostics {
+                revision,
+                version,
+                received_at: Instant::now(),
+                items,
+            },
+        );
+        if diagnostics.len() > MAX_DIAGNOSTICS_URIS {
+            let open_keys: std::collections::HashSet<String> = self
+                .documents
+                .try_lock()
+                .map(|docs| docs.keys().map(|uri| diagnostics_key(uri)).collect())
+                .unwrap_or_default();
+            let over = diagnostics.len() - MAX_DIAGNOSTICS_URIS;
+            let mut candidates: Vec<(bool, u64, String)> = diagnostics
+                .iter()
+                .map(|(k, v)| (open_keys.contains(k), v.revision, k.clone()))
+                .collect();
+            candidates.sort_by_key(|(is_open, rev, _)| (*is_open, *rev));
+            for (_, _, evict_key) in candidates.into_iter().take(over) {
+                diagnostics.remove(&evict_key);
+            }
+        }
+        drop(diagnostics);
         self.diagnostics_changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
@@ -1024,7 +1043,6 @@ impl Server {
                 kill_process_group(self.take_pid());
                 let _ = child.kill().await;
             } else {
-                #[cfg(unix)]
                 let _ = self.take_pid();
             }
         }
@@ -1406,16 +1424,22 @@ impl Server {
     async fn end(&self, how: String) {
         self.stdin.lock().await.take();
         let status = match self.child.try_lock() {
-            Ok(mut child) => timeout(Duration::from_millis(500), child.wait())
-                .await
-                .ok()
-                .and_then(Result::ok),
+            Ok(mut child) => {
+                let waited = timeout(Duration::from_millis(500), child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if waited.is_none() {
+                    #[cfg(unix)]
+                    kill_process_group(self.take_pid());
+                    let _ = child.start_kill();
+                } else {
+                    let _ = self.take_pid();
+                }
+                waited
+            }
             Err(_) => None,
         };
-        #[cfg(unix)]
-        if status.is_some() {
-            let _ = self.take_pid();
-        }
         let stderr_done = self.stderr_done.lock().unwrap().take();
         if let Some(done) = stderr_done {
             let _ = timeout(Duration::from_millis(500), done).await;

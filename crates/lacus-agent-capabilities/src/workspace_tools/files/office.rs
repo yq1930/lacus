@@ -1309,6 +1309,7 @@ fn sheet_rows(
     let (mut value, mut inline, mut text, mut phonetic) = (false, false, false, false);
     let mut formula = false;
     let mut next_row = 1u64;
+    let mut last_column = 0usize;
     let mut cell_bytes: usize = 0;
     let mut truncated = false;
     walk(xml, |step| {
@@ -1322,17 +1323,16 @@ fn sheet_rows(
                         .and_then(|row| row.parse().ok())
                         .unwrap_or(next_row);
                     next_row = row.saturating_add(1);
+                    last_column = 0;
                     rows.push((row, Vec::new()));
                 }
                 "c" => {
-                    let previous = rows
-                        .last()
-                        .and_then(|(_, cells)| cells.last())
-                        .map_or(0, |(column, _)| *column);
+                    let column = attr(element, "r")
+                        .and_then(|reference| column_index(&reference))
+                        .unwrap_or(last_column + 1);
+                    last_column = column;
                     cell = Some(Cell {
-                        column: attr(element, "r")
-                            .and_then(|reference| column_index(&reference))
-                            .unwrap_or(previous + 1),
+                        column,
                         kind: attr(element, "t").unwrap_or_else(|| "n".to_owned()),
                         style: attr(element, "s")
                             .and_then(|style| style.parse().ok())

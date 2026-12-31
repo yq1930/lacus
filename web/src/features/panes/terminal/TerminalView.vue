@@ -6,6 +6,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ArrowDown, CaseSensitive, ChevronDown, ChevronUp, Copy, MessageSquarePlus, Regex, Search, X } from "lucide-vue-next"
 import "@xterm/xterm/css/xterm.css"
 import { copyText } from "../../../clipboard"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { matchShortcut, shortcutContext, type ShortcutCommand } from "../../../app/shortcuts"
 import { ConnectionLost, RpcError } from "../../../rpc/client"
 import { readAck } from "../../../rpc/read"
@@ -19,7 +20,7 @@ import { useSessionsStore } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
-import { searchTerminalBuffer, type TerminalSearchMatch } from "./terminal-search"
+import { searchTerminalBuffer, TERMINAL_SEARCH_LIMIT, type TerminalSearchMatch } from "./terminal-search"
 
 /**
  * One server terminal drawn by xterm.js: it replays the output the server
@@ -65,6 +66,8 @@ const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
 ])
 const shortcutKeys = shortcutContext()
 const selectionKeys = shortcutKeys.mac ? "⌘⇧L" : "Ctrl+Shift+L"
+const findNextKeys = shortcutKeys.mac ? "⌘G" : "Ctrl+G"
+const findPrevKeys = shortcutKeys.mac ? "⇧⌘G" : "Shift+Ctrl+G"
 
 const findOpen = ref(false)
 const findQuery = ref("")
@@ -80,7 +83,8 @@ const findError = computed(() => findInvalid.value ? t("terminal.searchInvalidRe
 const findCount = computed(() => {
   if (findInvalid.value || findTerm.value === "") return ""
   if (findMatches.value.length === 0) return "0"
-  return t("terminal.searchCount", { current: findIndex.value + 1, total: findMatches.value.length })
+  const total = findMatches.value.length >= TERMINAL_SEARCH_LIMIT ? `${TERMINAL_SEARCH_LIMIT}+` : String(findMatches.value.length)
+  return t("terminal.searchCount", { current: findIndex.value + 1, total })
 })
 
 const decorations: Array<{ index: number; decoration: IDecoration }> = []
@@ -595,7 +599,7 @@ function advanceFind(step: 1 | -1): void {
 }
 
 function onFindKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) {
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
     if (event.key === "Escape") event.stopPropagation()
     return
   }
@@ -610,7 +614,11 @@ function onFindKeydown(event: KeyboardEvent): void {
 }
 
 function onFindBarKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.defaultPrevented) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    event.stopPropagation()
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   closeFind()
@@ -683,7 +691,7 @@ async function initTerminal(): Promise<void> {
   fit = new FitAddon()
   terminal.loadAddon(fit)
   terminal.attachCustomKeyEventHandler((event) => {
-    if (event.isComposing || event.keyCode === 229) return true
+    if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return true
     if ((event.altKey && !event.metaKey && !event.ctrlKey) || event.getModifierState?.("AltGraph")) return true
     const tabMod = shortcutKeys.mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
     if (tabMod && !event.altKey && !event.shiftKey && /^[1-9]$/.test(event.key)) return false
@@ -839,10 +847,10 @@ watch(() => appearance.fontSize, (size) => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-pressed="findRegex" :aria-label="t('terminal.searchRegex')" v-tooltip="t('terminal.searchRegex')" @mousedown.prevent @click="toggleFindRegex">
           <Regex aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="t('find.previous')" @mousedown.prevent @click="stepMatch(-1)">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.previous')" v-tooltip="{ text: t('find.previous'), keys: findPrevKeys }" @mousedown.prevent @click="stepMatch(-1)">
           <ChevronUp aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="t('find.next')" @mousedown.prevent @click="stepMatch(1)">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="findMatches.length === 0" :aria-label="t('find.next')" v-tooltip="{ text: t('find.next'), keys: findNextKeys }" @mousedown.prevent @click="stepMatch(1)">
           <ChevronDown aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('find.close')" v-tooltip="{ text: t('find.close'), keys: 'Esc' }" @mousedown.prevent @click="closeFind">

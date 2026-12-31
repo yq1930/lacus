@@ -2461,7 +2461,6 @@ const zhCN: Messages = {
   "attention.actionFailed": "操作失败",
   "attention.sidebarPill": "待处理中心",
   "attention.dangerConfirmHint": "高风险命令，请直接点击按钮确认",
-  "attention.footerHint": "1–4 筛选 · ↑↓ 选择 · Enter 跳转 · Y 允许 · N 拒绝 · Esc 关闭",
   "attention.approveAllSafe": "一键允许安全项 ({count})",
   "attention.approveAllSafeHint": "仅批量允许非高危的本地工具审批，跳过高危命令与子代理审批",
   "attention.approvingBatch": "正在允许 {done}/{total}…",
@@ -2533,6 +2532,18 @@ const zhCN: Messages = {
   "sessions.bulkGroup": "移至分组",
   "sessions.bulkPinned": "已置顶 {count} 个会话",
   "sessions.bulkUnpinned": "已取消置顶 {count} 个会话",
+  "switcher.clearPrefix": "退出前缀模式",
+  "attention.keys.filter": "筛选",
+  "attention.keys.select": "选择",
+  "attention.keys.open": "跳转",
+  "attention.keys.allow": "允许",
+  "attention.keys.session": "本次会话",
+  "attention.keys.deny": "拒绝",
+  "attention.keys.diff": "展开差异",
+  "work.expandSteps": "展开步骤",
+  "work.collapseSteps": "收起步骤",
+  "work.viewChanges": "查看改动",
+  "terminal.cwdDiffers": "终端工作目录（点击复制）：{cwd}",
 }
 
 export default zhCN

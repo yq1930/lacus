@@ -305,7 +305,9 @@ impl Paths {
                 return Some(reason);
             }
         }
-        let commands = lex(script);
+        let Some(commands) = lex(script) else {
+            return Some(UNREADABLE);
+        };
         let mut places = Places::new(dirs);
         let mut downloading = false;
         for (index, simple) in commands.iter().enumerate() {
@@ -1101,66 +1103,115 @@ impl Lexer {
 }
 
 /// Splits a shell script into simple commands at `;`, `&`, `|`, newlines,
-/// parentheses and backquotes outside quotes, honoring quotes and escapes.
-fn lex(script: &str) -> Vec<Simple> {
+/// parentheses and backquotes outside quotes, honoring quotes, escapes and
+/// heredoc bodies. Returns `None` when a heredoc is left unclosed so callers
+/// fail closed instead of dropping trailing commands.
+fn lex(script: &str) -> Option<Vec<Simple>> {
     let mut lexer = Lexer {
         simple: vec![Simple::default()],
         ..Lexer::default()
     };
-    let mut chars = script.chars().peekable();
+    let chars: Vec<char> = script.chars().collect();
+    let mut index = 0usize;
     let (mut single, mut double) = (false, false);
     let mut param_depth = 0u32;
-    while let Some(c) = chars.next() {
+    let mut arith_parens: Vec<u32> = Vec::new();
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+        std::collections::VecDeque::new();
+    let mut active_heredoc: Option<(String, bool)> = None;
+    let mut at_line_start = true;
+    while index < chars.len() {
+        if let Some((delim, strip_tabs)) = active_heredoc.as_ref() {
+            if at_line_start
+                && let Some(next_index) = match_heredoc_end(&chars, index, delim, *strip_tabs)
+            {
+                active_heredoc = pending_heredocs.pop_front();
+                index = next_index;
+                at_line_start = true;
+                continue;
+            }
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            if index < chars.len() {
+                index += 1;
+            }
+            at_line_start = true;
+            continue;
+        }
+        let c = chars[index];
+        index += 1;
         if single {
             if c == '\'' {
                 single = false;
             } else {
                 lexer.push(c);
             }
+            at_line_start = false;
             continue;
         }
         if double {
             match c {
                 '"' => double = false,
                 '\\' => {
-                    if let Some(next) = chars.next() {
+                    if let Some(&next) = chars.get(index) {
+                        index += 1;
                         lexer.push(next);
                     }
                 }
                 _ => lexer.push(c),
             }
+            at_line_start = false;
             continue;
         }
         match c {
-            '$' if chars.peek() == Some(&'{') => {
+            '$' if chars.get(index) == Some(&'(') && chars.get(index + 1) == Some(&'(') => {
+                arith_parens.push(0);
+                lexer.end_command(Joined::Apart);
+                index += 2;
+                at_line_start = false;
+            }
+            '$' if chars.get(index) == Some(&'{') => {
                 param_depth += 1;
                 lexer.push('$');
-                if let Some(brace) = chars.next() {
-                    lexer.push(brace);
-                }
+                lexer.push('{');
+                index += 1;
+                at_line_start = false;
             }
             '}' if param_depth > 0 => {
                 param_depth -= 1;
                 lexer.push('}');
+                at_line_start = false;
             }
             '\'' => {
                 single = true;
                 lexer.started = true;
+                at_line_start = false;
             }
             '"' => {
                 double = true;
                 lexer.started = true;
+                at_line_start = false;
             }
             '\\' => {
-                if let Some(next) = chars.next() {
+                if let Some(&next) = chars.get(index) {
+                    index += 1;
                     lexer.push(next);
                 }
+                at_line_start = false;
             }
-            ' ' | '\t' => lexer.end_word(),
+            ' ' | '\t' => {
+                lexer.end_word();
+                at_line_start = false;
+            }
             '#' if !lexer.started && lexer.redirect.is_none() && param_depth == 0 => {
-                while !matches!(chars.peek(), None | Some('\n' | '\r')) {
-                    chars.next();
+                while let Some(&next) = chars.get(index) {
+                    if matches!(next, '\n' | '\r') {
+                        break;
+                    }
+                    index += 1;
                 }
+                at_line_start = false;
             }
             '>' => {
                 if lexer.started && lexer.word.chars().all(|c| c.is_ascii_digit()) {
@@ -1169,18 +1220,18 @@ fn lex(script: &str) -> Vec<Simple> {
                 } else {
                     lexer.end_word();
                 }
-                while matches!(chars.peek(), Some('>' | '|')) {
-                    chars.next();
+                while matches!(chars.get(index), Some('>' | '|')) {
+                    index += 1;
                 }
-                if chars.peek() == Some(&'&') {
-                    chars.next();
+                if chars.get(index) == Some(&'&') {
+                    index += 1;
                     // `>&` is fd duplication/close (`2>&1`, `>&-`, `2>&1-`) only when
                     // immediately followed by digits/hyphen ending at a shell boundary;
                     // otherwise bash/zsh treats `>& word` as redirecting stdout+stderr
                     // to a file path.
-                    let mut look = chars.clone();
+                    let mut look = index;
                     let mut token = String::new();
-                    while let Some(&next) = look.peek() {
+                    while let Some(&next) = chars.get(look) {
                         if matches!(
                             next,
                             ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`'
@@ -1188,7 +1239,7 @@ fn lex(script: &str) -> Vec<Simple> {
                             break;
                         }
                         token.push(next);
-                        look.next();
+                        look += 1;
                     }
                     let is_fd_target = token == "-"
                         || (token.chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -1198,51 +1249,129 @@ fn lex(script: &str) -> Vec<Simple> {
                                 .chars()
                                 .all(|c| c.is_ascii_digit()));
                     if is_fd_target {
-                        for _ in 0..token.chars().count() {
-                            chars.next();
-                        }
+                        index = look;
                     } else {
                         lexer.redirect = Some(true);
                     }
                 } else {
                     lexer.redirect = Some(true);
                 }
+                at_line_start = false;
             }
             '<' => {
                 lexer.end_word();
-                while matches!(chars.peek(), Some('<' | '-')) {
-                    chars.next();
+                if param_depth == 0
+                    && arith_parens.is_empty()
+                    && chars.get(index) == Some(&'<')
+                    && chars.get(index + 1) != Some(&'<')
+                {
+                    if let Some((delim, _expands, strip_tabs, next_index)) =
+                        parse_heredoc(&chars, index + 1)
+                    {
+                        pending_heredocs.push_back((delim, strip_tabs));
+                        index = next_index;
+                        at_line_start = false;
+                        continue;
+                    }
                 }
-                if chars.next_if_eq(&'(').is_some() {
+                while matches!(chars.get(index), Some('<' | '-')) {
+                    index += 1;
+                }
+                if chars.get(index) == Some(&'(') {
+                    index += 1;
                     lexer.end_command(Joined::Apart);
-                } else if chars.next_if_eq(&'&').is_some() {
-                    while chars.next_if(|c| c.is_ascii_digit() || *c == '-').is_some() {}
+                } else if chars.get(index) == Some(&'&') {
+                    index += 1;
+                    while chars
+                        .get(index)
+                        .is_some_and(|c| c.is_ascii_digit() || *c == '-')
+                    {
+                        index += 1;
+                    }
                 } else {
                     lexer.redirect = Some(false);
                 }
+                at_line_start = false;
             }
             '&' => {
-                if chars.next_if_eq(&'>').is_some() {
+                if chars.get(index) == Some(&'>') {
+                    index += 1;
                     lexer.end_word();
-                    while chars.next_if_eq(&'>').is_some() {}
+                    while chars.get(index) == Some(&'>') {
+                        index += 1;
+                    }
                     lexer.redirect = Some(true);
-                } else if chars.next_if_eq(&'&').is_some() {
+                } else if chars.get(index) == Some(&'&') {
+                    index += 1;
                     lexer.end_command(Joined::And);
                 } else {
                     lexer.end_command(Joined::Apart);
                 }
+                at_line_start = false;
             }
             '|' => {
-                if chars.next_if_eq(&'|').is_some() {
+                if chars.get(index) == Some(&'|') {
+                    index += 1;
                     lexer.end_command(Joined::Or);
                 } else {
-                    chars.next_if_eq(&'&');
+                    if chars.get(index) == Some(&'&') {
+                        index += 1;
+                    }
                     lexer.end_command(Joined::Pipe);
                 }
+                at_line_start = false;
             }
-            ';' | '\n' | '\r' | '(' | ')' | '`' => lexer.end_command(Joined::Apart),
-            _ => lexer.push(c),
+            '\n' => {
+                lexer.end_command(Joined::Apart);
+                if !pending_heredocs.is_empty() {
+                    active_heredoc = pending_heredocs.pop_front();
+                }
+                at_line_start = true;
+            }
+            '\r' => {
+                lexer.end_command(Joined::Apart);
+                if chars.get(index) == Some(&'\n') {
+                    index += 1;
+                    if !pending_heredocs.is_empty() {
+                        active_heredoc = pending_heredocs.pop_front();
+                    }
+                }
+                at_line_start = true;
+            }
+            '(' => {
+                lexer.end_command(Joined::Apart);
+                if let Some(inner) = arith_parens.last_mut() {
+                    *inner += 1;
+                } else if chars.get(index) == Some(&'(') {
+                    arith_parens.push(0);
+                    index += 1;
+                }
+                at_line_start = false;
+            }
+            ')' => {
+                lexer.end_command(Joined::Apart);
+                if let Some(inner) = arith_parens.last_mut() {
+                    if *inner > 0 {
+                        *inner -= 1;
+                    } else if chars.get(index) == Some(&')') {
+                        arith_parens.pop();
+                        index += 1;
+                    }
+                }
+                at_line_start = false;
+            }
+            ';' | '`' => {
+                lexer.end_command(Joined::Apart);
+                at_line_start = false;
+            }
+            _ => {
+                lexer.push(c);
+                at_line_start = false;
+            }
         }
+    }
+    if active_heredoc.is_some() || !pending_heredocs.is_empty() {
+        return None;
     }
     lexer.end_command(Joined::Apart);
     // An empty command stands between separators, as `) &&` does: the
@@ -1263,18 +1392,22 @@ fn lex(script: &str) -> Vec<Simple> {
         }
         simple.push(command);
     }
-    simple
+    Some(simple)
 }
 
 /// Parses a heredoc delimiter immediately after `<<` (excluding `<<<`).
-/// Returns `Some((delimiter, expands_substitutions, next_index))`, stripping
-/// POSIX quotes/backslashes from the delimiter word and setting
-/// `expands_substitutions = false` whenever any part of the delimiter is quoted.
-fn parse_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, bool, usize)> {
+/// Returns `Some((delimiter, expands_substitutions, strip_tabs, next_index))`,
+/// stripping POSIX quotes/backslashes from the delimiter word, setting
+/// `expands_substitutions = false` whenever any part of the delimiter is quoted,
+/// and `strip_tabs = true` only for `<<-`.
+fn parse_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, bool, bool, usize)> {
     let mut index = after_ltlt;
-    if chars.get(index) == Some(&'-') {
+    let strip_tabs = if chars.get(index) == Some(&'-') {
         index += 1;
-    }
+        true
+    } else {
+        false
+    };
     while matches!(chars.get(index), Some(' ' | '\t')) {
         index += 1;
     }
@@ -1348,16 +1481,16 @@ fn parse_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, bool, usi
         }
     }
     if index > start && !delim.is_empty() {
-        Some((delim, !quoted, index))
+        Some((delim, !quoted, strip_tabs, index))
     } else {
         None
     }
 }
 
 /// Checks whether the line starting at `index` matches the active heredoc
-/// delimiter (ignoring optional leading tabs and trailing `\r`). Returns the
-/// index immediately after the line's newline (or `chars.len()`).
-fn match_heredoc_end(chars: &[char], index: usize, delim: &str) -> Option<usize> {
+/// delimiter (ignoring trailing `\r`, and leading `\t` only for `<<-`).
+/// Returns the index immediately after the line's newline (or `chars.len()`).
+fn match_heredoc_end(chars: &[char], index: usize, delim: &str, strip_tabs: bool) -> Option<usize> {
     let mut end = index;
     while end < chars.len() && chars[end] != '\n' {
         end += 1;
@@ -1366,8 +1499,12 @@ fn match_heredoc_end(chars: &[char], index: usize, delim: &str) -> Option<usize>
     if slice.last() == Some(&'\r') {
         slice = &slice[..slice.len() - 1];
     }
-    let trimmed: String = slice.iter().skip_while(|&&c| c == '\t').collect();
-    if trimmed == delim {
+    let candidate: String = if strip_tabs {
+        slice.iter().skip_while(|&&c| c == '\t').collect()
+    } else {
+        slice.iter().collect()
+    };
+    if candidate == delim {
         Some((end + 1).min(chars.len()))
     } else {
         None
@@ -1375,23 +1512,25 @@ fn match_heredoc_end(chars: &[char], index: usize, delim: &str) -> Option<usize>
 }
 
 /// The bodies of `$(…)` and backquote substitutions outside single quotes,
-/// which run even inside double quotes; `None` when a substitution or a
-/// quote inside one is unclosed.
+/// which run even inside double quotes; `None` when a substitution, a quote
+/// inside one, or a heredoc is unclosed.
 fn substitutions(script: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = script.chars().collect();
     let mut bodies = Vec::new();
     let (mut index, mut single, mut double) = (0, false, false);
     let mut at_word_start = true;
     let mut param_depth = 0u32;
-    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+    let mut arith_parens: Vec<u32> = Vec::new();
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool, bool)> =
         std::collections::VecDeque::new();
-    let mut active_heredoc: Option<(String, bool)> = None;
+    let mut active_heredoc: Option<(String, bool, bool)> = None;
     let mut at_line_start = true;
     while index < chars.len() {
-        if let Some((delim, expands)) = active_heredoc.as_ref() {
+        if let Some((delim, expands, strip_tabs)) = active_heredoc.as_ref() {
             let expands = *expands;
+            let strip_tabs = *strip_tabs;
             if at_line_start
-                && let Some(next_index) = match_heredoc_end(&chars, index, delim)
+                && let Some(next_index) = match_heredoc_end(&chars, index, delim, strip_tabs)
             {
                 active_heredoc = pending_heredocs.pop_front();
                 index = next_index;
@@ -1414,6 +1553,12 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
                         at_line_start = true;
                     }
                     index += 2;
+                }
+                '$' if chars.get(index + 1) == Some(&'(')
+                    && chars.get(index + 2) == Some(&'(') =>
+                {
+                    index = scan_arithmetic(&chars, index + 3, &mut bodies)?;
+                    at_line_start = false;
                 }
                 '$' if chars.get(index + 1) == Some(&'(') => {
                     let (body, end) = scan_substitution(&chars, index + 2)?;
@@ -1453,6 +1598,11 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
                     double = false;
                     index += 1;
                 }
+                '$' if chars.get(index + 1) == Some(&'(')
+                    && chars.get(index + 2) == Some(&'(') =>
+                {
+                    index = scan_arithmetic(&chars, index + 3, &mut bodies)?;
+                }
                 '$' if chars.get(index + 1) == Some(&'(') => {
                     let (body, end) = scan_substitution(&chars, index + 2)?;
                     bodies.push(body);
@@ -1473,9 +1623,15 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
                     index += 1;
                 }
             }
-            '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
-                if let Some((delim, expands, next_index)) = parse_heredoc(&chars, index + 2) {
-                    pending_heredocs.push_back((delim, expands));
+            '<' if param_depth == 0
+                && arith_parens.is_empty()
+                && chars.get(index + 1) == Some(&'<')
+                && chars.get(index + 2) != Some(&'<') =>
+            {
+                if let Some((delim, expands, strip_tabs, next_index)) =
+                    parse_heredoc(&chars, index + 2)
+                {
+                    pending_heredocs.push_back((delim, expands, strip_tabs));
                     index = next_index;
                     at_word_start = false;
                 } else {
@@ -1491,7 +1647,40 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
                     at_line_start = true;
                 }
             }
-            ' ' | '\t' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => {
+            '$' if chars.get(index + 1) == Some(&'(') && chars.get(index + 2) == Some(&'(') => {
+                arith_parens.push(0);
+                at_word_start = true;
+                index += 3;
+            }
+            '(' => {
+                if let Some(inner) = arith_parens.last_mut() {
+                    *inner += 1;
+                    index += 1;
+                } else if chars.get(index + 1) == Some(&'(') {
+                    arith_parens.push(0);
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+                at_word_start = true;
+            }
+            ')' => {
+                if let Some(inner) = arith_parens.last_mut() {
+                    if *inner > 0 {
+                        *inner -= 1;
+                        index += 1;
+                    } else if chars.get(index + 1) == Some(&')') {
+                        arith_parens.pop();
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                }
+                at_word_start = true;
+            }
+            ' ' | '\t' | '\r' | ';' | '&' | '|' | '<' | '>' => {
                 at_word_start = true;
                 index += 1;
             }
@@ -1537,7 +1726,105 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
             }
         }
     }
+    if active_heredoc.is_some() || !pending_heredocs.is_empty() {
+        return None;
+    }
     Some(bodies)
+}
+
+/// Scans an arithmetic expansion `$(( ... ))` starting right after `$((`,
+/// recording any nested `$(...)` or backtick command substitutions in `bodies`
+/// without misinterpreting bitwise `<<` as a heredoc. Returns the index after `))`.
+fn scan_arithmetic(chars: &[char], start: usize, bodies: &mut Vec<String>) -> Option<usize> {
+    let mut index = start;
+    let mut inner_parens = 0u32;
+    let (mut single, mut double) = (false, false);
+    while index < chars.len() {
+        let c = chars[index];
+        if single {
+            if c == '\'' {
+                single = false;
+            }
+            index += 1;
+            continue;
+        }
+        if double {
+            match c {
+                '\\' => {
+                    if index + 1 >= chars.len() {
+                        return None;
+                    }
+                    index += 2;
+                }
+                '"' => {
+                    double = false;
+                    index += 1;
+                }
+                '$' if chars.get(index + 1) == Some(&'(')
+                    && chars.get(index + 2) == Some(&'(') =>
+                {
+                    index = scan_arithmetic(chars, index + 3, bodies)?;
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (body, end) = scan_substitution(chars, index + 2)?;
+                    bodies.push(body);
+                    index = end;
+                }
+                '`' => {
+                    let (body, end) = scan_backtick(chars, index + 1)?;
+                    bodies.push(body);
+                    index = end;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                if index + 1 >= chars.len() {
+                    return None;
+                }
+                index += 2;
+            }
+            '\'' => {
+                single = true;
+                index += 1;
+            }
+            '"' => {
+                double = true;
+                index += 1;
+            }
+            '$' if chars.get(index + 1) == Some(&'(') && chars.get(index + 2) == Some(&'(') => {
+                index = scan_arithmetic(chars, index + 3, bodies)?;
+            }
+            '$' if chars.get(index + 1) == Some(&'(') => {
+                let (body, end) = scan_substitution(chars, index + 2)?;
+                bodies.push(body);
+                index = end;
+            }
+            '`' => {
+                let (body, end) = scan_backtick(chars, index + 1)?;
+                bodies.push(body);
+                index = end;
+            }
+            '(' => {
+                inner_parens += 1;
+                index += 1;
+            }
+            ')' => {
+                if inner_parens > 0 {
+                    inner_parens -= 1;
+                    index += 1;
+                } else if chars.get(index + 1) == Some(&')') {
+                    return Some(index + 2);
+                } else {
+                    return None;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 /// One `$(...)` body and the index after its closing `)`, honoring quotes,
@@ -1549,15 +1836,17 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
     let (mut single, mut double) = (false, false);
     let mut at_word_start = true;
     let mut param_depth = 0u32;
-    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+    let mut arith_parens: Vec<u32> = Vec::new();
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool, bool)> =
         std::collections::VecDeque::new();
-    let mut active_heredoc: Option<(String, bool)> = None;
+    let mut active_heredoc: Option<(String, bool, bool)> = None;
     let mut at_line_start = true;
     while index < chars.len() {
-        if let Some((delim, expands)) = active_heredoc.as_ref() {
+        if let Some((delim, expands, strip_tabs)) = active_heredoc.as_ref() {
             let expands = *expands;
+            let strip_tabs = *strip_tabs;
             if at_line_start
-                && let Some(next_index) = match_heredoc_end(chars, index, delim)
+                && let Some(next_index) = match_heredoc_end(chars, index, delim, strip_tabs)
             {
                 active_heredoc = pending_heredocs.pop_front();
                 index = next_index;
@@ -1580,6 +1869,13 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                         at_line_start = true;
                     }
                     index += 2;
+                }
+                '$' if chars.get(index + 1) == Some(&'(')
+                    && chars.get(index + 2) == Some(&'(') =>
+                {
+                    let mut ignored = Vec::new();
+                    index = scan_arithmetic(chars, index + 3, &mut ignored)?;
+                    at_line_start = false;
                 }
                 '$' if chars.get(index + 1) == Some(&'(') => {
                     let (_, end) = scan_substitution(chars, index + 2)?;
@@ -1617,6 +1913,12 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                     double = false;
                     index += 1;
                 }
+                '$' if chars.get(index + 1) == Some(&'(')
+                    && chars.get(index + 2) == Some(&'(') =>
+                {
+                    let mut ignored = Vec::new();
+                    index = scan_arithmetic(chars, index + 3, &mut ignored)?;
+                }
                 '$' if chars.get(index + 1) == Some(&'(') => {
                     let (_, end) = scan_substitution(chars, index + 2)?;
                     index = end;
@@ -1635,9 +1937,15 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                     index += 1;
                 }
             }
-            '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
-                if let Some((delim, expands, next_index)) = parse_heredoc(chars, index + 2) {
-                    pending_heredocs.push_back((delim, expands));
+            '<' if param_depth == 0
+                && arith_parens.is_empty()
+                && chars.get(index + 1) == Some(&'<')
+                && chars.get(index + 2) != Some(&'<') =>
+            {
+                if let Some((delim, expands, strip_tabs, next_index)) =
+                    parse_heredoc(chars, index + 2)
+                {
+                    pending_heredocs.push_back((delim, expands, strip_tabs));
                     index = next_index;
                     at_word_start = false;
                 } else {
@@ -1680,6 +1988,11 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                 at_word_start = false;
                 index += 1;
             }
+            '$' if chars.get(index + 1) == Some(&'(') && chars.get(index + 2) == Some(&'(') => {
+                arith_parens.push(0);
+                at_word_start = true;
+                index += 3;
+            }
             '$' if chars.get(index + 1) == Some(&'(') => {
                 at_word_start = false;
                 let (_, end) = scan_substitution(chars, index + 2)?;
@@ -1691,13 +2004,37 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                 index = end;
             }
             '(' => {
-                depth += 1;
+                if let Some(inner) = arith_parens.last_mut() {
+                    *inner += 1;
+                    index += 1;
+                } else if chars.get(index + 1) == Some(&'(') {
+                    arith_parens.push(0);
+                    index += 2;
+                } else {
+                    depth += 1;
+                    index += 1;
+                }
                 at_word_start = true;
-                index += 1;
             }
             ')' => {
+                if let Some(inner) = arith_parens.last_mut() {
+                    if *inner > 0 {
+                        *inner -= 1;
+                        index += 1;
+                    } else if chars.get(index + 1) == Some(&')') {
+                        arith_parens.pop();
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                    at_word_start = true;
+                    continue;
+                }
                 depth -= 1;
                 if depth == 0 {
+                    if active_heredoc.is_some() || !pending_heredocs.is_empty() {
+                        return None;
+                    }
                     let body = chars[start..index].iter().collect();
                     return Some((body, index + 1));
                 }

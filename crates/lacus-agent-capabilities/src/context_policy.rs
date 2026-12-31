@@ -1658,7 +1658,7 @@ impl ContextPolicy {
             }) {
             Some(start) => start,
             None => {
-                let mut query = newest_chain(
+                let query = newest_chain(
                     Some("turn/start"),
                     Some(view.through),
                     Some(TimelineQueryPredicate {
@@ -1667,14 +1667,20 @@ impl ContextPolicy {
                     }),
                     1,
                 );
-                query.scope = TimelineQueryScope::Branch;
                 let turn = self
                     .timeline
                     .query(query)
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
                 let Some(start) = turn.positions.first().cloned() else {
-                    return Ok(None);
+                    return Ok(working.filter(|_| !newly_pruned.is_empty()).map(|request| {
+                        (
+                            Arc::new(request),
+                            newly_pruned,
+                            newly_pruned_uses,
+                            projected,
+                        )
+                    }));
                 };
                 start
             }

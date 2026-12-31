@@ -690,13 +690,15 @@ async function askAiToCommit(): Promise<void> {
 }
 
 async function syncUpstream(kind: "push" | "pull"): Promise<void> {
+  const sessionId = props.sessionId
+  const token = sessionGeneration
   const directory = cwd.value ?? status.value?.root
   if (directory === undefined || connection.phase !== "connected" || syncing.value !== undefined) return
   syncing.value = kind
   try {
-    await sendCommandToTerminal(props.sessionId, directory, kind === "push" ? "git push" : "git pull --rebase", { panes, terminals, toast, t })
+    await sendCommandToTerminal(sessionId, directory, kind === "push" ? "git push" : "git pull --rebase", { panes, terminals, toast, t })
   } finally {
-    syncing.value = undefined
+    if (!unmounted && sessionGeneration === token && props.sessionId === sessionId) syncing.value = undefined
   }
 }
 
@@ -875,6 +877,8 @@ function toggleAllTreeDiffs(): void {
 }
 
 async function copyTreeFileDiff(row: TreeRow, staged: boolean): Promise<void> {
+  const sessionId = props.sessionId
+  const token = sessionGeneration
   const directory = cwd.value
   if (directory === undefined) return
   let diff = diffs.value[row.key]?.status === "loaded" ? diffs.value[row.key]?.diff : undefined
@@ -882,9 +886,12 @@ async function copyTreeFileDiff(row: TreeRow, staged: boolean): Promise<void> {
     try {
       diff = await git.diff(directory, row.file.path, staged)
     } catch (cause) {
-      toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: message(cause) })
+      if (stillCurrent(sessionId, directory, token)) {
+        toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: message(cause) })
+      }
       return
     }
+    if (!stillCurrent(sessionId, directory, token)) return
   }
   if (diff.diff === "") {
     toast.push({ tone: "info", title: t("git.noDiff") })
@@ -892,9 +899,13 @@ async function copyTreeFileDiff(row: TreeRow, staged: boolean): Promise<void> {
   }
   try {
     await copyText(diff.diff)
-    toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
+    if (stillCurrent(sessionId, directory, token)) {
+      toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
+    }
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: message(cause) })
+    if (stillCurrent(sessionId, directory, token)) {
+      toast.push({ tone: "danger", title: t("chat.copyFailed"), description: message(cause) })
+    }
   }
 }
 

@@ -531,7 +531,15 @@ impl SessionsTool {
         cancel: CancellationToken,
     ) -> Result<String, String> {
         let (sessions, hits) = index
-            .search_history(query, SEARCH_HITS, cancel)
+            .search_history(
+                query,
+                SEARCH_HITS,
+                |summary| {
+                    summary.session.session_id != self.own
+                        && folder.is_none_or(|folder| within(&summary.session.cwd, folder))
+                },
+                cancel,
+            )
             .await
             .map_err(|error| error.to_string())?;
         let mut groups: Vec<(&SessionSummary, Vec<&TranscriptHit>)> = Vec::new();

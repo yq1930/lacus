@@ -1264,8 +1264,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     model_changed.then(|| state.active_model.clone());
                                 let need_head = was_fresh_task
                                     || (matches!(&event.kind, EventKind::TurnStart(_))
-                                        && (state.task_base_head.is_none()
-                                            || state.task_baseline_dirty.is_none()));
+                                        && !state.task_baseline_captured);
                                 let capture_base_head =
                                     need_head.then_some(state.turn_start_seq);
                                 let mid_turn = state.mid_turn_escalation_snapshot(&event);
@@ -1288,6 +1287,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     if state.turn_start_seq != captured_turn_start_seq {
                                         return;
                                     }
+                                    state.task_baseline_captured = true;
                                     if state.task_base_head.is_none() {
                                         state.task_base_head = sha;
                                     }
@@ -1379,6 +1379,7 @@ struct BranchFold {
     is_member: bool,
     task_base_head: Option<String>,
     task_baseline_dirty: Option<BTreeMap<String, [u8; 32]>>,
+    task_baseline_captured: bool,
     task_observed_fingerprints: BTreeMap<String, [u8; 32]>,
     last_seq: u64,
     turn_start_seq: u64,
@@ -1449,6 +1450,7 @@ impl BranchFold {
             is_member,
             task_base_head: None,
             task_baseline_dirty: None,
+            task_baseline_captured: false,
             task_observed_fingerprints: BTreeMap::new(),
             last_seq: 0,
             turn_start_seq: 0,
@@ -2067,6 +2069,7 @@ impl BranchFold {
                     }
                     self.task_base_head = None;
                     self.task_baseline_dirty = None;
+                    self.task_baseline_captured = false;
                     self.task_observed_fingerprints.clear();
                     self.gate_follow_ups = 0;
                     self.critic_follow_ups = 0;
@@ -2983,8 +2986,7 @@ impl BranchOwner {
                         || snapshot.task_last_non_verify_exec_seq
                             > snapshot.task_last_passing_verify_exec_seq;
                     if had_external_mutation
-                        && unverified_exec_window
-                        && (!snapshot.last_exec_satisfied_verify
+                        && ((unverified_exec_window && !snapshot.last_exec_satisfied_verify)
                             || (external_test_edit && !snapshot.task_had_passing_test_run))
                     {
                         state.turn.task_last_edit_pos = state
@@ -4285,6 +4287,160 @@ fn update_introduced_stubs(
     }
 }
 
+fn rust_raw_string_end(chars: &[char], r_idx: usize) -> Option<usize> {
+    if chars.get(r_idx) != Some(&'r') {
+        return None;
+    }
+    if r_idx > 0 {
+        let prev = chars[r_idx - 1];
+        let is_byte_or_c_prefix = matches!(prev, 'b' | 'c')
+            && (r_idx == 1
+                || !(chars[r_idx - 2].is_ascii_alphanumeric() || chars[r_idx - 2] == '_'));
+        if !is_byte_or_c_prefix && (prev.is_ascii_alphanumeric() || prev == '_') {
+            return None;
+        }
+    }
+    let mut k = 0usize;
+    while chars.get(r_idx + 1 + k) == Some(&'#') {
+        k += 1;
+    }
+    if chars.get(r_idx + 1 + k) != Some(&'"') {
+        return None;
+    }
+    let mut j = r_idx + 2 + k;
+    while j < chars.len() {
+        if chars[j] == '"' && j + k < chars.len() && (0..k).all(|n| chars[j + 1 + n] == '#') {
+            return Some(j + 1 + k);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn is_rust_lifetime_or_label(chars: &[char], quote_idx: usize, prev_non_ws: Option<char>) -> bool {
+    let Some(&first) = chars.get(quote_idx + 1) else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let mut end = quote_idx + 2;
+    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if chars.get(end) == Some(&'\'') {
+        return false;
+    }
+    matches!(prev_non_ws, Some('&' | '<' | '+' | ','))
+        || matches!(
+            chars.get(end),
+            Some(':' | ',' | '>' | ')' | ';' | '+' | ']')
+        )
+}
+
+fn strip_trailing_line_comment(s: &str) -> &str {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let plain: Vec<char> = chars.iter().map(|&(_, ch)| ch).collect();
+    let mut i = 0;
+    let mut prev_non_ws: Option<char> = None;
+    while i < plain.len() {
+        let ch = plain[i];
+        if ch == 'r'
+            && let Some(end) = rust_raw_string_end(&plain, i)
+        {
+            prev_non_ws = Some('"');
+            i = end;
+            continue;
+        }
+        if matches!(ch, '"' | '`' | '\'') {
+            let is_lifetime = ch == '\'' && is_rust_lifetime_or_label(&plain, i, prev_non_ws);
+            if !is_lifetime {
+                let mut j = i + 1;
+                while j < plain.len() {
+                    if plain[j] == '\\' && j + 1 < plain.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if plain[j] == ch {
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                prev_non_ws = Some(ch);
+                i = j;
+                continue;
+            }
+        }
+        if ch == '/' && plain.get(i + 1) == Some(&'/') {
+            return &s[..chars[i].0];
+        }
+        if ch == '#' && i > 0 && plain[i - 1].is_whitespace() {
+            let is_rust_attr = plain.get(i + 1) == Some(&'[')
+                || (plain.get(i + 1) == Some(&'!') && plain.get(i + 2) == Some(&'['));
+            if !is_rust_attr {
+                return &s[..chars[i].0];
+            }
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+        }
+        i += 1;
+    }
+    s
+}
+
+fn strip_quoted_literals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut prev_non_ws: Option<char> = None;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == 'r'
+            && let Some(end) = rust_raw_string_end(&chars, i)
+        {
+            out.push_str("\"\"");
+            prev_non_ws = Some('"');
+            i = end;
+            continue;
+        }
+        if matches!(ch, '"' | '`' | '\'') {
+            let is_lifetime = ch == '\'' && is_rust_lifetime_or_label(&chars, i, prev_non_ws);
+            if !is_lifetime {
+                // Find matching unescaped closing quote on the same line.
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == ch {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    out.push(ch);
+                    out.push(ch);
+                    prev_non_ws = Some(ch);
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn detect_stub_marker(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("///") || trimmed.starts_with("//!") {
@@ -4292,30 +4448,35 @@ fn detect_stub_marker(line: &str) -> Option<String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
-    let is_code_stub = !is_comment
-        && (((trimmed.contains("todo!(")
-            && !trimmed.contains("\"todo!(")
-            && !trimmed.contains("'todo!("))
-            || (trimmed.contains("unimplemented!(")
-                && !trimmed.contains("\"unimplemented!(")
-                && !trimmed.contains("'unimplemented!(")))
-            || (trimmed.contains("raise NotImplementedError")
-                && !trimmed.contains("\"raise NotImplementedError")
-                && !trimmed.contains("'raise NotImplementedError"))
-            || lower.contains("throw new error(\"not implemented")
-            || lower.contains("throw new error('not implemented")
-            || lower.contains("throw new error(`not implemented")
-            || lower.contains("throw new error(\"todo")
-            || lower.contains("throw new error('todo")
-            || lower.contains("throw new error(`todo")
-            || (trimmed.contains("NotImplementedException")
-                && !trimmed.contains("\"NotImplementedException")
-                && !trimmed.contains("'NotImplementedException"))
-            || lower.contains("unsupportedoperationexception(\"todo")
-            || lower.contains("errors.new(\"not implemented")
-            || lower.contains("panic(\"not implemented")
-            || lower.contains("panic(\"unimplemented")
-            || lower.contains("panic(\"todo"));
+    let is_code_stub = if is_comment {
+        false
+    } else {
+        let code_no_comment = strip_trailing_line_comment(trimmed);
+        let code_no_strings = strip_quoted_literals(code_no_comment);
+        let code_lower = code_no_comment.to_ascii_lowercase();
+        let skeleton_lower = code_no_strings.to_ascii_lowercase();
+        code_no_strings.contains("todo!(")
+            || code_no_strings.contains("unimplemented!(")
+            || code_no_strings.contains("raise NotImplementedError")
+            || (skeleton_lower.contains("new notimplementedexception")
+                || (skeleton_lower.contains("throw")
+                    && skeleton_lower.contains("notimplementedexception")))
+            || (skeleton_lower.contains("throw new error(")
+                && (code_lower.contains("throw new error(\"not implemented")
+                    || code_lower.contains("throw new error('not implemented")
+                    || code_lower.contains("throw new error(`not implemented")
+                    || code_lower.contains("throw new error(\"todo")
+                    || code_lower.contains("throw new error('todo")
+                    || code_lower.contains("throw new error(`todo")))
+            || (skeleton_lower.contains("unsupportedoperationexception(")
+                && code_lower.contains("unsupportedoperationexception(\"todo"))
+            || (skeleton_lower.contains("errors.new(")
+                && code_lower.contains("errors.new(\"not implemented"))
+            || (skeleton_lower.contains("panic(")
+                && (code_lower.contains("panic(\"not implemented")
+                    || code_lower.contains("panic(\"unimplemented")
+                    || code_lower.contains("panic(\"todo")))
+    };
     let is_explicit_stub_comment = is_comment
         && (lower.contains("todo: implement")
             || lower.contains("fixme: implement")
@@ -4376,17 +4537,82 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
             if abs == 0 || !bytes[abs - 1].is_ascii_digit() {
                 return true;
             }
-            start = abs + 1;
+            start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
         }
         false
+    };
+    let strip_ansi = |line: &str| -> String {
+        let mut clean = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            } else {
+                clean.push(c);
+            }
+        }
+        clean
     };
     let cargo_has_positive_pass = lower
         .lines()
         .filter_map(cargo_summary_counts)
         .any(|(passed, _, _)| passed > 0);
+    // Node built-in test runner (`# pass 0` with no positive `# pass N` line).
+    let node_has_positive_pass = lower.lines().any(|line| {
+        line.trim()
+            .strip_prefix("# pass ")
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    let runner_has_positive_pass = cargo_has_positive_pass
+        || node_has_positive_pass
+        || lower.contains("--- pass:")
+        || lower.lines().any(|raw_line| {
+            let clean = strip_ansi(raw_line);
+            let trimmed = clean.trim();
+            // bun test (`3 pass`)
+            if let Some(before) = trimmed.strip_suffix(" pass")
+                && before.trim().parse::<u64>().is_ok_and(|n| n > 0)
+            {
+                return true;
+            }
+            // cargo nextest (`Summary [ 0.123s] 5 tests run: 5 passed, 0 skipped`)
+            if trimmed.starts_with("summary ")
+                && trimmed.contains(" tests run:")
+                && let Some((before, _)) = trimmed.split_once(" passed")
+                && before
+                    .trim_end()
+                    .split_whitespace()
+                    .last()
+                    .and_then(|tok| tok.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0)
+            {
+                return true;
+            }
+            // pytest (`3 passed in 0.12s` / `== 3 passed, 1 skipped ==`),
+            // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
+            let is_summary_line = trimmed.contains(" passed")
+                && (trimmed.starts_with("tests")
+                    || trimmed.starts_with("test suites")
+                    || trimmed.contains(" in ")
+                    || trimmed.starts_with('='));
+            is_summary_line
+                && trimmed
+                    .split_once(" passed")
+                    .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+                    .and_then(|tok| tok.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0)
+        });
     if lower.contains("running 0 tests") {
-        // Cargo may run multiple binaries where some run 0 tests and others pass >0.
-        return !cargo_has_positive_pass;
+        // Cargo or multi-runner invocations may emit `running 0 tests` for one
+        // target while another target or runner (e.g. nextest, pytest, vitest,
+        // bun test) reports passing tests.
+        return !runner_has_positive_pass;
     }
     // Cargo test where every test was ignored (`0 passed; 0 failed; N ignored`).
     let cargo_all_ignored = lower
@@ -4397,13 +4623,6 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     if cargo_all_ignored {
         return true;
     }
-    // Node built-in test runner (`# pass 0` with no positive `# pass N` line).
-    let node_has_positive_pass = lower.lines().any(|line| {
-        line.trim()
-            .strip_prefix("# pass ")
-            .and_then(|rest| rest.trim().parse::<u64>().ok())
-            .is_some_and(|n| n > 0)
-    });
     let node_zero_pass =
         lower.lines().any(|line| line.trim() == "# pass 0") && !node_has_positive_pass;
     if node_zero_pass {
@@ -4454,43 +4673,6 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     }
     // If a test runner already reported positive passing tests, do not let
     // arbitrary test names or stdout logs trigger substring false-pass checks.
-    let strip_ansi = |line: &str| -> String {
-        let mut clean = String::with_capacity(line.len());
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for esc in chars.by_ref() {
-                    if ('@'..='~').contains(&esc) {
-                        break;
-                    }
-                }
-            } else {
-                clean.push(c);
-            }
-        }
-        clean
-    };
-    let runner_has_positive_pass = cargo_has_positive_pass
-        || node_has_positive_pass
-        || lower.contains("--- pass:")
-        || lower.lines().any(|raw_line| {
-            let clean = strip_ansi(raw_line);
-            let trimmed = clean.trim();
-            // pytest (`3 passed in 0.12s` / `== 3 passed, 1 skipped ==`),
-            // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
-            let is_summary_line = trimmed.contains(" passed")
-                && (trimmed.starts_with("tests")
-                    || trimmed.starts_with("test suites")
-                    || trimmed.contains(" in ")
-                    || trimmed.starts_with('='));
-            is_summary_line
-                && trimmed
-                    .split_once(" passed")
-                    .and_then(|(before, _)| before.trim_end().split_whitespace().last())
-                    .and_then(|tok| tok.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
-        });
     if runner_has_positive_pass {
         return false;
     }
@@ -6444,7 +6626,7 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + haystack[abs..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

@@ -322,7 +322,15 @@ impl SessionSearchIndex {
         Ok(())
     }
 
-    fn document_matches(&self, query: &str, limit: usize) -> Result<Vec<TranscriptHit>> {
+    fn document_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        allowed_sessions: Option<&HashSet<String>>,
+    ) -> Result<Vec<TranscriptHit>> {
+        if limit == 0 || allowed_sessions.is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         let tokens = parse_query(query);
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -356,27 +364,37 @@ impl SessionSearchIndex {
         sql.push_str(" WHERE ");
         sql.push_str(&conditions.join(" AND "));
         sql.push_str(if fts_tokens.is_empty() {
-            " ORDER BY time DESC, session_id, sequence DESC LIMIT ?"
+            " ORDER BY time DESC, session_id, sequence DESC"
         } else {
-            " ORDER BY rank, time DESC, session_id, sequence DESC LIMIT ?"
+            " ORDER BY rank, time DESC, session_id, sequence DESC"
         });
-        values.push(rusqlite::types::Value::Integer(
-            i64::try_from(limit).unwrap_or(i64::MAX),
-        ));
+        if allowed_sessions.is_none() {
+            sql.push_str(" LIMIT ?");
+            values.push(rusqlite::types::Value::Integer(
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ));
+        }
         let mut statement = self.db.prepare_cached(&sql).map_err(error)?;
-        let hits = statement
-            .query_map(params_from_iter(values), |row| {
-                let body: String = row.get(2)?;
-                Ok(TranscriptHit {
-                    session_id: row.get(0)?,
-                    sequence: row.get::<_, i64>(1)? as u64,
-                    from_user: row.get(3)?,
-                    snippet: snippet(&body, query, &tokens),
-                })
-            })
-            .map_err(error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(error)?;
+        let mut rows = statement.query(params_from_iter(values)).map_err(error)?;
+        let mut hits = Vec::with_capacity(limit.min(64));
+        while let Some(row) = rows.next().map_err(error)? {
+            let session_id: String = row.get(0).map_err(error)?;
+            if let Some(allowed) = allowed_sessions
+                && !allowed.contains(&session_id)
+            {
+                continue;
+            }
+            let body: String = row.get(2).map_err(error)?;
+            hits.push(TranscriptHit {
+                session_id,
+                sequence: row.get::<_, i64>(1).map_err(error)? as u64,
+                from_user: row.get(3).map_err(error)?,
+                snippet: snippet(&body, query, &tokens),
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
         Ok(hits)
     }
 }
@@ -806,7 +824,7 @@ impl SessionStore {
         cancel: CancellationToken,
     ) -> Result<Vec<SessionSearchHit>> {
         Ok(self
-            .search_transcript_hits(&sessions, query, limit, cancel)
+            .search_transcript_hits(&sessions, query, limit, None, cancel)
             .await?
             .into_iter()
             .map(|hit| SessionSearchHit {
@@ -819,12 +837,15 @@ impl SessionStore {
 
     /// Up to `limit` messages of `sessions` matching `query`, best first.
     /// `sessions` is the whole set a search covers: the index drops the
-    /// Sessions it scanned that are no longer among them.
+    /// Sessions it scanned that are no longer among them. When
+    /// `allowed_sessions` is provided, only hits belonging to those session IDs
+    /// count toward `limit` without pruning other visible sessions from the index.
     pub(crate) async fn search_transcript_hits(
         &self,
         sessions: &[SessionSummary],
         query: &str,
         limit: usize,
+        allowed_sessions: Option<HashSet<String>>,
         cancel: CancellationToken,
     ) -> Result<Vec<TranscriptHit>> {
         let entries: Vec<(String, u64)> = sessions
@@ -847,7 +868,7 @@ impl SessionStore {
             self.search.clone(),
             self.search_path.clone(),
             cancel,
-            move |index| index.document_matches(&query, limit),
+            move |index| index.document_matches(&query, limit, allowed_sessions.as_ref()),
         )
         .await
     }

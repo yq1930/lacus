@@ -28,7 +28,7 @@ export const useModelsStore = defineStore("models", () => {
     onScopeDispose(() => { channel.close() })
   }
   watch(() => connection.phase, (phase, previous) => {
-    if (phase === "connected" && previous !== undefined && previous !== "connected" && providers.value !== undefined && available.value) {
+    if (phase === "connected" && previous !== undefined && previous !== "connected" && (providers.value !== undefined || error.value !== "") && available.value) {
       void load(true, false)
     }
   })

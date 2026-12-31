@@ -1,6 +1,7 @@
 use super::network::{Diagnostic, WebError};
 use encoding_rs::{Encoding, UTF_8};
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use url::Url;
 
@@ -762,6 +763,7 @@ fn flush_pre_block(out: &mut String, pre_buf: &mut String, pre_lang: &mut Option
 }
 
 fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
+    let table_ranges = precompute_table_ranges(html);
     let mut out = String::with_capacity(html.len());
     let mut i = 0;
     let bytes = html.as_bytes();
@@ -830,8 +832,7 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                 if tag_name == "table"
                     && !tag.closing
                     && !tag.self_closing
-                    && let Some((inner_start, inner_end, close_end)) =
-                        element_range(html, tag_end, "table")
+                    && let Some(&(inner_start, inner_end, close_end)) = table_ranges.get(&tag_end)
                 {
                     ensure_blank_line(&mut out);
                     let table = table_to_markdown(&html[inner_start..inner_end], base);
@@ -975,7 +976,7 @@ fn html_fragment_to_markdown(html: &str, base: &Url) -> String {
                     (true, "li") => {
                         ensure_newline(&mut out);
                     }
-                    (false, "a") => {
+                    (false, "a") if !tag.self_closing => {
                         let resolved = extract_attr(tag.attrs, "href").and_then(|href| {
                             let mut target = base.join(&href).ok()?;
                             if matches!(target.scheme(), "http" | "https")
@@ -1065,11 +1066,15 @@ fn is_tracking_param(name: &str) -> bool {
         )
 }
 
-fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, usize)> {
-    let mut depth = 1usize;
-    let mut index = from;
+fn precompute_table_ranges(html: &str) -> HashMap<usize, (usize, usize, usize)> {
+    let mut ranges = HashMap::new();
+    let mut table_stack: Vec<usize> = Vec::new();
+    let mut pre_depth = 0usize;
+    let mut index = 0usize;
     while index < html.len() {
-        let relative = html[index..].find('<')?;
+        let Some(relative) = html[index..].find('<') else {
+            break;
+        };
         let start = index + relative;
         let end = match find_tag_end(html, start) {
             TagEnd::Found(end) => end,
@@ -1077,7 +1082,7 @@ fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, u
                 index = start + 1;
                 continue;
             }
-            TagEnd::Eof => return None,
+            TagEnd::Eof => break,
         };
         let raw = &html[start + 1..end - 1];
         let trimmed = raw.trim();
@@ -1089,19 +1094,34 @@ fn element_range(html: &str, from: usize, name: &str) -> Option<(usize, usize, u
             index = start + 1;
             continue;
         };
-        if tag.name == name && !tag.self_closing {
-            if tag.closing {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((from, start, end));
+        if table_stack.is_empty() {
+            if pre_depth > 0 {
+                match (tag.closing, tag.name.as_str()) {
+                    (false, "pre") if !tag.self_closing => pre_depth += 1,
+                    (true, "pre") => pre_depth -= 1,
+                    _ => {}
                 }
-            } else if !is_void_tag(&tag.name) {
-                depth += 1;
+                index = end;
+                continue;
+            }
+            if tag.name == "pre" && !tag.closing && !tag.self_closing {
+                pre_depth = 1;
+                index = end;
+                continue;
+            }
+        }
+        if tag.name == "table" && !tag.self_closing {
+            if tag.closing {
+                if let Some(open_end) = table_stack.pop() {
+                    ranges.insert(open_end, (open_end, start, end));
+                }
+            } else {
+                table_stack.push(end);
             }
         }
         index = end;
     }
-    None
+    ranges
 }
 
 fn cell_range(html: &str, from: usize) -> (usize, usize, usize) {

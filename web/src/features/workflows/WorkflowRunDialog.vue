@@ -45,9 +45,13 @@ async function stop(): Promise<void> {
   stoppingIds.value = new Set(stoppingIds.value).add(current.runId)
   try {
     const settled = await connection.client.call("workflow.stop", { run_id: current.runId }, readStoppedRun)
-    toast.push({ tone: "success", title: t("workflows.stopped"), description: t(`workflows.states.${settled.state}`) })
+    if (!unmounted) {
+      toast.push({ tone: "success", title: t("workflows.stopped"), description: t(`workflows.states.${settled.state}`) })
+    }
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("workflows.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) {
+      toast.push({ tone: "danger", title: t("workflows.actionFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    }
   } finally {
     if (!unmounted) {
       const next = new Set(stoppingIds.value)
@@ -73,7 +77,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog workflow-run-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @click="onDialogClick">
+  <dialog ref="dialog" class="ui-dialog workflow-run-dialog" data-size="lg" :aria-labelledby="id" @cancel.prevent="close" @close="runId = undefined" @click="onDialogClick">
     <header class="ui-dialog-header">
       <div class="run-title">
         <h2 :id="id" class="ui-dialog-title">{{ run?.name ?? t("common.loading") }}</h2>

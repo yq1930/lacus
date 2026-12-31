@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Copy, Eraser, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, TriangleAlert, X } from "lucide-vue-next"
+import { Copy, Eraser, Folder, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, TriangleAlert, X } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import type { TerminalSummary } from "../../../rpc/terminal"
 import { useConnectionStore } from "../../../stores/connection"
@@ -39,6 +40,13 @@ function dismissExitBanner(): void {
   exitDismissed.value = exitBannerKey.value
 }
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
+const activeDistinctCwd = computed(() => {
+  const dir = activeTerminal.value?.cwd?.replace(/\/+$/, "") ?? ""
+  const root = cwd.value?.replace(/\/+$/, "") ?? ""
+  if (dir === "" || dir === root) return undefined
+  if (root !== "" && dir.startsWith(`${root}/`)) return dir.slice(root.length + 1)
+  return dir.split("/").slice(-2).join("/")
+})
 const panel = ref<HTMLElement>()
 const views = new Map<string, InstanceType<typeof TerminalView>>()
 function bindView(terminalId: string, instance: unknown): void {
@@ -95,7 +103,7 @@ function terminalTitle(terminal: TerminalSummary, index: number): string {
 }
 
 function onTablistKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || renamingId.value !== undefined) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing() || renamingId.value !== undefined) return
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
   const tabs = list.value
   if (tabs.length < 2) return
@@ -152,7 +160,10 @@ function cancelRename(): void {
 }
 
 function onRenameKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || renameComposing.value || event.keyCode === 229) return
+  if (event.isComposing || renameComposing.value || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   if (event.key === "Enter") {
     event.preventDefault()
     commitRename()
@@ -450,6 +461,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="panel-tab-actions">
+        <button
+          v-if="activeTerminal && activeDistinctCwd"
+          type="button"
+          class="terminal-cwd-pill"
+          :aria-label="t('terminal.cwdDiffers', { cwd: activeTerminal.cwd })"
+          v-tooltip="t('terminal.cwdDiffers', { cwd: activeTerminal.cwd })"
+          @click="copyCwd(activeTerminal)"
+        >
+          <Folder :size="11" aria-hidden="true" />
+          <span>{{ activeDistinctCwd }}</span>
+        </button>
         <button v-if="activeTerminal?.exited" type="button" class="ui-button terminal-reopen" data-variant="secondary" data-size="xs" :disabled="opening || reopening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.reopen") }}</button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.diagnoseWithAi')" v-tooltip="t('terminal.diagnoseWithAi')" @click="diagnoseWithAi">
           <Sparkles aria-hidden="true" />
@@ -466,7 +488,7 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="active === undefined" :aria-label="t('terminal.clear')" v-tooltip="t('terminal.clear')" @click="activeView()?.clear()">
           <Eraser aria-hidden="true" />
         </button>
-        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" :aria-label="t('terminal.new')" v-tooltip="t('terminal.new')" @click="openTerminal()">
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="opening || cwd === undefined || connection.phase !== 'connected'" :aria-label="t('terminal.new')" v-tooltip="withKeys(t('terminal.new'), 'newTerminal')" @click="openTerminal()">
           <Plus aria-hidden="true" />
         </button>
       </div>
@@ -493,6 +515,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="exitBannerVisible" class="terminal-exit-banner" role="status">
       <span class="terminal-exit-text"><TriangleAlert :size="14" aria-hidden="true" />{{ t("terminal.exitAbnormal", { code: exitedCode }) }}</span>
+      <button type="button" class="ui-button" data-variant="secondary" data-size="xs" :disabled="opening || reopening || cwd === undefined || connection.phase !== 'connected'" @click="reopenTerminal()"><RotateCcw aria-hidden="true" />{{ t("terminal.restart") }}</button>
       <button type="button" class="ui-button terminal-exit-diagnose" data-variant="primary" data-size="xs" @click="diagnoseWithAi"><Sparkles aria-hidden="true" />{{ t("terminal.oneClickDiagnose") }}</button>
       <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" v-tooltip="t('common.close')" @click="dismissExitBanner"><X aria-hidden="true" /></button>
     </div>
@@ -515,4 +538,9 @@ onBeforeUnmount(() => {
 .terminal-tab-exit { flex: none; padding: 0 4px; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--danger) 14%, transparent); color: var(--danger); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.4; }
 .terminal-tab-rename { width: 120px; height: 28px; margin: 0 2px 0 4px; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--control-sm-radius); background: var(--muted); color: var(--foreground); font: inherit; font-size: var(--text-sm); outline: none; }
 .terminal-tab-rename:focus-visible { border-color: var(--primary); box-shadow: var(--focus-ring); }
+.terminal-cwd-pill { display: inline-flex; min-width: 0; max-width: 140px; height: 22px; flex: 0 1 auto; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); cursor: pointer; transition: color var(--duration-hover) ease, border-color var(--duration-hover) ease; }
+.terminal-cwd-pill > svg { flex: none; }
+.terminal-cwd-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-cwd-pill:hover { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); color: var(--foreground); }
+.terminal-cwd-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 </style>

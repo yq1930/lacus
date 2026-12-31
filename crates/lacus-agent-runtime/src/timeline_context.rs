@@ -627,6 +627,7 @@ impl TimelineContext {
             return false;
         }
         !self.turn_idle()
+            || self.timeline.has_pending()
             || self
                 .timeline
                 .open_tail()

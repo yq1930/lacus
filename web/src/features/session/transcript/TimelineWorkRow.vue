@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue"
-import { ChevronRight, Ellipsis, FileText } from "lucide-vue-next"
+import { ChevronRight, Ellipsis, FileDiff, FileText } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import type { TranslationKey } from "../../../i18n"
 import { useFilesStore } from "../../../stores/files"
@@ -32,7 +32,7 @@ const props = defineProps<{
   cwd?: string
   filePane?: boolean
 }>()
-const emit = defineEmits<{ toggle: []; expand: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string]; openFile: [path: string] }>()
+const emit = defineEmits<{ toggle: []; expand: []; toggleItem: [item: WorkItem]; setItemsExpanded: [items: WorkItem[], value: boolean]; openImage: [src: string]; openFile: [path: string]; openChanges: [] }>()
 const LIVE_WINDOW_MAX = 5
 const { t, locale } = useI18n()
 const files = useFilesStore()
@@ -148,6 +148,13 @@ const isLiveGroup = computed(() => running.value || props.activeTurn === true)
 const isLiveFeed = computed(() => !isExpandedAll.value && isLiveGroup.value && props.expanded !== false)
 const isHeaderOpen = computed(() => isExpandedAll.value || isLiveFeed.value)
 const runningTools = computed(() => props.items.filter((item) => item.kind === "tool" && item.status === "running").length)
+const doneItems = computed(() => props.items.filter((item) => !isRunning(item)).length)
+const stepBadge = computed(() => {
+  const total = props.items.length
+  if (total <= 1) return ""
+  if (running.value) return `${doneItems.value}/${total}`
+  return total >= 4 ? t("timeline.liveSteps", { count: total }, total) : ""
+})
 
 const showFilters = computed(() => isExpandedAll.value && (filter.value !== "all" || (props.items.length >= 3 && distinctBuckets.value >= 2)))
 const filterOptions = computed(() => {
@@ -328,8 +335,9 @@ function toggleLive(item: WorkItem): void {
   <div class="timeline-work-row">
     <template v-if="items.length > 1">
       <div class="timeline-work-group-head" :data-expanded="isExpandedAll || undefined" :data-live="isLiveFeed || undefined">
-        <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': isLiveGroup }" :aria-expanded="isHeaderOpen" @click="emit('toggle')">
+        <button type="button" class="timeline-work-group-toggle" :class="{ 'is-running': isLiveGroup }" :aria-expanded="isHeaderOpen" v-tooltip="t(isHeaderOpen ? 'work.collapseSteps' : 'work.expandSteps')" @click="emit('toggle')">
           <span class="timeline-work-group-summary">{{ summary }}</span>
+          <span v-if="stepBadge" class="timeline-work-steps" :class="{ 'is-live': running }">{{ stepBadge }}</span>
           <span v-if="toolDuration" class="timeline-work-duration">{{ toolDuration }}</span>
           <span v-if="runningTools > 1" class="timeline-work-concurrent">{{ t("work.parallelRunning", { count: runningTools }, runningTools) }}</span>
           <template v-if="totals">
@@ -361,6 +369,10 @@ function toggleLive(item: WorkItem): void {
           </span>
         </template>
         <button v-if="hiddenFiles > 0" type="button" class="timeline-work-file timeline-work-file-more" :aria-label="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" :title="t('work.moreFiles', { count: hiddenFiles }, hiddenFiles)" @click="filesExpanded = true">+{{ hiddenFiles }}</button>
+        <button v-if="filePane" type="button" class="timeline-work-file timeline-work-file-changes" @click="emit('openChanges')">
+          <FileDiff aria-hidden="true" />
+          <span>{{ t("work.viewChanges") }}</span>
+        </button>
       </div>
       <div v-if="isExpandedAll && (showFilters || visibleItems.length >= 2)" class="timeline-work-group-bar">
         <div v-if="showFilters" class="timeline-work-filters" role="group" :aria-label="t('work.filterLabel')">
@@ -439,6 +451,9 @@ function toggleLive(item: WorkItem): void {
 <style scoped>
 .timeline-work-group-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .timeline-work-group-head > .timeline-work-group-toggle { flex: 1 1 auto; min-width: 0; width: auto; margin-left: 0; }
+.timeline-work-steps { flex: none; padding: 0 5px; border-radius: var(--radius-pill); background: var(--muted); color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.5; }
+.timeline-work-steps.is-live { background: var(--primary-soft); color: var(--primary-ink); }
+.timeline-work-file-changes { color: var(--primary-ink); }
 .timeline-work-failed-btn { display: inline-flex; height: 22px; flex: none; align-items: center; justify-content: center; gap: 4px; padding: 0 7px; border: 0; border-radius: var(--radius-pill); background: transparent; font: inherit; line-height: 1.2; white-space: nowrap; cursor: pointer; transition: background-color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .timeline-work-failed-name { font-family: var(--font-mono); font-size: var(--text-xs); }
 .timeline-work-failed-btn:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }

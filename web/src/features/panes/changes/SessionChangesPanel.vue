@@ -526,11 +526,15 @@ function absolutePath(path: string, base?: string): string {
 }
 
 async function openInFiles(path: string, base?: string, line?: number): Promise<void> {
+  const sessionId = props.sessionId
   try {
     const target = absolutePath(path, base)
-    if (await filesStore.open(props.sessionId, target, line === undefined ? undefined : { line }, true)) panes.show(props.sessionId, "files")
+    const opened = await filesStore.open(sessionId, target, line === undefined ? undefined : { line }, true)
+    if (unmounted || !panelActive || props.sessionId !== sessionId) return
+    if (opened) panes.show(sessionId, "files")
     else toast.push({ tone: "danger", title: t("chat.openFailed"), description: target })
   } catch (cause) {
+    if (unmounted || !panelActive || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: errorMessage(cause) })
   }
 }

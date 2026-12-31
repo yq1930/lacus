@@ -204,10 +204,12 @@ function previewCode(payload: { node?: { code?: unknown }; artifactType?: unknow
 async function showTerminal(sessionId: string, terminalId: string): Promise<void> {
   try {
     await terminals.load(sessionId)
+    if (unmounted || link?.value?.sessionId !== sessionId) return
     if (!(terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) await terminals.reload(sessionId)
   } catch {
     return
   }
+  if (unmounted || link?.value?.sessionId !== sessionId) return
   panes.show(sessionId, "terminal")
   if ((terminals.bySession[sessionId] ?? []).some((terminal) => terminal.terminalId === terminalId)) terminals.activate(sessionId, terminalId)
   else toast.push({ tone: "info", title: t("terminal.linkClosed") })
@@ -234,10 +236,13 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   const local = /^https?:\/\//i.test(href) ? localUrl(href) : undefined
   if (local !== undefined && link?.value?.filePane === true && !event.metaKey) {
     event.preventDefault()
+    const sessionId = link.value.sessionId
     try {
-      await previews.show(link.value.sessionId, local)
+      await previews.show(sessionId, local)
     } catch (cause) {
-      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      if (!unmounted && link?.value?.sessionId === sessionId) {
+        toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      }
     }
     return
   }
@@ -245,12 +250,17 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   if (path === undefined) return
   event.preventDefault()
   const context = link?.value
+  const sessionId = context?.sessionId
   const absolute = /^[/~]/.test(path) || isAbsolutePath(path) ? path : context === undefined ? undefined : `${context.base.replace(/\/+$/, "")}/${path}`
-  if (absolute !== undefined && context?.filePane === true && !event.metaKey && files.readable(context.sessionId)) {
+  if (absolute !== undefined && context?.filePane === true && sessionId !== undefined && !event.metaKey && files.readable(sessionId)) {
     try {
-      if (await files.open(context.sessionId, absolute, markdownLinkLines(href))) return
+      const opened = await files.open(sessionId, absolute, markdownLinkLines(href))
+      if (unmounted || link?.value?.sessionId !== sessionId) return
+      if (opened) return
     } catch (cause) {
-      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      if (!unmounted && link?.value?.sessionId === sessionId) {
+        toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      }
       return
     }
   }
@@ -258,15 +268,21 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
     try {
       await openWorkspacePath(absolute, event.metaKey)
     } catch (cause) {
-      toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      if (!unmounted && (sessionId === undefined || link?.value?.sessionId === sessionId)) {
+        toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+      }
     }
     return
   }
   try {
     await copyText(path)
-    toast.push({ tone: "success", title: t("chat.pathCopied"), description: path })
+    if (!unmounted && (sessionId === undefined || link?.value?.sessionId === sessionId)) {
+      toast.push({ tone: "success", title: t("chat.pathCopied"), description: path })
+    }
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted && (sessionId === undefined || link?.value?.sessionId === sessionId)) {
+      toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    }
   }
 }
 </script>

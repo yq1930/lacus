@@ -12,6 +12,7 @@ import { useConnectionStore } from "../../stores/connection"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { useUiStore } from "../../stores/ui"
+import { recentlyComposing } from "../../components/dialog-ime"
 import { formatWhen } from "../schedules/schedule-form"
 import WorkflowRunDialog from "./WorkflowRunDialog.vue"
 import WorkflowStartDialog from "./WorkflowStartDialog.vue"
@@ -215,7 +216,11 @@ function opened(runId: string): void {
 }
 
 function onRunQueryKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
+  if (event.key !== "Escape") return
   if (runQuery.value === "") return
   event.preventDefault()
   event.stopPropagation()

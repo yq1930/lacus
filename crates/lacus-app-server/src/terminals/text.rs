@@ -302,9 +302,8 @@ impl Screen {
     fn insert_rows(&mut self, count: usize) {
         self.line();
         let (end, row, count) = (self.top() + self.rows, self.row, count.min(self.rows));
-        for _ in 0..count {
-            self.lines.insert(row, Line::new());
-        }
+        self.lines
+            .splice(row..row, std::iter::repeat_with(Line::new).take(count));
         self.lines.truncate(end.max(row + 1));
         if let Some(next) = self.lines.get_mut(row + count) {
             next.wrapped = None;

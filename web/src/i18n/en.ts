@@ -2459,7 +2459,6 @@ const en = {
   "attention.actionFailed": "Action failed",
   "attention.sidebarPill": "Attention",
   "attention.dangerConfirmHint": "High-risk command — click Allow explicitly",
-  "attention.footerHint": "1–4 filter · ↑↓ select · Enter open · Y allow · N deny · Esc close",
   "attention.approveAllSafe": "Approve safe ({count})",
   "attention.approveAllSafeHint": "Sequentially approves non-danger tool calls only, skipping high-risk and subagent approvals",
   "attention.approvingBatch": "Approving {done}/{total}…",
@@ -2531,6 +2530,18 @@ const en = {
   "sessions.bulkGroup": "Move to group",
   "sessions.bulkPinned": "Pinned {count} session | Pinned {count} sessions",
   "sessions.bulkUnpinned": "Unpinned {count} session | Unpinned {count} sessions",
+  "switcher.clearPrefix": "Exit prefix mode",
+  "attention.keys.filter": "Filter",
+  "attention.keys.select": "Select",
+  "attention.keys.open": "Open",
+  "attention.keys.allow": "Allow",
+  "attention.keys.session": "Session",
+  "attention.keys.deny": "Deny",
+  "attention.keys.diff": "Diff",
+  "work.expandSteps": "Expand steps",
+  "work.collapseSteps": "Collapse steps",
+  "work.viewChanges": "View changes",
+  "terminal.cwdDiffers": "Working directory (click to copy): {cwd}",
 } as const
 
 export type TranslationKey = keyof typeof en

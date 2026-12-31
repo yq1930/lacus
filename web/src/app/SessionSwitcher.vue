@@ -145,6 +145,8 @@ const turnPrefixed = computed(() => canPrefixedSearch.value && query.value.trimS
 const filePrefixText = computed(() => filePrefixed.value ? query.value.trimStart().slice(1).trim() : "")
 const turnPrefixText = computed(() => turnPrefixed.value ? query.value.trimStart().slice(1).trim() : "")
 const prefixed = computed(() => filePrefixed.value || turnPrefixed.value)
+const activePrefix = computed<">" | "@" | "#" | undefined>(() => actionMode.value ? ">" : filePrefixed.value ? "@" : turnPrefixed.value ? "#" : undefined)
+const activePrefixLabel = computed(() => activePrefix.value === ">" ? t("switcher.prefixCommands") : activePrefix.value === "@" ? t("switcher.prefixFiles") : activePrefix.value === "#" ? t("switcher.prefixTurns") : "")
 const searchesSchedules = computed(() => scheduleSearch.value && !prefixed.value && (scope.value === "schedules" || scope.value === "all" && queryText.value !== ""))
 const highlightTerms = computed(() => filePrefixed.value || turnPrefixed.value
   ? (filePrefixed.value ? filePrefixText.value : turnPrefixText.value).toLocaleLowerCase().split(/\s+/).filter(Boolean)
@@ -574,6 +576,7 @@ const rows = computed(() => groups.value.flatMap((group) => group.rows))
 const picked = computed(() => rows.value.find((row) => row.key === activeKey.value)
   ?? (queryText.value === "" ? rows.value.find((row) => row.key !== current.value && row.fileEntry !== true) : undefined)
   ?? rows.value[0])
+const pickedIndex = computed(() => picked.value === undefined ? -1 : rows.value.indexOf(picked.value))
 const rowId = (row: Row) => `${id}-${encodeURIComponent(row.key)}`
 const switcherBusy = computed(() => searching.value || loadingJobs.value || fileSearching.value)
 const switcherFailed = computed(() => searchError.value || jobsError.value || fileSearchError.value)
@@ -701,11 +704,32 @@ function applyPrefix(prefix: ">" | "@" | "#"): void {
   })
 }
 
+function clearPrefix(): void {
+  if (actionMode.value) query.value = queryText.value
+  else if (filePrefixed.value) query.value = filePrefixText.value
+  else if (turnPrefixed.value) query.value = turnPrefixText.value
+  activeKey.value = undefined
+  field.value?.focus()
+}
+
 function cycleCategory(step: 1 | -1): void {
+  if (prefixed.value) {
+    selectCategory(step > 0 ? "all" : (categories.value.at(-1)?.value ?? "all"))
+    return
+  }
   const index = categories.value.findIndex(({ value }) => value === scope.value)
   const next = (index + step + categories.value.length) % categories.value.length
   const selected = categories.value[next]
   if (selected !== undefined) selectCategory(selected.value)
+}
+
+function jumpRow(index: number): void {
+  const row = rows.value[index]
+  if (row === undefined) return
+  activeKey.value = row.key
+  void nextTick(() => {
+    document.getElementById(rowId(row))?.scrollIntoView({ block: "nearest" })
+  })
 }
 
 function move(step: 1 | -1): void {
@@ -795,8 +819,18 @@ function onKeydown(event: KeyboardEvent): void {
     if (event.key === "Escape") event.stopPropagation()
     return
   }
+  if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+    const key = event.key.toLowerCase()
+    if (key === "n" || key === "p") {
+      event.preventDefault()
+      move(key === "n" ? 1 : -1)
+      field.value?.focus()
+    }
+    return
+  }
   if (event.ctrlKey || event.metaKey) return
   const target = picked.value
+  const onNativeButton = event.target instanceof HTMLButtonElement
   if (event.key === "Enter" && event.altKey && !event.shiftKey) {
     if (target?.altRun !== undefined) {
       event.preventDefault()
@@ -825,13 +859,18 @@ function onKeydown(event: KeyboardEvent): void {
   } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault()
     move(event.key === "ArrowDown" ? 1 : -1)
+    if (onNativeButton) field.value?.focus()
+  } else if ((event.key === "Home" || event.key === "End") && (query.value === "" || onNativeButton) && rows.value.length > 0) {
+    event.preventDefault()
+    jumpRow(event.key === "Home" ? 0 : rows.value.length - 1)
+    if (onNativeButton) field.value?.focus()
   } else if (event.key === "Tab") {
     event.preventDefault()
     cycleCategory(event.shiftKey ? -1 : 1)
-  } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && query.value === "" && !event.shiftKey) {
+  } else if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && (query.value === "" || onNativeButton) && !event.shiftKey) {
     event.preventDefault()
     cycleCategory(event.key === "ArrowRight" ? 1 : -1)
-  } else if (event.key === "Enter" && picked.value !== undefined) {
+  } else if (event.key === "Enter" && !onNativeButton && picked.value !== undefined) {
     event.preventDefault()
     go(picked.value)
   }
@@ -855,9 +894,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @cancel="onCancel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.switcherOpen = false" @click="onClick">
+  <dialog ref="dialog" class="ui-dialog palette session-switcher" :aria-label="t('switcher.title')" @cancel="onCancel" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.switcherOpen = false" @click="onClick" @keydown="onKeydown">
     <header class="switcher-header">
       <div class="switcher-field">
+        <span v-if="activePrefix" class="switcher-prefix-pill">
+          <kbd class="ui-kbd">{{ activePrefix }}</kbd>
+          <span>{{ activePrefixLabel }}</span>
+          <button type="button" class="switcher-prefix-clear" :aria-label="t('switcher.clearPrefix')" v-tooltip="t('switcher.clearPrefix')" @mousedown.prevent @click="clearPrefix"><X :size="11" aria-hidden="true" /></button>
+        </span>
         <input
           ref="field"
           v-model="query"
@@ -871,7 +915,6 @@ onBeforeUnmount(() => {
           :aria-activedescendant="picked ? rowId(picked) : undefined"
           :placeholder="t('switcher.placeholder')"
           :aria-label="t('switcher.title')"
-          @keydown="onKeydown"
         >
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :aria-label="t('common.close')" @click="dialog?.close()"><X aria-hidden="true" /></button>
       </div>
@@ -881,8 +924,8 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-chip" @mousedown.prevent @click="applyPrefix('#')"><kbd class="ui-kbd">#</kbd>{{ t("switcher.prefixTurns") }}</button>
       </div>
       <div class="switcher-categories" role="group" :aria-label="t('switcher.categories')">
-        <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="scope === item.value" @click="selectCategory(item.value)">
-          {{ item.label }}<span v-if="item.count !== undefined" class="ui-badge switcher-category-count" data-size="sm" :data-tone="scope === item.value ? 'primary' : undefined">{{ item.count }}</span>
+        <button v-for="item in categories" :key="item.value" type="button" class="ui-button" data-variant="ghost" data-size="sm" :aria-pressed="!prefixed && scope === item.value" @click="selectCategory(item.value)">
+          {{ item.label }}<span v-if="item.count !== undefined" class="ui-badge switcher-category-count" data-size="sm" :data-tone="!prefixed && scope === item.value ? 'primary' : undefined">{{ item.count }}</span>
         </button>
       </div>
     </header>
@@ -993,6 +1036,7 @@ onBeforeUnmount(() => {
       <span v-if="picked?.altRun !== undefined">{{ t("switcher.reference") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
       <span v-if="canSplitRow(picked)">{{ t("switcher.split") }} <kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
       <span v-if="desktop && picked?.sessionId !== undefined">{{ t("switcher.window") }} <kbd class="ui-kbd">{{ mac ? "⇧" : "Shift" }}</kbd><kbd class="ui-kbd">↵</kbd></span>
+      <span v-if="rows.length > 0 && pickedIndex >= 0" class="switcher-count">{{ pickedIndex + 1 }} / {{ rows.length }}</span>
     </footer>
   </dialog>
 </template>
@@ -1004,6 +1048,10 @@ onBeforeUnmount(() => {
 .session-switcher::backdrop { background: rgb(2 7 19 / 38%); }
 .switcher-header { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--border); }
 .switcher-field { display: flex; align-items: center; gap: var(--space-2); }
+.switcher-prefix-pill { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 24px; padding: 0 5px 0 7px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-xs); font-weight: var(--weight-medium); }
+.switcher-prefix-pill .ui-kbd { min-width: 0; height: auto; padding: 0; border: 0; background: transparent; color: inherit; }
+.switcher-prefix-clear { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: 0.72; cursor: pointer; }
+.switcher-prefix-clear:hover { background: color-mix(in oklab, var(--primary) 18%, transparent); opacity: 1; }
 .switcher-field .ui-field { min-width: 0; height: 36px; flex: 1; padding-inline: var(--space-1); border-color: transparent; background: transparent; font-size: var(--text-base); box-shadow: none; }
 .switcher-field .ui-field:focus-visible { border-color: var(--border); }
 .switcher-field input::-webkit-search-cancel-button { display: none; }
@@ -1043,8 +1091,9 @@ onBeforeUnmount(() => {
 .switcher-current { position: relative; display: grid; flex: none; place-items: center; color: var(--foreground); }
 .switcher-current svg { width: 16px; height: 16px; }
 .switcher-list .ui-menu-item .switcher-enter { flex: none; }
-.switcher-keys { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+.switcher-keys { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
 .switcher-keys .ui-kbd { margin-left: var(--space-1); }
+.switcher-count { margin-left: auto; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .switcher-category-count { margin-left: var(--space-1); }
 
 @media (max-width: 520px) {

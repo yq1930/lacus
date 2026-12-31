@@ -128,13 +128,12 @@ pub fn truncate(text: &str) -> String {
 
 /// The conclusion an evaluator reply ends with: the reply's last line that
 /// begins `DONE:`, `CONTINUE:` or `BLOCKED:`, to the end.
-fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)> {
+/// Returns `(kind, canonical_line, is_bullet)`. Blockquotes (`>`) are skipped by
+/// the caller so quoted worker claims cannot flip the evaluator's verdict.
+fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String, bool)> {
     let mut rest = line.trim();
+    let mut is_bullet = false;
     loop {
-        if let Some(stripped) = rest.strip_prefix('>') {
-            rest = stripped.trim_start();
-            continue;
-        }
         if let Some(stripped) = rest.strip_prefix('#') {
             rest = stripped.trim_start_matches('#').trim_start();
             continue;
@@ -144,6 +143,7 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)
             .or_else(|| rest.strip_prefix("* "))
             .or_else(|| rest.strip_prefix("+ "))
         {
+            is_bullet = true;
             rest = stripped.trim_start();
             continue;
         }
@@ -186,7 +186,7 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)
                     }
                     None => format!("{}{after}", kind.prefix()),
                 };
-                return Some((kind, canonical));
+                return Some((kind, canonical, is_bullet));
             }
             if let Some(wrap) = prefix_wrap
                 && let Some(after_wrap) = after_bare.strip_prefix(wrap)
@@ -200,7 +200,7 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)
                 } else {
                     format!("{} {cleaned}", kind.prefix())
                 };
-                return Some((kind, canonical));
+                return Some((kind, canonical, is_bullet));
             }
         }
     }
@@ -210,7 +210,8 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String)
 pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
     let lines: Vec<&str> = reply.split('\n').collect();
     let mut fence: Option<(char, usize)> = None;
-    let mut last_match: Option<(usize, ConclusionKind, String)> = None;
+    let mut last_top_level: Option<(usize, ConclusionKind, String)> = None;
+    let mut last_bullet: Option<(usize, ConclusionKind, String)> = None;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if let Some((marker, open_len)) = fence {
@@ -229,11 +230,19 @@ pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
                 continue;
             }
         }
-        if let Some((kind, canonical_first)) = strip_markdown_conclusion_line(line) {
-            last_match = Some((index, kind, canonical_first));
+        // Ignore Markdown blockquotes so quoted worker claims cannot override the verdict.
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        if let Some((kind, canonical_first, is_bullet)) = strip_markdown_conclusion_line(line) {
+            if is_bullet {
+                last_bullet = Some((index, kind, canonical_first));
+            } else {
+                last_top_level = Some((index, kind, canonical_first));
+            }
         }
     }
-    let (index, kind, canonical_first) = last_match?;
+    let (index, kind, canonical_first) = last_top_level.or(last_bullet)?;
     let mut combined = canonical_first;
     if index + 1 < lines.len() {
         combined.push('\n');

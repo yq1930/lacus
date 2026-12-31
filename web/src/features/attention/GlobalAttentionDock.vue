@@ -319,18 +319,31 @@ function moveSelection(delta: 1 | -1): void {
   scrollActiveIntoView()
 }
 
+const activeIndex = computed(() => filteredItems.value.findIndex((item) => item.id === activeId.value))
+const activeItem = computed(() => activeIndex.value >= 0 ? filteredItems.value[activeIndex.value] : undefined)
+const activeApprovalDiffToggleable = computed(() => {
+  const current = activeItem.value
+  if (current?.kind !== "approval" || current.isMember) return false
+  const diff = approvalDiff(current)
+  return diff !== undefined && diff.total > DIFF_PREVIEW_LINES
+})
+
 function onDialogKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || ime.composing.value) return
+  if (ime.active(event)) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   if (event.metaKey || event.ctrlKey || event.altKey) return
   const target = event.target
   if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
-  const current = filteredItems.value.find((item) => item.id === activeId.value)
-  if (event.key === "ArrowDown") {
+  const current = activeItem.value
+  const lowerKey = event.key.toLowerCase()
+  if (event.key === "ArrowDown" || (!event.shiftKey && lowerKey === "j")) {
     event.preventDefault()
     moveSelection(1)
     return
   }
-  if (event.key === "ArrowUp") {
+  if (event.key === "ArrowUp" || (!event.shiftKey && lowerKey === "k")) {
     event.preventDefault()
     moveSelection(-1)
     return
@@ -349,19 +362,35 @@ function onDialogKeydown(event: KeyboardEvent): void {
     void jumpTo(current)
     return
   }
-  if (current.kind === "approval" && !current.isMember && !isBusy(current.id) && !event.repeat) {
-    const key = event.key.toLowerCase()
-    if (key === "y") {
+  if (event.repeat || event.shiftKey) return
+  if (current.kind === "approval" && !current.isMember && !isBusy(current.id)) {
+    if (lowerKey === "y") {
       event.preventDefault()
       if (current.risk?.level === "danger") {
         toast.push({ tone: "danger", title: t("attention.dangerConfirmHint") })
         return
       }
       allowApproval(current, "once")
-    } else if (key === "n") {
+    } else if (lowerKey === "s" && current.canSessionGrant) {
+      event.preventDefault()
+      if (current.risk?.level === "danger") {
+        toast.push({ tone: "danger", title: t("attention.dangerConfirmHint") })
+        return
+      }
+      allowApproval(current, "session")
+    } else if (lowerKey === "n") {
       event.preventDefault()
       denyApproval(current)
+    } else if (lowerKey === "d" && activeApprovalDiffToggleable.value) {
+      event.preventDefault()
+      toggleDiffExpand(current.id)
     }
+  } else if (current.kind === "plan" && !isBusy(current.id) && lowerKey === "y") {
+    event.preventDefault()
+    approvePlan(current)
+  } else if (current.kind === "question" && !isBusy(current.id) && lowerKey === "n") {
+    event.preventDefault()
+    declineQuestion(current)
   }
 }
 </script>
@@ -461,7 +490,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
               <span v-if="item.isSubagent" class="ui-badge" data-size="sm">{{ t("attention.subagent") }}</span>
             </div>
             <button type="button" class="ui-button attention-jump" data-variant="ghost" data-size="xs" @click="jumpTo(item)">
-              {{ t("attention.jump") }}<ArrowUpRight :size="13" aria-hidden="true" />
+              {{ t("attention.jump") }}<kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">↵</kbd><ArrowUpRight :size="13" aria-hidden="true" />
             </button>
           </div>
 
@@ -491,6 +520,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                       <ChevronDown v-if="expandedDiffs[item.id] === true" :size="12" aria-hidden="true" />
                       <ChevronRight v-else :size="12" aria-hidden="true" />
                       {{ expandedDiffs[item.id] === true ? t("attention.collapseDiff") : t("attention.expandDiff", { count: diff.total }) }}
+                      <kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">D</kbd>
                     </button>
                   </div>
                   <div class="attention-diff-body">
@@ -510,7 +540,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                   :disabled="isBusy(item.id)"
                   @click="allowApproval(item, 'once')"
                 >
-                  <Check :size="14" aria-hidden="true" />{{ t("prompt.allowOnce") }}
+                  <Check :size="14" aria-hidden="true" />{{ t("prompt.allowOnce") }}<kbd v-if="item.id === activeId && item.risk?.level !== 'danger'" class="ui-kbd attention-btn-kbd" aria-hidden="true">Y</kbd>
                 </button>
                 <button
                   v-if="item.canSessionGrant"
@@ -521,7 +551,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                   :disabled="isBusy(item.id)"
                   @click="allowApproval(item, 'session')"
                 >
-                  {{ t("prompt.allowSession") }}
+                  {{ t("prompt.allowSession") }}<kbd v-if="item.id === activeId && item.risk?.level !== 'danger'" class="ui-kbd attention-btn-kbd" aria-hidden="true">S</kbd>
                 </button>
                 <button
                   v-if="item.canAlwaysAllow && connection.supports('permission.rules') && connection.supports('permission.set_rules')"
@@ -553,7 +583,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                 :disabled="isBusy(item.id)"
                 @click="denyApproval(item)"
               >
-                {{ t("prompt.reject") }}
+                {{ t("prompt.reject") }}<kbd v-if="item.id === activeId && !item.isMember" class="ui-kbd attention-btn-kbd" aria-hidden="true">N</kbd>
               </button>
             </div>
           </template>
@@ -574,7 +604,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
             <p v-if="item.preview" class="attention-preview">{{ shown(item.preview) }}</p>
             <div class="attention-actions">
               <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="isBusy(item.id)" @click="approvePlan(item)">
-                <Check :size="14" aria-hidden="true" />{{ t("attention.approvePlan") }}
+                <Check :size="14" aria-hidden="true" />{{ t("attention.approvePlan") }}<kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">Y</kbd>
               </button>
               <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="jumpTo(item)">
                 {{ t("attention.openPlan") }}
@@ -589,7 +619,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                 {{ t("attention.answerInSession") }}
               </button>
               <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="isBusy(item.id)" @click="declineQuestion(item)">
-                {{ t("question.decline") }}
+                {{ t("question.decline") }}<kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">N</kbd>
               </button>
             </div>
           </template>
@@ -597,8 +627,18 @@ function onDialogKeydown(event: KeyboardEvent): void {
       </ul>
     </div>
 
-    <footer class="attention-footer">
-      <span>{{ t("attention.footerHint") }}</span>
+    <footer class="attention-footer" aria-hidden="true">
+      <div class="attention-footer-keys">
+        <span v-if="showFilters">{{ t("attention.keys.filter") }} <kbd class="ui-kbd">1–{{ availableFilters.length }}</kbd></span>
+        <span>{{ t("attention.keys.select") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd><kbd class="ui-kbd">J</kbd><kbd class="ui-kbd">K</kbd></span>
+        <span v-if="activeItem">{{ t("attention.keys.open") }} <kbd class="ui-kbd">↵</kbd></span>
+        <span v-if="(activeItem?.kind === 'approval' && !activeItem.isMember && activeItem.risk?.level !== 'danger') || activeItem?.kind === 'plan'">{{ t("attention.keys.allow") }} <kbd class="ui-kbd">Y</kbd></span>
+        <span v-if="activeItem?.kind === 'approval' && !activeItem.isMember && activeItem.canSessionGrant && activeItem.risk?.level !== 'danger'">{{ t("attention.keys.session") }} <kbd class="ui-kbd">S</kbd></span>
+        <span v-if="(activeItem?.kind === 'approval' && !activeItem.isMember) || activeItem?.kind === 'question'">{{ t("attention.keys.deny") }} <kbd class="ui-kbd">N</kbd></span>
+        <span v-if="activeApprovalDiffToggleable">{{ t("attention.keys.diff") }} <kbd class="ui-kbd">D</kbd></span>
+        <span>{{ t("common.close") }} <kbd class="ui-kbd">Esc</kbd></span>
+      </div>
+      <span v-if="filteredItems.length > 0 && activeIndex >= 0" class="attention-footer-count">{{ activeIndex + 1 }} / {{ filteredItems.length }}</span>
     </footer>
   </dialog>
 </template>
@@ -644,5 +684,10 @@ function onDialogKeydown(event: KeyboardEvent): void {
 .attention-code { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--muted); color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 96px; overflow-y: auto; }
 .attention-reason, .attention-preview { margin: 0; font-size: var(--text-sm); color: var(--muted-foreground); line-height: 1.45; }
 .attention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: 2px; }
-.attention-footer { display: flex; align-items: center; justify-content: space-between; padding-top: var(--space-2); margin-top: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+.attention-btn-kbd { margin-left: 4px; opacity: 0.8; }
+.attention-actions .ui-button[data-variant="primary"] .attention-btn-kbd { border-color: color-mix(in oklab, currentColor 35%, transparent); background: color-mix(in oklab, currentColor 14%, transparent); color: inherit; }
+.attention-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-2); margin-top: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }
+.attention-footer-keys { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.attention-footer-keys .ui-kbd { margin-left: 3px; }
+.attention-footer-count { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 </style>

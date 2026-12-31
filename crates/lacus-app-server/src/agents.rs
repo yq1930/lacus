@@ -1177,12 +1177,13 @@ impl AgentIndex {
     }
 
     /// Up to `limit` messages matching `query` over the Sessions
-    /// [`Self::search_sessions`] covers, best first, with those Sessions'
-    /// records: the `sessions` tool's search.
+    /// [`Self::search_sessions`] covers that satisfy `include`, best first,
+    /// with those Sessions' records: the `sessions` tool's search.
     pub(crate) async fn search_history(
         &self,
         query: &str,
         limit: usize,
+        include: impl Fn(&crate::protocol::SessionSummary) -> bool,
         cancel: CancellationToken,
     ) -> lacus_agent_runtime::Result<(
         Vec<crate::protocol::SessionSummary>,
@@ -1191,8 +1192,13 @@ impl AgentIndex {
         let (store, visible) = self
             .search_scope(crate::protocol::PROTOCOL_VERSION, cancel.clone())
             .await?;
+        let allowed: std::collections::HashSet<String> = visible
+            .iter()
+            .filter(|summary| include(summary))
+            .map(|summary| summary.session.session_id.clone())
+            .collect();
         let hits = store
-            .search_transcript_hits(&visible, query, limit, cancel)
+            .search_transcript_hits(&visible, query, limit, Some(allowed), cancel)
             .await?;
         Ok((visible, hits))
     }

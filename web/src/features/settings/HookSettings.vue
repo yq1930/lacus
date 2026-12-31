@@ -265,7 +265,7 @@ async function saveDraft(): Promise<void> {
     return
   }
   const saved = await run(() => save(withHandler(document, current, place)), (message) => { dialogError.value = message })
-  if (saved) finishEditing()
+  if (!unmounted && saved) finishEditing()
 }
 
 async function remove(row: HookRow): Promise<void> {
@@ -296,11 +296,12 @@ async function setProjectEnabled(enabled: boolean): Promise<void> {
   const targetCwd = cwd.value
   if (!catalog.value || targetCwd === "") return
   if (enabled && await confirm.value?.open(s("Run this project's hooks?", "启用这个项目的钩子？"), { confirmLabel: s("Turn on", "启用"), detail: s("The commands in its .lacus/hooks.json will run on this computer, and so will later edits to that file.", "它的 .lacus/hooks.json 里的命令会在这台电脑上运行，之后对这个文件的修改也会生效。") }) !== true) return
-  if (busy.value || projectLoading.value || cwd.value !== targetCwd || catalog.value === undefined) return
+  if (unmounted || busy.value || projectLoading.value || cwd.value !== targetCwd || catalog.value === undefined) return
   await run(async () => {
-    if (catalog.value === undefined) return
+    if (unmounted || catalog.value === undefined) return
     const expectedRevision = catalog.value.projectsRevision
     await connection.client.call("hooks.set_enabled", { cwd: targetCwd, enabled, expectedRevision }, readHooksRevision)
+    if (unmounted) return
     await readCatalog()
   })
 }
@@ -345,7 +346,7 @@ async function saveSource(): Promise<void> {
     dialogError.value = s(`This is not a hook document: ${problem}`, `这不是有效的钩子文档：${problem}`)
     return
   }
-  if (await run(() => save(document), (message) => { dialogError.value = message })) finishSource()
+  if (await run(() => save(document), (message) => { dialogError.value = message }) && !unmounted) finishSource()
 }
 
 const sourceValid = computed(() => {
@@ -411,13 +412,14 @@ function applyPreset(preset: { draft: HookDraft }): void {
 watch(cwd, (next, before) => {
   if (next !== before && !busy.value) {
     error.value = ""
-    void readCatalog().catch((cause) => { error.value = messageFrom(cause) })
+    void readCatalog().catch((cause) => { if (!unmounted) error.value = messageFrom(cause) })
   }
 })
 reloadSettingsOnReconnect(connection, load, dirty)
 onMounted(() => void load())
 onBeforeUnmount(() => {
   unmounted = true
+  ++readGeneration
   clearSourceCopied()
   if (editor.value?.open === true) editor.value.close()
   if (source.value?.open === true) source.value.close()

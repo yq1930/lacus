@@ -1349,11 +1349,17 @@ fn collect_git_ls_files(
     filter: Option<&str>,
     deadline: Instant,
 ) -> Option<(Vec<PathBuf>, usize, bool)> {
+    const MAX_LS_FILES_BYTES: u64 = 16 * 1024 * 1024;
     let rel = start.strip_prefix(root).ok()?;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1371,10 +1377,12 @@ fn collect_git_ls_files(
         cmd.arg(".");
     }
     let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
+        use std::io::Read;
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        let mut limited = stdout.take(MAX_LS_FILES_BYTES + 1);
+        let _ = limited.read_to_end(&mut buf);
         buf
     });
     let status = loop {
@@ -1384,7 +1392,6 @@ fn collect_git_ls_files(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -1392,13 +1399,12 @@ fn collect_git_ls_files(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return None;
             }
         }
     };
     let stdout_bytes = reader.join().ok()?;
-    if !status.success() {
+    if !status.success() || stdout_bytes.len() as u64 > MAX_LS_FILES_BYTES {
         return None;
     }
     // Prioritize focus-file directories before statting and capping so large
@@ -1411,13 +1417,20 @@ fn collect_git_ls_files(
         let Ok(rel_str) = std::str::from_utf8(raw) else {
             continue;
         };
+        let rel_path = Path::new(rel_str);
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
         if let Some(needle) = filter
             && !rel_str.replace('\\', "/").to_ascii_lowercase().contains(needle)
         {
             continue;
         }
-        let full = root.join(rel_str);
-        if is_sensitive_path(&full) || is_non_text_extension(&full) {
+        let full = root.join(rel_path);
+        if !full.starts_with(root) || is_sensitive_path(&full) || is_non_text_extension(&full) {
             continue;
         }
         candidates.push(full);

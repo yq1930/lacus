@@ -1175,9 +1175,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |names| {
         Ok(Box::new(session_history::SessionHistoryPlugin::new(names)?))
     })?);
-    rows.push(register_part(&mut builtins, builder.catalog(), |_| {
-        Ok(Box::new(ui_leaf::UiHostPlugin))
-    })?);
+    {
+        let product_home = config.product_home.clone();
+        rows.push(register_part(&mut builtins, builder.catalog(), move |_| {
+            Ok(Box::new(ui_leaf::UiHostPlugin::new(product_home.clone())))
+        })?);
+    }
     {
         let config = config.clone();
         rows.push(register_part(

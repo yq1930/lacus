@@ -6,6 +6,7 @@ import { Search, X } from "lucide-vue-next"
 import { settingsMessages } from "../../i18n/settings"
 import { useSettingsText } from "../../i18n/settings-general"
 import { shortcutContext } from "../../app/shortcuts"
+import { recentlyComposing } from "../../components/dialog-ime"
 import { searchSettings, type SettingsHit } from "./registry"
 
 /** The settings search: pages and preference rows, opened at the row. */
@@ -72,7 +73,10 @@ async function open(hit: SettingsHit): Promise<void> {
 }
 
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Escape") event.stopPropagation()
+    return
+  }
   const count = hits.value.length
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault()
@@ -97,7 +101,7 @@ function onKey(event: KeyboardEvent): void {
 
 /** ⌘F (Ctrl+F) finds a setting, as in Claude Code's settings. */
 function onFind(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if ((mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return
   if (document.querySelector("dialog[open]") !== null) return
   event.preventDefault()

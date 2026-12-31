@@ -145,7 +145,10 @@ function formatExpires(value: string | number): string {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString()
 }
-reloadSettingsOnReconnect(connection, poll)
+reloadSettingsOnReconnect(connection, () => {
+  transientPollErrors = 0
+  return poll()
+})
 onBeforeUnmount(() => {
   mounted = false
   ++generation
