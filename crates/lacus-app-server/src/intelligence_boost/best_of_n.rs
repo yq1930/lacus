@@ -544,10 +544,8 @@ impl EvaluateCandidatesHandler {
         // (never overriding an objectively verified passing candidate with a failed
         // one, and never recommending an empty or uncommitted candidate branch).
         let mut judge_rejected_all = false;
-        if let Some((_, verdict)) = &judge_summary
-            && let Some(decision) = resolve_judge_verdict(verdict, &reports)
-        {
-            match decision {
+        if let Some((_, _, Some(decision))) = &judge_summary {
+            match *decision {
                 JudgeDecision::NoneRejected => {
                     judge_rejected_all = true;
                 }
@@ -631,7 +629,7 @@ impl EvaluateCandidatesHandler {
                 ));
             }
         }
-        if let Some((judge_model, verdict)) = &judge_summary {
+        if let Some((judge_model, verdict, _)) = &judge_summary {
             lines.push(String::new());
             lines.push(format!("Comparative Judge ({judge_model}):"));
             lines.push(verdict.clone());
@@ -699,7 +697,7 @@ impl EvaluateCandidatesHandler {
             json!(all_candidates_failed || all_candidates_unactionable || judge_rejected_all),
         );
         structured.insert("candidates".into(), json!(structured_candidates));
-        if let Some((judge_model, verdict)) = judge_summary {
+        if let Some((judge_model, verdict, _)) = judge_summary {
             structured.insert("judgeModel".into(), json!(judge_model));
             structured.insert("judgeVerdict".into(), json!(verdict));
         }
@@ -725,7 +723,7 @@ impl EvaluateCandidatesHandler {
         reports: &[CandidateReport],
         branch_id: &str,
         cancel: &CancellationToken,
-    ) -> Option<(String, String)> {
+    ) -> Option<(String, String, Option<JudgeDecision>)> {
         let auxiliary = self.auxiliary.as_ref()?;
         let config = configured(&self.settings, cancel).await;
         let session_model = self.active_model.for_branch(branch_id);
@@ -817,7 +815,8 @@ impl EvaluateCandidatesHandler {
             Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_owned(),
             _ => return None,
         };
-        if resolve_judge_verdict(&reply, reports).is_none() && !cancel.is_cancelled() {
+        let mut decision = resolve_judge_verdict(&reply, reports);
+        if decision.is_none() && !cancel.is_cancelled() {
             let labels: Vec<&str> = reports.iter().map(|r| r.label.as_str()).collect();
             let extract_prompt = format!(
                 "Valid candidate labels: {} (or NONE).\n\nRaw judge notes:\n{}\n\nExtract the exact final decision in the required format starting with `WINNER: <label or NONE>`.",
@@ -846,14 +845,31 @@ impl EvaluateCandidatesHandler {
             .await
             {
                 let trimmed = extracted.text.trim();
-                if resolve_judge_verdict(trimmed, reports).is_some() {
+                if let Some(parsed) = resolve_judge_verdict(trimmed, reports) {
                     reply = trimmed.to_owned();
+                    decision = Some(parsed);
                 }
             }
         }
+        let clipped = clip_chars(&reply, 2_000);
+        let display = if decision.is_some() && resolve_judge_verdict(&clipped, reports) != decision
+        {
+            let winner_label = match decision {
+                Some(JudgeDecision::NoneRejected) => "NONE".to_owned(),
+                Some(JudgeDecision::Candidate(idx)) => reports
+                    .get(idx)
+                    .map(|r| r.label.clone())
+                    .unwrap_or_else(|| "NONE".to_owned()),
+                None => String::new(),
+            };
+            format!("{clipped}\nWINNER: {winner_label}")
+        } else {
+            clipped
+        };
         Some((
             format!("{}/{}", judge_model.provider_id, judge_model.model_id),
-            clip_chars(&reply, 2_000),
+            display,
+            decision,
         ))
     }
 

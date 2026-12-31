@@ -255,6 +255,7 @@ fn quiet(
         max_tokens = max_tokens.max(headroom.min(limit));
     }
     config.max_tokens = Some(max_tokens as f64);
+    crate::context_policy::clamp_thinking_budget_to_max_tokens(&mut config, max_tokens as f64);
     let mut quiet = (**request).clone();
     quiet.config = Some(config);
     Arc::new(quiet)
@@ -475,6 +476,9 @@ pub(crate) fn cap_side_max_tokens(request: &mut ModelRequest, desired_cap: f64) 
     {
         config.max_tokens = Some(min_floor);
     }
+    if let Some(final_max) = config.max_tokens {
+        crate::context_policy::clamp_thinking_budget_to_max_tokens(config, final_max);
+    }
 }
 
 /// Records one finished call under `auxiliary.complete`: provider, model,
@@ -611,8 +615,9 @@ async fn collect(
     attempt: CancellationToken,
     tools_offered: bool,
 ) -> Result<AuxiliaryToolReply, HostError> {
-    let (mut text, mut thinking, mut usage, mut stop_reason) =
+    let (mut text, mut current_thinking, mut usage, mut stop_reason) =
         (String::new(), String::new(), None, None);
+    let mut thinking_blocks: Vec<String> = Vec::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut content_parts: Vec<MessagePart> = Vec::new();
     let mut stream = stream;
@@ -626,10 +631,13 @@ async fn collect(
         };
         let Some(chunk) = chunk else { break };
         match chunk? {
-            ModelChunk::Thinking(delta) => thinking.push_str(&delta),
+            ModelChunk::Thinking(delta) => current_thinking.push_str(&delta),
             ModelChunk::ThinkingEnd { thinking: full } => {
                 if !full.is_empty() {
-                    thinking = full;
+                    thinking_blocks.push(full);
+                    current_thinking.clear();
+                } else if !current_thinking.is_empty() {
+                    thinking_blocks.push(std::mem::take(&mut current_thinking));
                 }
             }
             ModelChunk::Text(delta) => text.push_str(&delta),
@@ -640,17 +648,22 @@ async fn collect(
             _ => {}
         }
     }
+    if !current_thinking.is_empty() {
+        thinking_blocks.push(current_thinking);
+    }
     let stop_reason = stop_reason.ok_or_else(truncated_stream)?;
     if stop_reason == ModelStopReason::ToolUse && !tools_offered {
         return Err(HostError::failed(
             "Model stopped for a tool it was not offered",
         ));
     }
-    if content_parts.is_empty() && (!thinking.is_empty() || !text.is_empty() || !tool_calls.is_empty()) {
-        if !thinking.is_empty() {
+    if content_parts.is_empty()
+        && (!thinking_blocks.is_empty() || !text.is_empty() || !tool_calls.is_empty())
+    {
+        for block in thinking_blocks {
             content_parts.push(MessagePart::Thinking {
                 provider_metadata: None,
-                thinking,
+                thinking: block,
                 start_time: None,
                 end_time: None,
             });

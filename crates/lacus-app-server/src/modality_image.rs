@@ -1183,7 +1183,7 @@ impl SessionImageTools {
         let base_dir = if !self.cwd.as_os_str().is_empty() {
             self.cwd.clone()
         } else {
-            std::env::temp_dir().join("lacus-images")
+            ensure_private_temp_images_dir()?
         };
 
         let raw_target = match requested.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1258,6 +1258,9 @@ impl SessionImageTools {
                 resolved.display()
             ));
         }
+        if is_under_private_temp_images_root(&resolved) {
+            ensure_private_temp_images_dir()?;
+        }
         Ok(resolved)
     }
 
@@ -1278,13 +1281,25 @@ impl SessionImageTools {
             }
         }
         let temp = std::env::temp_dir();
-        let temp_images = temp.join("lacus-images");
-        if let Ok(canon) = temp_images.canonicalize() {
-            roots.push(canon);
-        } else if let Ok(temp_canon) = temp.canonicalize() {
-            roots.push(temp_canon.join("lacus-images"));
-        } else {
-            roots.push(normalize_lexical(&temp_images));
+        let temp_images = private_temp_images_dir();
+        match std::fs::symlink_metadata(&temp_images) {
+            Ok(meta) => {
+                if is_trusted_private_dir(&meta)
+                    && let Ok(canon) = temp_images.canonicalize()
+                {
+                    roots.push(canon);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = temp_images.file_name() {
+                    if let Ok(temp_canon) = temp.canonicalize() {
+                        roots.push(temp_canon.join(name));
+                    } else {
+                        roots.push(normalize_lexical(&temp_images));
+                    }
+                }
+            }
+            Err(_) => {}
         }
         roots
     }
@@ -1312,6 +1327,82 @@ impl SessionImageTools {
         }
         path.to_string_lossy().into_owned()
     }
+}
+
+fn private_temp_images_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("lacus-images-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("lacus-images")
+    }
+}
+
+fn is_trusted_private_dir(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = unsafe { libc::geteuid() };
+        meta.uid() == uid && (meta.permissions().mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_under_private_temp_images_root(resolved: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let temp_images = private_temp_images_dir();
+    let expected = if let Some(name) = temp_images.file_name() {
+        temp.canonicalize()
+            .map(|canon| canon.join(name))
+            .unwrap_or_else(|_| normalize_lexical(&temp_images))
+    } else {
+        normalize_lexical(&temp_images)
+    };
+    resolved.starts_with(&expected)
+}
+
+fn ensure_private_temp_images_dir() -> Result<PathBuf, String> {
+    let dir = private_temp_images_dir();
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(format!(
+                "Failed to create private temp image directory {}: {err}",
+                dir.display()
+            ));
+        }
+    }
+    // Always inspect via symlink_metadata after creation to prevent symlink or
+    // wide-permission directory TOCTOU races in shared temp directories.
+    let meta = std::fs::symlink_metadata(&dir).map_err(|err| {
+        format!(
+            "Failed to inspect temp image directory {}: {err}",
+            dir.display()
+        )
+    })?;
+    if !is_trusted_private_dir(&meta) {
+        return Err(format!(
+            "Refusing to use untrusted temp image directory: {}",
+            dir.display()
+        ));
+    }
+    Ok(dir)
 }
 
 fn parse_model_override(raw: Option<&str>) -> Result<Option<ModelId>, String> {

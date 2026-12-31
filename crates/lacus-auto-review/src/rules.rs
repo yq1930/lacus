@@ -1266,10 +1266,11 @@ fn lex(script: &str) -> Vec<Simple> {
     simple
 }
 
-/// Parses an unquoted heredoc delimiter immediately after `<<` (excluding `<<<`).
-/// Returns `Some((delimiter, next_index))` when the heredoc body undergoes
-/// command substitution in POSIX shell, or `None` when quoted or malformed.
-fn parse_unquoted_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, usize)> {
+/// Parses a heredoc delimiter immediately after `<<` (excluding `<<<`).
+/// Returns `Some((delimiter, expands_substitutions, next_index))`, stripping
+/// POSIX quotes/backslashes from the delimiter word and setting
+/// `expands_substitutions = false` whenever any part of the delimiter is quoted.
+fn parse_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, bool, usize)> {
     let mut index = after_ltlt;
     if chars.get(index) == Some(&'-') {
         index += 1;
@@ -1279,6 +1280,7 @@ fn parse_unquoted_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, 
     }
     let start = index;
     let mut delim = String::new();
+    let mut quoted = false;
     while let Some(&c) = chars.get(index) {
         if matches!(
             c,
@@ -1286,14 +1288,67 @@ fn parse_unquoted_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, 
         ) {
             break;
         }
-        if matches!(c, '\'' | '"' | '\\') {
-            return None;
+        match c {
+            '\'' => {
+                quoted = true;
+                index += 1;
+                let mut closed = false;
+                while let Some(&inner) = chars.get(index) {
+                    index += 1;
+                    if inner == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    delim.push(inner);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                quoted = true;
+                index += 1;
+                let mut closed = false;
+                while let Some(&inner) = chars.get(index) {
+                    index += 1;
+                    if inner == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if inner == '\\'
+                        && let Some(&escaped) = chars.get(index)
+                        && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
+                    {
+                        index += 1;
+                        if escaped != '\n' {
+                            delim.push(escaped);
+                        }
+                        continue;
+                    }
+                    delim.push(inner);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                index += 1;
+                if let Some(&escaped) = chars.get(index) {
+                    index += 1;
+                    if escaped != '\n' {
+                        quoted = true;
+                        delim.push(escaped);
+                    }
+                }
+            }
+            _ => {
+                delim.push(c);
+                index += 1;
+            }
         }
-        delim.push(c);
-        index += 1;
     }
     if index > start && !delim.is_empty() {
-        Some((delim, index))
+        Some((delim, !quoted, index))
     } else {
         None
     }
@@ -1328,11 +1383,13 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
     let (mut index, mut single, mut double) = (0, false, false);
     let mut at_word_start = true;
     let mut param_depth = 0u32;
-    let mut pending_heredocs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut active_heredoc: Option<String> = None;
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+        std::collections::VecDeque::new();
+    let mut active_heredoc: Option<(String, bool)> = None;
     let mut at_line_start = true;
     while index < chars.len() {
-        if let Some(delim) = active_heredoc.as_deref() {
+        if let Some((delim, expands)) = active_heredoc.as_ref() {
+            let expands = *expands;
             if at_line_start
                 && let Some(next_index) = match_heredoc_end(&chars, index, delim)
             {
@@ -1344,6 +1401,10 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
             }
             let c = chars[index];
             at_line_start = c == '\n';
+            if !expands {
+                index += 1;
+                continue;
+            }
             match c {
                 '\\' => {
                     if index + 1 >= chars.len() {
@@ -1413,8 +1474,8 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
                 }
             }
             '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
-                if let Some((delim, next_index)) = parse_unquoted_heredoc(&chars, index + 2) {
-                    pending_heredocs.push_back(delim);
+                if let Some((delim, expands, next_index)) = parse_heredoc(&chars, index + 2) {
+                    pending_heredocs.push_back((delim, expands));
                     index = next_index;
                     at_word_start = false;
                 } else {
@@ -1488,11 +1549,13 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
     let (mut single, mut double) = (false, false);
     let mut at_word_start = true;
     let mut param_depth = 0u32;
-    let mut pending_heredocs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut active_heredoc: Option<String> = None;
+    let mut pending_heredocs: std::collections::VecDeque<(String, bool)> =
+        std::collections::VecDeque::new();
+    let mut active_heredoc: Option<(String, bool)> = None;
     let mut at_line_start = true;
     while index < chars.len() {
-        if let Some(delim) = active_heredoc.as_deref() {
+        if let Some((delim, expands)) = active_heredoc.as_ref() {
+            let expands = *expands;
             if at_line_start
                 && let Some(next_index) = match_heredoc_end(chars, index, delim)
             {
@@ -1504,6 +1567,10 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
             }
             let c = chars[index];
             at_line_start = c == '\n';
+            if !expands {
+                index += 1;
+                continue;
+            }
             match c {
                 '\\' => {
                     if index + 1 >= chars.len() {
@@ -1569,8 +1636,8 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                 }
             }
             '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
-                if let Some((delim, next_index)) = parse_unquoted_heredoc(chars, index + 2) {
-                    pending_heredocs.push_back(delim);
+                if let Some((delim, expands, next_index)) = parse_heredoc(chars, index + 2) {
+                    pending_heredocs.push_back((delim, expands));
                     index = next_index;
                     at_word_start = false;
                 } else {

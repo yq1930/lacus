@@ -359,8 +359,8 @@ impl Fold {
         }
         match looped.due() {
             Some(due) if now >= due => {
-                if self.open || looped.run != RunState::Done {
-                    // At the turn's end.
+                if self.open || looped.run != RunState::Done || !self.pending_queues.is_empty() {
+                    // At the turn's end, once any queued inputs have drained.
                     Decision::Wait(Some(expires))
                 } else {
                     Decision::Run {

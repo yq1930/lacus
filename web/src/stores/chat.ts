@@ -259,6 +259,13 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.projection.serviceTier = serviceTier
       flush(channel)
     },
+    adoptPlanning(sessionId, active) {
+      const channel = channels.get(sessionId)
+      if (channel === undefined) return
+      channel.main.projection.planningFold.adoptPlanning(active)
+      channel.view.planning = active
+      flush(channel)
+    },
     unconfirmed: () => translate("composer.submitUnknown"),
   })
   const { sessionMethods, sessionPermission, autoReviews } = calls

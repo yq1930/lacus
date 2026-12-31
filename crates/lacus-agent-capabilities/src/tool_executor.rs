@@ -700,7 +700,12 @@ fn batch_write_target(
         return None;
     }
     let key = resolved_write_target(call)
-        .and_then(|path| crate::workspace_tools::files::canonical_prefix(path).ok())
+        .and_then(|path| {
+            crate::workspace_tools::files::canonical_prefix(
+                crate::workspace_tools::files::lexical(&path),
+            )
+            .ok()
+        })
         .or_else(|| fallback_write_target(raw, workspace, home))
         .map(|path| {
             crate::workspace_tools::files::normalized_write_key(&path)
@@ -740,7 +745,10 @@ fn fallback_write_target(
     } else {
         workspace?.join(expanded)
     };
-    crate::workspace_tools::files::canonical_prefix(candidate).ok()
+    crate::workspace_tools::files::canonical_prefix(
+        crate::workspace_tools::files::lexical(&candidate),
+    )
+    .ok()
 }
 
 /// Collects a maximal leading dependency-safe concurrent wave (length >= 2)

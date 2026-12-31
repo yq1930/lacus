@@ -2,6 +2,7 @@
 import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Globe, LoaderCircle } from "lucide-vue-next"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { ConnectionLost } from "../../../rpc/client"
 import { readAck } from "../../../rpc/read"
 import { readBrowserView, type BrowserView } from "../../../rpc/browser"
@@ -45,11 +46,25 @@ let stopConnected: (() => void) | undefined
 let paused = false
 let pumpGeneration = 0
 let delayTimer: ReturnType<typeof setTimeout> | undefined
+let delayResolve: (() => void) | undefined
+
+function cancelDelay(): void {
+  if (delayTimer !== undefined) {
+    clearTimeout(delayTimer)
+    delayTimer = undefined
+  }
+  const resolve = delayResolve
+  delayResolve = undefined
+  resolve?.()
+}
 
 function delay(ms: number): Promise<void> {
+  cancelDelay()
   return new Promise((resolve) => {
+    delayResolve = resolve
     delayTimer = setTimeout(() => {
       delayTimer = undefined
+      delayResolve = undefined
       resolve()
     }, ms)
   })
@@ -163,7 +178,7 @@ function scroll(event: WheelEvent): void {
 }
 
 function keydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || !KEYS.has(event.key)) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing() || event.metaKey || event.ctrlKey || event.altKey || !KEYS.has(event.key)) return
   event.preventDefault()
   send({ kind: "key", key: event.key })
 }
@@ -195,10 +210,7 @@ onDeactivated(() => {
   ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined
-  if (delayTimer !== undefined) {
-    clearTimeout(delayTimer)
-    delayTimer = undefined
-  }
+  cancelDelay()
   if (wheelFrame !== 0) {
     cancelAnimationFrame(wheelFrame)
     wheelFrame = 0
@@ -217,10 +229,7 @@ onBeforeUnmount(() => {
   ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined
-  if (delayTimer !== undefined) {
-    clearTimeout(delayTimer)
-    delayTimer = undefined
-  }
+  cancelDelay()
   cancelAnimationFrame(wheelFrame)
   wheelFrame = 0
   wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }

@@ -2400,13 +2400,20 @@ fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<S
 }
 
 fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
+    let is_bedrock = request.provider_id.eq_ignore_ascii_case("bedrock")
+        || request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.extensions.get("providerProtocol"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("bedrock"));
     let supports_effort = request
         .capability_snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.reasoning.as_ref())
         .and_then(|spec| spec.mode.as_deref())
         != Some("budget")
-        && !request.provider_id.eq_ignore_ascii_case("bedrock");
+        && !is_bedrock;
     let allowed: Option<Vec<String>> = request
         .capability_snapshot
         .as_ref()

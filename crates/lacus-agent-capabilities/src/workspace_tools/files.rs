@@ -491,7 +491,7 @@ fn windows_path(input: &str) -> Result<PathBuf, String> {
 }
 
 /// Node `path.resolve` normalization: drops `.` and folds `..`.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

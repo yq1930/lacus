@@ -76,6 +76,11 @@ export class PlanningFold {
     return this.planBlock?.startsWith("<lacus-plan status=\"active\"") === true
   }
 
+  /** Adopts a server-acknowledged `session.plan.set` toggle immediately before the throttled event arrives. */
+  adoptPlanning(active: boolean): void {
+    this.planBlock = active ? '<lacus-plan status="active">' : undefined
+  }
+
   /** The branch's persisted approved plan markdown, surviving history windowing and compaction. */
   get approvedPlan(): string | undefined {
     const raw = this.approvedPlanBlock

@@ -42,10 +42,35 @@ function itemMeta(item: QueuedInput): { lines: number; chars: number } {
   const text = textOf(item)
   return { lines: lineCount(text), chars: text.length }
 }
+let expandClickTimer: ReturnType<typeof setTimeout> | undefined
+function clearExpandClickTimer(): void {
+  if (expandClickTimer !== undefined) {
+    clearTimeout(expandClickTimer)
+    expandClickTimer = undefined
+  }
+}
 function toggleExpanded(id: string): void {
   expandedId.value = expandedId.value === id ? undefined : id
 }
+function onItemTextClick(id: string, event: MouseEvent): void {
+  clearExpandClickTimer()
+  // Delay mouse single-click expansion slightly when double-click-to-edit is active
+  // so the second click doesn't miss a collapsing/shifting button; keep keyboard (detail === 0) instant.
+  if (props.editable && !busy.value && draft.value === undefined && event.detail === 1) {
+    expandClickTimer = setTimeout(() => {
+      expandClickTimer = undefined
+      toggleExpanded(id)
+    }, 220)
+    return
+  }
+  toggleExpanded(id)
+}
+function onItemTextDblClick(item: QueuedInput, event: MouseEvent): void {
+  clearExpandClickTimer()
+  if (props.editable && !busy.value && draft.value === undefined) void edit(item, event)
+}
 watch(() => props.sessionId, () => {
+  clearExpandClickTimer()
   ++activeOp
   expandedId.value = undefined
   notHeld.value = false
@@ -325,9 +350,11 @@ async function withdrawAll(): Promise<void> {
   }
 }
 onDeactivated(() => {
+  clearExpandClickTimer()
   ime.composing.value = false
 })
 onBeforeUnmount(() => {
+  clearExpandClickTimer()
   unmounted = true
 })
 </script>
@@ -346,13 +373,15 @@ onBeforeUnmount(() => {
       <ol class="queued-list">
         <li v-for="(item, index) in items" :key="item.id" class="queued-item" :data-expanded="expandedId === item.id || undefined">
           <span class="queued-index">{{ index + 1 }}</span>
+          <span v-if="running && index === 0" class="ui-badge queued-next-badge" data-tone="primary" data-size="sm">{{ t("queue.next") }}</span>
           <button
             type="button"
             class="queued-text"
             :class="{ 'is-expanded': expandedId === item.id }"
             :aria-expanded="expandedId === item.id"
-            :title="expandedId === item.id ? undefined : (item.text.trim() === '' ? t('message.image') : item.text)"
-            @click="toggleExpanded(item.id)"
+            :title="expandedId === item.id ? (editable ? t('queue.dblclickEdit') : undefined) : (item.text.trim() === '' ? t('message.image') : item.text)"
+            @click="onItemTextClick(item.id, $event)"
+            @dblclick.stop="onItemTextDblClick(item, $event)"
           >{{ item.text.trim() === "" ? t("message.image") : item.text }}</button>
           <span v-if="expandedId === item.id" class="ui-badge queued-expand-meta" data-size="sm" data-mono>{{ t("queue.messageMeta", itemMeta(item)) }}</span>
           <span v-if="attachmentCount(item) > 0" class="ui-badge queue-attachments" data-size="sm" :title="t('queue.attachments', { count: attachmentCount(item) }, attachmentCount(item))"><Paperclip :size="11" aria-hidden="true" />{{ attachmentCount(item) }}</span>
@@ -374,7 +403,9 @@ onBeforeUnmount(() => {
           <button v-if="running" type="button" class="ui-button queue-steer-save" data-size="sm" data-variant="secondary" :disabled="busy || unavailable || (!draft.text.trim() && !hasAttachments)" @click="saveAndSteer">
             {{ t("queue.saveAndSteer") }}<kbd class="ui-kbd">{{ shortcutContext().mac ? '⌘Enter' : 'Ctrl+Enter' }}</kbd>
           </button>
-          <button type="submit" class="ui-button" data-size="sm" data-variant="primary" :disabled="busy || unavailable || (!draft.text.trim() && !hasAttachments)">{{ t("common.save") }}</button>
+          <button type="submit" class="ui-button queue-save-btn" data-size="sm" data-variant="primary" :disabled="busy || unavailable || (!draft.text.trim() && !hasAttachments)">
+            {{ t("common.save") }}<kbd v-if="!running" class="ui-kbd">{{ shortcutContext().mac ? '⌘↵' : 'Ctrl+↵' }}</kbd>
+          </button>
         </div>
       </form>
     </section>
@@ -394,6 +425,9 @@ onBeforeUnmount(() => {
 .queued-item[data-expanded] { align-items: flex-start; }
 .queued-item[data-expanded] > .queued-index, .queued-item[data-expanded] > .ui-button, .queued-item[data-expanded] > .ui-badge { margin-top: 1px; }
 .queued-index { display: inline-flex; min-width: 18px; height: 18px; flex: none; align-items: center; justify-content: center; padding: 0 5px; border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-family: var(--font-mono); font-size: var(--text-2xs); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; line-height: 1.15; }
+.queued-next-badge { flex: none; }
+.queue-save-btn { gap: 6px; }
+.queue-save-btn .ui-kbd { height: 16px; min-width: 16px; padding: 0 4px; border-color: color-mix(in oklab, var(--primary-foreground) 35%, transparent); background: color-mix(in oklab, var(--primary-foreground) 16%, transparent); color: var(--primary-foreground); }
 .queued-text { min-width: 0; flex: 1; padding: 0; overflow: hidden; border: 0; border-radius: var(--control-xs-radius); background: transparent; color: inherit; font: inherit; line-height: var(--leading-snug); text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; transition: color var(--duration-hover) ease; }
 .queued-text:hover { color: var(--primary-ink); }
 .queued-text:focus-visible { outline: none; box-shadow: var(--focus-ring); }

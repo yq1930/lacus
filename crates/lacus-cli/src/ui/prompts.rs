@@ -538,10 +538,9 @@ impl PermissionPrompt {
         } else {
             collapse(&self.reason)
         };
-        vec![
-            format!("# {description}"),
-            format!("$ {}", self.command_preview()),
-        ]
+        let safe_description = collapse(&crate::sanitize::safe(&description));
+        let safe_command = collapse(&crate::sanitize::safe(&self.command_preview()));
+        vec![format!("# {safe_description}"), format!("$ {safe_command}")]
     }
 
     fn decide(
@@ -636,11 +635,12 @@ impl PermissionPrompt {
         );
         let mut content = vec![String::new()];
         if self.branch_id != "main" {
+            let safe_branch = collapse(&crate::sanitize::safe(&self.branch_id));
             content.push(fg(
                 &truncate_cells(
                     &tf(
                         "Permission on branch {branch}",
-                        &[("branch", &self.branch_id)],
+                        &[("branch", &safe_branch)],
                     ),
                     inner,
                 ),

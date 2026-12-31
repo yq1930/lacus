@@ -593,7 +593,6 @@ impl SummaryStrategy {
             8192.0
         };
         cap_side_max_tokens(&mut request, fork_cap);
-        let request = Arc::new(request);
         // Check against the fork's actual bounded output budget rather than
         // the full conversation output allowance so recovery compactions
         // still reuse the warm KV prefix instead of falling back to uncached fold().
@@ -603,6 +602,13 @@ impl SummaryStrategy {
             .and_then(|config| config.max_tokens)
             .unwrap_or(fork_cap)
             .min(input.model.output_tokens());
+        if let Some(config) = request.config.as_mut()
+            && config.max_tokens.is_none_or(|current| current > fork_output)
+        {
+            config.max_tokens = Some(fork_output);
+            crate::context_policy::clamp_thinking_budget_to_max_tokens(config, fork_output);
+        }
+        let request = Arc::new(request);
         if input
             .provider_budget
             .as_ref()

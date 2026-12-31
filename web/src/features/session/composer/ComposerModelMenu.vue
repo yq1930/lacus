@@ -613,15 +613,44 @@ function chooseEffort(effort: string | undefined): void {
   if (effort !== props.effort) emit("effort", effort)
 }
 
-function cycleEffort(): boolean {
+function cycleEffort(step: 1 | -1 = 1): boolean {
   if (props.disabled || !canCycleEffort.value) return false
   const order = efforts.value
   const currentIndex = props.effort === undefined ? -1 : order.indexOf(props.effort)
-  const next = order[(currentIndex + 1) % order.length]!
+  const nextIndex = currentIndex < 0
+    ? (step > 0 ? 0 : order.length - 1)
+    : (currentIndex + step + order.length) % order.length
+  const next = order[nextIndex]!
   if (next === props.effort) return false
   emit("effort", next, true)
   return true
 }
+
+const quickOptions = computed(() => {
+  const seen = new Set<string>()
+  const list: Option[] = []
+  for (const option of [...pinnedOptions.value, ...primary.value]) {
+    const key = `${option.providerId}:${option.modelId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    list.push(option)
+    if (list.length >= 9) break
+  }
+  return list
+})
+
+function quickIndexOf(option: Option): number | undefined {
+  const idx = quickOptions.value.findIndex((item) => item.providerId === option.providerId && item.modelId === option.modelId)
+  return idx >= 0 ? idx + 1 : undefined
+}
+
+const effortBars = computed(() => {
+  const order = efforts.value
+  const total = Math.min(Math.max(order.length, 1), 4)
+  const idx = props.effort === undefined ? -1 : order.indexOf(props.effort)
+  const filled = idx < 0 ? 0 : Math.min(total, Math.max(1, Math.round(((idx + 1) / order.length) * total)))
+  return { total, filled }
+})
 
 async function makeDefault(): Promise<void> {
   const model = props.model
@@ -697,17 +726,10 @@ function onKey(event: KeyboardEvent, fromInput = false): void {
     return
   }
   const number = Number(event.key)
-  if (Number.isInteger(number) && number >= 1 && query.value.trim() === "") {
-    if (number <= pinnedOptions.value.length) {
-      event.preventDefault?.()
-      select(pinnedOptions.value[number - 1]!)
-      return
-    }
-    if (pinnedOptions.value.length === 0 && number <= primary.value.length) {
-      event.preventDefault?.()
-      select(primary.value[number - 1]!)
-      return
-    }
+  if (Number.isInteger(number) && number >= 1 && number <= quickOptions.value.length && query.value.trim() === "") {
+    event.preventDefault?.()
+    select(quickOptions.value[number - 1]!)
+    return
   }
   // Type-to-filter while focus is on a menu item (mirrors RetryMenu).
   if (showSearch.value && moreSearch.value !== undefined && event.key.length === 1 && event.key !== " ") {
@@ -828,7 +850,7 @@ defineExpose({ open: () => {
           <p v-if="providers.length > 1 && ownProvider" class="ui-menu-label">{{ ownProvider.name }}</p>
           <div class="model-list">
             <p v-if="primary.length === 0" class="menu-empty">{{ t("composer.noModels") }}</p>
-            <div v-for="(option, index) in primary" :key="`primary:${option.providerId}:${option.modelId}`" class="model-row">
+            <div v-for="option in primary" :key="`primary:${option.providerId}:${option.modelId}`" class="model-row">
               <button
                 type="button"
                 role="menuitemradio"
@@ -836,13 +858,13 @@ defineExpose({ open: () => {
                 data-model-option
                 :aria-checked="isCurrent(option)"
                 :title="optionTitle(option)"
-                :aria-keyshortcuts="pinnedOptions.length === 0 ? String(index + 1) : undefined"
+                :aria-keyshortcuts="!isPinned(option) && quickIndexOf(option) !== undefined ? String(quickIndexOf(option)) : undefined"
                 @click="select(option)"
               >
                 <span class="model-option-head">
                   <span class="model-name">{{ option.name }}</span>
                   <Check v-if="isCurrent(option)" :size="15" class="model-option-check" aria-hidden="true" />
-                  <kbd v-else-if="pinnedOptions.length === 0" class="ui-menu-meta model-option-key">{{ index + 1 }}</kbd>
+                  <kbd v-else-if="!isPinned(option) && quickIndexOf(option) !== undefined" class="ui-menu-meta model-option-key">{{ quickIndexOf(option) }}</kbd>
                 </span>
                 <span v-if="option.meta" class="model-option-meta">{{ option.meta }}</span>
               </button>
@@ -1108,6 +1130,12 @@ defineExpose({ open: () => {
         <button v-if="model && connection.supports('provider.select') && connection.supports('provider.selection')" type="button" role="menuitem" class="ui-menu-item" :disabled="savingDefault || connection.phase !== 'connected'" @click="makeDefault"><Star aria-hidden="true" />{{ t("composer.setDefault") }}</button>
         <RouterLink class="ui-menu-item" role="menuitem" to="/settings/providers" @click="close"><Settings aria-hidden="true" />{{ t("composer.modelSettings") }}</RouterLink>
       </div>
+      <div v-if="providers.length > 0" class="cc-choice-footer model-menu-footer" aria-hidden="true">
+        <span v-if="!searching && quickOptions.length > 0" class="cc-choice-hint"><kbd class="ui-kbd">{{ quickOptions.length > 1 ? `1–${quickOptions.length}` : "1" }}</kbd>{{ t("quickReply.keys.pick") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+        <span v-if="!searching && (efforts.length > 0 || serviceTiers.length > 0 || boostAvailable)" class="cc-choice-hint"><kbd class="ui-kbd">→</kbd>{{ t("composer.modelKeys.submenu") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
+      </div>
     </div>
   </details>
   <button
@@ -1121,8 +1149,11 @@ defineExpose({ open: () => {
     :disabled="disabled || !canCycleEffort"
     :aria-label="t('composer.cycleEffortHint', { current: effortValueLabel })"
     v-tooltip="withKeys(t('composer.cycleEffortHint', { current: effortValueLabel }), 'cycleEffort')"
-    @click.stop="cycleEffort()"
+    @click.stop="cycleEffort($event.shiftKey ? -1 : 1)"
   >
+    <span v-if="effortBars.total > 1" class="effort-bars" aria-hidden="true">
+      <span v-for="step in effortBars.total" :key="step" class="effort-bar" :data-filled="step <= effortBars.filled || undefined" />
+    </span>
     <span>{{ effortValueLabel }}</span>
   </button>
   <details
@@ -1187,9 +1218,17 @@ defineExpose({ open: () => {
 
 <style scoped>
 .model-menu-group { display: inline-flex; min-width: 0; align-items: center; gap: 2px; }
-.effort-cycle-pill { flex: none; padding-inline: 7px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 3px; white-space: nowrap; }
+.effort-cycle-pill { flex: none; padding-inline: 7px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 4px; white-space: nowrap; }
 .effort-cycle-pill[data-active] { background: var(--primary-soft); color: var(--primary-ink); }
 .effort-cycle-pill[data-highest] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }
+.effort-bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 9px; flex: none; }
+.effort-bar { width: 2px; border-radius: 1px; background: color-mix(in oklab, currentcolor 26%, transparent); }
+.effort-bar:nth-child(1) { height: 4px; }
+.effort-bar:nth-child(2) { height: 6px; }
+.effort-bar:nth-child(3) { height: 7.5px; }
+.effort-bar:nth-child(4) { height: 9px; }
+.effort-bar[data-filled] { background: currentcolor; }
+.model-menu-footer { margin: var(--space-1) calc(-1 * var(--space-2)) calc(-1 * var(--space-2)); border-radius: 0 0 var(--radius-xl) var(--radius-xl); }
 .boost-trigger { flex: none; padding-inline: 7px 6px; border-radius: var(--radius-pill); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); gap: 3px; white-space: nowrap; }
 .boost-trigger[data-balanced] { background: var(--primary-soft); color: var(--primary-ink); }
 .boost-trigger[data-ultra] { background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 76%, var(--foreground)); }

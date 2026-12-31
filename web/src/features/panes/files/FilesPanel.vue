@@ -89,9 +89,13 @@ async function pick(candidate: FileCandidate, line?: number): Promise<void> {
 }
 
 async function show(path: string, lines?: { line: number }): Promise<void> {
+  const sessionId = props.sessionId
   try {
-    if (await files.open(props.sessionId, path, lines, true)) drawer.value = false
+    const opened = await files.open(sessionId, path, lines, true)
+    if (!panelActive || props.sessionId !== sessionId) return
+    if (opened) drawer.value = false
   } catch (cause) {
+    if (!panelActive || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
@@ -130,26 +134,35 @@ function referenceFile(file: { relativePath: string; absolutePath?: string; line
 
 /** Closes a tab, asking first when it has unsaved changes. */
 async function close(file: OpenFile): Promise<void> {
+  const sessionId = props.sessionId
   if (file.draft !== undefined && !await confirm.value?.open(t("files.discardConfirm", { name: name(file.path) }), { confirmLabel: t("files.discard") })) return
-  files.close(props.sessionId, file.path)
+  if (!panelActive || props.sessionId !== sessionId) return
+  files.close(sessionId, file.path)
 }
 
-async function confirmClose(targets: readonly OpenFile[]): Promise<boolean> {
+async function confirmClose(targets: readonly OpenFile[], sessionId: string): Promise<boolean> {
   for (const file of targets) {
     if (file.draft === undefined) continue
     if (!await confirm.value?.open(t("files.discardConfirm", { name: name(file.path) }), { confirmLabel: t("files.discard") })) return false
+    if (!panelActive || props.sessionId !== sessionId) return false
   }
   return true
 }
 
-async function closeMany(targets: readonly OpenFile[]): Promise<void> {
-  if (targets.length === 0 || !await confirmClose(targets)) return
-  for (const file of targets) files.close(props.sessionId, file.path)
+async function closeMany(targets: readonly OpenFile[]): Promise<boolean> {
+  const sessionId = props.sessionId
+  if (targets.length === 0 || !await confirmClose(targets, sessionId)) return false
+  if (!panelActive || props.sessionId !== sessionId) return false
+  for (const file of targets) files.close(sessionId, file.path)
+  return true
 }
 
 async function closeOtherTabs(keep: OpenFile): Promise<void> {
-  await closeMany(list.value.filter((file) => file.path !== keep.path))
-  if (list.value.some((file) => file.path === keep.path)) files.activate(props.sessionId, keep.path)
+  const sessionId = props.sessionId
+  const targets = list.value.filter((file) => file.path !== keep.path)
+  if (!await closeMany(targets)) return
+  if (!panelActive || props.sessionId !== sessionId) return
+  if (list.value.some((file) => file.path === keep.path)) files.activate(sessionId, keep.path)
 }
 
 function openTabMenu(event: MouseEvent, file: OpenFile): void {

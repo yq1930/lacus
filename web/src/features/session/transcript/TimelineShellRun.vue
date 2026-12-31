@@ -52,6 +52,7 @@ const displayOutput = computed(() => shown.value(props.output))
 const outputLines = computed(() => displayOutput.value === "" ? [] : displayOutput.value.replace(/\r\n?/g, "\n").split("\n"))
 const outputLineCount = computed(() => outputLines.value.length)
 const collapsibleOutput = computed(() => outputLineCount.value > COLLAPSED_OUTPUT_LINES)
+const hiddenOutputLines = computed(() => Math.max(0, outputLineCount.value - COLLAPSED_OUTPUT_LINES))
 const shownOutput = computed(() => collapsibleOutput.value && outputCollapsed.value
   ? outputLines.value.slice(-COLLAPSED_OUTPUT_LINES).join("\n")
   : displayOutput.value)
@@ -186,8 +187,8 @@ onDeactivated(clearTimers)
       <div class="shell-run-output-inner">
         <pre ref="pre" class="shell-run-output" :class="{ 'is-nowrap': !outputWrap }" data-find @scroll.passive="onOutputScroll"><template v-if="outputSpans"><span v-for="(span, index) in outputSpans" :key="index" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ shownOutput }}</template></pre>
         <button v-if="collapsibleOutput" type="button" class="shell-run-more" :aria-expanded="!outputCollapsed" @click="outputCollapsed = !outputCollapsed">
-          {{ t(outputCollapsed ? "shell.expandOutput" : "shell.collapseOutput") }}
-          <span class="shell-run-more-count">({{ outputLineCount }})</span>
+          <template v-if="outputCollapsed">{{ t("shell.expandHiddenLines", { hidden: hiddenOutputLines, total: outputLineCount }, hiddenOutputLines) }}</template>
+          <template v-else>{{ t("shell.collapseOutput") }} <span class="shell-run-more-count">({{ outputLineCount }})</span></template>
         </button>
       </div>
       <button v-if="running && !following" type="button" class="shell-run-follow-pill" :aria-label="t('work.followOutput')" @click="followOutput">

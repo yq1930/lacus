@@ -2232,7 +2232,7 @@ defineExpose({
           <button v-if="showStop" class="ui-icon-button composer-stop" data-variant="contrast" data-size="md" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="prompted ? t('composer.stopResponse') : { text: t('composer.stopResponse'), keys: 'Esc' }" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
           </button>
-          <button v-if="showSteer" class="ui-button composer-steer composer-action" data-variant="secondary" data-size="md" type="button" :aria-label="t('composer.steerNow')" v-tooltip="t('composer.steerNow')" :disabled="!canSend" @click.stop="submit('steer')">
+          <button v-if="showSteer" class="ui-button composer-steer composer-action" data-variant="secondary" data-size="md" type="button" :aria-label="t('composer.steerNow')" v-tooltip="{ text: t('composer.keySteer'), keys: mac ? '⌥↵' : 'Alt+↵' }" :disabled="!canSend" @click.stop="submit('steer')">
             <CornerDownRight aria-hidden="true" /><span class="composer-action-label">{{ t("composer.steer") }}</span>
           </button>
           <button v-if="showSend" :class="showSteer ? 'ui-button composer-action composer-send' : 'ui-icon-button composer-send'" data-variant="primary" data-size="md" type="button" :aria-label="t(steered ? 'composer.queue' : 'composer.send')" v-tooltip="t(steered ? 'composer.queueHint' : 'composer.send')" :disabled="!canSend" @click.stop="submit()">

@@ -232,9 +232,16 @@ const resultSummary = computed(() => {
   }
   if (call.category === "edit") return ""
   if (props.inGroup && call.category !== "command") return ""
-  const first = cleaned.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? ""
-  if (first === "" || first.startsWith("{") || first.startsWith("[")) return ""
-  return first.length <= 96 ? first : `${first.slice(0, 95).trimEnd()}…`
+  const nonEmpty = cleaned.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "")
+  if (nonEmpty.length === 0) return ""
+  const headline = call.category === "command"
+    ? ([...nonEmpty].reverse().find((line) => !/^[-=_*─━═\s]+$/.test(line)) ?? nonEmpty[0]!)
+    : nonEmpty[0]!
+  if (nonEmpty[0]!.startsWith("{") || nonEmpty[0]!.startsWith("[") || headline.startsWith("{") || headline.startsWith("[") || headline === "}" || headline === "]") return ""
+  const clipped = headline.length <= 84 ? headline : `${headline.slice(0, 83).trimEnd()}…`
+  return nonEmpty.length > 1
+    ? `${clipped} · ${t("work.resultMoreLines", { count: nonEmpty.length - 1 }, nonEmpty.length - 1)}`
+    : clipped
 })
 const isDiffOnly = computed(() => sections.value.length === 1 && sections.value[0]?.body === "diff")
 /** Matching subagent task when this row is a delegate/subagent call, enabling live activity & 1-click transcript open. */

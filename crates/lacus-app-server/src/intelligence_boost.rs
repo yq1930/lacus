@@ -1061,6 +1061,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                 "exec/started",
                 "exec/ended",
                 "collaboration/result",
+                "session/forked",
             ];
 
             let rebuild_owner = owner.clone();
@@ -2409,6 +2410,27 @@ impl BranchFold {
                     }
                 }
             }
+            EventKind::SessionForked(_) => {
+                // Forked sessions inherit model, approved plan, todos, and recent
+                // prompts, but branch-local goal/budget state and source-branch
+                // in-flight calls/queues/evaluators never complete on the fork.
+                self.goal_active = false;
+                self.goal_judge_is_evaluator = false;
+                self.goal_updated_in_turn = false;
+                self.active_goal_evaluators.clear();
+                self.budget_active = false;
+                self.pending_calls.clear();
+                self.pending_bg_execs.clear();
+                self.ended_bg_execs.clear();
+                self.pending_queued_operator_inputs.clear();
+                self.pending_non_operator_queues.clear();
+                self.pending_repeat_run_ids.clear();
+                self.pending_unconsumed_escalation = None;
+                self.next_turn_is_repeat_run = false;
+                self.cancel_mid_turn_audit();
+                self.turn = TurnTelemetry::default();
+                self.reset_task_on_next_turn = true;
+            }
             EventKind::TurnEnd(_) => {
                 self.approved_plan_implemented = self.approved_plan.is_some()
                     && !self.turn.task_code_files.is_empty()
@@ -2957,7 +2979,11 @@ impl BranchOwner {
                     }
                     let had_external_mutation =
                         !discovered_files.is_empty() || !refreshed_files.is_empty();
+                    let unverified_exec_window = snapshot.task_last_passing_verify_exec_seq == 0
+                        || snapshot.task_last_non_verify_exec_seq
+                            > snapshot.task_last_passing_verify_exec_seq;
                     if had_external_mutation
+                        && unverified_exec_window
                         && (!snapshot.last_exec_satisfied_verify
                             || (external_test_edit && !snapshot.task_had_passing_test_run))
                     {
@@ -4492,6 +4518,8 @@ fn split_shell_segments_with_connectors(command: &str) -> Vec<(String, ShellConn
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut sub_stack: Vec<(bool, bool, usize)> = Vec::new();
     let mut escaped = false;
     while let Some(ch) = chars.next() {
         if escaped {
@@ -4514,7 +4542,39 @@ fn split_shell_segments_with_connectors(command: &str) -> Vec<(String, ShellConn
             cur.push(ch);
             continue;
         }
-        if !in_single && !in_double {
+        if !in_single && ch == '`' {
+            in_backtick = !in_backtick;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && ch == '$' && chars.peek() == Some(&'(') {
+            cur.push(ch);
+            cur.push(chars.next().unwrap());
+            sub_stack.push((in_single, in_double, 0));
+            in_single = false;
+            in_double = false;
+            continue;
+        }
+        if !in_single && !in_double && !sub_stack.is_empty() {
+            if ch == '(' {
+                if let Some(top) = sub_stack.last_mut() {
+                    top.2 += 1;
+                }
+            } else if ch == ')'
+                && let Some(top) = sub_stack.last_mut()
+            {
+                if top.2 > 0 {
+                    top.2 -= 1;
+                } else {
+                    let (prev_single, prev_double, _) = sub_stack.pop().unwrap();
+                    in_single = prev_single;
+                    in_double = prev_double;
+                }
+            }
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && !in_backtick && sub_stack.is_empty() {
             match ch {
                 '&' if chars.peek() == Some(&'&') => {
                     chars.next();
@@ -4555,6 +4615,8 @@ fn split_unquoted_pipes(segment: &str) -> Vec<String> {
     let mut chars = segment.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
+    let mut sub_stack: Vec<(bool, bool, usize)> = Vec::new();
     let mut escaped = false;
     while let Some(ch) = chars.next() {
         if escaped {
@@ -4577,7 +4639,39 @@ fn split_unquoted_pipes(segment: &str) -> Vec<String> {
             cur.push(ch);
             continue;
         }
-        if !in_single && !in_double && ch == '|' {
+        if !in_single && ch == '`' {
+            in_backtick = !in_backtick;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && ch == '$' && chars.peek() == Some(&'(') {
+            cur.push(ch);
+            cur.push(chars.next().unwrap());
+            sub_stack.push((in_single, in_double, 0));
+            in_single = false;
+            in_double = false;
+            continue;
+        }
+        if !in_single && !in_double && !sub_stack.is_empty() {
+            if ch == '(' {
+                if let Some(top) = sub_stack.last_mut() {
+                    top.2 += 1;
+                }
+            } else if ch == ')'
+                && let Some(top) = sub_stack.last_mut()
+            {
+                if top.2 > 0 {
+                    top.2 -= 1;
+                } else {
+                    let (prev_single, prev_double, _) = sub_stack.pop().unwrap();
+                    in_single = prev_single;
+                    in_double = prev_double;
+                }
+            }
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && !in_backtick && sub_stack.is_empty() && ch == '|' {
             if chars.peek() == Some(&'&') {
                 chars.next();
             }
@@ -5877,7 +5971,11 @@ async fn discover_and_backfill_git_edits(
     }
 
     // Track current fingerprints of all task files and detect already-edited
-    // files that were subsequently mutated or reverted via `exec`.
+    // files that were subsequently mutated or reverted via `exec`. When no
+    // non-verify exec ran after the latest passing verify, fingerprint deltas
+    // are already covered by that verify and should not force a re-verify.
+    let unverified_exec_window = snapshot.task_last_passing_verify_exec_seq == 0
+        || snapshot.task_last_non_verify_exec_seq > snapshot.task_last_passing_verify_exec_seq;
     let mut next_fingerprints = BTreeMap::new();
     let mut changed_existing_paths = Vec::new();
     let mut cleared_fingerprints = Vec::new();
@@ -5887,6 +5985,7 @@ async fn discover_and_backfill_git_edits(
             if let Some(fp) = current_dirty.get(path) {
                 next_fingerprints.insert(path.clone(), *fp);
                 if snapshot.task_had_exec_or_external_mutation
+                    && unverified_exec_window
                     && observed_fingerprints
                         .get(path)
                         .is_some_and(|prev| prev != fp)
@@ -5895,7 +5994,7 @@ async fn discover_and_backfill_git_edits(
                 }
             } else if let Some(prev_fp) = observed_fingerprints.get(path) {
                 cleared_fingerprints.push(path.clone());
-                if snapshot.task_had_exec_or_external_mutation {
+                if snapshot.task_had_exec_or_external_mutation && unverified_exec_window {
                     cleared_to_verify.push((path.clone(), *prev_fp));
                 }
             }
@@ -5921,6 +6020,7 @@ async fn discover_and_backfill_git_edits(
     }
     if (!newly_discovered.is_empty() || !changed_existing_paths.is_empty())
         && !snapshot.last_exec_satisfied_verify
+        && unverified_exec_window
     {
         snapshot.needs_post_edit_verification = true;
     }

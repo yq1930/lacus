@@ -159,12 +159,27 @@ fn mask_code_and_quotes(text: &str) -> String {
         }
         if bytes[i] == b'"' || (bytes[i] == b'\'' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())) {
             let quote = bytes[i];
-            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == quote || b == b'\n')
-                && bytes[i + 1 + rel_end] == quote
-            {
-                let span = rel_end + 2;
+            let mut j = i + 1;
+            let mut closed = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'\n' {
+                    break;
+                }
+                if b == b'\\' && j + 1 < bytes.len() && bytes[j + 1] != b'\n' {
+                    j += 2;
+                    continue;
+                }
+                if b == quote {
+                    closed = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                let span = end - i + 1;
                 out.extend(std::iter::repeat_n(b' ', span));
-                i += span;
+                i = end + 1;
                 continue;
             }
         }

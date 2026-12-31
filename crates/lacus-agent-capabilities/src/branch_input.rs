@@ -26,7 +26,7 @@ pub(crate) fn append_own(
 /// this branch, read backwards in bounded pages.
 pub(crate) async fn latest_keyed_raw(timeline: &Timeline, key: &str) -> Result<Option<String>> {
     const PAGE: u64 = 16;
-    if timeline.restored_sequence() == 0 && timeline.sequence() <= 2 {
+    if timeline.sequence() == 0 {
         return Ok(None);
     }
     let mut before = None;

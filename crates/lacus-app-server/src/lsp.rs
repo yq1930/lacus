@@ -325,43 +325,6 @@ fn command_exists_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_project_local_command(
-    command: &str,
-    start_root: Option<&Path>,
-    workspace_root: Option<&Path>,
-) -> Option<PathBuf> {
-    let candidate = Path::new(command);
-    if candidate.components().count() > 1 {
-        return None;
-    }
-    let mut current = start_root?;
-    loop {
-        if let Some(boundary) = workspace_root
-            && !current.starts_with(boundary)
-        {
-            break;
-        }
-        for rel in [
-            Path::new("node_modules/.bin"),
-            Path::new(".venv/bin"),
-            Path::new("venv/bin"),
-            #[cfg(windows)]
-            Path::new(".venv/Scripts"),
-            #[cfg(windows)]
-            Path::new("venv/Scripts"),
-        ] {
-            if let Some(found) = command_exists_in_dir(&current.join(rel), command) {
-                return Some(found);
-            }
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent;
-    }
-    None
-}
-
 fn command_on_path(command: &str) -> bool {
     let candidate = Path::new(command);
     if candidate.components().count() > 1 {
@@ -381,8 +344,8 @@ fn select_in_root(
     mut document: LspDocument,
     plugins: &LspPlugins,
     extension: &str,
-    project_root: Option<&Path>,
-    workspace_root: Option<&Path>,
+    _project_root: Option<&Path>,
+    _workspace_root: Option<&Path>,
 ) -> Result<Option<(String, ServerConfig)>, LspError> {
     let claims: Vec<String> = document
         .servers
@@ -416,14 +379,9 @@ fn select_in_root(
         })
         .map(|(id, server)| (id.to_owned(), server))
         .collect();
-    for (id, mut server) in candidates.clone() {
-        if let Some(local) =
-            find_project_local_command(&server.command, project_root, workspace_root)
-        {
-            server.command = local.to_string_lossy().into_owned();
-            return Ok(Some((id, server)));
-        }
-    }
+    // Built-in servers only resolve from trusted PATH so ReadOnly/Plan modes
+    // never execute untrusted binaries embedded in a repository's node_modules
+    // or virtualenv; users can still configure custom paths via user lsp.json.
     if let Some(installed) = candidates
         .iter()
         .find(|(_, server)| command_on_path(&server.command))
@@ -2236,6 +2194,7 @@ fn diagnostic_listing(diagnostics: &[Diagnostic], root: &Path) -> String {
 fn listing(locations: &[Location], root: &Path) -> String {
     const MAX_PREVIEW_LOCATIONS: usize = 30;
     const MAX_PREVIEW_CHARS: usize = 120;
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut file_cache: HashMap<PathBuf, Option<Vec<String>>> = HashMap::new();
     let mut files: Vec<(String, Vec<String>)> = Vec::new();
     for (idx, location) in locations.iter().take(MAX_LOCATIONS).enumerate() {
@@ -2244,7 +2203,8 @@ fn listing(locations: &[Location], root: &Path) -> String {
             Url::parse(&location.uri)
                 .ok()
                 .and_then(|u| u.to_file_path().ok())
-                .filter(|p| strip_root_prefix(p, root).is_some())
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .filter(|canon| strip_root_prefix(canon, &canon_root).is_some())
                 .and_then(|file_path| {
                     let lines_opt = file_cache.entry(file_path.clone()).or_insert_with(|| {
                         let meta = std::fs::metadata(&file_path).ok()?;

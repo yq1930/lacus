@@ -152,6 +152,8 @@ export const usePreviewsStore = defineStore("previews", () => {
   /** Whether the logs of the shown server are open below it. */
   const logsOpen = ref(false)
   const following = new Set<string>()
+  const followTokens = new Map<string, number>()
+  let followSeq = 0
   const discovering = new Map<string, Promise<void>>()
   const loadingConfigs = new Map<string, Promise<void>>()
   const resetSeq = new Map<string, number>()
@@ -163,6 +165,7 @@ export const usePreviewsStore = defineStore("previews", () => {
     if (previous === undefined || next === previous) return
     servers.value = {}
     following.clear()
+    followTokens.clear()
     discovering.clear()
     loadingConfigs.clear()
     browserShown.clear()
@@ -393,10 +396,15 @@ export const usePreviewsStore = defineStore("previews", () => {
   async function follow(sessionId: string, terminalId: string, port?: number): Promise<void> {
     if (following.has(terminalId)) return
     following.add(terminalId)
+    const seq = resetSeq.get(sessionId) ?? 0
+    const token = ++followSeq
+    followTokens.set(terminalId, token)
+    const stale = (): boolean => (resetSeq.get(sessionId) ?? 0) !== seq || followTokens.get(terminalId) !== token
     const started = Date.now()
     let cursor = 0
     try {
       for (;;) {
+        if (stale()) return
         const server = find(sessionId, terminalId)
         if (server === undefined) return
         let chunk
@@ -405,10 +413,12 @@ export const usePreviewsStore = defineStore("previews", () => {
         } catch (cause) {
           // The server's terminal outlives the connection: read on from the
           // same place once it is back.
+          if (stale()) return
           if (!(cause instanceof ConnectionLost || cause instanceof RequestTimeout)) throw cause
-          if (!(await reconnected(sessionId, terminalId))) return
+          if (!(await reconnected(sessionId, terminalId)) || stale()) return
           continue
         }
+        if (stale()) return
         cursor = chunk.cursor
         const latest = find(sessionId, terminalId)
         if (latest === undefined) return
@@ -423,6 +433,7 @@ export const usePreviewsStore = defineStore("previews", () => {
           if (preview?.serverId === terminalId) {
             try {
               await showPreview(url)
+              if (stale()) return
               const current = previews.value[sessionId]
               if (current?.serverId === terminalId) {
                 previews.value = { ...previews.value, [sessionId]: { url, serverId: terminalId, reload: current.reload + 1 } }
@@ -436,10 +447,14 @@ export const usePreviewsStore = defineStore("previews", () => {
         if (chunk.exited) return
       }
     } catch (cause) {
+      if (stale()) return
       if (!(cause instanceof RpcError && cause.appError === "terminal_unknown")) update(sessionId, terminalId, (server) => ({ ...server, logs: `${server.logs}\n${message(cause)}\n`.slice(-LOG_MAX) }))
       update(sessionId, terminalId, (server) => ({ ...server, exited: true }))
     } finally {
-      following.delete(terminalId)
+      if (followTokens.get(terminalId) === token) {
+        followTokens.delete(terminalId)
+        following.delete(terminalId)
+      }
     }
   }
 
@@ -447,7 +462,10 @@ export const usePreviewsStore = defineStore("previews", () => {
   function reset(sessionId: string): void {
     resetSeq.set(sessionId, (resetSeq.get(sessionId) ?? 0) + 1)
     const sessionServers = servers.value[sessionId] ?? []
-    for (const server of sessionServers) following.delete(server.terminalId)
+    for (const server of sessionServers) {
+      followTokens.delete(server.terminalId)
+      following.delete(server.terminalId)
+    }
     if (configs.value[sessionId] !== undefined) {
       const { [sessionId]: _cfg, ...rest } = configs.value
       configs.value = rest

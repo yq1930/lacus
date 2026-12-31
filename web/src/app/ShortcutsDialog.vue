@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useId, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Search, X } from "lucide-vue-next"
 import { useUiStore } from "../stores/ui"
@@ -119,16 +119,21 @@ watch(() => executableRows.value.map((row) => row.key), (keys) => {
 watch(() => ui.shortcutsOpen, async (open) => {
   await nextTick()
   const element = dialog.value
-  if (element === undefined) return
+  if (ui.shortcutsOpen !== open || element === undefined || !element.isConnected) return
   if (open && !element.open) {
     query.value = ""
     activeGroup.value = "all"
     ime.composing.value = false
     element.showModal()
     field.value?.focus()
-    void nextTick(() => { activeKey.value = executableRows.value[0]?.key })
+    void nextTick(() => {
+      if (ui.shortcutsOpen && dialog.value?.open) activeKey.value = executableRows.value[0]?.key
+    })
   } else if (!open && element.open) element.close()
 }, { immediate: true })
+onBeforeUnmount(() => {
+  if (dialog.value?.open) dialog.value.close()
+})
 
 function scrollActive(): void {
   void nextTick(() => {

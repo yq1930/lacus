@@ -3652,7 +3652,26 @@ fn strip_max_tokens_escalated(request: Arc<ModelRequest>) -> (Arc<ModelRequest>,
 /// Lacus clamps output allowance, preventing Bedrock Converse HTTP 400 errors
 /// and Anthropic context-window overshoots.
 pub(crate) fn clamp_thinking_budget_to_max_tokens(config: &mut ModelConfig, max_tokens: f64) {
-    if !max_tokens.is_finite() || max_tokens <= 1_024.0 {
+    if !max_tokens.is_finite() {
+        return;
+    }
+    if max_tokens <= 1_024.0 {
+        if let Some(reasoning) = config.reasoning.as_mut()
+            && reasoning.budget_tokens.is_some()
+        {
+            reasoning.budget_tokens = None;
+            reasoning.enabled = None;
+        }
+        if let Some(thinking) = config
+            .provider_options
+            .as_mut()
+            .and_then(|opts| opts.anthropic.as_mut())
+            .and_then(|anthropic| anthropic.thinking.as_mut())
+            && thinking.budget_tokens.is_some()
+        {
+            thinking.budget_tokens = None;
+            thinking.thinking_type = Some(lacus_agent_types::AnthropicThinkingType::Disabled);
+        }
         return;
     }
     let cap = (max_tokens - 1_024.0).floor().max(1_024.0);

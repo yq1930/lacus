@@ -97,16 +97,17 @@ const loading = ref(false)
 const retryable = ref(true)
 let unmounted = false
 let memberLoadSeq = 0
-async function loadMember(): Promise<boolean> {
+async function loadMember(rechecking = false): Promise<boolean> {
   const seq = ++memberLoadSeq
+  const sessionId = props.sessionId
   const request = props.request
   loading.value = true
   error.value = ""
   try {
-    const detail = await chat.memberApproval(props.sessionId, request)
-    if (unmounted || seq !== memberLoadSeq || pending.value) return false
-    if (detail.state === "ended") { await chat.respond(props.sessionId, request, "deny"); return false }
-    if (unmounted || seq !== memberLoadSeq || pending.value) return false
+    const detail = await chat.memberApproval(sessionId, request)
+    if (unmounted || seq !== memberLoadSeq || (!rechecking && pending.value)) return false
+    if (detail.state === "ended") { await chat.respond(sessionId, request, "deny"); return false }
+    if (unmounted || seq !== memberLoadSeq || (!rechecking && pending.value)) return false
     member.value = detail.descriptor
     return true
   } catch (cause) {
@@ -196,9 +197,22 @@ const writeDiffStats = computed(() => {
   return { added, removed }
 })
 const showingWriteDiff = computed(() => writeDiff.value.length > 0 && writeView.value === "diff")
-const contentLineCount = computed(() => content.value === undefined ? 0 : content.value.split("\n").length)
-const longWrite = computed(() => !showingWriteDiff.value && content.value !== undefined && contentLineCount.value > 20)
+const editDiffStats = computed(() => {
+  let added = 0
+  let removed = 0
+  for (const line of edit.value) {
+    if (line.sign === "+") added++
+    else if (line.sign === "-") removed++
+  }
+  return { added, removed }
+})
+const activeDiffStats = computed(() => edit.value.length > 0 ? editDiffStats.value : writeDiff.value.length > 0 ? writeDiffStats.value : undefined)
+const contentLineCount = computed(() => edit.value.length > 0 ? edit.value.length : content.value === undefined ? 0 : content.value.split("\n").length)
+const longWrite = computed(() => edit.value.length > 20 || (!showingWriteDiff.value && content.value !== undefined && contentLineCount.value > 20))
 const writeExpanded = ref(false)
+const commandText = computed(() => text("command") ?? "")
+const longCommand = computed(() => commandText.value.split("\n").length > 8 || commandText.value.length > 420)
+const commandExpanded = ref(false)
 const dangerRisk = computed(() => risk.value?.level === "danger")
 const approveKey = computed(() => dangerRisk.value ? "⇧↵" : "↵")
 const approveShortcuts = computed(() => dangerRisk.value ? "Shift+Enter" : "1 Enter Y")
@@ -261,6 +275,7 @@ watch(() => props.request.requestId, () => {
   retryable.value = true
   activeIndex.value = 0
   writeExpanded.value = false
+  commandExpanded.value = false
   writeView.value = "diff"
   if (isMember.value) void loadMember()
 })
@@ -285,20 +300,30 @@ function markApproved(): void {
 
 async function respond(choice: Choice): Promise<void> {
   if (pending.value || (choice === "allow" && isMember.value && (loading.value || member.value === undefined))) return
-  if (choice === "allow" && isMember.value && !await loadMember()) return
-  if (pending.value) return
+  const sessionId = props.sessionId
+  const request = props.request
+  const key = draftKey.value
   pending.value = true
   error.value = ""
+  if (choice === "allow" && isMember.value) {
+    const ok = await loadMember(true)
+    if (!ok || unmounted || draftKey.value !== key) {
+      if (!unmounted && draftKey.value === key) pending.value = false
+      return
+    }
+  }
   try {
-    if (choice === "always") await chat.allowAlways(props.sessionId, props.request)
-    else if (choice === "session") await chat.allowForSession(props.sessionId, props.request)
-    else if (choice === "dir") await chat.allowForSession(props.sessionId, props.request, "dir")
-    else await chat.respond(props.sessionId, props.request, choice)
+    if (choice === "always") await chat.allowAlways(sessionId, request)
+    else if (choice === "session") await chat.allowForSession(sessionId, request)
+    else if (choice === "dir") await chat.allowForSession(sessionId, request, "dir")
+    else await chat.respond(sessionId, request, choice)
     markApproved()
-    drafts.forget(draftKey.value)
+    drafts.forget(key)
   } catch (cause) {
-    error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
-    pending.value = false
+    if (!unmounted && draftKey.value === key) {
+      error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
+      pending.value = false
+    }
   }
 }
 
@@ -313,19 +338,25 @@ async function denyWithFeedback(): Promise<void> {
   const words = feedback.value?.trim() ?? ""
   if (words === "") return respond("deny")
   if (pending.value) return
+  const sessionId = props.sessionId
+  const request = props.request
+  const key = draftKey.value
+  const targetDraft = kept.value
   pending.value = true
   error.value = ""
   try {
-    if (!kept.value.steered) {
-      await chat.submit(props.sessionId, props.request.branchId, words, undefined, "steer")
-      kept.value.steered = true
+    if (!targetDraft.steered) {
+      await chat.submit(sessionId, request.branchId, words, undefined, "steer")
+      targetDraft.steered = true
     }
-    await chat.respond(props.sessionId, props.request, "deny")
+    await chat.respond(sessionId, request, "deny")
     markApproved()
-    drafts.forget(draftKey.value)
+    drafts.forget(key)
   } catch (cause) {
-    error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
-    pending.value = false
+    if (!unmounted && draftKey.value === key) {
+      error.value = cause instanceof Error && cause.message ? cause.message : t("prompt.permissionSubmitFailed")
+      pending.value = false
+    }
   }
 }
 
@@ -534,25 +565,34 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     <p v-if="isMember && !member" class="prompt-subtitle">{{ loading ? t("prompt.memberLoading") : t("prompt.memberUnavailable") }}</p>
     <p v-else-if="computerApp" class="prompt-subtitle">{{ t("prompt.computerApp", { app: computerApp }) }}</p>
     <p v-else-if="!isMember && reason" class="prompt-subtitle">{{ reason }}</p>
-    <p v-if="risk?.level === 'danger'" class="prompt-risk-banner" :class="{ 'is-danger-pulse': dangerBlockedPulse }" role="alert">{{ t(risk.reason) }}<span v-if="dangerBlockedPulse" class="approval-danger-confirm-hint"> · ⇧↵</span></p>
+    <p v-if="risk?.level === 'danger'" class="prompt-risk-banner" :class="{ 'is-danger-pulse': dangerBlockedPulse }" role="alert">
+      <span class="approval-danger-reason">{{ t(risk.reason) }}</span>
+      <span v-if="keyboard !== false" class="approval-danger-confirm-hint"><kbd class="ui-kbd">⇧↵</kbd>{{ t("prompt.dangerShiftEnter") }}</span>
+    </p>
 
     <!-- A member's action shows as the member's own call would: its command, diff or input. -->
     <template v-if="!isMember || member">
-    <div v-if="display.renderer === 'command'" class="approval-command-shell">
+    <div v-if="display.renderer === 'command'" class="approval-command-shell" :class="{ 'is-long-command': longCommand, 'is-expanded': longCommand && commandExpanded }">
       <div class="approval-command">
         <div><span class="approval-muted">$</span> {{ text("command") }}</div>
         <div v-if="text('cwd')" class="approval-muted">  cwd: {{ text("cwd") }}</div>
       </div>
-      <button v-if="text('command')" type="button" class="ui-icon-button approval-copy" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyCommand')" v-tooltip="t('prompt.copyCommand')" @click="copyAction(text('command'))">
-        <Copy aria-hidden="true" />
-      </button>
+      <div class="approval-command-actions">
+        <button v-if="longCommand" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(commandExpanded ? 'prompt.collapseCommand' : 'prompt.expandCommand')" v-tooltip="t(commandExpanded ? 'prompt.collapseCommand' : 'prompt.expandCommand')" @click="commandExpanded = !commandExpanded">
+          <Minimize2 v-if="commandExpanded" aria-hidden="true" />
+          <Maximize2 v-else aria-hidden="true" />
+        </button>
+        <button v-if="text('command')" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyCommand')" v-tooltip="t('prompt.copyCommand')" @click="copyAction(text('command'))">
+          <Copy aria-hidden="true" />
+        </button>
+      </div>
     </div>
     <div v-else-if="display.renderer === 'file'" class="approval-panel" :class="{ 'is-long-write': longWrite, 'is-expanded': longWrite && writeExpanded }">
       <div class="approval-panel-header approval-file-header">
         <span class="approval-file-title">{{ filePath ?? action.name }}</span>
-        <span v-if="writeDiff.length > 0" class="approval-diff-counts" aria-hidden="true">
-          <span v-if="writeDiffStats.added > 0" class="is-added">+{{ writeDiffStats.added }}</span>
-          <span v-if="writeDiffStats.removed > 0" class="is-removed">−{{ writeDiffStats.removed }}</span>
+        <span v-if="activeDiffStats && (activeDiffStats.added > 0 || activeDiffStats.removed > 0)" class="approval-diff-counts" aria-hidden="true">
+          <span v-if="activeDiffStats.added > 0" class="is-added">+{{ activeDiffStats.added }}</span>
+          <span v-if="activeDiffStats.removed > 0" class="is-removed">−{{ activeDiffStats.removed }}</span>
         </span>
         <div v-if="writeDiff.length > 0" class="ui-segmented approval-write-mode" role="group" :aria-label="t('files.viewMode')">
           <button type="button" :aria-pressed="writeView === 'diff'" @click="writeView = 'diff'">{{ t("prompt.writeDiff") }}</button>
@@ -587,7 +627,12 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
       <div v-if="terminalTarget.cwd" class="approval-panel-body approval-muted">cwd: {{ terminalTarget.cwd }}</div>
     </div>
     <div v-else class="approval-panel">
-      <div class="approval-panel-header is-mono">{{ action.name }}</div>
+      <div class="approval-panel-header approval-file-header is-mono">
+        <span class="approval-file-title">{{ action.name }}</span>
+        <button type="button" class="ui-icon-button approval-copy" data-variant="ghost" data-size="xs" :aria-label="t('prompt.copyInput')" v-tooltip="t('prompt.copyInput')" @click="copyAction(JSON.stringify(input, null, 2))">
+          <Copy aria-hidden="true" />
+        </button>
+      </div>
       <pre class="approval-panel-body">{{ JSON.stringify(input, null, 2) }}</pre>
     </div>
     <div v-if="display.renderer !== 'generic' && extra.length" class="approval-panel">
@@ -731,8 +776,12 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 .approval-option { width: 100%; overflow-wrap: anywhere; }
 .approval-option > .cc-choice-cursor { order: -1; }
 .approval-option.is-primary-choice { font-weight: var(--weight-medium); }
-.approval-danger-confirm-hint { font-family: var(--font-mono); font-weight: var(--weight-semibold); }
+.approval-danger-reason { min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
+.approval-danger-confirm-hint { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto; font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+.approval-danger-confirm-hint .ui-kbd { height: 17px; min-width: 17px; padding: 0 4px; font-size: var(--text-2xs); }
+.prompt-risk-banner { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); white-space: normal; }
 .prompt-risk-banner.is-danger-pulse { box-shadow: 0 0 0 2px color-mix(in oklab, var(--danger) 55%, transparent); }
+@media (hover: none) { .approval-danger-confirm-hint { display: none; } }
 .approval-option.is-feedback-trigger { color: var(--muted-foreground); }
 .approval-option.is-feedback-trigger:is([data-active], :hover:not(:disabled), :focus-visible) { color: var(--fg-2); }
 .approval-option[data-index]::before {
@@ -756,7 +805,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
 /* Where the Lacus wordmark opens the title, a member card opens with the members icon, on the same baseline. */
 .prompt-member-icon { width: 1em; height: 1em; margin-right: .3em; color: var(--muted-foreground); vertical-align: -.125em; }
 .approval-command-shell { position: relative; margin-top: var(--space-3); }
-.approval-command-shell > .approval-command { margin-top: 0; padding-right: 36px; }
+.approval-command-shell > .approval-command { margin-top: 0; padding-right: 60px; }
+.approval-command-shell.is-long-command:not(.is-expanded) > .approval-command { max-height: 168px; overflow: auto; }
+.approval-command-shell.is-long-command.is-expanded > .approval-command { max-height: min(60vh, 560px); }
+.approval-command-actions { position: absolute; top: var(--space-1); right: var(--space-1); display: inline-flex; align-items: center; gap: 2px; color: var(--muted-foreground); }
 .approval-copy { position: absolute; top: var(--space-1); right: var(--space-1); color: var(--muted-foreground); }
 .approval-file-header { display: flex; align-items: center; gap: var(--space-1); }
 .approval-file-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

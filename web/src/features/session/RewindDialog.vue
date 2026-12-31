@@ -48,6 +48,7 @@ const rewinding = useRewind({ pane: () => props.pane })
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const list = ref<HTMLElement>()
+const searchField = ref<HTMLInputElement>()
 /** The message to go back before; none while the operator picks one. */
 const target = ref<RewindMessage>()
 /** Opened without a message, so Back returns to the list. */
@@ -260,10 +261,93 @@ function cancel(): void {
 function onListKey(event: KeyboardEvent): void {
   const buttons = [...(list.value?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
   const at = buttons.indexOf(document.activeElement as HTMLButtonElement)
+  if (event.key === "ArrowUp" && at === 0) {
+    event.preventDefault()
+    searchField.value?.focus()
+    return
+  }
   const next = event.key === "ArrowDown" ? at + 1 : event.key === "ArrowUp" ? at - 1 : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : undefined
   if (next === undefined) return
   event.preventDefault()
   buttons[Math.max(0, Math.min(buttons.length - 1, next))]?.focus()
+}
+
+function onSearchKey(event: KeyboardEvent): void {
+  if (ime.active(event)) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
+  if (event.key === "Escape" && search.value !== "") {
+    event.preventDefault()
+    event.stopPropagation()
+    search.value = ""
+    return
+  }
+  if (event.key === "ArrowDown") {
+    const first = list.value?.querySelector<HTMLButtonElement>("button")
+    if (first !== undefined && first !== null) {
+      event.preventDefault()
+      first.focus()
+    }
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const first = filteredMessages.value[0]
+    if (first !== undefined) {
+      event.preventDefault()
+      choose(first)
+    }
+  }
+}
+
+function focusSelectedScope(): void {
+  void nextTick(() => {
+    const scopeBtn = dialog.value?.querySelector<HTMLButtonElement>('.rewind-scope[aria-checked="true"]')
+    if (scopeBtn !== null && scopeBtn !== undefined) scopeBtn.focus({ preventScroll: true })
+    else dialog.value?.focus({ preventScroll: true })
+  })
+}
+
+watch(() => [target.value?.key, loading.value] as const, ([key, isLoading]) => {
+  if (key !== undefined && !isLoading) focusSelectedScope()
+})
+
+function onConfirmKey(event: KeyboardEvent): void {
+  if (target.value === undefined || busy.value || loading.value) return
+  if (ime.active(event)) return
+  if (event.metaKey || event.ctrlKey || event.altKey) return
+  const active = event.target as HTMLElement | null
+  if (active?.matches("input, textarea, select")) return
+  const options = scopes.value
+  if (event.key === "Backspace" && picking.value) {
+    event.preventDefault()
+    back()
+    return
+  }
+  if ((event.key === "ArrowDown" || event.key === "ArrowUp") && options.length > 1) {
+    event.preventDefault()
+    const idx = Math.max(0, options.indexOf(scope.value))
+    const delta = event.key === "ArrowDown" ? 1 : -1
+    scope.value = options[(idx + delta + options.length) % options.length]!
+    focusSelectedScope()
+    return
+  }
+  if (/^[1-3]$/.test(event.key) && !event.repeat) {
+    const chosen = options[Number(event.key) - 1]
+    if (chosen !== undefined) {
+      event.preventDefault()
+      scope.value = chosen
+      focusSelectedScope()
+    }
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.repeat && active?.closest("button:not(.rewind-scope)") === null) {
+    event.preventDefault()
+    void run()
+  }
 }
 
 async function run(): Promise<void> {
@@ -322,7 +406,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, cancel)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close" @click="(event) => { if (!busy && isBackdropClick(dialog, event)) close() }">
+  <dialog ref="dialog" class="ui-dialog rewind-dialog" data-size="lg" :aria-labelledby="id" @keydown="onConfirmKey" @cancel="ime.cancel($event, cancel)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="close" @click="(event) => { if (!busy && isBackdropClick(dialog, event)) close() }">
     <header class="ui-dialog-header">
       <div>
         <h2 :id="id" class="ui-dialog-title">{{ t(target ? "rewind.title" : "rewind.pickTitle") }}</h2>
@@ -337,7 +421,7 @@ defineExpose({ open })
           <div class="rewind-list-tools">
             <div class="ui-field-wrap rewind-search">
               <Search aria-hidden="true" />
-              <input v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('rewind.searchPlaceholder')" :aria-label="t('rewind.searchPlaceholder')" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false">
+              <input ref="searchField" v-model="search" class="ui-field" data-size="sm" type="search" spellcheck="false" :placeholder="t('rewind.searchPlaceholder')" :aria-label="t('rewind.searchPlaceholder')" @keydown="onSearchKey" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false">
             </div>
             <button type="button" class="ui-chip" :aria-pressed="withChangesOnly" @click="withChangesOnly = !withChangesOnly">{{ t("rewind.withChanges") }}<span v-if="changedMessageCount > 0" class="ui-badge" data-size="sm" data-mono>{{ changedMessageCount }}</span></button>
           </div>
@@ -363,7 +447,8 @@ defineExpose({ open })
         <template v-else>
           <p v-if="impact" class="rewind-impact" role="status">{{ t("rewind.impact", impact) }}</p>
           <div v-if="scopes.length" class="rewind-scopes" role="radiogroup" :aria-label="t('rewind.scopeLabel')">
-            <button v-for="option in scopes" :key="option" type="button" role="radio" class="rewind-scope" :class="{ 'is-selected': scope === option }" :aria-checked="scope === option" :disabled="busy" @click="scope = option">
+            <button v-for="(option, index) in scopes" :key="option" type="button" role="radio" class="rewind-scope" :class="{ 'is-selected': scope === option }" :aria-checked="scope === option" :aria-keyshortcuts="String(index + 1)" :disabled="busy" @click="scope = option">
+              <span class="cc-choice-num rewind-scope-num" aria-hidden="true">{{ index + 1 }}</span>
               <span class="rewind-scope-text">
                 <span class="rewind-scope-title">{{ t(`rewind.scope.${option}`) }}</span>
                 <span class="rewind-scope-note">{{ t(`rewind.note.${option}`) }}</span>
@@ -417,6 +502,17 @@ defineExpose({ open })
           <p v-if="scope !== 'code' && canFork && backgroundTasks > 0" class="rewind-note">{{ t("rewind.tasksNote", { count: backgroundTasks }, backgroundTasks) }}</p>
         </template>
       </template>
+    </div>
+    <div v-if="!target && messages.length > 0" class="cc-choice-footer rewind-key-footer" aria-hidden="true">
+      <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+      <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("rewind.keys.pick") }}</span>
+      <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
+    </div>
+    <div v-else-if="target && !loading && scopes.length > 0" class="cc-choice-footer rewind-key-footer" aria-hidden="true">
+      <span v-if="scopes.length > 1" class="cc-choice-hint"><kbd class="ui-kbd">1–{{ scopes.length }}</kbd>{{ t("rewind.keys.scope") }}</span>
+      <span v-if="picking" class="cc-choice-hint"><kbd class="ui-kbd">⌫</kbd>{{ t("rewind.keys.back") }}</span>
+      <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("rewind.keys.confirm") }}</span>
+      <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
     </div>
     <footer class="ui-dialog-footer">
       <button v-if="target && picking" type="button" class="ui-button rewind-back" data-variant="ghost" :disabled="busy" @click="back"><ArrowLeft aria-hidden="true" />{{ t("rewind.back") }}</button>
@@ -475,6 +571,9 @@ defineExpose({ open })
 .rewind-scope:hover:not(:disabled) { border-color: var(--border-strong); }
 .rewind-scope.is-selected { border-color: var(--primary); background: var(--primary-soft); }
 .rewind-scope.is-selected .rewind-scope-title { color: var(--primary-ink); }
+.rewind-scope-num { margin-top: 2px; }
+.rewind-scope.is-selected .rewind-scope-num { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); background: var(--card); color: var(--primary-ink); }
+.rewind-key-footer { margin: var(--space-2) calc(-1 * var(--space-2)) 0; border-radius: var(--radius-md); }
 .rewind-scope:focus-visible { box-shadow: var(--focus-ring); }
 .rewind-scope:disabled { opacity: .5; cursor: not-allowed; }
 .rewind-scope-text { display: grid; gap: 2px; }

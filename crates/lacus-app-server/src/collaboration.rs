@@ -3245,9 +3245,35 @@ fn has_http_status_code(text: &str, code: &str) -> bool {
         let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
         let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if before_ok && after_ok {
-            return true;
+            let prefix = text[..idx].trim_end_matches(|c: char| {
+                matches!(c, ' ' | ':' | '=' | '(' | '[' | '"' | '\'')
+            });
+            if prefix.ends_with("http")
+                || prefix.ends_with("http/1.1")
+                || prefix.ends_with("http/2")
+                || prefix.ends_with("status")
+                || prefix.ends_with("code")
+                || prefix.ends_with("error")
+            {
+                return true;
+            }
+            let suffix =
+                text[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-'));
+            if suffix.starts_with("bad request")
+                || suffix.starts_with("unauthorized")
+                || suffix.starts_with("forbidden")
+                || suffix.starts_with("not found")
+                || suffix.starts_with("too many requests")
+                || suffix.starts_with("internal server error")
+                || suffix.starts_with("bad gateway")
+                || suffix.starts_with("service unavailable")
+                || suffix.starts_with("gateway timeout")
+                || suffix.starts_with("overloaded")
+            {
+                return true;
+            }
         }
-        start = idx + 1;
+        start = end;
     }
     false
 }

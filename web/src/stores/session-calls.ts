@@ -57,10 +57,11 @@ export function sessionCalls(deps: {
   adoptModel: (sessionId: string, model: ModelId) => void
   adoptEffort?: (sessionId: string, effort: string | undefined) => void
   adoptServiceTier?: (sessionId: string, serviceTier: string | undefined) => void
+  adoptPlanning?: (sessionId: string, active: boolean) => void
   /** The words for a submit the service may have taken without saying so. */
   unconfirmed: () => string
 }) {
-  const { client, supports, views, adoptModel, adoptEffort, adoptServiceTier, unconfirmed } = deps
+  const { client, supports, views, adoptModel, adoptEffort, adoptServiceTier, adoptPlanning, unconfirmed } = deps
 
   /** `queue` waits for the turn under way to end; `steer` enters it at its next tool result. */
   async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: "queue" | "steer" = "queue"): Promise<void> {
@@ -199,6 +200,7 @@ export function sessionCalls(deps: {
   /** Turns plan mode on or off for the main line (Planning §2). */
   async function setPlanning(sessionId: string, active: boolean): Promise<void> {
     await client().call("session.plan.set", { sessionId, branchId: MAIN_BRANCH, active }, readAck)
+    adoptPlanning?.(sessionId, active)
   }
 
   /** Approves a waiting plan, or sends it back with the user's feedback. */

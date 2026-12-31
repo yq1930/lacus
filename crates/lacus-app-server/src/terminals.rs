@@ -451,8 +451,15 @@ impl Terminals {
                         .unwrap_or_default()
                 });
                 if let Some(command) = &command {
-                    executable = command_shell(executable);
-                    args = program_args(command);
+                    if cfg!(windows) {
+                        if let Some((program, rest)) = command.split_first() {
+                            executable = PathBuf::from(program);
+                            args = rest.iter().map(OsString::from).collect();
+                        }
+                    } else {
+                        executable = command_shell(executable);
+                        args = program_args(command);
+                    }
                 }
                 let pty = platform.spawn_pty(
                     ProcessSpec {
@@ -806,6 +813,7 @@ fn login_shell(env: &[(OsString, OsString)]) -> (PathBuf, Vec<OsString>) {
 /// The shell that runs a command in its place: the login shell when it is a
 /// POSIX shell, which `program_args` needs; otherwise, as for a fish or
 /// nushell login, the first of zsh, bash and sh, still as a login shell.
+#[cfg_attr(windows, allow(dead_code))]
 fn command_shell(login: PathBuf) -> PathBuf {
     const POSIX: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "yash", "ash"];
     if cfg!(windows)
@@ -825,13 +833,10 @@ fn command_shell(login: PathBuf) -> PathBuf {
 
 /// The login shell's arguments that run `command` in its place: `exec -- "$0"
 /// "$@"` keeps every argument as given without treating a leading `-` as an
-/// option to `exec`. Windows hands it to `cmd.exe /C`.
+/// option to `exec`.
+#[cfg_attr(windows, allow(dead_code))]
 fn program_args(command: &[String]) -> Vec<OsString> {
-    let mut args: Vec<OsString> = if cfg!(windows) {
-        vec!["/C".into()]
-    } else {
-        vec!["-l".into(), "-c".into(), r#"exec -- "$0" "$@""#.into()]
-    };
+    let mut args: Vec<OsString> = vec!["-l".into(), "-c".into(), r#"exec -- "$0" "$@""#.into()];
     args.extend(command.iter().map(OsString::from));
     args
 }

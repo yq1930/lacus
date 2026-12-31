@@ -128,8 +128,20 @@ pub(super) async fn profiles(
         })
         .collect();
     let user = files.home.as_ref().map(|home| home.join(AGENT_FILES_DIR));
-    let project = files.cwd.as_ref().map(|cwd| cwd.join(AGENT_FILES_DIR));
+    let project_cwd = files.cwd.clone();
+    let project = project_cwd.as_ref().map(|cwd| cwd.join(AGENT_FILES_DIR));
     let read = tokio::task::spawn_blocking(move || {
+        // Ensure symlinked `.claude/agents` inside an untrusted repository
+        // cannot escape the workspace root to read arbitrary host Markdown files.
+        let project = project.filter(|dir| {
+            let Some(cwd) = project_cwd.as_deref() else {
+                return false;
+            };
+            matches!(
+                (std::fs::canonicalize(cwd), std::fs::canonicalize(dir)),
+                (Ok(cwd_canon), Ok(dir_canon)) if dir_canon.starts_with(&cwd_canon)
+            )
+        });
         let same = user
             .as_ref()
             .zip(project.as_ref())

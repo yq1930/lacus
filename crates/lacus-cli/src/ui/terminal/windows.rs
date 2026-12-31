@@ -270,8 +270,10 @@ pub fn window_size() -> Option<(u16, u16)> {
     if unsafe { GetConsoleScreenBufferInfo(handle(STDOUT), &mut info) } == 0 {
         return None;
     }
-    let columns = (info.srWindow.Right - info.srWindow.Left + 1) as u16;
-    let rows = (info.srWindow.Bottom - info.srWindow.Top + 1) as u16;
+    let columns =
+        u16::try_from(i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1).ok()?;
+    let rows =
+        u16::try_from(i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1).ok()?;
     (columns > 0 && rows > 0).then_some((columns, rows))
 }
 

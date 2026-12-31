@@ -1993,8 +1993,8 @@ fn bound_output(text: &str, limit: usize) -> (String, Option<usize>) {
         return (text.to_owned(), None);
     }
     let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end += 1;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
     }
     (text[..end].to_owned(), Some(text.len() - end))
 }

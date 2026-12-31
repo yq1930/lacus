@@ -105,18 +105,22 @@ function shown(path: string): string {
   return root !== undefined && root !== "" && (path.startsWith(`${root}/`) || path.startsWith(`${root}\\`)) ? path.slice(root.length + 1) : path
 }
 
+let unmounted = false
+
 async function openFile(path: string): Promise<void> {
   const request = sequence
+  const sessionId = props.sessionId
   try {
-    const opened = await files.open(props.sessionId, path)
+    const opened = await files.open(sessionId, path)
+    if (unmounted || request !== sequence || props.sessionId !== sessionId) return
     if (!opened) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: shown(path) })
       return
     }
-    if (request !== sequence) return
-    panes.open(props.sessionId, "files")
+    panes.open(sessionId, "files")
     close()
   } catch (cause) {
+    if (unmounted || request !== sequence || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
@@ -138,15 +142,15 @@ async function reload(): Promise<void> {
   loading.value = true
   try {
     const found = await props.load(turn)
-    if (request === sequence) {
+    if (!unmounted && request === sequence) {
       changes.value = found
       error.value = ""
       selected.value = new Set(found.files.filter((file) => file.status === "restorable").map((file) => file.path))
     }
   } catch (cause) {
-    if (request === sequence) error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted && request === sequence) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    if (request === sequence) loading.value = false
+    if (!unmounted && request === sequence) loading.value = false
   }
 }
 
@@ -197,21 +201,21 @@ async function undo(): Promise<void> {
   try {
     try {
       const result = await props.rewind(turn, paths)
-      if (req !== sequence) return
+      if (unmounted || req !== sequence) return
       const count = result.restored.length + result.removed.length
       if (count > 0) toast.push({ tone: "success", title: t("timeline.filesRewound", { count }, count) })
       if (result.failed !== undefined) notice.value = t("changes.stopped", { path: shown(result.failed.path), message: result.failed.message })
       else if (count > 0 && !result.recorded) notice.value = t("changes.notRecorded")
       if (notice.value === "") { close(); return }
     } catch (cause) {
-      if (req !== sequence) return
+      if (unmounted || req !== sequence) return
       notice.value = cause instanceof RpcError && cause.appError === "rewind_conflict" ? t("changes.conflict") : cause instanceof Error ? cause.message : String(cause)
     }
-    if (req !== sequence) return
+    if (unmounted || req !== sequence) return
     // Stay busy through the reload so the stale list cannot be undone again.
     await reload()
   } finally {
-    if (runId === activeUndo) busy.value = false
+    if (!unmounted && runId === activeUndo) busy.value = false
   }
 }
 
@@ -223,7 +227,10 @@ function onDialogClick(event: MouseEvent): void {
 }
 
 watch(() => [props.sessionId, props.branchId], close)
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  close()
+})
 onDeactivated(close)
 defineExpose({ open })
 </script>

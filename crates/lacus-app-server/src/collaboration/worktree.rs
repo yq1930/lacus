@@ -11,7 +11,7 @@ use crate::git_workspace::{Failure, git, run, worktree_path};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -28,7 +28,7 @@ pub(super) struct MemberWorktrees {
     dir: PathBuf,
     /// Per-worktree lock serializing `settle`, `restore`, and `discard` on the
     /// same worktree root so concurrent lifecycle paths cannot race `git worktree`.
-    locks: StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
+    locks: StdMutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
 }
 
 /// A worktree made for a member.
@@ -75,10 +75,13 @@ impl MemberWorktrees {
 
     fn lock_for(&self, root: &Path) -> Arc<AsyncMutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks
-            .entry(root.to_path_buf())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(root).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+        lock
     }
 
     async fn dir(&self) -> PathBuf {

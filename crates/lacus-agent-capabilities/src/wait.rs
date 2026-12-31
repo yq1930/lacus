@@ -313,7 +313,9 @@ fn agent_report_session(data: &InputMessageData) -> Option<String> {
         let Some(rest) = text.strip_prefix("<lacus-agent-report ") else {
             continue;
         };
-        let tag_end = rest.find('>')?;
+        let Some(tag_end) = rest.find('>') else {
+            continue;
+        };
         let attrs = &rest[..tag_end];
         let marker = "session=\"";
         if let Some(start) = attrs.find(marker) {
@@ -338,6 +340,7 @@ fn wait_definition() -> ToolDefinition {
             "properties": {
                 "taskId": {
                     "type": "string",
+                    "minLength": 1,
                     "description": "Optional single background task id or member sessionId to wait for. Omit to wait for any background task."
                 },
                 "taskIds": {
@@ -376,7 +379,10 @@ impl WaitTool {
     ) -> Result<ToolResult, HostError> {
         let task_id = match call.input.get("taskId") {
             None => None,
-            Some(Value::String(id)) => Some(id.clone()),
+            Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+            Some(Value::String(_)) => {
+                return Ok(ToolResult::error("wait taskId must be a non-empty string."));
+            }
             Some(_) => return Ok(ToolResult::error("wait taskId must be a string.")),
         };
         let mut task_ids: Vec<String> = match call.input.get("taskIds") {
