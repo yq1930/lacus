@@ -112,12 +112,14 @@ function onTabKey(event: KeyboardEvent): void {
   }
 }
 
+let marketsSeq = 0
 async function read(): Promise<void> {
+  const seq = ++loadSeq
   const next = await connection.client.call("plugin.list", {}, readPlugins)
-  if (!unmounted) plugins.value = next
+  if (!unmounted && seq === loadSeq) plugins.value = next
 }
 async function load(): Promise<void> {
-  if (unmounted) return
+  if (unmounted || mutating.value) return
   const seq = ++loadSeq
   loadingPlugins.value = true
   error.value = ""
@@ -147,12 +149,13 @@ const actions = pluginActions(s, async (text, options) => await confirm.value?.o
 
 /** Reads the marketplaces into the page; failures go to their own banner. */
 async function refreshMarkets(): Promise<void> {
+  const seq = ++marketsSeq
   try {
     const next = await connection.client.call("plugin.market.list", {}, readMarkets)
-    if (unmounted) return
+    if (unmounted || seq !== marketsSeq) return
     markets.value = next
     marketsError.value = ""
-  } catch (cause) { if (!unmounted) marketsError.value = pluginErrorMessage(cause, s) }
+  } catch (cause) { if (!unmounted && seq === marketsSeq) marketsError.value = pluginErrorMessage(cause, s) }
 }
 /** Keeps the marketplace entries' installed state current after plugin changes, once the user has opened Discover or Marketplaces. */
 async function refreshMarketsIfLoaded(): Promise<void> {

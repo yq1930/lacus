@@ -2878,51 +2878,57 @@ impl BranchOwner {
                     }
                 }
             }
-            // Re-verify tracked stubs against disk so files reverted via `git checkout`
-            // or fixed via `exec` do not linger as ghost blockers in Stage A, while
-            // never flagging pre-existing stub markers elsewhere in the file.
-            if !snapshot.introduced_stubs.is_empty() {
-                let cwd = PathBuf::from(&self.cwd);
-                let tracked_input = std::mem::take(&mut snapshot.introduced_stubs);
-                let verified = tokio::task::spawn_blocking(move || {
-                    let mut remaining = Vec::new();
-                    let mut cleared_paths = Vec::new();
-                    for (path, mut tracked_sigs) in tracked_input {
-                        let full = cwd.join(&path);
-                        let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                            cleared_paths.push(path);
-                            continue;
-                        };
-                        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
-                            remaining.push((path, tracked_sigs));
-                            continue;
-                        }
-                        let Ok(content) = std::fs::read_to_string(&full) else {
-                            cleared_paths.push(path);
-                            continue;
-                        };
-                        let file_sigs: HashSet<String> = content
-                            .lines()
-                            .filter_map(detect_stub_marker)
-                            .collect();
-                        tracked_sigs.retain(|sig| file_sigs.contains(sig));
-                        if tracked_sigs.is_empty() {
-                            cleared_paths.push(path);
-                        } else {
-                            remaining.push((path, tracked_sigs));
-                        }
+            if self.stop.is_cancelled()
+                || self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
+            {
+                return;
+            }
+        }
+        // Re-verify tracked stubs against disk for both leader and member
+        // branches so files reverted via `git checkout` or fixed via `exec`
+        // do not linger as ghost blockers in Stage A, while never flagging
+        // pre-existing stub markers elsewhere in the file.
+        if !snapshot.introduced_stubs.is_empty() {
+            let cwd = PathBuf::from(&self.cwd);
+            let tracked_input = std::mem::take(&mut snapshot.introduced_stubs);
+            let verified = tokio::task::spawn_blocking(move || {
+                let mut remaining = Vec::new();
+                let mut cleared_paths = Vec::new();
+                for (path, mut tracked_sigs) in tracked_input {
+                    let full = cwd.join(&path);
+                    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                        cleared_paths.push(path);
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+                        remaining.push((path, tracked_sigs));
+                        continue;
                     }
-                    (remaining, cleared_paths)
-                })
-                .await;
-                if let Ok((remaining, cleared_paths)) = verified {
-                    snapshot.introduced_stubs = remaining;
-                    if !cleared_paths.is_empty() {
-                        let mut state = self.state.lock().unwrap();
-                        if state.turn_start_seq == snapshot.turn_start_seq {
-                            for path in cleared_paths {
-                                state.turn.introduced_stubs.remove(&path);
-                            }
+                    let Ok(content) = std::fs::read_to_string(&full) else {
+                        cleared_paths.push(path);
+                        continue;
+                    };
+                    let file_sigs: HashSet<String> = content
+                        .lines()
+                        .filter_map(detect_stub_marker)
+                        .collect();
+                    tracked_sigs.retain(|sig| file_sigs.contains(sig));
+                    if tracked_sigs.is_empty() {
+                        cleared_paths.push(path);
+                    } else {
+                        remaining.push((path, tracked_sigs));
+                    }
+                }
+                (remaining, cleared_paths)
+            })
+            .await;
+            if let Ok((remaining, cleared_paths)) = verified {
+                snapshot.introduced_stubs = remaining;
+                if !cleared_paths.is_empty() {
+                    let mut state = self.state.lock().unwrap();
+                    if state.turn_start_seq == snapshot.turn_start_seq {
+                        for path in cleared_paths {
+                            state.turn.introduced_stubs.remove(&path);
                         }
                     }
                 }
@@ -4151,26 +4157,32 @@ fn detect_stub_marker(line: &str) -> Option<String> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let is_code_stub = ((trimmed.contains("todo!(")
-        && !trimmed.contains("\"todo!(")
-        && !trimmed.contains("'todo!("))
-        || (trimmed.contains("unimplemented!(")
-            && !trimmed.contains("\"unimplemented!(")
-            && !trimmed.contains("'unimplemented!(")))
-        || trimmed.contains("raise NotImplementedError")
-        || lower.contains("throw new error(\"not implemented")
-        || lower.contains("throw new error('not implemented")
-        || lower.contains("throw new error(`not implemented")
-        || lower.contains("throw new error(\"todo")
-        || lower.contains("throw new error('todo")
-        || lower.contains("throw new error(`todo")
-        || trimmed.contains("NotImplementedException")
-        || lower.contains("unsupportedoperationexception(\"todo")
-        || lower.contains("errors.new(\"not implemented")
-        || lower.contains("panic(\"not implemented")
-        || lower.contains("panic(\"unimplemented")
-        || lower.contains("panic(\"todo");
-    let is_explicit_stub_comment = (trimmed.starts_with("//") || trimmed.starts_with('#'))
+    let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
+    let is_code_stub = !is_comment
+        && (((trimmed.contains("todo!(")
+            && !trimmed.contains("\"todo!(")
+            && !trimmed.contains("'todo!("))
+            || (trimmed.contains("unimplemented!(")
+                && !trimmed.contains("\"unimplemented!(")
+                && !trimmed.contains("'unimplemented!(")))
+            || (trimmed.contains("raise NotImplementedError")
+                && !trimmed.contains("\"raise NotImplementedError")
+                && !trimmed.contains("'raise NotImplementedError"))
+            || lower.contains("throw new error(\"not implemented")
+            || lower.contains("throw new error('not implemented")
+            || lower.contains("throw new error(`not implemented")
+            || lower.contains("throw new error(\"todo")
+            || lower.contains("throw new error('todo")
+            || lower.contains("throw new error(`todo")
+            || (trimmed.contains("NotImplementedException")
+                && !trimmed.contains("\"NotImplementedException")
+                && !trimmed.contains("'NotImplementedException"))
+            || lower.contains("unsupportedoperationexception(\"todo")
+            || lower.contains("errors.new(\"not implemented")
+            || lower.contains("panic(\"not implemented")
+            || lower.contains("panic(\"unimplemented")
+            || lower.contains("panic(\"todo"));
+    let is_explicit_stub_comment = is_comment
         && (lower.contains("todo: implement")
             || lower.contains("fixme: implement")
             || lower.contains("todo: placeholder")
@@ -4306,6 +4318,48 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
             return true;
         }
     }
+    // If a test runner already reported positive passing tests, do not let
+    // arbitrary test names or stdout logs trigger substring false-pass checks.
+    let strip_ansi = |line: &str| -> String {
+        let mut clean = String::with_capacity(line.len());
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            } else {
+                clean.push(c);
+            }
+        }
+        clean
+    };
+    let runner_has_positive_pass = cargo_has_positive_pass
+        || node_has_positive_pass
+        || lower.contains("--- pass:")
+        || lower.lines().any(|raw_line| {
+            let clean = strip_ansi(raw_line);
+            let trimmed = clean.trim();
+            // pytest (`3 passed in 0.12s` / `== 3 passed, 1 skipped ==`),
+            // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
+            let is_summary_line = trimmed.contains(" passed")
+                && (trimmed.starts_with("tests")
+                    || trimmed.starts_with("test suites")
+                    || trimmed.contains(" in ")
+                    || trimmed.starts_with('='));
+            is_summary_line
+                && trimmed
+                    .split_once(" passed")
+                    .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+                    .and_then(|tok| tok.parse::<u64>().ok())
+                    .is_some_and(|n| n > 0)
+        });
+    if runner_has_positive_pass {
+        return false;
+    }
     lower.contains("collected 0 items")
         || lower.contains("no tests ran")
         || lower.contains("no test files found")
@@ -4321,6 +4375,7 @@ enum ShellConn {
     And,
     Or,
     Seq,
+    Bg,
 }
 
 fn split_shell_segments_with_connectors(command: &str) -> Vec<(String, ShellConn)> {
@@ -4357,6 +4412,14 @@ fn split_shell_segments_with_connectors(command: &str) -> Vec<(String, ShellConn
                     chars.next();
                     out.push((std::mem::take(&mut cur), ShellConn::And));
                     continue;
+                }
+                '&' => {
+                    let prev = cur.chars().last();
+                    let next = chars.peek().copied();
+                    if !matches!(prev, Some('>' | '<' | '|')) && next != Some('>') {
+                        out.push((std::mem::take(&mut cur), ShellConn::Bg));
+                        continue;
+                    }
                 }
                 '|' if chars.peek() == Some(&'|') => {
                     chars.next();
@@ -4555,6 +4618,11 @@ pub(crate) fn shell_hides_failure_with_files(
             }
         }
         let effective_verify = chain_has_verify || seg_has_verify;
+        // Backgrounding a verification or non-cleanup command (`cargo test &`,
+        // `pytest &`) returns exit 0 immediately without waiting for results.
+        if *conn == ShellConn::Bg && (effective_verify || seg_has_non_cleanup) {
+            return true;
+        }
         let next_non_empty = segments[idx + 1..]
             .iter()
             .find(|(s, _)| {
@@ -4586,7 +4654,7 @@ pub(crate) fn shell_hides_failure_with_files(
         }
         chain_has_verify = match *conn {
             ShellConn::And => effective_verify,
-            ShellConn::Or | ShellConn::Seq | ShellConn::None => false,
+            ShellConn::Or | ShellConn::Seq | ShellConn::Bg | ShellConn::None => false,
         };
     }
     false

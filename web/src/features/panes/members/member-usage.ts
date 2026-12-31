@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, reactive, watch } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, watch } from "vue"
 import type { ModelId, UsageReport } from "../../../rpc/protocol"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -18,6 +18,7 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
   let generation = 0
   let tokenSeq = 0
   let mounted = true
+  let active = true
 
   function cacheKey(member: SessionMember): string | undefined {
     return member.sessionId === undefined ? undefined : `${member.sessionId}:${member.finish?.at ?? "live"}`
@@ -39,7 +40,7 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
   }
 
   function refresh(): void {
-    if (!mounted) return
+    if (!mounted || !active) return
     const ownerId = owner()
     const current = generation
     for (const member of members()) {
@@ -84,8 +85,16 @@ export function useMemberUsageReports(members: () => readonly SessionMember[], o
   }, { immediate: true })
   watch(stateSource, refresh)
   watch(() => connection.phase, (phase) => { if (phase === "connected") refresh() })
+  onActivated(() => {
+    active = true
+    refresh()
+  })
+  onDeactivated(() => {
+    active = false
+  })
   onBeforeUnmount(() => {
     mounted = false
+    active = false
     ++generation
   })
 

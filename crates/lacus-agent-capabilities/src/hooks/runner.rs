@@ -214,7 +214,11 @@ impl HooksRuntime {
                 _ = bridge.cancelled() => {}
             }
         });
-        LinkedCancel { token, handle }
+        LinkedCancel {
+            token,
+            handle,
+            armed: true,
+        }
     }
 
     /// `UserPromptSubmit` at an operator-input entry (A.6.2): the entry waits
@@ -259,7 +263,7 @@ impl HooksRuntime {
         let decisions = self
             .run_prompt_handlers(&matching, &payload, &linked.token)
             .await;
-        drop(linked);
+        linked.finish();
         if self.cancel.is_cancelled() {
             return Ok(unfinished_prompt(&matching));
         }
@@ -1302,10 +1306,19 @@ impl Pending {
 struct LinkedCancel {
     token: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
+    armed: bool,
+}
+impl LinkedCancel {
+    fn finish(mut self) {
+        self.armed = false;
+        self.handle.abort();
+    }
 }
 impl Drop for LinkedCancel {
     fn drop(&mut self) {
-        self.token.cancel();
+        if self.armed {
+            self.token.cancel();
+        }
         self.handle.abort();
     }
 }

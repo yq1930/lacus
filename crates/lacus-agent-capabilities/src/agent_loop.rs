@@ -1443,7 +1443,13 @@ impl AgentLoop {
                                         &mut (*source.request).clone(),
                                     );
                                 if next_max.is_some() || can_step_down {
-                                    turn.max_tokens_override = next_max;
+                                    turn.max_tokens_override = next_max.or_else(|| {
+                                        source
+                                            .request
+                                            .config
+                                            .as_ref()
+                                            .and_then(|config| config.max_tokens)
+                                    });
                                     if can_step_down {
                                         turn.reasoning_step_downs =
                                             turn.reasoning_step_downs.saturating_add(1).min(2);
@@ -1496,7 +1502,13 @@ impl AgentLoop {
                                 // cleanly on the timeline; continue from the updated history with
                                 // an escalated output limit (or stepped-down reasoning if already
                                 // at max ceiling) and a concise continuation nudge.
-                                turn.max_tokens_override = next_max;
+                                turn.max_tokens_override = next_max.or_else(|| {
+                                    source
+                                        .request
+                                        .config
+                                        .as_ref()
+                                        .and_then(|config| config.max_tokens)
+                                });
                                 if next_max.is_none() {
                                     turn.reasoning_step_downs =
                                         turn.reasoning_step_downs.saturating_add(1).min(2);
@@ -2191,7 +2203,6 @@ fn is_recoverable_malformed_tool_error(error: &str) -> bool {
         || error.contains("Model finished with incomplete blocks or tool calls")
         || error.starts_with("no_such_tool:")
         || error.starts_with("Tool was not offered in this request:")
-        || error.starts_with("json_parse:")
 }
 
 fn is_context_limit_error(error: &str) -> bool {
@@ -2239,6 +2250,7 @@ fn is_recoverable_transient_error(error: &str) -> bool {
         return false;
     }
     const TRANSIENT: &[&str] = &[
+        "json_parse:",
         "error decoding response body",
         "failed to read response body",
         "the stream delivered nothing for",
@@ -2387,6 +2399,25 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
         .and_then(|snapshot| snapshot.reasoning.as_ref())
         .and_then(|spec| spec.effort_options.clone());
     let allowed_slice = allowed.as_deref();
+    if request.config.is_none() {
+        if let Some(options) = allowed_slice
+            && let Some(lower) = ["medium", "low"].into_iter().find_map(|candidate| {
+                options
+                    .iter()
+                    .find(|opt| opt.eq_ignore_ascii_case(candidate))
+                    .cloned()
+            })
+        {
+            request
+                .config
+                .get_or_insert_default()
+                .reasoning
+                .get_or_insert_with(Default::default)
+                .effort = Some(lower);
+            return true;
+        }
+        return false;
+    }
     let Some(config) = request.config.as_mut() else {
         return false;
     };

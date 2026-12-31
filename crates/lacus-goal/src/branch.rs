@@ -727,7 +727,7 @@ impl Owner {
                 self.tree
                     .input(
                         self.branch_id.clone(),
-                        text::evaluate_again(&self.branch_id, sequence),
+                        text::evaluate_retry(&self.branch_id, sequence),
                     )
                     .await?;
                 return Ok(());

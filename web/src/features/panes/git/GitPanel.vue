@@ -489,6 +489,23 @@ function applyChanges(found: GitChanges): void {
   for (const entry of reload) void loadDiff(diffKey(entry.staged, entry.path), entry.staged, entry.path)
 }
 
+let prGeneration = 0
+
+async function refreshPullRequest(directory: string): Promise<void> {
+  const request = ++prGeneration
+  try {
+    const pr = await git.pullRequest(directory)
+    if (request !== prGeneration || cwd.value !== directory) return
+    pullRequest.value = pr
+    if (pr.available) notePullRequest(directory, pr.pullRequest)
+  } catch (cause) {
+    if (request !== prGeneration || cwd.value !== directory || connection.phase !== "connected") return
+    if (pullRequest.value === undefined) {
+      pullRequest.value = { provider: "github", available: false, reason: "failed", message: message(cause) }
+    }
+  }
+}
+
 async function refresh(): Promise<void> {
   const request = ++generation
   const directory = cwd.value
@@ -498,16 +515,13 @@ async function refresh(): Promise<void> {
   }
   loading.value = true
   rememberChangesRevision(directory)
+  void refreshPullRequest(directory)
   const wantChanges = treeMode.value
   const changesPromise: Promise<GitChanges | undefined> = wantChanges ? git.changes(directory) : Promise.resolve(undefined)
-  const [found, pr, changed] = await Promise.allSettled([git.status(directory), git.pullRequest(directory), changesPromise])
+  const [found, changed] = await Promise.allSettled([git.status(directory), changesPromise])
   if (request !== generation) return
   loading.value = false
   if (found.status === "fulfilled") { status.value = found.value; error.value = "" } else error.value = message(found.reason)
-  if (pr.status === "fulfilled") {
-    pullRequest.value = pr.value
-    if (pr.value.available) notePullRequest(directory, pr.value.pullRequest)
-  }
   if (wantChanges) {
     if (changed.status === "fulfilled" && changed.value !== undefined) applyChanges(changed.value)
     else if (changed.status === "rejected") workingTreeError.value = message(changed.reason)
@@ -972,6 +986,7 @@ function putIntoComposer(): void {
 }
 
 watch(cwd, () => {
+  ++prGeneration
   status.value = undefined
   pullRequest.value = undefined
   workingTree.value = undefined
@@ -1013,6 +1028,7 @@ watch(() => connection.phase, (phase) => {
     void refresh()
   } else {
     ++generation
+    ++prGeneration
     loading.value = false
   }
 })
@@ -1177,6 +1193,7 @@ onBeforeUnmount(() => {
   unmounted = true
   ++sessionGeneration
   ++generation
+  ++prGeneration
   ++diffGeneration
   ++historyGeneration
   ++commitRequest

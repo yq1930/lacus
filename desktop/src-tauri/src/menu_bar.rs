@@ -106,6 +106,8 @@ struct Status {
 struct TrayState {
     version: u64,
     shown: Option<Status>,
+    last_epoch: Option<String>,
+    last_seq: u64,
 }
 
 #[derive(Default)]
@@ -152,6 +154,8 @@ pub async fn menu_bar_status(
     shown: bool,
     waiting: Vec<Reported>,
     running: Vec<Reported>,
+    epoch: Option<String>,
+    seq: Option<u64>,
 ) -> Result<(), String> {
     if window.label() != window::MAIN || !in_local_workspace(&app, &window)? {
         return Ok(());
@@ -163,6 +167,20 @@ pub async fn menu_bar_status(
         // cannot repopulate stale entries after `clear_local` ran.
         if desktop.service.workspace().is_none() || !in_local_workspace(&app, &window)? {
             return Ok(());
+        }
+        {
+            let mut state = desktop.menu_bar.state.lock().unwrap();
+            if let (Some(epoch), Some(seq)) = (epoch.as_ref(), seq) {
+                if state.last_epoch.as_ref() == Some(epoch) {
+                    if seq <= state.last_seq {
+                        return Ok(());
+                    }
+                    state.last_seq = seq;
+                } else {
+                    state.last_epoch = Some(epoch.clone());
+                    state.last_seq = seq;
+                }
+            }
         }
         if !shown {
             {

@@ -92,9 +92,14 @@ pub struct Fold {
     /// set or clear of this branch has replaced it since.
     pub inherited: bool,
     /// Queued inputs not yet consumed or deleted (e.g. Gate/Critic/StopHook
-    /// follow-ups or operator messages) so a model-paced loop does not terminate
-    /// as `Unscheduled` while a follow-up turn is still pending.
-    pub pending_queues: std::collections::BTreeSet<String>,
+    /// follow-ups or operator messages) mapped to whether `input/applied` has
+    /// already fired, so a model-paced loop does not terminate as `Unscheduled`
+    /// while a follow-up turn is pending and cleanly clears starting inputs on
+    /// `stop/interrupt`.
+    pub pending_queues: BTreeMap<String, bool>,
+    /// Tracks whether `stop/interrupt` already settled an interrupted starting
+    /// run so a subsequent `turn/end(Cancelled)` does not double-count `failed`.
+    pub interrupted_start: bool,
 }
 
 /// What the branch part does now.
@@ -144,6 +149,7 @@ impl Fold {
                 self.open = false;
                 self.inherited = false;
                 self.pending_queues.clear();
+                self.interrupted_start = false;
             }
             EventKind::SessionForked(_) => {
                 // The copied loop does not run here, but its block is still
@@ -152,10 +158,12 @@ impl Fold {
                 self.looped = None;
                 self.open = false;
                 self.pending_queues.clear();
+                self.interrupted_start = false;
             }
             EventKind::TurnStart(_) => self.open = true,
             EventKind::TurnEnd(data) => {
                 self.open = false;
+                let skip_duplicate = std::mem::take(&mut self.interrupted_start);
                 if let Some(looped) = &mut self.looped {
                     if looped.run == RunState::Running {
                         looped.run = RunState::Done;
@@ -166,7 +174,8 @@ impl Fold {
                                 looped.failed.saturating_add(1)
                             }
                         };
-                    } else if looped.run == RunState::Done
+                    } else if !skip_duplicate
+                        && looped.run == RunState::Done
                         && looped.every.is_none()
                         && looped.wake.is_none()
                         && matches!(
@@ -179,7 +188,40 @@ impl Fold {
                     }
                 }
             }
+            EventKind::InputApplied(data) => {
+                if let Some(applied) = self.pending_queues.get_mut(&data.input_id) {
+                    *applied = true;
+                }
+            }
+            EventKind::StopInterrupt(_) if !self.open => {
+                let mut interrupted_run = false;
+                if let Some(looped) = &self.looped
+                    && looped.run == RunState::Queued
+                    && self.pending_queues.get(&looped.last_run_id) == Some(&true)
+                {
+                    interrupted_run = true;
+                }
+                self.pending_queues.retain(|_, applied| !*applied);
+                if interrupted_run
+                    && let Some(looped) = &mut self.looped
+                {
+                    if looped.runs == 1 {
+                        self.looped = None;
+                    } else {
+                        looped.run = RunState::Done;
+                        looped.last_run_at = event.create_at;
+                        self.interrupted_start = true;
+                        if looped.every.is_none() {
+                            looped.ended_at = event.create_at;
+                            looped.failed = looped.failed.saturating_add(1);
+                        } else {
+                            looped.failed = 0;
+                        }
+                    }
+                }
+            }
             EventKind::InputConsumed(data) => {
+                self.interrupted_start = false;
                 self.pending_queues.remove(&data.input_id);
                 if let Some(looped) = &mut self.looped
                     && looped.last_run_id == data.input_id
@@ -214,8 +256,9 @@ impl Fold {
                 }
             }
             EventKind::InputMessage(data) => {
+                self.interrupted_start = false;
                 if data.effective_mode() == lacus_agent_types::InputMode::Queue {
-                    self.pending_queues.insert(event.id.clone());
+                    self.pending_queues.insert(event.id.clone(), false);
                 }
                 for input in &data.blocks {
                     let InputBlock::Raw { text, .. } = input;

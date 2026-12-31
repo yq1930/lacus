@@ -156,7 +156,7 @@ const canAskAiFix = computed(() => selected.value?.finish?.status === "failed")
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd ?? "")
 const anyRunning = computed(() => tasks.value.some((task) => task.finish === undefined))
 let generation = 0
-let pending = false
+let inFlightGeneration: number | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
 let ticker: ReturnType<typeof setInterval> | undefined
 
@@ -169,11 +169,11 @@ function active(): boolean {
   return shown.value && !!selected.value && !selected.value.finish && canRead.value && connection.phase === "connected" && !unavailable.value && outputError.value === ""
 }
 async function poll(): Promise<void> {
-  if (pending || !active()) return
+  if (inFlightGeneration === generation || !active()) return
   const task = selected.value!
   const sessionId = props.sessionId
   const request = generation
-  pending = true
+  inFlightGeneration = request
   reading.value = true
   try {
     const text = await chat.taskOutput(sessionId, task.branchId, task.taskId)
@@ -184,9 +184,12 @@ async function poll(): Promise<void> {
       else outputError.value = cause instanceof Error ? cause.message : String(cause)
     }
   } finally {
-    pending = false
-    reading.value = false
-    if (active()) timer = setTimeout(() => void poll(), request === generation ? 1000 : 0)
+    if (inFlightGeneration === request) {
+      inFlightGeneration = undefined
+      reading.value = false
+      clearTimeout(timer)
+      if (active()) timer = setTimeout(() => void poll(), request === generation ? 1000 : 0)
+    }
   }
 }
 

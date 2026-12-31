@@ -648,6 +648,7 @@ impl Projection {
             | EventContent::BranchEnded(_)
             | EventContent::PermissionChanged(_)
             | EventContent::InputWithdraw(_)
+            | EventContent::StopInterrupt(_)
             | EventContent::ModelUsage(_)
             | EventContent::ToolUseStart(_)
             | EventContent::ToolStart(_)

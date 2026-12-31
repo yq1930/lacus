@@ -222,9 +222,30 @@ export async function openInApp(id: string, path: string): Promise<void> {
   await shell.core.invoke("open_in_app", { id, path })
 }
 
+const ipcEpoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+let awakeSeq = 0
+let awakeInFlight = false
+let pendingAwake: { active: boolean; seq: number } | undefined
+
+function flushKeepAwake(): void {
+  if (awakeInFlight || pendingAwake === undefined || !shell) return
+  const next = pendingAwake
+  pendingAwake = undefined
+  awakeInFlight = true
+  void shell.core.invoke("keep_awake", { active: next.active, epoch: ipcEpoch, seq: next.seq })
+    .catch(() => undefined)
+    .finally(() => {
+      awakeInFlight = false
+      flushKeepAwake()
+    })
+}
+
 /** Keeps the computer from idle-sleeping while `active`; a browser has no such control. */
 export function keepAwake(active: boolean): void {
-  void shell?.core.invoke("keep_awake", { active }).catch(() => undefined)
+  if (!shell) return
+  pendingAwake = { active, seq: ++awakeSeq }
+  flushKeepAwake()
 }
 
 /**
@@ -238,9 +259,39 @@ export function quitGuard(running: number): void {
 /** A Session the desktop app's menu bar item lists, and what one waiting on the operator waits for. */
 export type MenuBarEntry = { id: string; title: string; waitsFor?: "approval" | "question" | "plan" }
 
+let menuBarSeq = 0
+let menuBarInFlight = false
+let pendingMenuBar: { shown: boolean; waiting: MenuBarEntry[]; running: MenuBarEntry[]; seq: number } | undefined
+
+function flushMenuBarStatus(): void {
+  if (menuBarInFlight || pendingMenuBar === undefined || !shell) return
+  const next = pendingMenuBar
+  pendingMenuBar = undefined
+  menuBarInFlight = true
+  void shell.core.invoke("menu_bar_status", {
+    shown: next.shown,
+    waiting: next.waiting,
+    running: next.running,
+    epoch: ipcEpoch,
+    seq: next.seq,
+  })
+    .catch(() => undefined)
+    .finally(() => {
+      menuBarInFlight = false
+      flushMenuBarStatus()
+    })
+}
+
 /** What the desktop app's menu bar item shows: whether it shows at all, and the Sessions waiting on the operator and running. */
 export function menuBarStatus(shown: boolean, waiting: readonly MenuBarEntry[], running: readonly MenuBarEntry[]): void {
-  void shell?.core.invoke("menu_bar_status", { shown, waiting, running }).catch(() => undefined)
+  if (!shell) return
+  pendingMenuBar = {
+    shown,
+    waiting: [...waiting],
+    running: [...running],
+    seq: ++menuBarSeq,
+  }
+  flushMenuBarStatus()
 }
 
 /** Lets the desktop window's preview frame show a dev server on this computer; a browser needs nothing. */

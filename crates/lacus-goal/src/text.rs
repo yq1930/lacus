@@ -365,6 +365,22 @@ pub fn evaluate_again(branch: &str, after: u64) -> InputMessageData {
     )
 }
 
+pub fn evaluate_retry(branch: &str, after: u64) -> InputMessageData {
+    input(
+        vec![Block::new(
+            vec![
+                ("kind", "evaluate-again".to_owned()),
+                ("after", after.to_string()),
+                ("branch", branch.to_owned()),
+            ],
+            vec![
+                "The previous evaluation turn failed due to a transient error before finishing verification. Resume inspecting files and running checks, then end your reply with DONE:, CONTINUE:, or BLOCKED:.".to_owned(),
+            ],
+        )],
+        InputMode::Queue,
+    )
+}
+
 pub fn conclusion(
     branch: &str,
     evaluator: &str,

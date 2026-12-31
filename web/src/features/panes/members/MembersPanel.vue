@@ -81,33 +81,43 @@ function openMemberActivity(memberSessionId: string, force = false): void {
   }
 }
 
-function openWorkingMembers(): void {
+let active = true
+let needsMemberSync = false
+let needsReconnectSync = false
+
+function openWorkingMembers(forceNotReady = false): void {
+  if (!active) {
+    needsMemberSync = true
+    if (forceNotReady) needsReconnectSync = true
+    return
+  }
   for (const member of working.value) {
-    if (member.sessionId !== undefined) openMemberActivity(member.sessionId)
+    if (member.sessionId === undefined) continue
+    if (forceNotReady) {
+      const view = chat.views[member.sessionId]
+      if (view === undefined || view.status !== "ready") {
+        openedMembers.delete(member.sessionId)
+        openMemberActivity(member.sessionId, true)
+      }
+    } else {
+      openMemberActivity(member.sessionId)
+    }
   }
 }
 
-watch(working, openWorkingMembers, { immediate: true })
+watch(working, () => openWorkingMembers(false), { immediate: true })
 watch(() => connection.phase, (phase) => {
   if (phase !== "connected") return
-  for (const member of working.value) {
-    if (member.sessionId === undefined) continue
-    const view = chat.views[member.sessionId]
-    if (view === undefined || view.status !== "ready") {
-      openedMembers.delete(member.sessionId)
-      openMemberActivity(member.sessionId, true)
-    }
-  }
+  openWorkingMembers(true)
 })
 watch(() => props.sessionId, () => {
   openedMembers.clear()
   search.value = ""
-  openWorkingMembers()
+  openWorkingMembers(false)
 })
 const selected = computed(() => members.value.find((member) => member.requestId === panes.activeMember[props.sessionId]))
 const now = ref(Date.now())
 let ticker: ReturnType<typeof setInterval> | undefined
-let active = true
 function startTicker(): void {
   if (!active || ticker !== undefined || !members.value.some((member) => member.finish === undefined)) return
   ticker = setInterval(() => { now.value = Date.now() }, 1000)
@@ -123,7 +133,16 @@ watch(() => members.value.some((member) => member.finish === undefined), (runnin
   if (running) startTicker()
 }, { immediate: true })
 onMounted(() => { active = true; startTicker() })
-onActivated(() => { active = true; startTicker() })
+onActivated(() => {
+  active = true
+  startTicker()
+  if (needsMemberSync) {
+    const forceNotReady = needsReconnectSync
+    needsMemberSync = false
+    needsReconnectSync = false
+    openWorkingMembers(forceNotReady)
+  }
+})
 onDeactivated(() => { active = false; stopTicker() })
 onBeforeUnmount(() => { active = false; stopTicker() })
 

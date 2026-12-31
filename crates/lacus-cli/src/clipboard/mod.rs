@@ -455,6 +455,7 @@ pub async fn read() -> Result<Source> {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let program = if wayland { "wl-paste" } else { "xclip" };
     async fn capture(program: &str, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+        const CLIPBOARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let mut child = tokio::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -464,22 +465,34 @@ pub async fn read() -> Result<Source> {
             .spawn()
             .map_err(|error| format!("Cannot start {program}: {error}"))?;
         let mut bytes = Vec::new();
-        let result = child
-            .stdout
-            .take()
-            .expect("piped clipboard output")
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await;
-        if let Err(error) = result {
-            let _ = child.kill().await;
-            return Err(error.into());
+        let stdout = child.stdout.take().expect("piped clipboard output");
+        match tokio::time::timeout(
+            CLIPBOARD_TIMEOUT,
+            stdout.take(limit as u64 + 1).read_to_end(&mut bytes),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                let _ = child.kill().await;
+                return Err(error.into());
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(format!("{program} timed out reading the clipboard").into());
+            }
         }
         if bytes.len() > limit {
-            child.kill().await?;
+            let _ = child.kill().await;
             return Err("Clipboard content exceeds its size limit".into());
         }
-        let status = child.wait().await?;
+        let status = match tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait()).await {
+            Ok(result) => result?,
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(format!("{program} timed out reading the clipboard").into());
+            }
+        };
         if !status.success() {
             return Err(format!("{program} could not read the clipboard ({status})").into());
         }

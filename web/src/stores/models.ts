@@ -11,6 +11,7 @@ export type ProviderModels = { providerId: string; name: string; models: Provide
 export const useModelsStore = defineStore("models", () => {
   const providers = ref<ProviderModels[]>()
   const error = ref("")
+  const refreshedSeq = ref(0)
   /** The providers the account serves, which an untargeted request tries before the static ones. */
   const accountIds = shallowRef<ReadonlySet<string>>(new Set())
   let loading: Promise<void> | undefined
@@ -39,14 +40,14 @@ export const useModelsStore = defineStore("models", () => {
   function load(force = false, broadcast = force): Promise<void> {
     if (!force && loading !== undefined) return loading
     const seq = ++loadSeq
-    const current = loadProviders(seq, broadcast).finally(() => {
+    const current = loadProviders(seq, force, broadcast).finally(() => {
       if (loading === current) loading = undefined
     })
     loading = current
     return loading
   }
 
-  async function loadProviders(seq: number, broadcast: boolean): Promise<void> {
+  async function loadProviders(seq: number, force: boolean, broadcast: boolean): Promise<void> {
     const client = connection.client
     if (seq === loadSeq) error.value = ""
     const discovery = await Promise.allSettled([
@@ -82,6 +83,7 @@ export const useModelsStore = defineStore("models", () => {
     if (next.length === 0 && failure !== "" && providers.value !== undefined) return
     accountIds.value = new Set(managed!.map((provider) => provider.providerId))
     providers.value = next
+    if (force && failure === "") refreshedSeq.value++
     if (broadcast && failure === "") {
       try { channel?.postMessage("updated") } catch { /* ignore closed channel */ }
     }
@@ -179,5 +181,5 @@ export const useModelsStore = defineStore("models", () => {
     await client.call("provider.select", { providerId: model.providerId, modelId: model.modelId, ...(current ? { expectedVersion: current.version } : {}) }, readSelectedModel)
   }
 
-  return { providers, error, available, load, defaultFor, usable, unusable, fallback, nameOf, infoOf, priceOf, cheapestModel, setGlobalDefault }
+  return { providers, error, available, refreshedSeq, load, defaultFor, usable, unusable, fallback, nameOf, infoOf, priceOf, cheapestModel, setGlobalDefault }
 })

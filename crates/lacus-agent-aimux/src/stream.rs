@@ -260,6 +260,11 @@ pub(crate) fn convert(
                     if reason != ModelStopReason::MaxTokens && (!block_active.is_empty() || !calls.is_empty() || !ended_inputs.is_empty()) {
                         break Some(Err(error(AiMuxError::invalid_response_data("Model finished with incomplete blocks or tool calls"), &cancel)));
                     }
+                    let reason = if reason == ModelStopReason::EndTurn && !completed_calls.is_empty() {
+                        ModelStopReason::ToolUse
+                    } else {
+                        reason
+                    };
                     break Some(Ok((usage_chunk(usage), reason)));
                 }
                 StreamPart::Error { error: failure } => break Some(Err(error(failure, &cancel))),

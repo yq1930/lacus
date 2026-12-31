@@ -473,17 +473,13 @@ impl ProviderService {
             ));
         }
         let pending = if let Some((mut source, connection)) = admitted {
+            let mut bindings = self.startup.lock().unwrap();
             if let Some(previous) = current
                 .and_then(|model| model.metadata.as_ref())
                 .and_then(|metadata| metadata.startup.as_ref())
                 .and_then(|startup| startup.connection.as_ref())
                 && same_destination(previous, &source)
-                && !self
-                    .startup
-                    .lock()
-                    .unwrap()
-                    .connections
-                    .contains_key(&previous.id)
+                && !bindings.connections.contains_key(&previous.id)
             {
                 source.id = previous.id.clone();
                 model.provider_id = source.id.clone();
@@ -491,9 +487,7 @@ impl ProviderService {
             }
             let id = source.id.clone();
             startup.connection = Some(source.clone());
-            self.startup
-                .lock()
-                .unwrap()
+            bindings
                 .connections
                 .insert(id.clone(), Binding { source, connection });
             Some(id)
@@ -676,6 +670,7 @@ impl ProviderService {
                     .and_then(|model| model.metadata.as_ref())
                     .and_then(|metadata| metadata.startup.as_ref())
                     .and_then(|startup| startup.connection.as_ref())
+                && bindings.connections.contains_key(&source.id)
             {
                 bindings
                     .owners

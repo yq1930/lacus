@@ -1022,7 +1022,9 @@ fn summary_request(
     chunk: &str,
 ) -> ModelRequest {
     let mut config = input.request.config.clone().unwrap_or_default();
-    config.max_tokens = Some(input.model.output_tokens());
+    let allowance = input.model.output_tokens();
+    config.max_tokens = Some(allowance);
+    crate::context_policy::clamp_thinking_budget_to_max_tokens(&mut config, allowance);
     let text = summary_user_text(earlier, chunk);
     let mut request = ModelRequest::new(
         &input.request.provider_id,
@@ -1762,34 +1764,193 @@ fn build_pruned_compaction_supplement(
         }
     }
     let is_verify_cmd = |cmd: &str| -> bool {
-        let lower = cmd.to_ascii_lowercase();
-        [
-            "cargo test",
-            "cargo check",
-            "cargo clippy",
-            "cargo build",
-            "pytest",
-            "unittest",
-            "npm test",
-            "npm run test",
-            "npm run build",
-            "npm run typecheck",
-            "pnpm test",
-            "pnpm build",
-            "vitest",
-            "jest",
-            "go test",
-            "go build",
-            "tsc",
-            "vue-tsc",
-            "mypy",
-            "pyright",
-            "ruff",
-            "eslint",
-            "make test",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
+        let mut segments: Vec<(String, char)> = Vec::new();
+        let mut cur = String::new();
+        let mut chars = cmd.chars().peekable();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut has_errexit = false;
+        let mut has_pipefail = false;
+        while let Some(ch) = chars.next() {
+            if escaped {
+                cur.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && !in_single {
+                cur.push(ch);
+                escaped = true;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                cur.push(ch);
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                cur.push(ch);
+                continue;
+            }
+            if !in_single && !in_double {
+                match ch {
+                    '|' if chars.peek() == Some(&'|') => return false,
+                    '|' => {
+                        if chars.peek() == Some(&'&') {
+                            chars.next();
+                        }
+                        segments.push((std::mem::take(&mut cur), '|'));
+                        continue;
+                    }
+                    '&' if chars.peek() == Some(&'&') => {
+                        chars.next();
+                        segments.push((std::mem::take(&mut cur), '&'));
+                        continue;
+                    }
+                    '&' => {
+                        let prev = cur.chars().last();
+                        let next = chars.peek().copied();
+                        if !matches!(prev, Some('>' | '<')) && next != Some('>') {
+                            return false;
+                        }
+                    }
+                    ';' | '\n' => {
+                        segments.push((std::mem::take(&mut cur), ';'));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            cur.push(ch);
+        }
+        if !cur.trim().is_empty() {
+            segments.push((cur, '\0'));
+        }
+        let mut found_verify = false;
+        for (idx, (raw_seg, conn)) in segments.iter().enumerate() {
+            let seg = raw_seg.trim();
+            if seg.is_empty() || seg.starts_with('#') {
+                continue;
+            }
+            let lower = seg.to_ascii_lowercase();
+            let tokens: Vec<&str> = lower.split_whitespace().collect();
+            if tokens.first().copied() == Some("set") {
+                for (i, tok) in tokens.iter().enumerate().skip(1) {
+                    if let Some(flags) = tok.strip_prefix('-')
+                        && !flags.starts_with('-')
+                    {
+                        if flags.contains('e') {
+                            has_errexit = true;
+                        }
+                        if flags.contains('o') {
+                            if let Some(&opt) = tokens.get(i + 1) {
+                                if opt == "errexit" {
+                                    has_errexit = true;
+                                } else if opt == "pipefail" {
+                                    has_pipefail = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Strip leading env assignments and simple wrappers (`env`, `timeout`, `time`, `command`, `nice`).
+            let mut pos = 0usize;
+            while pos < tokens.len() {
+                let tok = tokens[pos];
+                let base = tok.rsplit('/').next().unwrap_or(tok);
+                if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+                    pos += 1;
+                } else if matches!(base, "env" | "command" | "time" | "nice") {
+                    pos += 1;
+                } else if base == "timeout" {
+                    pos += 1;
+                    while pos < tokens.len() && tokens[pos].starts_with('-') {
+                        pos += 1;
+                    }
+                    if pos < tokens.len() {
+                        pos += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let Some(&head) = tokens.get(pos) else {
+                continue;
+            };
+            let base = head.rsplit('/').next().unwrap_or(head);
+            if matches!(
+                base,
+                "echo" | "printf" | "grep" | "rg" | "ag" | "fd" | "find" | "cat" | "head"
+                    | "tail" | "sed" | "awk" | "git" | "ls" | "wc" | "which" | "type"
+            ) {
+                continue;
+            }
+            let rest = &tokens[pos + 1..];
+            let seg_is_verify = match base {
+                "cargo" => rest.iter().any(|t| matches!(*t, "test" | "check" | "clippy" | "build")),
+                "pytest" | "vitest" | "jest" | "tsc" | "vue-tsc" | "mypy" | "pyright"
+                | "ruff" | "eslint" => true,
+                "go" => rest.first().is_some_and(|t| matches!(*t, "test" | "build" | "vet")),
+                "npm" | "pnpm" | "yarn" | "bun" => {
+                    rest.iter().any(|t| matches!(*t, "test" | "build" | "typecheck" | "lint" | "check"))
+                }
+                "python" | "python3" | "uv" => {
+                    rest.iter().any(|t| matches!(*t, "pytest" | "unittest"))
+                }
+                "make" => rest.iter().any(|t| matches!(*t, "test" | "check" | "build")),
+                _ => false,
+            };
+            if seg_is_verify {
+                if *conn == '|' && !has_pipefail {
+                    return false;
+                }
+                if *conn == ';'
+                    && !has_errexit
+                    && segments[idx + 1..]
+                        .iter()
+                        .any(|(s, _)| !s.trim().is_empty() && !s.trim().starts_with('#'))
+                {
+                    return false;
+                }
+                found_verify = true;
+            }
+        }
+        found_verify
+    };
+    let is_zero_test_output = |output: &str| -> bool {
+        let lower = output.to_ascii_lowercase();
+        let cargo_has_pass = lower.lines().any(|line| {
+            line.split_once("test result: ok.")
+                .and_then(|(_, rest)| rest.split_once(" passed;"))
+                .and_then(|(count, _)| count.split_whitespace().last())
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+        });
+        let node_has_pass = lower.lines().any(|line| {
+            line.trim()
+                .strip_prefix("# pass ")
+                .and_then(|rest| rest.trim().parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+        });
+        if cargo_has_pass || node_has_pass {
+            return false;
+        }
+        lower.contains("running 0 tests")
+            || lower.lines().any(|line| line.trim() == "# pass 0")
+            || lower.contains("collected 0 items")
+            || lower.contains("no tests ran")
+            || lower.contains("no test files found")
+            || lower.contains("no tests found")
+            || lower.contains("ran 0 tests")
+            || lower.match_indices("0 tests run").any(|(idx, _)| {
+                !lower[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_digit())
+            })
     };
     let mut lines = Vec::new();
     let mut used = 0usize;
@@ -1901,6 +2062,7 @@ fn build_pruned_compaction_supplement(
                 .or_else(|| input.get("cmd"))
                 .and_then(serde_json::Value::as_str)
             && is_verify_cmd(cmd)
+            && !is_zero_test_output(&raw)
         {
             let compact_cmd: String = cmd.trim().chars().take(120).collect();
             let last_line: String = raw

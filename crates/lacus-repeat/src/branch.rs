@@ -29,8 +29,10 @@ const KEYS: &[&str] = &[
     "branch/start",
     "session/forked",
     "input/message",
+    "input/applied",
     "input/consumed",
     "input/deleted",
+    "stop/interrupt",
     "turn/start",
     "turn/end",
 ];

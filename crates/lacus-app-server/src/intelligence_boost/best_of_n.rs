@@ -913,6 +913,12 @@ impl EvaluateCandidatesHandler {
                 "Refused to merge winner branch `{winner}`: it is already the currently checked-out branch."
             ));
         }
+        let ahead = git_commit_count(&repo_root, "HEAD", &winner).await;
+        if ahead == 0 {
+            return err_result(format!(
+                "Refused to merge winner branch `{winner}`: it has 0 commits ahead of HEAD (nothing to merge; no candidate branches were deleted)."
+            ));
+        }
         let leader_rel_prefix = tokio::fs::canonicalize(&self.cwd)
             .await
             .ok()

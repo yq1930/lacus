@@ -492,10 +492,9 @@ export const useChatStore = defineStore("chat", () => {
         && useConnectionStore().supports("session.history.stateBefore")
         ? openWindow(channel, seq)
         : loadHistory(channel, MAIN_BRANCH, seq)
-      const [methods, main, permission] = await Promise.all([
+      const [methods, main] = await Promise.all([
         sessionMethods(view.sessionId),
         mainRequest,
-        sessionPermission(view.sessionId),
       ])
       if (!current()) return
       view.methods = methods
@@ -509,6 +508,15 @@ export const useChatStore = defineStore("chat", () => {
         return
       }
       if (view.status !== "closed") {
+        // Fetch permission strictly after main history finishes so any
+        // `permission-changed` at `sequence <= projection.cursor` is already
+        // reflected here, and newer changes replay via `channel.queued`.
+        const permission = await sessionPermission(view.sessionId)
+        if (!current()) return
+        if (channel.view.status === "closed") {
+          flush(channel)
+          return
+        }
         mainSyncedRef.value = true
         view.permission = permission
         view.status = "ready"

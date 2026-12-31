@@ -45,6 +45,8 @@ pub enum EventContent {
     InputApplied(InputAppliedData),
     /// InputQueue dropped a held input, on withdrawal.
     InputDeleted(InputDeletedData),
+    /// A turn or starting queued input was interrupted by stop.
+    StopInterrupt(lacus_agent_types::StopInterruptData),
     TurnEnd(TurnEndData),
     /// A command moved from the `exec` call to the background.
     ExecStarted(ExecStartedData),
@@ -141,6 +143,9 @@ impl<'de> Deserialize<'de> for Event {
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("input", "deleted") => EventContent::InputDeleted(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
+            ("stop", "interrupt") => EventContent::StopInterrupt(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("turn", "end") => EventContent::TurnEnd(

@@ -4,7 +4,7 @@
 
 use crate::{Desktop, window::shows_workspace};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -19,6 +19,7 @@ pub struct KeepAwake(Mutex<AwakeState>);
 #[derive(Default)]
 struct AwakeState {
     active_windows: HashSet<String>,
+    window_seq: HashMap<String, (Option<String>, u64)>,
     child: Option<Child>,
     starting: bool,
 }
@@ -57,9 +58,27 @@ fn stop_caffeinate(mut child: Child) {
 impl KeepAwake {
     /// Holds the assertion while any window is active. `caffeinate -w` also
     /// lets it go when Lacus exits without releasing it.
-    pub async fn set_window(&self, label: String, active: bool) -> io::Result<()> {
+    pub async fn set_window(
+        &self,
+        label: String,
+        active: bool,
+        epoch: Option<String>,
+        seq: Option<u64>,
+    ) -> io::Result<()> {
         let (start, stopped, starting) = {
             let mut state = self.0.lock().unwrap();
+            if let (Some(epoch), Some(seq)) = (epoch, seq) {
+                let entry = state.window_seq.entry(label.clone()).or_default();
+                if entry.0.as_ref() == Some(&epoch) {
+                    if seq <= entry.1 {
+                        return Ok(());
+                    }
+                    entry.1 = seq;
+                } else {
+                    entry.0 = Some(epoch);
+                    entry.1 = seq;
+                }
+            }
             if let Some(child) = state.child.as_mut()
                 && matches!(child.try_wait(), Ok(Some(_)))
             {
@@ -130,6 +149,7 @@ impl KeepAwake {
         let child = {
             let mut state = self.0.lock().unwrap();
             state.active_windows.remove(label);
+            state.window_seq.remove(label);
             if state.active_windows.is_empty() {
                 state.child.take()
             } else {
@@ -184,6 +204,8 @@ pub async fn keep_awake(
     window: WebviewWindow,
     state: State<'_, Arc<Desktop>>,
     active: bool,
+    epoch: Option<String>,
+    seq: Option<u64>,
 ) -> Result<(), String> {
     let url = window.url().map_err(|error| error.to_string())?;
     if !shows_workspace(window.label()) || !state.service.in_workspace(&url) {
@@ -191,7 +213,7 @@ pub async fn keep_awake(
     }
     state
         .awake
-        .set_window(window.label().to_owned(), active)
+        .set_window(window.label().to_owned(), active, epoch, seq)
         .await
         .map_err(|error| error.to_string())
 }

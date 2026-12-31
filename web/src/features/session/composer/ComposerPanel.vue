@@ -1579,7 +1579,9 @@ async function cycleMode(): Promise<void> {
   const current = workMode.value === undefined ? -1 : modes.indexOf(workMode.value)
   const next = modes[(current + 1) % modes.length]!
   await onMode(next)
-  if (error.value === "") announcement.value = t("composer.mode.switched", { mode: t(`composer.mode.${next}`) })
+  if (error.value === "" && workMode.value === next) {
+    announcement.value = t("composer.mode.switched", { mode: t(`composer.mode.${next}`) })
+  }
 }
 
 async function runMenuEntry(entry: MenuEntry): Promise<void> {

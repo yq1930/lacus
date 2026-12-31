@@ -153,6 +153,7 @@ struct Prompt {
     uploading: CancellationToken,
     cancel_uncertain: bool,
     consumed: HashMap<String, String>,
+    applied: HashSet<String>,
     ended: HashMap<String, TurnOutcome>,
     max_tokens: HashSet<String>,
     deleted: HashSet<String>,
@@ -164,6 +165,7 @@ impl Prompt {
         if self.turn.is_none() {
             self.turn = self.consumed.remove(&input);
         }
+        self.applied.retain(|id| id == &input && self.turn.is_none());
         self.input = Some(input);
         self.consumed.clear();
         let outcome = self.turn.as_ref().and_then(|turn| self.ended.remove(turn));
@@ -783,6 +785,7 @@ impl Gateway {
                     uploading: uploading.clone(),
                     cancel_uncertain: false,
                     consumed: HashMap::new(),
+                    applied: HashSet::new(),
                     ended: HashMap::new(),
                     max_tokens: HashSet::new(),
                     deleted: HashSet::new(),
@@ -2081,14 +2084,37 @@ impl Gateway {
                         .silent_inputs
                         .insert(notice.event.id.clone());
                 }
+                EventContent::InputApplied(data)
+                    if prompt.input.is_none()
+                        || prompt.input.as_deref() == Some(&data.input_id) =>
+                {
+                    if prompt.turn.is_none() {
+                        prompt.applied.insert(data.input_id.clone());
+                    }
+                }
                 EventContent::InputConsumed(data)
                     if prompt.input.as_deref() == Some(&data.input_id) =>
                 {
+                    prompt.applied.remove(&data.input_id);
                     prompt.turn.clone_from(&session.projection.turn)
                 }
                 EventContent::InputConsumed(data) if prompt.input.is_none() => {
+                    prompt.applied.remove(&data.input_id);
                     if let Some(turn) = &session.projection.turn {
                         prompt.consumed.insert(data.input_id.clone(), turn.clone());
+                    }
+                }
+                EventContent::StopInterrupt(_) => {
+                    if let Some(input) = prompt.input.as_deref() {
+                        if prompt.turn.is_none() && prompt.applied.remove(input) {
+                            finish = Some(Ok(json!({"stopReason":"cancelled"})));
+                        }
+                    } else {
+                        for id in prompt.applied.drain() {
+                            if !prompt.consumed.contains_key(&id) {
+                                prompt.deleted.insert(id);
+                            }
+                        }
                     }
                 }
                 EventContent::InputDeleted(data)

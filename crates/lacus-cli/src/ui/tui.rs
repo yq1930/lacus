@@ -1178,7 +1178,10 @@ fn overlay_panel_rows(terminal_rows: usize, composer_rows: usize) -> usize {
 const HISTORY_WINDOW: usize = 100;
 
 enum ClipboardRead {
-    Native(std::sync::mpsc::Receiver<crate::Result<crate::clipboard::Source>>),
+    Native(
+        std::sync::mpsc::Receiver<crate::Result<crate::clipboard::Source>>,
+        Instant,
+    ),
     Terminal(crate::clipboard::terminal::Read),
 }
 
@@ -1736,11 +1739,17 @@ impl App {
         if self.composer.mention_tick() {
             changed = true;
         }
+        const NATIVE_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(6);
         let finished = match &self.clipboard {
-            Some(ClipboardRead::Native(read)) => match read.try_recv() {
+            Some(ClipboardRead::Native(read, started_at)) => match read.try_recv() {
                 Ok(result) => Some(result),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     Some(Err("clipboard read failed".into()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                    if now.saturating_duration_since(*started_at) >= NATIVE_CLIPBOARD_TIMEOUT =>
+                {
+                    Some(Err("clipboard read timed out".into()))
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => None,
             },
@@ -2805,7 +2814,7 @@ impl App {
             });
         match started {
             Ok(_) => {
-                self.clipboard = Some(ClipboardRead::Native(receive));
+                self.clipboard = Some(ClipboardRead::Native(receive, Instant::now()));
                 self.set_notice(t("Reading clipboard…"));
             }
             Err(error) => {
@@ -7146,7 +7155,7 @@ mod tests {
         assert_eq!(app.composer.text(), "@first.txt ");
 
         let (send, receive) = std::sync::mpsc::channel();
-        app.clipboard = Some(ClipboardRead::Native(receive));
+        app.clipboard = Some(ClipboardRead::Native(receive, Instant::now()));
         typed(&mut app, "compare with @second");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.composer.text(), "@first.txt compare with @second.txt ");
@@ -10022,7 +10031,7 @@ mod tests {
                         receive: image_receive,
                     });
                 } else {
-                    app.clipboard = Some(ClipboardRead::Native(clipboard_receive));
+                    app.clipboard = Some(ClipboardRead::Native(clipboard_receive, Instant::now()));
                 }
                 typed(&mut app, "look");
                 for key in [
@@ -10646,7 +10655,7 @@ mod tests {
         wide_png(&image, 4096);
         let (mut app, _home) = image_app(work.path());
         let (send, receive) = std::sync::mpsc::channel();
-        app.clipboard = Some(ClipboardRead::Native(receive));
+        app.clipboard = Some(ClipboardRead::Native(receive, Instant::now()));
         app.handle(InputEvent::Paste(image.display().to_string()));
         assert_eq!(
             app.notice.as_ref().map(|(text, _)| text.as_str()),

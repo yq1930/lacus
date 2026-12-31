@@ -1012,7 +1012,10 @@ struct BranchRecord {
     /// cross-member edit overlap warnings.
     member_edited_files: BTreeMap<String, BTreeSet<String>>,
     /// Optional per-request role / reasoningEffort hints keyed by `call_id`.
-    pending_request_hints: BTreeMap<String, RequestHints>,
+    /// Model role / reasoning effort hints from `agent(action: "request")` calls
+    /// awaiting delivery, keyed by `(request_id, call_id)` so reused `call_id`s
+    /// across turns cannot bleed stale hints into later delegations.
+    pending_request_hints: BTreeMap<(String, String), RequestHints>,
 }
 /// A delivered or delivering request, until its `result` is written.
 struct Request {
@@ -1193,7 +1196,7 @@ impl CollaborationSession {
             agent_id,
             session_id,
         };
-        let (kind, action) = match input {
+        let (kind, action, hint_key) = match input {
             Input::List {} => return Ok(self.list(&cancel).await),
             Input::Models {} => return self.models(&cancel).await,
             Input::Inspect { agent_id } => return Ok(self.inspect(&agent_id, &cancel).await),
@@ -1282,7 +1285,8 @@ impl CollaborationSession {
                         ));
                     }
                 };
-                if role.is_some() || reasoning_effort.is_some() {
+                let hint_key = if role.is_some() || reasoning_effort.is_some() {
+                    let key = (request_id.clone(), call_id.clone());
                     if let Some(branch) = self
                         .state
                         .lock()
@@ -1291,14 +1295,17 @@ impl CollaborationSession {
                         .get_mut(&context.branch_id)
                     {
                         branch.pending_request_hints.insert(
-                            call_id.clone(),
+                            key.clone(),
                             RequestHints {
                                 role,
                                 reasoning_effort,
                             },
                         );
                     }
-                }
+                    Some(key)
+                } else {
+                    None
+                };
                 (
                     EventKind::CollaborationRequest(CollaborationRequestData {
                         turn_id,
@@ -1309,6 +1316,7 @@ impl CollaborationSession {
                         isolation,
                     }),
                     "request",
+                    hint_key,
                 )
             }
             Input::Cancel {
@@ -1317,6 +1325,7 @@ impl CollaborationSession {
             } => (
                 EventKind::CollaborationCancel(peer(agent_id, session_id)),
                 "cancel",
+                None,
             ),
             Input::Close {
                 agent_id,
@@ -1324,6 +1333,7 @@ impl CollaborationSession {
             } => (
                 EventKind::CollaborationClose(peer(agent_id, session_id)),
                 "close",
+                None,
             ),
             Input::Message {
                 agent_id,
@@ -1341,7 +1351,27 @@ impl CollaborationSession {
                     content,
                 }),
                 "message",
+                None,
             ),
+        };
+        struct HintCleanup<'a> {
+            state: &'a Mutex<State>,
+            branch_id: &'a str,
+            key: Option<(String, String)>,
+        }
+        impl Drop for HintCleanup<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.key.take()
+                    && let Some(branch) = self.state.lock().unwrap().branches.get_mut(self.branch_id)
+                {
+                    branch.pending_request_hints.remove(&key);
+                }
+            }
+        }
+        let _hint_cleanup = HintCleanup {
+            state: &self.state,
+            branch_id: &context.branch_id,
+            key: hint_key,
         };
         let mode = match &kind {
             EventKind::CollaborationMessage(data) => Some(data.mode),
@@ -2214,13 +2244,14 @@ impl CollaborationSession {
         permission: Option<PermissionPolicy>,
     ) -> Result<CollaborationDelivery, Failure> {
         let sender = self.sender()?;
+        let hint_key = (data.request_id.clone(), data.call_id.clone());
         let hints = self
             .state
             .lock()
             .unwrap()
             .branches
             .get_mut(branch_id)
-            .and_then(|branch| branch.pending_request_hints.remove(&data.call_id));
+            .and_then(|branch| branch.pending_request_hints.remove(&hint_key));
         let (mut peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
                 self.collaboration

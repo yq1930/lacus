@@ -1109,6 +1109,7 @@ fn lex(script: &str) -> Vec<Simple> {
     };
     let mut chars = script.chars().peekable();
     let (mut single, mut double) = (false, false);
+    let mut param_depth = 0u32;
     while let Some(c) = chars.next() {
         if single {
             if c == '\'' {
@@ -1131,6 +1132,17 @@ fn lex(script: &str) -> Vec<Simple> {
             continue;
         }
         match c {
+            '$' if chars.peek() == Some(&'{') => {
+                param_depth += 1;
+                lexer.push('$');
+                if let Some(brace) = chars.next() {
+                    lexer.push(brace);
+                }
+            }
+            '}' if param_depth > 0 => {
+                param_depth -= 1;
+                lexer.push('}');
+            }
             '\'' => {
                 single = true;
                 lexer.started = true;
@@ -1145,6 +1157,11 @@ fn lex(script: &str) -> Vec<Simple> {
                 }
             }
             ' ' | '\t' => lexer.end_word(),
+            '#' if !lexer.started && lexer.redirect.is_none() && param_depth == 0 => {
+                while !matches!(chars.peek(), None | Some('\n' | '\r')) {
+                    chars.next();
+                }
+            }
             '>' => {
                 if lexer.started && lexer.word.chars().all(|c| c.is_ascii_digit()) {
                     lexer.word.clear();
@@ -1249,6 +1266,59 @@ fn lex(script: &str) -> Vec<Simple> {
     simple
 }
 
+/// Parses an unquoted heredoc delimiter immediately after `<<` (excluding `<<<`).
+/// Returns `Some((delimiter, next_index))` when the heredoc body undergoes
+/// command substitution in POSIX shell, or `None` when quoted or malformed.
+fn parse_unquoted_heredoc(chars: &[char], after_ltlt: usize) -> Option<(String, usize)> {
+    let mut index = after_ltlt;
+    if chars.get(index) == Some(&'-') {
+        index += 1;
+    }
+    while matches!(chars.get(index), Some(' ' | '\t')) {
+        index += 1;
+    }
+    let start = index;
+    let mut delim = String::new();
+    while let Some(&c) = chars.get(index) {
+        if matches!(
+            c,
+            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+        ) {
+            break;
+        }
+        if matches!(c, '\'' | '"' | '\\') {
+            return None;
+        }
+        delim.push(c);
+        index += 1;
+    }
+    if index > start && !delim.is_empty() {
+        Some((delim, index))
+    } else {
+        None
+    }
+}
+
+/// Checks whether the line starting at `index` matches the active heredoc
+/// delimiter (ignoring optional leading tabs and trailing `\r`). Returns the
+/// index immediately after the line's newline (or `chars.len()`).
+fn match_heredoc_end(chars: &[char], index: usize, delim: &str) -> Option<usize> {
+    let mut end = index;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    let mut slice = &chars[index..end];
+    if slice.last() == Some(&'\r') {
+        slice = &slice[..slice.len() - 1];
+    }
+    let trimmed: String = slice.iter().skip_while(|&&c| c == '\t').collect();
+    if trimmed == delim {
+        Some((end + 1).min(chars.len()))
+    } else {
+        None
+    }
+}
+
 /// The bodies of `$(…)` and backquote substitutions outside single quotes,
 /// which run even inside double quotes; `None` when a substitution or a
 /// quote inside one is unclosed.
@@ -1256,16 +1326,61 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
     let chars: Vec<char> = script.chars().collect();
     let mut bodies = Vec::new();
     let (mut index, mut single, mut double) = (0, false, false);
+    let mut at_word_start = true;
+    let mut param_depth = 0u32;
+    let mut pending_heredocs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut active_heredoc: Option<String> = None;
+    let mut at_line_start = true;
     while index < chars.len() {
+        if let Some(delim) = active_heredoc.as_deref() {
+            if at_line_start
+                && let Some(next_index) = match_heredoc_end(&chars, index, delim)
+            {
+                active_heredoc = pending_heredocs.pop_front();
+                index = next_index;
+                at_line_start = true;
+                at_word_start = true;
+                continue;
+            }
+            let c = chars[index];
+            at_line_start = c == '\n';
+            match c {
+                '\\' => {
+                    if index + 1 >= chars.len() {
+                        return None;
+                    }
+                    if chars[index + 1] == '\n' {
+                        at_line_start = true;
+                    }
+                    index += 2;
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (body, end) = scan_substitution(&chars, index + 2)?;
+                    bodies.push(body);
+                    index = end;
+                    at_line_start = false;
+                }
+                '`' => {
+                    let (body, end) = scan_backtick(&chars, index + 1)?;
+                    bodies.push(body);
+                    index = end;
+                    at_line_start = false;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
         let c = chars[index];
         if single {
             if c == '\'' {
                 single = false;
             }
+            at_word_start = false;
             index += 1;
             continue;
         }
         if double {
+            at_word_start = false;
             match c {
                 '\\' => {
                     if index + 1 >= chars.len() {
@@ -1292,28 +1407,73 @@ fn substitutions(script: &str) -> Option<Vec<String>> {
             continue;
         }
         match c {
+            '#' if at_word_start && param_depth == 0 => {
+                while index < chars.len() && !matches!(chars[index], '\n' | '\r') {
+                    index += 1;
+                }
+            }
+            '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
+                if let Some((delim, next_index)) = parse_unquoted_heredoc(&chars, index + 2) {
+                    pending_heredocs.push_back(delim);
+                    index = next_index;
+                    at_word_start = false;
+                } else {
+                    at_word_start = true;
+                    index += 2;
+                }
+            }
+            '\n' => {
+                at_word_start = true;
+                index += 1;
+                if active_heredoc.is_none() && !pending_heredocs.is_empty() {
+                    active_heredoc = pending_heredocs.pop_front();
+                    at_line_start = true;
+                }
+            }
+            ' ' | '\t' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => {
+                at_word_start = true;
+                index += 1;
+            }
+            '$' if chars.get(index + 1) == Some(&'{') => {
+                param_depth += 1;
+                at_word_start = false;
+                index += 2;
+            }
+            '}' if param_depth > 0 => {
+                param_depth -= 1;
+                at_word_start = false;
+                index += 1;
+            }
             '\'' => {
                 single = true;
+                at_word_start = false;
                 index += 1;
             }
             '"' => {
                 double = true;
+                at_word_start = false;
                 index += 1;
             }
             '\\' => {
+                at_word_start = false;
                 index = (index + 2).min(chars.len());
             }
             '$' if chars.get(index + 1) == Some(&'(') => {
+                at_word_start = false;
                 let (body, end) = scan_substitution(&chars, index + 2)?;
                 bodies.push(body);
                 index = end;
             }
             '`' => {
+                at_word_start = false;
                 let (body, end) = scan_backtick(&chars, index + 1)?;
                 bodies.push(body);
                 index = end;
             }
-            _ => index += 1,
+            _ => {
+                at_word_start = false;
+                index += 1;
+            }
         }
     }
     Some(bodies)
@@ -1326,16 +1486,59 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
     let mut index = start;
     let mut depth = 1u32;
     let (mut single, mut double) = (false, false);
+    let mut at_word_start = true;
+    let mut param_depth = 0u32;
+    let mut pending_heredocs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut active_heredoc: Option<String> = None;
+    let mut at_line_start = true;
     while index < chars.len() {
+        if let Some(delim) = active_heredoc.as_deref() {
+            if at_line_start
+                && let Some(next_index) = match_heredoc_end(chars, index, delim)
+            {
+                active_heredoc = pending_heredocs.pop_front();
+                index = next_index;
+                at_line_start = true;
+                at_word_start = true;
+                continue;
+            }
+            let c = chars[index];
+            at_line_start = c == '\n';
+            match c {
+                '\\' => {
+                    if index + 1 >= chars.len() {
+                        return None;
+                    }
+                    if chars[index + 1] == '\n' {
+                        at_line_start = true;
+                    }
+                    index += 2;
+                }
+                '$' if chars.get(index + 1) == Some(&'(') => {
+                    let (_, end) = scan_substitution(chars, index + 2)?;
+                    index = end;
+                    at_line_start = false;
+                }
+                '`' => {
+                    let (_, end) = scan_backtick(chars, index + 1)?;
+                    index = end;
+                    at_line_start = false;
+                }
+                _ => index += 1,
+            }
+            continue;
+        }
         let c = chars[index];
         if single {
             if c == '\'' {
                 single = false;
             }
+            at_word_start = false;
             index += 1;
             continue;
         }
         if double {
+            at_word_start = false;
             match c {
                 '\\' => {
                     if index + 1 >= chars.len() {
@@ -1360,30 +1563,69 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
             continue;
         }
         match c {
+            '#' if at_word_start && param_depth == 0 => {
+                while index < chars.len() && !matches!(chars[index], '\n' | '\r') {
+                    index += 1;
+                }
+            }
+            '<' if chars.get(index + 1) == Some(&'<') && chars.get(index + 2) != Some(&'<') => {
+                if let Some((delim, next_index)) = parse_unquoted_heredoc(chars, index + 2) {
+                    pending_heredocs.push_back(delim);
+                    index = next_index;
+                    at_word_start = false;
+                } else {
+                    at_word_start = true;
+                    index += 2;
+                }
+            }
+            '\n' => {
+                at_word_start = true;
+                index += 1;
+                if active_heredoc.is_none() && !pending_heredocs.is_empty() {
+                    active_heredoc = pending_heredocs.pop_front();
+                    at_line_start = true;
+                }
+            }
             '\\' => {
                 if index + 1 >= chars.len() {
                     return None;
                 }
+                at_word_start = false;
                 index += 2;
+            }
+            '$' if chars.get(index + 1) == Some(&'{') => {
+                param_depth += 1;
+                at_word_start = false;
+                index += 2;
+            }
+            '}' if param_depth > 0 => {
+                param_depth -= 1;
+                at_word_start = false;
+                index += 1;
             }
             '\'' => {
                 single = true;
+                at_word_start = false;
                 index += 1;
             }
             '"' => {
                 double = true;
+                at_word_start = false;
                 index += 1;
             }
             '$' if chars.get(index + 1) == Some(&'(') => {
+                at_word_start = false;
                 let (_, end) = scan_substitution(chars, index + 2)?;
                 index = end;
             }
             '`' => {
+                at_word_start = false;
                 let (_, end) = scan_backtick(chars, index + 1)?;
                 index = end;
             }
             '(' => {
                 depth += 1;
+                at_word_start = true;
                 index += 1;
             }
             ')' => {
@@ -1392,9 +1634,17 @@ fn scan_substitution(chars: &[char], start: usize) -> Option<(String, usize)> {
                     let body = chars[start..index].iter().collect();
                     return Some((body, index + 1));
                 }
+                at_word_start = true;
                 index += 1;
             }
-            _ => index += 1,
+            ' ' | '\t' | '\r' | ';' | '&' | '|' | '<' | '>' => {
+                at_word_start = true;
+                index += 1;
+            }
+            _ => {
+                at_word_start = false;
+                index += 1;
+            }
         }
     }
     None

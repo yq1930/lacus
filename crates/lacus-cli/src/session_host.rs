@@ -729,6 +729,7 @@ impl Worker {
             Some(created.model),
             SwitchKind::New,
             attached_session,
+            false,
         )
         .await
     }
@@ -790,6 +791,7 @@ impl Worker {
                     Some(created.model),
                     SwitchKind::New,
                     attached_session,
+                    false,
                 )
                 .await
             }
@@ -806,21 +808,8 @@ impl Worker {
         model: Option<ModelId>,
         kind: SwitchKind,
         attached_session: String,
+        invalidate_on_attach: bool,
     ) -> crate::Result<()> {
-        if let (SwitchKind::Resumed, Some(preset)) = (kind, self.options.permission)
-            && self.client.supports(&permission::PRESET_METHODS)
-            && let Err(error) = permission::select(&mut self.client, &session_id, preset).await
-        {
-            self.send(Update::Notice(format!(
-                "The permission preset was not applied: {error}"
-            )));
-        }
-        if !attached_session.is_empty() && attached_session != session_id {
-            self.client
-                .rpc("session.detach", json!({"sessionId": attached_session}))
-                .await?;
-            self.ui_id = None;
-        }
         let attached: Attached = self
             .client
             .typed("session.attach", json!({"sessionId": session_id}))
@@ -832,6 +821,25 @@ impl Worker {
             Some(model) => model,
             None => self.model_of(&session_id).await?,
         };
+        if invalidate_on_attach {
+            self.stop_detached_shell().await;
+            let _ = self.invalidate_projection();
+        }
+        if !attached_session.is_empty() && attached_session != session_id {
+            let _ = self
+                .client
+                .rpc("session.detach", json!({"sessionId": attached_session}))
+                .await;
+            self.ui_id = None;
+        }
+        if let (SwitchKind::Resumed, Some(preset)) = (kind, self.options.permission)
+            && self.client.supports(&permission::PRESET_METHODS)
+            && let Err(error) = permission::select(&mut self.client, &session_id, preset).await
+        {
+            self.send(Update::Notice(format!(
+                "The permission preset was not applied: {error}"
+            )));
+        }
         let configuration = Configuration {
             provider_id: model.provider_id.clone(),
             model_id: model.model_id.clone(),
@@ -949,9 +957,13 @@ impl Worker {
     }
 
     async fn attach(&mut self, session_id: String, kind: SwitchKind) -> crate::Result<()> {
-        self.stop_detached_shell().await;
-        let attached_session = self.invalidate_projection();
-        self.enter(session_id, None, kind, attached_session).await
+        let attached_session = if !self.session_id.is_empty() {
+            self.session_id.clone()
+        } else {
+            self.parked.clone()
+        };
+        self.enter(session_id, None, kind, attached_session, true)
+            .await
     }
 
     async fn suggestion_offered(&mut self) -> bool {
@@ -1176,7 +1188,12 @@ impl Worker {
                     )
                     .await;
                 match forked {
-                    Ok(forked) => self.attach(forked.session_id, SwitchKind::Forked).await?,
+                    Ok(forked) => {
+                        if let Err(error) = self.attach(forked.session_id, SwitchKind::Forked).await
+                        {
+                            self.send(Update::Notice(error.to_string()));
+                        }
+                    }
                     Err(error) => self.send(Update::Notice(error.to_string())),
                 }
             }
@@ -1292,7 +1309,9 @@ impl Worker {
                 }
             }
             Command::Resume(session_id) => {
-                self.attach(session_id, SwitchKind::Resumed).await?;
+                if let Err(error) = self.attach(session_id, SwitchKind::Resumed).await {
+                    self.send(Update::Notice(error.to_string()));
+                }
             }
             Command::ListSessions {
                 id,

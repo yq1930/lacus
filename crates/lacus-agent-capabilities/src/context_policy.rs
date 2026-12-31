@@ -2127,6 +2127,58 @@ impl ContextPolicy {
                     })
                     .collect();
                 ids.extend(prune.pruned_tool_uses.iter().map(|(_, id)| id.clone()));
+                if !ids.is_empty() {
+                    let mut live_call_ids = HashSet::new();
+                    for (idx, entry) in view.history.iter().enumerate() {
+                        if entry.tool_context
+                            || entry.message.role != Role::ToolResult
+                            || prune.pruned_calls.contains(&entry.id)
+                        {
+                            continue;
+                        }
+                        if let MessageContent::Parts(parts) = &entry.message.content {
+                            for part in parts {
+                                if let MessagePart::ToolResult { tool_use_id, .. } = part {
+                                    let use_pruned = view.history[..idx]
+                                        .iter()
+                                        .rev()
+                                        .find_map(|prev| {
+                                            if prev.tool_context
+                                                || prev.message.role != Role::Assistant
+                                            {
+                                                return None;
+                                            }
+                                            let MessageContent::Parts(prev_parts) =
+                                                &prev.message.content
+                                            else {
+                                                return None;
+                                            };
+                                            prev_parts
+                                                .iter()
+                                                .any(|p| {
+                                                    matches!(
+                                                        p,
+                                                        MessagePart::ToolUse { id, .. }
+                                                            if id == tool_use_id
+                                                    )
+                                                })
+                                                .then(|| {
+                                                    prune.pruned_tool_uses.contains(&(
+                                                        prev.id.clone(),
+                                                        tool_use_id.clone(),
+                                                    ))
+                                                })
+                                        })
+                                        .unwrap_or(false);
+                                    if !use_pruned {
+                                        live_call_ids.insert(tool_use_id.as_str());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ids.retain(|id| !live_call_ids.contains(id.as_str()));
+                }
                 ids
             } else {
                 Vec::new()
@@ -3596,6 +3648,34 @@ fn strip_max_tokens_escalated(request: Arc<ModelRequest>) -> (Arc<ModelRequest>,
     (Arc::new(request), true)
 }
 
+/// Keeps explicit thinking `budget_tokens` strictly below `max_tokens` when
+/// Lacus clamps output allowance, preventing Bedrock Converse HTTP 400 errors
+/// and Anthropic context-window overshoots.
+pub(crate) fn clamp_thinking_budget_to_max_tokens(config: &mut ModelConfig, max_tokens: f64) {
+    if !max_tokens.is_finite() || max_tokens <= 1_024.0 {
+        return;
+    }
+    let cap = (max_tokens - 1_024.0).floor().max(1_024.0);
+    if let Some(reasoning) = config.reasoning.as_mut()
+        && let Some(budget) = reasoning.budget_tokens
+        && budget.is_finite()
+        && budget >= max_tokens
+    {
+        reasoning.budget_tokens = Some(cap);
+    }
+    if let Some(thinking) = config
+        .provider_options
+        .as_mut()
+        .and_then(|opts| opts.anthropic.as_mut())
+        .and_then(|anthropic| anthropic.thinking.as_mut())
+        && let Some(budget) = thinking.budget_tokens
+        && budget.is_finite()
+        && budget >= max_tokens
+    {
+        thinking.budget_tokens = Some(cap);
+    }
+}
+
 fn within_escalated_output(
     request: Arc<ModelRequest>,
     model: &dyn ContextModel,
@@ -3620,6 +3700,7 @@ fn within_escalated_output(
     let mut request = Arc::unwrap_or_clone(request);
     if let Some(config) = request.config.as_mut() {
         config.max_tokens = Some(allowance);
+        clamp_thinking_budget_to_max_tokens(config, allowance);
     }
     Arc::new(request)
 }
@@ -3642,6 +3723,7 @@ pub(crate) fn within_output(
     let mut request = Arc::unwrap_or_clone(request);
     if let Some(config) = request.config.as_mut() {
         config.max_tokens = Some(allowance);
+        clamp_thinking_budget_to_max_tokens(config, allowance);
     }
     Arc::new(request)
 }

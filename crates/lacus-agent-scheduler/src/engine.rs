@@ -655,7 +655,7 @@ async fn resume(shared: &Arc<Shared>, run: &Run) -> Result<(), SchedulerError> {
     };
     let (input_id, start) = match &run.input_event_id {
         Some(input_id) => (input_id.clone(), None),
-        None => match lookup_input(shared, &session_id, &run.submission_id).await {
+        None => match lookup_input(shared, &session_id, &run.submission_id, Some(deadline)).await {
             Ok(Some((input_id, sequence))) => {
                 let accepted = input_id.clone();
                 update_run(shared, &run.run_id, move |run| {
@@ -685,13 +685,22 @@ async fn resume(shared: &Arc<Shared>, run: &Run) -> Result<(), SchedulerError> {
 
 /// `Ok(None)` when the Session never accepted the submission. A service error
 /// other than `reloading` is returned as its code; a transport failure or a
-/// reloading Session is retried until it answers.
+/// reloading Session is retried up to a bounded grace window so a permanently
+/// unavailable session cannot leak a concurrency slot indefinitely.
 async fn lookup_input(
     shared: &Arc<Shared>,
     session_id: &str,
     submission_id: &str,
+    deadline: Option<DateTime<Utc>>,
 ) -> Result<Option<(String, u64)>, String> {
+    const LOOKUP_GRACE_SECONDS: i64 = 30;
     let args = json!({"sessionId": session_id, "branchId": "main", "submissionId": submission_id});
+    let now = Utc::now();
+    let grace_deadline = now + Duration::seconds(LOOKUP_GRACE_SECONDS);
+    let retry_until = match deadline {
+        Some(deadline) if deadline > now => deadline.min(grace_deadline),
+        _ => grace_deadline,
+    };
     loop {
         match sessions(shared.sessions.as_ref(), "lookup", args.clone()).await {
             Ok(Ok(value)) => {
@@ -709,6 +718,9 @@ async fn lookup_input(
             }
             Ok(Err(code)) if !is_reloading(&code) => return Err(code),
             Ok(Err(_)) | Err(_) => {
+                if Utc::now() >= retry_until {
+                    return Err("lookup_timed_out".to_owned());
+                }
                 if !shared.pause(POLL).await {
                     return Err(UNLOADING.to_owned());
                 }
@@ -1082,7 +1094,8 @@ async fn drive(shared: &Arc<Shared>, job: &Job, run: &Run) -> Result<(), Schedul
                 return finish(shared, &run.run_id, RunState::Failed, code).await;
             }
             Ok(Err(_)) | Err(_) => {
-                match lookup_input(shared, &session_id, &run.submission_id).await {
+                let run_deadline = run.deadline_at.as_deref().and_then(canonical_instant);
+                match lookup_input(shared, &session_id, &run.submission_id, run_deadline).await {
                     Ok(Some(accepted)) => break accepted,
                     Ok(None) => {
                         return finish(shared, &run.run_id, RunState::Lost, "input_unknown".into())
@@ -1155,6 +1168,7 @@ async fn track(
     let mut stop_started_at: Option<DateTime<Utc>> = None;
     let mut withdraw_started_at: Option<DateTime<Utc>> = None;
     let mut withdraw_for_timeout = false;
+    let mut history_failed_at: Option<DateTime<Utc>> = None;
     loop {
         let mut cutoff: Option<u64> = None;
         loop {
@@ -1170,11 +1184,26 @@ async fn track(
                 args["through"] = json!(through);
             }
             let page = match sessions(shared.sessions.as_ref(), "history", args).await {
-                Ok(Ok(value)) => value,
+                Ok(Ok(value)) => {
+                    history_failed_at = None;
+                    value
+                }
                 Ok(Err(code)) if !is_reloading(&code) => {
                     return finish(shared, run_id, RunState::Failed, code).await;
                 }
                 Ok(Err(_)) | Err(_) => {
+                    let failed_since = *history_failed_at.get_or_insert_with(Utc::now);
+                    let now = Utc::now();
+                    if now >= deadline
+                        || (stopped
+                            && stop_sent_at.is_some_and(|sent| {
+                                now >= sent + Duration::seconds(STOP_GRACE_SECONDS)
+                            }))
+                        || (now >= failed_since + Duration::seconds(STOP_GRACE_SECONDS)
+                            && now >= deadline)
+                    {
+                        break;
+                    }
                     if !shared.pause(POLL).await {
                         return Err(unloading());
                     }

@@ -364,7 +364,9 @@ impl Output {
         });
         self.text.push_str(&delta);
         let since = *self.text_since.get_or_insert_with(Instant::now);
-        if self.text.len() >= TEXT_FLUSH_BYTES || since.elapsed() >= TEXT_FLUSH_AGE {
+        if (self.text.len() >= TEXT_FLUSH_BYTES || since.elapsed() >= TEXT_FLUSH_AGE)
+            && !(self.committed_nothing() && self.text.trim().is_empty())
+        {
             self.flush_text()?;
         }
         Ok(())
@@ -373,6 +375,9 @@ impl Output {
     /// `TextEnd` is not durable: adjacent text events with no thinking or tool
     /// event between them are one block in history.
     fn end_text(&mut self) -> Result<(), HostError> {
+        if self.committed_nothing() && self.text.trim().is_empty() {
+            return Ok(());
+        }
         self.flush_text()
     }
     /// Commits the buffered text as one `step/text`.

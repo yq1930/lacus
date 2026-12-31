@@ -275,7 +275,16 @@ pub(super) async fn run_tool_enabled_audit(
         .await
         {
             Ok(Ok(reply)) => reply,
-            Ok(Err(error)) if round == 0 && error.code == AuxiliaryErrorCode::InvalidRequest => {
+            Ok(Err(error)) if error.code != AuxiliaryErrorCode::Cancelled && tool_steps > 0 => {
+                // Preserve evidence gathered in earlier tool rounds and fall
+                // through to the synthesis / flattened single-shot fallback.
+                break;
+            }
+            Ok(Err(error))
+                if round == 0
+                    && error.code != AuxiliaryErrorCode::Cancelled
+                    && !cancel.is_cancelled() =>
+            {
                 let fallback = run_single_shot(
                     auxiliary,
                     &params.model,

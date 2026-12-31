@@ -440,6 +440,12 @@ impl ReviewAsk for Reviewer {
             if self.state.get().policy.preset != PermissionPreset::Auto {
                 return Ok(AskReview::None);
             }
+            // Member approval requests carry only an opaque `approvalId` hash;
+            // the reviewer cannot see or run reserved rules on the member's
+            // actual tool call, so pass directly to the operator UI.
+            if request.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
+                return Ok(AskReview::None);
+            }
             let platform = self.ctx.get_at(&self.platform);
             let home = platform.as_ref().map(|platform| platform.home.clone());
             // The read-only rule reads the script as a POSIX shell does.
@@ -480,6 +486,12 @@ impl ReviewAsk for Reviewer {
                 });
             };
             if self.state.get().policy.preset != PermissionPreset::Auto {
+                return Ok(AskReview::None);
+            }
+            // Member approval requests carry only an opaque `approvalId` hash;
+            // the reviewer cannot see or run reserved rules on the member's
+            // actual tool call, so pass directly to the operator UI.
+            if request.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
                 return Ok(AskReview::None);
             }
             if let Some(reason) = reserved {
@@ -576,6 +588,12 @@ impl ReviewAsk for Reviewer {
             if self.state.get().policy.preset != PermissionPreset::Auto {
                 return Ok(AskReview::None);
             }
+            // Member approval requests carry only an opaque `approvalId` hash;
+            // the reviewer cannot see or run reserved rules on the member's
+            // actual tool call, so pass directly to the operator UI.
+            if request.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
+                return Ok(AskReview::None);
+            }
             match resolved {
                 Some(((true, reason), used_model)) => {
                     Ok(self.admit(call_id, &request.call.name, &reason, None, Some(&used_model)))
@@ -614,7 +632,7 @@ impl Reviewer {
         let mut query = page(TimelineQueryScope::Chain, CONTEXT_PAGE + 2);
         query.direction = TimelineQueryDirection::Descending;
         query.include_publishing = true;
-        query.kinds = ["input/message", "input/applied"]
+        query.kinds = ["input/message", "input/applied", "session/forked"]
             .map(String::from)
             .to_vec();
         const MAX_USER_CONTEXT_TURNS: usize = 4;
@@ -627,6 +645,7 @@ impl Reviewer {
         let mut goal_status_seen = false;
         let mut goal_active_by_status: Option<bool> = None;
         let mut saw_worker_completed_claim = false;
+        let mut stop_goal_scan = false;
         let mut pages_scanned = 0usize;
         let mut applied = HashSet::new();
         let mut cursor: Option<String> = None;
@@ -636,77 +655,92 @@ impl Reviewer {
             let Ok(reply) = self.timeline.query(query.clone()).await else {
                 break;
             };
-            let mut events = reply.events.as_slice();
-            if let Some(boundary) = cursor.as_deref()
-                && events.first().is_some_and(|event| event.id == boundary)
-            {
-                events = &events[1..];
-            }
+            let boundary = cursor.as_deref().is_some_and(|boundary| {
+                reply
+                    .events
+                    .first()
+                    .is_some_and(|event| event.id == boundary)
+            });
+            let skip = usize::from(boundary);
+            let events = &reply.events[skip..];
+            let positions = reply.positions.get(skip..).unwrap_or(&[]);
             let has_more = events.len() as u64 > CONTEXT_PAGE;
-            for event in &events[..events.len().min(CONTEXT_PAGE as usize)] {
+            for (idx, event) in events[..events.len().min(CONTEXT_PAGE as usize)]
+                .iter()
+                .enumerate()
+            {
+                let on_this_branch = positions
+                    .get(idx)
+                    .is_some_and(|pos| pos.branch_id == self.branch_id);
                 match &event.kind {
+                    EventKind::SessionForked(_) if on_this_branch => {
+                        // Goals are strictly branch-local; never cross a fork boundary.
+                        stop_goal_scan = true;
+                    }
                     EventKind::InputApplied(data) => {
                         applied.insert(data.input_id.clone());
                     }
                     EventKind::InputMessage(message) => {
-                        for block in message.blocks.iter().rev() {
-                            let InputBlock::Raw { text, key, retire } = block;
-                            if !goal_status_seen && key.as_deref() == Some("goal:status") {
-                                if *retire
-                                    || text.contains("op=\"pause\"")
-                                    || text.contains("op=\"blocked\"")
-                                    || text.contains("op=\"clear\"")
-                                    || text.contains("status=\"paused\"")
-                                    || text.contains("status=\"stopped\"")
-                                {
-                                    goal_status_seen = true;
-                                    goal_active_by_status = Some(false);
-                                } else if text.contains("op=\"completed\"")
-                                    || text.contains("status=\"completed\"")
-                                {
-                                    goal_status_seen = true;
-                                    if text.contains("by=\"evaluator\"") {
+                        if on_this_branch && !stop_goal_scan {
+                            for block in message.blocks.iter().rev() {
+                                let InputBlock::Raw { text, key, retire } = block;
+                                if !goal_status_seen && key.as_deref() == Some("goal:status") {
+                                    if *retire
+                                        || text.contains("op=\"pause\"")
+                                        || text.contains("op=\"blocked\"")
+                                        || text.contains("op=\"clear\"")
+                                        || text.contains("status=\"paused\"")
+                                        || text.contains("status=\"stopped\"")
+                                    {
+                                        goal_status_seen = true;
                                         goal_active_by_status = Some(false);
+                                    } else if text.contains("op=\"completed\"")
+                                        || text.contains("status=\"completed\"")
+                                    {
+                                        goal_status_seen = true;
+                                        if text.contains("by=\"evaluator\"") {
+                                            goal_active_by_status = Some(false);
+                                        } else {
+                                            saw_worker_completed_claim = true;
+                                        }
+                                    } else if text.contains("status=\"active\"")
+                                        || text.contains("op=\"resume\"")
+                                        || text.contains("op=\"set\"")
+                                        || text.contains("op=\"start\"")
+                                    {
+                                        goal_status_seen = true;
+                                        goal_active_by_status = Some(true);
+                                    }
+                                } else if key.as_deref() == Some("goal:objective") {
+                                    if *retire || text.contains("op=\"clear\"") {
+                                        if !goal_seen {
+                                            goal_seen = true;
+                                        }
+                                        if !goal_judge_seen {
+                                            goal_judge_seen = true;
+                                        }
+                                    } else if text.contains("op=\"edit\"") {
+                                        // `op="edit"` omits `judge="..."` and keeps the
+                                        // judge from the earlier `op="set"`; record the
+                                        // updated objective but keep scanning for the judge.
+                                        if !goal_seen {
+                                            goal_seen = true;
+                                            if let Some(body) = extract_goal_objective(text) {
+                                                goal_objective = Some(body);
+                                            }
+                                        }
                                     } else {
-                                        saw_worker_completed_claim = true;
-                                    }
-                                } else if text.contains("status=\"active\"")
-                                    || text.contains("op=\"resume\"")
-                                    || text.contains("op=\"set\"")
-                                    || text.contains("op=\"start\"")
-                                {
-                                    goal_status_seen = true;
-                                    goal_active_by_status = Some(true);
-                                }
-                            } else if key.as_deref() == Some("goal:objective") {
-                                if *retire || text.contains("op=\"clear\"") {
-                                    if !goal_seen {
-                                        goal_seen = true;
-                                    }
-                                    if !goal_judge_seen {
-                                        goal_judge_seen = true;
-                                    }
-                                } else if text.contains("op=\"edit\"") {
-                                    // `op="edit"` omits `judge="..."` and keeps the
-                                    // judge from the earlier `op="set"`; record the
-                                    // updated objective but keep scanning for the judge.
-                                    if !goal_seen {
-                                        goal_seen = true;
-                                        if let Some(body) = extract_goal_objective(text) {
-                                            goal_objective = Some(body);
+                                        if !goal_seen {
+                                            goal_seen = true;
+                                            if let Some(body) = extract_goal_objective(text) {
+                                                goal_objective = Some(body);
+                                            }
                                         }
-                                    }
-                                } else {
-                                    if !goal_seen {
-                                        goal_seen = true;
-                                        if let Some(body) = extract_goal_objective(text) {
-                                            goal_objective = Some(body);
+                                        if !goal_judge_seen {
+                                            goal_judge_seen = true;
+                                            goal_judge_is_evaluator =
+                                                text.contains("judge=\"evaluator\"");
                                         }
-                                    }
-                                    if !goal_judge_seen {
-                                        goal_judge_seen = true;
-                                        goal_judge_is_evaluator =
-                                            text.contains("judge=\"evaluator\"");
                                     }
                                 }
                             }
@@ -736,7 +770,8 @@ impl Reviewer {
                     }
                     _ => {}
                 }
-                let goal_resolved = (goal_seen && goal_objective.is_none())
+                let goal_resolved = stop_goal_scan
+                    || (goal_seen && goal_objective.is_none())
                     || (goal_seen
                         && goal_status_seen
                         && (!saw_worker_completed_claim || goal_judge_seen));
@@ -744,7 +779,8 @@ impl Reviewer {
                     break;
                 }
             }
-            let goal_resolved = (goal_seen && goal_objective.is_none())
+            let goal_resolved = stop_goal_scan
+                || (goal_seen && goal_objective.is_none())
                 || (goal_seen
                     && goal_status_seen
                     && (!saw_worker_completed_claim || goal_judge_seen));

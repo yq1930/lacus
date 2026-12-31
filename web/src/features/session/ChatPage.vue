@@ -785,11 +785,7 @@ async function compactAndRetry(): Promise<void> {
 }
 
 async function setPlanningFor(sessionId: string, active: boolean): Promise<void> {
-  try {
-    await chat.setPlanning(sessionId, active)
-  } catch (cause) {
-    failure(cause)
-  }
+  await chat.setPlanning(sessionId, active)
 }
 
 /**
@@ -990,11 +986,9 @@ async function swapPanes(): Promise<void> {
 }
 
 async function setPermissionFor(sessionId: string, preset: PermissionPreset): Promise<void> {
-  try {
-    const outcome = await chat.setPermission(sessionId, preset)
-    if (outcome === "conflict") toast.push({ tone: "info", title: t("permission.conflict") })
-  } catch (cause) {
-    failure(cause)
+  const outcome = await chat.setPermission(sessionId, preset)
+  if (outcome === "conflict") {
+    toast.push({ tone: "info", title: t("permission.conflict") })
   }
 }
 </script>

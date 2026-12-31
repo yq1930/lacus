@@ -629,7 +629,14 @@ impl Acquired {
     }
 }
 
-async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError> {
+async fn acquire(
+    params: SourceParams,
+    home: &Path,
+    cancel: &CancellationToken,
+) -> Result<Acquired, RpcError> {
+    if cancel.is_cancelled() {
+        return Err(RpcError::interrupted());
+    }
     match params {
         SourceParams::Path { path } => {
             if !path.is_absolute() {
@@ -644,7 +651,11 @@ async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError
             if !meta.is_dir() {
                 return Err(invalid("The source is not a directory"));
             }
-            acquire::check_links(&root, &root).map_err(acquire_error)?;
+            let check_root = root.clone();
+            tokio::task::spawn_blocking(move || acquire::check_links(&check_root, &check_root))
+                .await
+                .map_err(|_| RpcError::app(-32000, "skills_failed", "Link check failed"))?
+                .map_err(acquire_error)?;
             Ok(Acquired {
                 source: SkillInstallSource::Path { path: root.clone() },
                 root,
@@ -659,7 +670,15 @@ async fn acquire(params: SourceParams, home: &Path) -> Result<Acquired, RpcError
             let staging = Staging::in_real_root_async(home, STAGING)
                 .await
                 .map_err(acquire_error)?;
-            let commit = match acquire::clone(&git, reference.as_deref(), &staging).await {
+            let cloned = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    staging.remove_async().await;
+                    return Err(RpcError::interrupted());
+                }
+                result = acquire::clone(&git, reference.as_deref(), &staging) => result,
+            };
+            let commit = match cloned {
                 Ok(commit) => commit,
                 Err(error) => {
                     staging.remove_async().await;
@@ -757,17 +776,22 @@ impl DynPlugin for SkillsCatalogPlugin {
                 ]
                 .into_iter()
                 .map(|name| {
+                    let mutating = !matches!(
+                        name,
+                        "skills.catalog" | "skills.preview" | "skills.installations"
+                    );
                     MethodDecl::new(
                         name,
-                        !matches!(
-                            name,
-                            "skills.catalog" | "skills.preview" | "skills.installations"
-                        ),
-                        Interruption::Report,
+                        mutating,
+                        if mutating {
+                            Interruption::Drain
+                        } else {
+                            Interruption::Report
+                        },
                     )
                 })
                 .collect(),
-                Arc::new(move |method, value, _, _| {
+                Arc::new(move |method, value, cancel, _| {
                     let catalog = catalog.clone();
                     let home = home.clone();
                     Box::pin(async move {
@@ -848,7 +872,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     Some(cwd) => Some(canonical_cwd(&cwd).await?),
                                     None => None,
                                 };
-                                let acquired = acquire(p.source, &home).await?;
+                                let acquired = acquire(p.source, &home, &cancel).await?;
                                 let id = p.id.unwrap_or_else(|| acquired.source.default_id());
                                 let preview = catalog
                                     .preview(&acquired.root, &id, cwd.as_deref())
@@ -892,7 +916,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                             }
                             "skills.install" => {
                                 let p: InstallParams = params(value)?;
-                                let mut acquired = acquire(p.source, &home).await?;
+                                let mut acquired = acquire(p.source, &home, &cancel).await?;
                                 let id = p.id.unwrap_or_else(|| acquired.source.default_id());
                                 let selection: Vec<SelectedSkill> = p
                                     .skills
@@ -932,7 +956,8 @@ impl DynPlugin for SkillsCatalogPlugin {
                                     .ok_or_else(|| {
                                         skills_error(SkillsError::UnknownInstallation(p.id.clone()))
                                     })?;
-                                let mut acquired = acquire(recorded(&record.source), &home).await?;
+                                let mut acquired =
+                                    acquire(recorded(&record.source), &home, &cancel).await?;
                                 let selection: Vec<SelectedSkill> = record
                                     .skills
                                     .iter()
