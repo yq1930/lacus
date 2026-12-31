@@ -209,7 +209,7 @@ onDeactivated(() => {
       :title="headerTooltip"
       @click="toggleOpen"
     >
-      <span v-if="inGroup" class="thinking-rail-node" :class="{ 'is-running': item.running }" aria-hidden="true">
+      <span class="thinking-rail-node" :class="{ 'is-running': item.running }" aria-hidden="true">
         <LoaderCircle v-if="item.running" :size="14" class="timeline-work-icon is-spinning" />
         <span v-else class="thinking-rail-dot" />
       </span>

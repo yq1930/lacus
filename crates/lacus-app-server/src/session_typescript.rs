@@ -476,10 +476,20 @@ impl DynPlugin for RuntimeConnection {
                     Ok(())
                 })?;
             }
-            let down = |why: String| {
+            async fn mark_down(
+                processes: &Processes,
+                status: &RuntimeStatus,
+                why: String,
+            ) -> Effect {
+                processes.kill();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    processes.ended(),
+                )
+                .await;
                 status.set(RuntimeState::Down(why));
-                Ok(Effect::Done)
-            };
+                Effect::Done
+            }
             let id = PeerId::new(self.row).expect("a runtime row is a peer id");
             let started = tokio::select! {
                 started = command.launcher.start(&id, &command.anchor, &processes) => started,
@@ -487,7 +497,7 @@ impl DynPlugin for RuntimeConnection {
             };
             let channel = match started {
                 Ok(channel) => channel,
-                Err(error) => return down(error.to_string()),
+                Err(error) => return Ok(mark_down(&processes, &status, error.to_string()).await),
             };
             let greeted = tokio::select! {
                 greeted = rutis_bridge::pipe::greeted(channel, GREETING) => greeted,
@@ -495,7 +505,7 @@ impl DynPlugin for RuntimeConnection {
             };
             let channel = match greeted {
                 Ok(channel) => channel,
-                Err(why) => return down(why),
+                Err(why) => return Ok(mark_down(&processes, &status, why).await),
             };
             let session = ctx.plugin(Session::new(channel));
             let mut states = session.watch();
@@ -504,16 +514,26 @@ impl DynPlugin for RuntimeConnection {
                 match snapshot.state {
                     FiberState::Active => break,
                     FiberState::Failed | FiberState::Disposed => {
-                        return down(snapshot.error.map_or_else(
-                            || "the runtime ended as it started".into(),
-                            |error| error.to_string(),
-                        ));
+                        return Ok(mark_down(
+                            &processes,
+                            &status,
+                            snapshot.error.map_or_else(
+                                || "the runtime ended as it started".into(),
+                                |error| error.to_string(),
+                            ),
+                        )
+                        .await);
                     }
                     _ => {}
                 }
                 tokio::select! {
                     changed = states.changed() => if changed.is_err() {
-                        return down("the runtime ended as it started".into());
+                        return Ok(mark_down(
+                            &processes,
+                            &status,
+                            "the runtime ended as it started".into(),
+                        )
+                        .await);
                     },
                     () = ctx.cancelled() => return Ok(Effect::Done),
                 }
@@ -529,7 +549,16 @@ impl DynPlugin for RuntimeConnection {
                 if unloading.is_cancelled() {
                     return;
                 }
-                processes.ended().await;
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    processes.ended(),
+                )
+                .await
+                .is_err()
+                {
+                    processes.kill();
+                    processes.ended().await;
+                }
                 status.set(RuntimeState::Down(
                     processes
                         .status()

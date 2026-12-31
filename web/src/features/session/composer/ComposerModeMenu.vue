@@ -9,7 +9,7 @@ export const CYCLE_MODES: readonly WorkMode[] = ["auto", "workspace-write", "pla
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, type Component } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch, type Component } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Eye, Hand, ListChecks, PencilLine, ShieldCheck, Zap } from "lucide-vue-next"
@@ -52,10 +52,14 @@ onMounted(attachResize)
 onActivated(attachResize)
 onDeactivated(() => {
   detachResize()
+  clearPulse()
   shiftX.value = 0
   if (details.value) details.value.open = false
 })
-onBeforeUnmount(detachResize)
+onBeforeUnmount(() => {
+  detachResize()
+  clearPulse()
+})
 
 const ICONS: Record<WorkMode, Component> = {
   "ask": Hand,
@@ -118,6 +122,23 @@ function onKey(event: KeyboardEvent): void {
   void choose(props.modes[number - 1]!)
 }
 
+const modePulsed = ref(false)
+let pulseTimer: ReturnType<typeof setTimeout> | undefined
+function clearPulse(): void {
+  clearTimeout(pulseTimer)
+  pulseTimer = undefined
+  modePulsed.value = false
+}
+watch(() => props.current, (next, prev) => {
+  if (prev === undefined || next === undefined || next === prev) return
+  clearTimeout(pulseTimer)
+  modePulsed.value = true
+  pulseTimer = setTimeout(() => {
+    pulseTimer = undefined
+    modePulsed.value = false
+  }, 280)
+})
+
 defineExpose({ open: () => {
   if (!props.disabled && details.value) details.value.open = true
 } })
@@ -125,7 +146,7 @@ defineExpose({ open: () => {
 
 <template>
   <details ref="details" class="composer-popover work-mode-menu" :class="{ 'is-disabled': disabled }" @toggle="onToggle">
-    <summary class="ui-button work-mode-trigger" data-variant="ghost" data-size="sm" data-trailing :data-mode="current" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="withKeys(t('composer.mode.label'), 'openModeMenu')">
+    <summary class="ui-button work-mode-trigger" :class="{ 'is-pulsed': modePulsed }" data-variant="ghost" data-size="sm" data-trailing :data-mode="current" :tabindex="disabled ? -1 : undefined" :aria-disabled="disabled || undefined" aria-haspopup="menu" :aria-label="t('composer.mode.label')" v-tooltip="cycles ? { text: t('composer.mode.label'), keys: 'Shift+Tab' } : withKeys(t('composer.mode.label'), 'openModeMenu')">
       <component :is="icon" aria-hidden="true" />
       <span>{{ current === undefined ? t("composer.mode.label") : t(`composer.mode.${current}`) }}</span>
       <ChevronDown class="work-mode-chevron" aria-hidden="true" />
@@ -179,10 +200,12 @@ defineExpose({ open: () => {
 }
 .work-mode-menu .work-mode-trigger[data-mode="full-access"] > svg:first-child { color: color-mix(in oklab, var(--warning) 78%, var(--foreground)); }
 .work-mode-menu .work-mode-trigger[data-mode="workspace-write"] > svg:first-child { color: var(--success); }
+.work-mode-menu .work-mode-trigger.is-pulsed { box-shadow: 0 0 0 2px color-mix(in oklab, var(--primary) 34%, transparent); }
 .work-mode-chevron { width: 13px; height: 13px; color: var(--muted-foreground); transition: transform var(--duration-press) var(--ease-out); }
 .work-mode-menu[open] .work-mode-chevron { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) {
   .work-mode-chevron { transition: none; }
+  .work-mode-menu .work-mode-trigger.is-pulsed { box-shadow: none; }
 }
 .work-mode-content { display: grid; gap: 2px; max-height: min(460px, calc(100dvh - 100px)); overflow-y: auto; overscroll-behavior: contain; }
 .work-mode-text { display: grid; min-width: 0; flex: 1; }

@@ -6,6 +6,7 @@ import { ArrowRight, BellRing, CalendarClock, CheckCheck, ChevronsDownUp, Chevro
 import { useConnectionStore } from "../../stores/connection"
 import { useChatStore } from "../../stores/chat"
 import RowActionMenu from "../../components/RowActionMenu.vue"
+import { recentlyComposing } from "../../components/dialog-ime"
 import { shortcutText, withKeys } from "../../app/shortcuts"
 import AccountChip from "./AccountChip.vue"
 import UsageMenu from "./UsageMenu.vue"
@@ -66,7 +67,7 @@ function escapeFilter(): void {
 }
 
 function onFilterKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   event.stopPropagation()
   escapeFilter()

@@ -14,6 +14,7 @@ import { useToastStore } from "../../../stores/toast"
 import { useUiStore, type ReviewNote } from "../../../stores/ui"
 import DiffLines from "../../../components/DiffLines.vue"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from "../../../rpc/git"
 import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
@@ -942,18 +943,23 @@ function copyTurnDiff(file: { path: string; edits: readonly FileEdit[] }): void 
 }
 
 async function copyTreeDiff(row: TreeRow, staged: boolean): Promise<void> {
+  const sessionId = props.sessionId
   const directory = cwd.value
-  if (directory === undefined) return
+  const generation = diffGeneration
+  if (unmounted || directory === undefined) return
   const cached = diffs.value[row.key]
   let diff = cached?.status === "loaded" ? cached.diff : undefined
   if (diff === undefined) {
     try {
       diff = await git.diff(directory, row.file.path, staged)
     } catch (cause) {
-      toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: errorMessage(cause) })
+      if (!unmounted && props.sessionId === sessionId && cwd.value === directory && generation === diffGeneration) {
+        toast.push({ tone: "danger", title: t("sessionChanges.copyDiffFailed"), description: errorMessage(cause) })
+      }
       return
     }
   }
+  if (unmounted || props.sessionId !== sessionId || cwd.value !== directory || generation !== diffGeneration) return
   if (diff.diff !== "") {
     await copyDiff(diff.diff)
     return
@@ -1112,7 +1118,7 @@ function saveNote(): void {
 }
 
 function onNoteKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -1127,7 +1133,7 @@ function onNoteKeydown(event: KeyboardEvent): void {
 }
 
 function onFilterKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   event.stopPropagation()
   clearFileFilter()

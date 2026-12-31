@@ -326,8 +326,7 @@ button.timeline-work-file:hover > svg { color: var(--primary-ink); }
 .thinking-card-chevron { flex: none; color: var(--muted-foreground); opacity: 0.65; transition: transform var(--duration-press) var(--ease-out), opacity var(--duration-hover) ease, color var(--duration-hover) ease; }
 .thinking-card-header:is(:hover, [aria-expanded="true"]):not(:disabled) .thinking-card-chevron { color: currentcolor; opacity: 1; }
 .thinking-card-chevron.is-expanded { transform: rotate(90deg); }
-.thinking-card-panel { position: relative; margin: var(--space-1) 0 var(--space-2) 2px; padding-left: 12px; border-left: 1.5px solid var(--border-strong); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
-.thinking-card.is-in-group > .thinking-card-panel { margin: var(--space-1) 0 var(--space-2) 22px; }
+.thinking-card-panel { position: relative; margin: var(--space-1) 0 var(--space-2) 22px; padding-left: 12px; border-left: 1.5px solid var(--border-strong); animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .thinking-card.is-running .thinking-card-panel { border-left-color: color-mix(in oklab, var(--primary) 45%, var(--border)); }
 .thinking-card-body { max-height: min(55vh, 480px); padding: 2px 28px 2px 0; overflow-y: auto; overscroll-behavior: contain; color: var(--muted-foreground); font-size: var(--text-md); line-height: var(--leading-relaxed); overflow-wrap: anywhere; scrollbar-width: thin; }
 .thinking-card-body.is-streaming { max-height: min(34vh, 280px); }

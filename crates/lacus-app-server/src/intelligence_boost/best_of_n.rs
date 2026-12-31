@@ -1609,7 +1609,12 @@ fn strip_judge_suffix(raw: &str) -> &str {
 fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<JudgeDecision> {
     let raw = parse_judge_winner(verdict)?;
     let primary = strip_judge_suffix(raw);
-    let first_word = primary
+    let primary_candidate = primary
+        .get(..10)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("candidate "))
+        .map(|_| clean_judge_token(&primary[10..]))
+        .unwrap_or(primary);
+    let first_word = primary_candidate
         .split_whitespace()
         .next()
         .map(clean_judge_token)
@@ -1633,12 +1638,19 @@ fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<J
         matched
     };
 
-    if let Some(idx) = match_exact(raw).or_else(|| match_exact(primary)) {
+    if let Some(idx) = match_exact(raw)
+        .or_else(|| match_exact(primary))
+        .or_else(|| match_exact(primary_candidate))
+    {
         return Some(JudgeDecision::Candidate(idx));
     }
 
     let is_none_token = |token: &str| token.eq_ignore_ascii_case("none");
-    if is_none_token(raw) || is_none_token(primary) || is_none_token(first_word) {
+    if is_none_token(raw)
+        || is_none_token(primary)
+        || is_none_token(primary_candidate)
+        || is_none_token(first_word)
+    {
         return Some(JudgeDecision::NoneRejected);
     }
 
@@ -1646,12 +1658,32 @@ fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<J
 }
 
 fn parse_judge_winner(verdict: &str) -> Option<&str> {
+    let mut in_fence: Option<char> = None;
+    let mut found: Option<&str> = None;
     for line in verdict.lines() {
+        let leading = line.trim_start();
+        if let Some(fence_ch) = in_fence {
+            if leading.starts_with(if fence_ch == '`' { "```" } else { "~~~" }) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if leading.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if leading.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+        if leading.starts_with('>') {
+            continue;
+        }
         // Judge replies often wrap the verdict in Markdown (`**WINNER**: label`,
         // headings, bullets, full-width `WINNER：label`), so normalize prefix cleanly.
-        let trimmed = line
+        let trimmed = leading
             .trim()
-            .trim_start_matches(['-', '*', '>', '#', '_', '`', ' '])
+            .trim_start_matches(['-', '*', '#', '_', '`', ' '])
             .trim();
         let Some(after_word) = trimmed
             .get(..6)
@@ -1669,10 +1701,10 @@ fn parse_judge_winner(verdict: &str) -> Option<&str> {
         };
         let candidate = clean_judge_token(rest);
         if !candidate.is_empty() {
-            return Some(candidate);
+            found = Some(candidate);
         }
     }
-    None
+    found
 }
 
 fn tail_chars(text: &str, max: usize) -> String {

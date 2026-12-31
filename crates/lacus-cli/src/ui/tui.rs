@@ -926,6 +926,7 @@ struct App {
     landing: Option<(String, bool)>,
     /// A session was just switched; the next snapshot decides the window.
     awaiting_window: bool,
+    switching_session: bool,
     /// What to write once the switched-to history is out.
     pending_boundary: Option<SwitchKind>,
     /// The line the transcript switched to, until its boundary row is out.
@@ -1284,6 +1285,7 @@ impl App {
             load_more: false,
             landing: None,
             awaiting_window: false,
+            switching_session: false,
             pending_boundary: None,
             pending_line: None,
             window_info: (0, 0),
@@ -1623,6 +1625,9 @@ impl App {
     /// Opens the prompt for the first pending approval or question, and
     /// closes one whose request is gone.
     fn sync_prompt(&mut self) {
+        if self.switching_session {
+            return;
+        }
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -1934,6 +1939,11 @@ impl App {
                 ));
             }
             Update::Switched { session_id, kind } => self.switch_session(session_id, kind),
+            Update::SwitchFailed(text) => {
+                self.switching_session = false;
+                self.sync_prompt();
+                self.notices.push(text);
+            }
             Update::Skills(entries) => {
                 self.composer.set_skills(
                     entries
@@ -3039,6 +3049,7 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
+        self.switching_session = true;
         self.host.send(Command::Fork {
             session_id: snapshot.session_id.clone(),
             projection_id: snapshot.projection_id,
@@ -3078,12 +3089,18 @@ impl App {
                 request_id,
                 branch_id,
             } => {
-                self.answered
-                    .remove(&(branch_id.clone(), request_id.clone()));
-                self.host.send(Command::RetryApproval {
-                    request_id,
-                    branch_id,
-                });
+                if !self.switching_session
+                    && let Some(snapshot) = &self.snapshot
+                {
+                    self.answered
+                        .remove(&(branch_id.clone(), request_id.clone()));
+                    self.host.send(Command::RetryApproval {
+                        session_id: snapshot.session_id.clone(),
+                        projection_id: snapshot.projection_id,
+                        request_id,
+                        branch_id,
+                    });
+                }
             }
             Effect::Approval {
                 request_id,
@@ -3092,15 +3109,21 @@ impl App {
                 remember,
                 grant,
             } => {
-                self.answered
-                    .insert((branch_id.clone(), request_id.clone()));
-                self.host.send(Command::Approval {
-                    request_id,
-                    branch_id,
-                    allow,
-                    remember,
-                    grant,
-                });
+                if !self.switching_session
+                    && let Some(snapshot) = &self.snapshot
+                {
+                    self.answered
+                        .insert((branch_id.clone(), request_id.clone()));
+                    self.host.send(Command::Approval {
+                        session_id: snapshot.session_id.clone(),
+                        projection_id: snapshot.projection_id,
+                        request_id,
+                        branch_id,
+                        allow,
+                        remember,
+                        grant,
+                    });
+                }
                 self.prompt = None;
                 self.sync_prompt();
             }
@@ -3149,6 +3172,7 @@ impl App {
             }
             Effect::Resume(id) => {
                 self.host.send(Command::CloseSessions);
+                self.switching_session = true;
                 self.prompt = None;
                 self.composer.clear();
                 self.host.send(Command::Resume(id));
@@ -4071,7 +4095,11 @@ impl App {
             "exit" => Outcome::Exit(0),
             "tui" => Outcome::SwitchMode,
             "new" => {
-                self.host.send(Command::NewSession);
+                if !self.session_id.is_empty() {
+                    self.switching_session = true;
+                    self.prompt = None;
+                    self.host.send(Command::NewSession);
+                }
                 Outcome::Continue
             }
             "web" => Outcome::Web,
@@ -5170,6 +5198,7 @@ impl App {
     }
 
     fn switch_session(&mut self, session_id: String, kind: SwitchKind) {
+        self.switching_session = false;
         let first = self.session_id.is_empty();
         // Home's first message started this Session: nothing shown to clear.
         if first

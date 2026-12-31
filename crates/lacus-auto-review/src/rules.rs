@@ -376,7 +376,7 @@ impl Paths {
                 if simple.piped && downloading {
                     Some(DOWNLOADED)
                 } else {
-                    inline_script(args).and_then(|inner| self.script(inner, dirs, depth + 1))
+                    inline_script(shell, args).and_then(|inner| self.script(inner, dirs, depth + 1))
                 }
             }
             interpreter if INTERPRETERS.contains(&interpreter) && simple.piped && downloading => {
@@ -1850,12 +1850,108 @@ fn target_directories(args: &[String]) -> (Vec<String>, Vec<String>) {
     (targets, operands)
 }
 
-/// The script of `sh -c SCRIPT` and its combined flags (`-lc`, `-ec`).
-fn inline_script(args: &[String]) -> Option<&str> {
-    let flag = args
-        .iter()
-        .position(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))?;
-    args.get(flag + 1).map(String::as_str)
+/// The script of `sh -c SCRIPT`, `bash -c -e SCRIPT`, `sh -c -- SCRIPT`,
+/// `fish --command SCRIPT`, and combined short flags (`-lc`, `-ec`).
+fn inline_script<'a>(shell: &str, args: &'a [String]) -> Option<&'a str> {
+    if shell == "fish" {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if matches!(arg, "-c" | "--command" | "-C" | "--init-command") {
+                return args.get(i + 1).map(String::as_str);
+            }
+            if let Some(script) = arg
+                .strip_prefix("--command=")
+                .or_else(|| arg.strip_prefix("--init-command="))
+            {
+                return Some(script);
+            }
+            if matches!(
+                arg,
+                "-d" | "--debug"
+                    | "-D"
+                    | "--debug-stack-frames"
+                    | "-p"
+                    | "--profile"
+                    | "--profile-startup"
+                    | "-f"
+                    | "--features"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if let Some(cluster) = arg.strip_prefix('-')
+                && !cluster.is_empty()
+            {
+                let mut takes_next = false;
+                for (idx, ch) in cluster.char_indices() {
+                    let rest = &cluster[idx + ch.len_utf8()..];
+                    if ch == 'c' || ch == 'C' {
+                        return if rest.is_empty() {
+                            args.get(i + 1).map(String::as_str)
+                        } else {
+                            Some(rest)
+                        };
+                    }
+                    if matches!(ch, 'd' | 'D' | 'p' | 'f') {
+                        takes_next = rest.is_empty();
+                        break;
+                    }
+                }
+                i += if takes_next { 2 } else { 1 };
+                continue;
+            }
+            break;
+        }
+        return None;
+    }
+
+    let mut saw_c = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" || arg == "-" {
+            i += 1;
+            break;
+        }
+        if matches!(arg, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-') {
+            let mut takes_optarg = false;
+            for ch in cluster.chars() {
+                if ch == 'c' {
+                    saw_c = true;
+                } else if ch == 'o' || ch == 'O' {
+                    takes_optarg = true;
+                }
+            }
+            i += if takes_optarg { 2 } else { 1 };
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('+') {
+            if cluster.is_empty() {
+                break;
+            }
+            let takes_optarg = cluster.contains('o') || cluster.contains('O');
+            i += if takes_optarg { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    saw_c.then(|| args.get(i).map(String::as_str)).flatten()
 }
 
 fn git(args: &[String]) -> Option<&'static str> {

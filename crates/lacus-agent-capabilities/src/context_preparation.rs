@@ -1131,6 +1131,10 @@ impl DynPlugin for ContextPreparationPlugin {
                 }
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                *owner
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 owner
                     .history
                     .clear_streams(&owner.identity.session_id, &owner.identity.branch_id);
@@ -1195,6 +1199,11 @@ impl DynPlugin for ContextPreparationPlugin {
                                 if state.compaction == data.start {
                                     state.compaction = None;
                                 }
+                                drop(state);
+                                *owner
+                                    .prepared
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                                 return Ok(());
                             }
                             if let EventKind::StopInterrupt(data) = &event.kind {
@@ -1224,6 +1233,10 @@ impl DynPlugin for ContextPreparationPlugin {
                             if matches!(event.kind, EventKind::TurnStart(_) | EventKind::TurnEnd(_))
                             {
                                 owner.state.lock().unwrap().interrupted = None;
+                                *owner
+                                    .prepared
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                                 return Ok(());
                             }
                             let EventKind::ContextPrepare(source) = &event.kind else {

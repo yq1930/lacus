@@ -2034,14 +2034,6 @@ impl LoopGuard {
                 } else {
                     0
                 };
-            let consec_repeats = 1 + self
-                .recent
-                .iter()
-                .rev()
-                .take_while(|record| {
-                    record.tool == call.name && record.args == args && record.output == output
-                })
-                .count();
             let is_polling_call = call.name == "wait"
                 || (call.name == "agent"
                     && call
@@ -2049,6 +2041,21 @@ impl LoopGuard {
                         .get("action")
                         .and_then(|v| v.as_str())
                         .is_some_and(|a| a == "list"));
+            let consec_repeats = if !is_error && !is_polling_call {
+                1 + self
+                    .recent
+                    .iter()
+                    .rev()
+                    .take_while(|record| {
+                        !record.is_error
+                            && record.tool == call.name
+                            && record.args == args
+                            && record.output == output
+                    })
+                    .count()
+            } else {
+                0
+            };
             let window_repeats = if !is_error && !is_polling_call {
                 let mut count = 1usize;
                 for record in self.recent.iter().rev() {
@@ -2393,6 +2400,13 @@ fn step_down_effort_value(current: &str, allowed: Option<&[String]>) -> Option<S
 }
 
 fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
+    let supports_effort = request
+        .capability_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.reasoning.as_ref())
+        .and_then(|spec| spec.mode.as_deref())
+        != Some("budget")
+        && !request.provider_id.eq_ignore_ascii_case("bedrock");
     let allowed: Option<Vec<String>> = request
         .capability_snapshot
         .as_ref()
@@ -2400,7 +2414,8 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
         .and_then(|spec| spec.effort_options.clone());
     let allowed_slice = allowed.as_deref();
     if request.config.is_none() {
-        if let Some(options) = allowed_slice
+        if supports_effort
+            && let Some(options) = allowed_slice
             && let Some(lower) = ["medium", "low"].into_iter().find_map(|candidate| {
                 options
                     .iter()
@@ -2423,7 +2438,8 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
     };
     let mut changed = false;
     if let Some(reasoning) = config.reasoning.as_mut() {
-        if let Some(current) = reasoning.effort.as_deref()
+        if supports_effort
+            && let Some(current) = reasoning.effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             reasoning.effort = Some(next);
@@ -2445,14 +2461,16 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
         }
     }
     if let Some(options) = config.provider_options.as_mut() {
-        if let Some(openai) = options.openai.as_mut()
+        if supports_effort
+            && let Some(openai) = options.openai.as_mut()
             && let Some(current) = openai.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             openai.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(compat) = options.openai_compatible.as_mut()
+        if supports_effort
+            && let Some(compat) = options.openai_compatible.as_mut()
             && let Some(current) = compat.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
@@ -2460,7 +2478,8 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             changed = true;
         }
         if let Some(anthropic) = options.anthropic.as_mut() {
-            if let Some(current) = anthropic.effort.as_deref()
+            if supports_effort
+                && let Some(current) = anthropic.effort.as_deref()
                 && let Some(next) = step_down_effort_value(current, allowed_slice)
             {
                 anthropic.effort = Some(next);
@@ -2482,35 +2501,40 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
                 changed = true;
             }
         }
-        if let Some(xai) = options.xai.as_mut()
+        if supports_effort
+            && let Some(xai) = options.xai.as_mut()
             && let Some(current) = xai.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             xai.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(deepseek) = options.deepseek.as_mut()
+        if supports_effort
+            && let Some(deepseek) = options.deepseek.as_mut()
             && let Some(current) = deepseek.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             deepseek.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(moonshotai) = options.moonshotai.as_mut()
+        if supports_effort
+            && let Some(moonshotai) = options.moonshotai.as_mut()
             && let Some(current) = moonshotai.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             moonshotai.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(zenmux) = options.zenmux.as_mut()
+        if supports_effort
+            && let Some(zenmux) = options.zenmux.as_mut()
             && let Some(current) = zenmux.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
             zenmux.reasoning_effort = Some(next);
             changed = true;
         }
-        if let Some(aihubmix) = options.aihubmix.as_mut()
+        if supports_effort
+            && let Some(aihubmix) = options.aihubmix.as_mut()
             && let Some(current) = aihubmix.reasoning_effort.as_deref()
             && let Some(next) = step_down_effort_value(current, allowed_slice)
         {
@@ -2529,52 +2553,54 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             changed = true;
         }
     }
-    if !changed {
+    if !changed && supports_effort {
+        let is_concrete_effort = |v: Option<&str>| {
+            v.is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("provider-default"))
+        };
         let has_explicit_reasoning = config.reasoning.as_ref().is_some_and(|r| {
-            r.effort.is_some() || r.budget_tokens.is_some()
+            is_concrete_effort(r.effort.as_deref()) || r.budget_tokens.is_some()
         }) || config.provider_options.as_ref().is_some_and(|opts| {
-            opts.openai
-                .as_ref()
-                .and_then(|o| o.reasoning_effort.as_deref())
-                .is_some()
-                || opts
-                    .openai_compatible
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
+            is_concrete_effort(opts.openai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+                || is_concrete_effort(
+                    opts.openai_compatible
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.as_deref()),
+                )
                 || opts.anthropic.as_ref().is_some_and(|a| {
-                    a.effort.is_some() || a.thinking.is_some()
+                    is_concrete_effort(a.effort.as_deref())
+                        || a.thinking.as_ref().is_some_and(|t| {
+                            matches!(
+                                t.thinking_type,
+                                Some(lacus_agent_types::AnthropicThinkingType::Disabled)
+                            ) || t.budget_tokens.is_some()
+                        })
                 })
                 || opts
                     .gemini
                     .as_ref()
                     .and_then(|g| g.thinking_config.as_ref())
                     .is_some()
-                || opts
-                    .xai
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
-                || opts
-                    .deepseek
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
-                || opts
-                    .moonshotai
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
-                || opts
-                    .zenmux
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
-                || opts
-                    .aihubmix
-                    .as_ref()
-                    .and_then(|o| o.reasoning_effort.as_deref())
-                    .is_some()
+                || is_concrete_effort(opts.xai.as_ref().and_then(|o| o.reasoning_effort.as_deref()))
+                || is_concrete_effort(
+                    opts.deepseek
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.as_deref()),
+                )
+                || is_concrete_effort(
+                    opts.moonshotai
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.as_deref()),
+                )
+                || is_concrete_effort(
+                    opts.zenmux
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.as_deref()),
+                )
+                || is_concrete_effort(
+                    opts.aihubmix
+                        .as_ref()
+                        .and_then(|o| o.reasoning_effort.as_deref()),
+                )
         });
         if !has_explicit_reasoning
             && let Some(options) = allowed_slice
@@ -2590,7 +2616,41 @@ fn step_down_request_reasoning(request: &mut ModelRequest) -> bool {
             config
                 .reasoning
                 .get_or_insert_with(Default::default)
-                .effort = Some(lower);
+                .effort = Some(lower.clone());
+            if let Some(opts) = config.provider_options.as_mut() {
+                let replace_sentinel = |slot: &mut Option<String>| {
+                    if slot
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("provider-default"))
+                    {
+                        *slot = Some(lower.clone());
+                    }
+                };
+                if let Some(o) = opts.openai.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(o) = opts.openai_compatible.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(a) = opts.anthropic.as_mut() {
+                    replace_sentinel(&mut a.effort);
+                }
+                if let Some(o) = opts.xai.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(o) = opts.deepseek.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(o) = opts.moonshotai.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(o) = opts.zenmux.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+                if let Some(o) = opts.aihubmix.as_mut() {
+                    replace_sentinel(&mut o.reasoning_effort);
+                }
+            }
             changed = true;
         }
     }

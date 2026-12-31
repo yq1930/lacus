@@ -938,13 +938,13 @@ function exportFromMenu(): void {
 }
 
 // Escape outside the composer's field, which AppShell hands to the pane it was pressed in: an open
-// find bar closes first, so the key does not also stop the run; an approval prompt keeps Escape for
-// its rejection.
+// find bar closes first, so the key does not also stop the run; an inline prompt (approval,
+// question, or plan review) keeps Escape for its own dismissal/decline.
 watch(() => ui.interruptRequest, (request) => {
   if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.interruptRequest = undefined
   if (transcript.value?.dismissFind() === true) return
-  if (approval.value === undefined) stopRun()
+  if (!prompted.value) stopRun()
 }, { flush: "sync" })
 
 function selectModel(model: ModelId): Promise<void> {
@@ -1083,7 +1083,7 @@ async function setPermissionFor(sessionId: string, preset: PermissionPreset): Pr
       :active-turn-usage="view.activeTurnUsage"
       :active-turn-steps="view.activeTurnSteps"
       :can-compact="view.methods.includes('session.context.compact')"
-      :interruptible="approval === undefined"
+      :interruptible="!prompted"
       :retry="view.retry"
       :auto-recovery="autoRecoveryFor(sessionId, MAIN_BRANCH)"
       :session-id="sessionId"
@@ -1167,6 +1167,7 @@ async function setPermissionFor(sessionId: string, preset: PermissionPreset): Pr
       :running="view.running"
       :critic-active="view.criticActive !== undefined"
       :stopping="view.stopping || stoppingLocal"
+      :prompted="prompted"
       :model="view.model"
       :send="send"
       :steer="steerAvailable ? steer : undefined"

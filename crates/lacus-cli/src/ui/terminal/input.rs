@@ -93,6 +93,8 @@ pub struct MouseEvent {
 /// Upper bound for one unfinished escape sequence; garbage beyond it is
 /// dropped instead of growing without limit.
 const MAX_PENDING: usize = 64 * 1024;
+/// Upper bound for an OSC 5522 clipboard reply chunk before discarding to ST/BEL.
+const MAX_REPLY_PENDING: usize = 16 * 1024 * 1024;
 /// Upper bound for one bracketed paste.
 const MAX_PASTE: usize = 16 * 1024 * 1024;
 
@@ -105,6 +107,11 @@ pub struct Decoder {
     /// The paste outgrew `MAX_PASTE`: its text was delivered, and the rest is
     /// discarded up to the end marker instead of being read as keys.
     overflowing: bool,
+    /// An OSC/DCS/SOS/PM/APC control string outgrew its buffer cap: discard
+    /// remaining bytes until `BEL` or `ST` (`ESC \`) so payload text is never
+    /// injected as user keystrokes.
+    skip_string: bool,
+    skip_esc: bool,
 }
 
 impl Decoder {
@@ -115,7 +122,7 @@ impl Decoder {
     /// True while bytes of an unfinished sequence are buffered; the caller
     /// uses it to decide whether a read timeout means "lone Esc".
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() && self.paste.is_none()
+        (!self.pending.is_empty() || self.skip_string) && self.paste.is_none()
     }
 
     /// The buffer holds the start of a clipboard reply, which may arrive over
@@ -123,12 +130,32 @@ impl Decoder {
     /// before flushing it.
     pub fn holds_reply(&self) -> bool {
         const START: &[u8] = b"\x1b]5522;";
-        self.pending.len() > 2
+        !self.skip_string
+            && self.pending.len() > 2
             && (self.pending.starts_with(START) || START.starts_with(&self.pending))
+    }
+
+    /// True while either buffering a multi-read clipboard reply or discarding
+    /// the tail of an oversized OSC/DCS/APC string until its terminator.
+    pub fn awaits_long_sequence(&self) -> bool {
+        self.holds_reply() || self.skip_string
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<InputEvent> {
         let mut events = Vec::new();
+        if self.skip_string {
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == 0x07 || (self.skip_esc && b == b'\\') {
+                    self.skip_string = false;
+                    self.skip_esc = false;
+                    self.pending.extend_from_slice(&bytes[idx + 1..]);
+                    self.drain(&mut events);
+                    return events;
+                }
+                self.skip_esc = b == 0x1b;
+            }
+            return events;
+        }
         if let Some(paste) = &mut self.paste {
             paste.extend_from_slice(bytes);
             if self.overflowing {
@@ -175,6 +202,8 @@ impl Decoder {
     /// The read timed out with an escape prefix still buffered: a lone ESC is
     /// the Escape key, an incomplete sequence is dropped.
     pub fn flush_timeout(&mut self) -> Vec<InputEvent> {
+        self.skip_string = false;
+        self.skip_esc = false;
         let pending = std::mem::take(&mut self.pending);
         match pending.as_slice() {
             [0x1b] => vec![InputEvent::Key(KeyEvent::new(
@@ -200,7 +229,19 @@ impl Decoder {
             }
             match parse_one(&self.pending) {
                 Parse::Incomplete => {
-                    if self.pending.len() > MAX_PENDING {
+                    let limit = if self.holds_reply() {
+                        MAX_REPLY_PENDING
+                    } else {
+                        MAX_PENDING
+                    };
+                    if self.pending.len() > limit {
+                        let is_string_seq = self.pending.len() >= 2
+                            && self.pending[0] == 0x1b
+                            && matches!(self.pending[1], b']' | b'P' | b'X' | b'^' | b'_');
+                        if is_string_seq {
+                            self.skip_string = true;
+                            self.skip_esc = self.pending.last() == Some(&0x1b);
+                        }
                         self.pending.clear();
                     }
                     return;

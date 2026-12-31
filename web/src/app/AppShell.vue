@@ -436,7 +436,10 @@ function onKey(event: KeyboardEvent): void {
     if (document.querySelector("dialog[open]") !== null) return
     const menus = document.querySelectorAll<HTMLDetailsElement>(POPOVERS)
     for (const menu of menus) menu.open = false
-    if (menus.length > 0) return
+    if (menus.length > 0) {
+      event.preventDefault()
+      return
+    }
     // The panel lying over the transcript closes first, so a key meant for it does not stop the run.
     const id = sessionId.value
     if (detailDrawer.value && id !== undefined && document.querySelector("dialog[open]") === null && drawerKey(event.target)) {

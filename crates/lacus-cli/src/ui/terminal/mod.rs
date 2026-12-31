@@ -424,7 +424,7 @@ impl Terminal {
         let mut buf = [0u8; 4096];
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = if self.decoder.holds_reply() {
+            let wait = if self.decoder.awaits_long_sequence() {
                 REPLY_STALL
                     .saturating_sub(self.last_input.elapsed())
                     .min(remaining)
@@ -442,8 +442,8 @@ impl Terminal {
                     }
                 }
                 sys::ReadOutcome::Timeout => {
-                    let stalled =
-                        !self.decoder.holds_reply() || self.last_input.elapsed() >= REPLY_STALL;
+                    let stalled = !self.decoder.awaits_long_sequence()
+                        || self.last_input.elapsed() >= REPLY_STALL;
                     if self.decoder.has_pending() && stalled {
                         self.queue.extend(self.decoder.flush_timeout());
                         if let Some(event) = self.queue.pop_front() {
@@ -524,11 +524,29 @@ impl Terminal {
         self.writer.drain(None);
         let fullscreen = modes::is_live(Mode::AltScreen);
         self.release_modes(Instant::now() + EXIT_BUDGET);
+        #[cfg(unix)]
+        let _external_signals = sys::ExternalSignalGuard::ignore();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `libc::signal` is async-signal-safe; restoring SIGINT and
+            // SIGQUIT to SIG_DFL before execve prevents the child from inheriting
+            // the parent's SIG_IGN (matching POSIX `system(3)` semantics).
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+        }
         let status = command
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit())
             .status();
+        #[cfg(unix)]
+        drop(_external_signals);
         self.writer = WriteThread::start();
         self.retake(fullscreen)?;
         Ok(status)

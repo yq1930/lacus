@@ -134,6 +134,15 @@ impl Worker {
         {
             needed.extend(self.projection.unfinished_members().map(str::to_owned));
         }
+        for (branch, line) in &self.lines {
+            if self
+                .task_history
+                .get(branch)
+                .is_some_and(|state| state.done)
+            {
+                needed.extend(line.projection.unfinished_members().map(str::to_owned));
+            }
+        }
         if let Some((projection_id, id)) = &self.members.selected
             && *projection_id == self.projection_id
         {
@@ -237,15 +246,35 @@ impl Worker {
 
     /// Names native Agents on the cards with one shared `agent.list`.
     async fn poll_agents(&mut self) -> crate::Result<()> {
-        if self.members.agents.is_some()
-            || !self
-                .task_history
-                .get("main")
-                .is_some_and(|branch| branch.done)
-        {
+        if self.members.agents.is_some() {
             return Ok(());
         }
-        let asked = self.projection.unnamed_agents();
+        let mut asked = Vec::new();
+        let mut seen = HashSet::new();
+        if self
+            .task_history
+            .get("main")
+            .is_some_and(|branch| branch.done)
+        {
+            for id in self.projection.unnamed_agents() {
+                if seen.insert(id.clone()) {
+                    asked.push(id);
+                }
+            }
+        }
+        for (branch, line) in &self.lines {
+            if self
+                .task_history
+                .get(branch)
+                .is_some_and(|state| state.done)
+            {
+                for id in line.projection.unnamed_agents() {
+                    if seen.insert(id.clone()) {
+                        asked.push(id);
+                    }
+                }
+            }
+        }
         if asked.is_empty() {
             return Ok(());
         }
@@ -263,14 +292,17 @@ impl Worker {
             self.members.agents.take_if(|(id, _, _)| *id == request_id)
         {
             if projection_id == self.projection_id {
-                let names = result
+                let names: std::collections::HashMap<String, String> = result
                     .ok()
                     .and_then(|value| serde_json::from_value::<Vec<AgentSummary>>(value).ok())
                     .unwrap_or_default()
                     .into_iter()
                     .map(|agent| (agent.agent_id, agent.name))
                     .collect();
-                self.projection.name_agents(names, asked);
+                self.projection.name_agents(names.clone(), asked.clone());
+                for line in self.lines.values_mut() {
+                    line.projection.name_agents(names.clone(), asked.clone());
+                }
                 self.changed();
             }
             return;
@@ -386,12 +418,15 @@ impl Worker {
         if observation.projection_id != self.projection_id {
             return;
         }
-        self.projection.observe_member(
-            session_id,
-            observation.model.as_deref(),
-            observation.projection.activity().as_deref(),
-            &observation.state,
-        );
+        let model = observation.model.as_deref();
+        let activity = observation.projection.activity();
+        let state = &observation.state;
+        self.projection
+            .observe_member(session_id, model, activity.as_deref(), state);
+        for line in self.lines.values_mut() {
+            line.projection
+                .observe_member(session_id, model, activity.as_deref(), state);
+        }
         self.changed();
     }
 

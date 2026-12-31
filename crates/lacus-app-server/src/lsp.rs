@@ -292,28 +292,55 @@ fn built_in() -> Vec<(&'static str, ServerConfig)> {
     ]
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn command_exists_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
     let direct = dir.join(command);
-    if direct.is_file() {
+    if is_executable_file(&direct) {
         return Some(direct);
     }
     #[cfg(windows)]
     for ext in [".exe", ".cmd", ".bat"] {
         let with_ext = dir.join(format!("{command}{ext}"));
-        if with_ext.is_file() {
+        if is_executable_file(&with_ext) {
             return Some(with_ext);
         }
     }
     None
 }
 
-fn find_project_local_command(command: &str, start_root: Option<&Path>) -> Option<PathBuf> {
+fn find_project_local_command(
+    command: &str,
+    start_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Option<PathBuf> {
     let candidate = Path::new(command);
     if candidate.components().count() > 1 {
         return None;
     }
     let mut current = start_root?;
     loop {
+        if let Some(boundary) = workspace_root
+            && !current.starts_with(boundary)
+        {
+            break;
+        }
         for rel in [
             Path::new("node_modules/.bin"),
             Path::new(".venv/bin"),
@@ -338,7 +365,7 @@ fn find_project_local_command(command: &str, start_root: Option<&Path>) -> Optio
 fn command_on_path(command: &str) -> bool {
     let candidate = Path::new(command);
     if candidate.components().count() > 1 {
-        return candidate.is_file();
+        return is_executable_file(candidate);
     }
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -355,6 +382,7 @@ fn select_in_root(
     plugins: &LspPlugins,
     extension: &str,
     project_root: Option<&Path>,
+    workspace_root: Option<&Path>,
 ) -> Result<Option<(String, ServerConfig)>, LspError> {
     let claims: Vec<String> = document
         .servers
@@ -389,7 +417,9 @@ fn select_in_root(
         .map(|(id, server)| (id.to_owned(), server))
         .collect();
     for (id, mut server) in candidates.clone() {
-        if let Some(local) = find_project_local_command(&server.command, project_root) {
+        if let Some(local) =
+            find_project_local_command(&server.command, project_root, workspace_root)
+        {
             server.command = local.to_string_lossy().into_owned();
             return Ok(Some((id, server)));
         }
@@ -1121,8 +1151,13 @@ impl SessionState {
                     .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
                     .unwrap_or_default();
                 let project_root = detect_project_root(&file, &root, &extension);
-                let Some((id, config)) =
-                    select_in_root(document, &plugins.document, &extension, Some(&project_root))?
+                let Some((id, config)) = select_in_root(
+                    document,
+                    &plugins.document,
+                    &extension,
+                    Some(&project_root),
+                    Some(&root),
+                )?
                 else {
                     return Err(LspError::unavailable(format!(
                         "No language server is configured or detected for {req_path}."
@@ -1163,8 +1198,13 @@ impl SessionState {
                     None => {
                         let detected_ext = detect_workspace_extension(&root);
                         if let Some(ext) = detected_ext
-                            && let Some((id, config)) =
-                                select_in_root(document, &plugins.document, ext, Some(&root))?
+                            && let Some((id, config)) = select_in_root(
+                                document,
+                                &plugins.document,
+                                ext,
+                                Some(&root),
+                                Some(&root),
+                            )?
                         {
                             let extensions: std::collections::HashSet<String> =
                                 config.extension_to_language.keys().cloned().collect();
@@ -1208,8 +1248,13 @@ impl SessionState {
             .map(|extension| format!(".{}", extension.to_string_lossy().to_lowercase()))
             .unwrap_or_default();
         let project_root = detect_project_root(&file, &root, &extension);
-        let Some((id, config)) =
-            select_in_root(document, &plugins.document, &extension, Some(&project_root))?
+        let Some((id, config)) = select_in_root(
+            document,
+            &plugins.document,
+            &extension,
+            Some(&project_root),
+            Some(&root),
+        )?
         else {
             return Err(LspError::unavailable(if extension.is_empty() {
                 format!("No language server is configured or detected for {req_path}.")
@@ -1365,12 +1410,20 @@ impl SessionState {
                 let state = Arc::clone(self);
                 let ext_bg = extension.clone();
                 let root_bg = project_root.clone();
+                let workspace_bg = root.clone();
                 let file_bg = file.clone();
                 let text_bg = text.clone();
                 self.inflight.spawn(async move {
                     let bg_stop = state.closing.child_token();
                     state
-                        .warmup_for_extension(&ext_bg, &root_bg, &file_bg, &text_bg, &bg_stop)
+                        .warmup_for_extension(
+                            &ext_bg,
+                            &root_bg,
+                            &workspace_bg,
+                            &file_bg,
+                            &text_bg,
+                            &bg_stop,
+                        )
                         .await;
                 });
             }
@@ -1396,11 +1449,16 @@ impl SessionState {
         let Ok(document) = serde_json::from_value::<LspDocument>(snapshot.document) else {
             return quick_syntax_check(&file, &extension, &text).await;
         };
-        let (id, config) =
-            match select_in_root(document, &plugins.document, &extension, Some(&project_root))
-                .ok()
-                .flatten()
-            {
+        let (id, config) = match select_in_root(
+            document,
+            &plugins.document,
+            &extension,
+            Some(&project_root),
+            Some(&root),
+        )
+        .ok()
+        .flatten()
+        {
                 Some(found) => found,
                 None => return quick_syntax_check(&file, &extension, &text).await,
             };
@@ -1477,6 +1535,7 @@ impl SessionState {
         &self,
         extension: &str,
         root: &Path,
+        workspace_root: &Path,
         file: &Path,
         text: &str,
         stop: &CancellationToken,
@@ -1499,7 +1558,13 @@ impl SessionState {
             return;
         };
         let warmup_key = (extension.to_owned(), root.to_path_buf());
-        let Ok(Some((id, config))) = select_in_root(document, &plugins.document, extension, Some(root)) else {
+        let Ok(Some((id, config))) = select_in_root(
+            document,
+            &plugins.document,
+            extension,
+            Some(root),
+            Some(workspace_root),
+        ) else {
             self.unavailable_warmup
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())

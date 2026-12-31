@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { AtSign, ChevronRight, ChevronsDownUp, Copy, FileDiff, FileText, Folder, FolderOpen, LoaderCircle, RefreshCw, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { fileLink } from "../../../mentions"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore, type Folder as FolderState } from "../../../stores/files"
@@ -335,7 +336,7 @@ function collapseAll(): void {
   void files.collapseTree(props.sessionId)
 }
 function onFilterKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || filterComposing.value || event.keyCode === 229) return
+  if (event.isComposing || filterComposing.value || event.keyCode === 229 || recentlyComposing()) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()

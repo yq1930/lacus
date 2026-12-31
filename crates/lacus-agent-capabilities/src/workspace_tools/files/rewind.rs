@@ -279,7 +279,18 @@ impl FileTools {
         .await
         .map_err(failure)?;
         let Restoration { done, failed } = restored?;
+        let invalidated: Vec<PathBuf> = done
+            .iter()
+            .filter(|(action, _)| matches!(action, Action::Restored | Action::Removed))
+            .map(|(_, path)| PathBuf::from(path))
+            .collect();
+        if !invalidated.is_empty()
+            && let Ok(reads) = branch.service::<super::super::file_reads::FileReads>()
+        {
+            reads.invalidate_paths(&invalidated);
+        }
         let recorded = !done.is_empty() && branch.input(record(&done)).await.is_ok();
+        drop(_locks);
         let paths = |wanted: fn(&Action) -> bool| {
             done.iter()
                 .filter(|(action, _)| wanted(action))

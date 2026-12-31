@@ -215,11 +215,14 @@ function startWith(prompt: string): void {
 const picked = ref<ModelId>()
 const defaulted = ref<ModelId>()
 const substitute = ref<ModelId>()
-watch(cwd, async (dir) => {
+watch(cwd, async (dir, _previous, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
   defaulted.value = undefined
   if (dir !== "") sessions.rememberWorkspace(dir)
   const model = await models.defaultFor(dir)
-  if (cwd.value === dir) defaulted.value = model
+  if (!mounted || stale || cwd.value !== dir) return
+  defaulted.value = model
 }, { immediate: true })
 let fallbackSeq = 0
 watch([defaulted, () => models.providers, () => models.error], async ([model], _previous, onCleanup) => {

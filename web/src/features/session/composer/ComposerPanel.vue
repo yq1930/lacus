@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, Check, Copy, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -40,7 +40,7 @@ import { useHistoryRecall } from "./composer-history"
 import { estimateMentionTokens, mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
-import { shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
+import { shortcutContext, shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
 import { sessionChanges, workspacePath } from "../../panes/changes/session-changes"
 import { reportCost } from "../../stats/stats"
 import { formatPriceNumber } from "./model-meta"
@@ -93,6 +93,8 @@ const props = withDefaults(defineProps<{
   running: boolean
   criticActive?: boolean
   stopping?: boolean
+  /** True while an inline approval, question, or plan review prompt is open above the composer. */
+  prompted?: boolean
   model: ModelId | undefined
   draftKey?: string
   /** False when this connection may not change the model; the menu then only names it. */
@@ -1171,6 +1173,9 @@ onDeactivated(() => {
   smartContextSeq++
   composing.value = false
   focused.value = false
+  lastEscape = Number.NEGATIVE_INFINITY
+  clearEscRewind()
+  dismissModeToast()
   cancelResizeFrame()
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
@@ -1184,6 +1189,9 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   composerActive = false
   smartContextSeq++
+  lastEscape = Number.NEGATIVE_INFINITY
+  clearEscRewind()
+  dismissModeToast()
   cancelResizeFrame()
   closePaste()
   clearTimeout(pasteCopiedTimer)
@@ -1574,13 +1582,26 @@ async function onMode(mode: WorkMode): Promise<void> {
   }
 }
 
+let modeToastId: number | undefined
+function dismissModeToast(): void {
+  if (modeToastId !== undefined) {
+    toast.dismiss?.(modeToastId)
+    modeToastId = undefined
+  }
+}
+
 async function cycleMode(): Promise<void> {
   const modes = cycleModes.value
   const current = workMode.value === undefined ? -1 : modes.indexOf(workMode.value)
   const next = modes[(current + 1) % modes.length]!
+  const key = props.draftKey
   await onMode(next)
+  if (!composerActive || props.draftKey !== key) return
   if (error.value === "" && workMode.value === next) {
-    announcement.value = t("composer.mode.switched", { mode: t(`composer.mode.${next}`) })
+    const label = t("composer.mode.switched", { mode: t(`composer.mode.${next}`) })
+    announcement.value = label
+    dismissModeToast()
+    modeToastId = toast.push({ tone: "info", title: label, durationMs: 1800 })
   }
 }
 
@@ -1699,6 +1720,31 @@ function paletteCommands(): { category: string; name: string }[] {
 /** How soon a second Escape must follow the first to count as Esc Esc, and when the last one came. */
 const DOUBLE_ESCAPE_MS = 500
 let lastEscape = Number.NEGATIVE_INFINITY
+const escRewindArmed = ref(false)
+let escRewindTimer: ReturnType<typeof setTimeout> | undefined
+function clearEscRewind(): void {
+  clearTimeout(escRewindTimer)
+  escRewindTimer = undefined
+  escRewindArmed.value = false
+}
+function armEscRewind(): void {
+  clearTimeout(escRewindTimer)
+  escRewindArmed.value = true
+  escRewindTimer = setTimeout(() => {
+    escRewindTimer = undefined
+    escRewindArmed.value = false
+  }, DOUBLE_ESCAPE_MS)
+}
+const mac = shortcutContext().mac
+watch(() => props.draftKey, () => {
+  lastEscape = Number.NEGATIVE_INFINITY
+  clearEscRewind()
+})
+watch(() => props.running || props.criticActive || props.prompted || !draftEmpty.value, (blocked) => {
+  if (!blocked) return
+  lastEscape = Number.NEGATIVE_INFINITY
+  clearEscRewind()
+})
 function onHistoryOutsidePointer(event: PointerEvent): void {
   if (!historySearchOpen.value) return
   const target = event.target
@@ -1778,26 +1824,35 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey
-  // As Claude Code's Esc Esc: a second Escape soon after the first, in an empty draft at rest, goes back to an earlier message.
-  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && !props.criticActive && draftEmpty.value && props.sessionCommands?.rewind !== undefined && !popoverOpen()) {
-    const previous = lastEscape
-    lastEscape = event.timeStamp
-    if (event.timeStamp - previous < DOUBLE_ESCAPE_MS) {
-      event.preventDefault()
-      lastEscape = Number.NEGATIVE_INFINITY
-      props.sessionCommands.rewind()
-      return
-    }
-  } else if (event.key !== "Escape") lastEscape = Number.NEGATIVE_INFINITY
   if (offer.value !== undefined && plain && !event.shiftKey && (event.key === "Tab" || event.key === "ArrowRight")) {
     event.preventDefault()
+    lastEscape = Number.NEGATIVE_INFINITY
+    clearEscRewind()
     void acceptSuggestion()
     return
   }
   if (offer.value !== undefined && plain && event.key === "Escape" && !props.running && !props.criticActive && !popoverOpen()) {
     event.preventDefault()
+    lastEscape = Number.NEGATIVE_INFINITY
+    clearEscRewind()
     offer.value.dismiss()
     return
+  }
+  // As Claude Code's Esc Esc: a second Escape soon after the first, in an empty draft at rest, goes back to an earlier message.
+  if (event.key === "Escape" && plain && !event.shiftKey && !event.repeat && !props.running && !props.criticActive && !props.prompted && draftEmpty.value && props.sessionCommands?.rewind !== undefined && !popoverOpen()) {
+    const previous = lastEscape
+    lastEscape = event.timeStamp
+    if (event.timeStamp - previous < DOUBLE_ESCAPE_MS) {
+      event.preventDefault()
+      lastEscape = Number.NEGATIVE_INFINITY
+      clearEscRewind()
+      props.sessionCommands.rewind()
+      return
+    }
+    armEscRewind()
+  } else if (event.key !== "Escape") {
+    lastEscape = Number.NEGATIVE_INFINITY
+    clearEscRewind()
   }
   if (event.key === "Tab" && event.shiftKey && plain && props.variant !== "panel" && cycleModes.value.length > 1) {
     event.preventDefault()
@@ -1805,7 +1860,8 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   // Escape closes an open menu first (AppShell); otherwise it stops the run (or skips an active Critic review), as the CLI's Esc interrupts.
-  if (event.key === "Escape" && plain && (props.running || props.criticActive) && props.stop !== undefined && !props.stopping && !popoverOpen()) {
+  // When an inline interaction prompt (approval/question/plan review) is open, leave Escape alone so the prompt stays intact.
+  if (event.key === "Escape" && plain && (props.running || props.criticActive) && !props.prompted && props.stop !== undefined && !props.stopping && !popoverOpen()) {
     event.preventDefault()
     void stop()
     return
@@ -1923,7 +1979,7 @@ defineExpose({
 <template>
   <section class="composer-panel" :data-variant="variant ?? 'main'" :aria-label="t('chat.composer')">
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
-    <div class="composer-surface" :data-shell="shellCommand ? '' : undefined" @click.self="field?.focus()" @dragover="onDragOver" @drop="onDrop">
+    <div class="composer-surface" :data-shell="shellCommand ? '' : undefined" :data-mode="variant !== 'panel' ? workMode : undefined" @click.self="field?.focus()" @dragover="onDragOver" @drop="onDrop">
       <div v-if="images.length > 0 || pastes.length > 0 || files.length > 0 || activeMentions.length > 0" class="draft-attachments">
         <span v-for="image in images" :key="image.id" class="draft-chip">
           <button type="button" class="draft-thumb-trigger" :aria-label="t('composer.previewImage')" aria-haspopup="dialog" v-tooltip="t('composer.previewImage')" @click="showImage(image.id)">
@@ -2017,7 +2073,12 @@ defineExpose({
           </button>
           <p v-if="filteredHistory.length === 0" class="mention-status" role="status">{{ t("composer.historySearchEmpty") }}</p>
         </div>
-        <p class="command-keys">{{ t("composer.historySearchKeys") }}</p>
+        <div class="cc-choice-footer composer-popover-footer" aria-hidden="true">
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("composer.keyReplace") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Tab</kbd>{{ t("composer.keyAppend") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyRestore") }}</span>
+        </div>
       </div>
       <div v-if="menuOpen" :id="menuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.commands')">
         <template v-for="(command, index) in matches" :key="`${command.category}:${command.name}`">
@@ -2039,15 +2100,25 @@ defineExpose({
             <span class="command-name">/<template v-for="(part, partIndex) in highlightParts(command.name, commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><span v-if="command.category !== 'skill' && COMMAND_ARGUMENTS[command.name] !== undefined" class="command-argument">{{ ` ${COMMAND_ARGUMENTS[command.name]}` }}</span><span v-else-if="command.category === 'skill' && command.argument" class="command-argument">{{ ` ${command.argument}` }}</span></span>
             <span class="command-description"><template v-for="(part, partIndex) in highlightParts(commandDescription(command), commandQueryText)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
             <kbd v-if="command.category !== 'skill' && commandShortcut(command.name) !== undefined" class="ui-kbd command-shortcut">{{ commandShortcut(command.name) }}</kbd>
+            <CornerDownLeft v-else :size="12" class="menu-enter-hint command-shortcut" aria-hidden="true" />
           </button>
         </template>
-        <p class="command-keys">{{ t("composer.commandKeys") }}</p>
+        <div class="cc-choice-footer composer-popover-footer" aria-hidden="true">
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Tab</kbd>{{ t("composer.keyComplete") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("quickReply.keys.pick") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
+        </div>
       </div>
       <div v-if="mentionShown" :id="mentionMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.files')">
         <div v-if="mentionRange !== undefined" class="mention-header">
           <span class="ui-badge mention-range-badge" data-tone="primary" data-size="sm" data-mono :aria-label="t('composer.mentionLineRange', { range: mentionRangeLabel })">{{ mentionRangeLabel }}</span>
           <span class="mention-header-path">{{ mentionQueryPath }}</span>
         </div>
+        <p v-if="mentionSearching && candidates.length > 0" class="mention-searching-row" role="status">
+          <LoaderCircle :size="12" class="is-spinning" aria-hidden="true" />
+          <span>{{ t("composer.searchingFiles") }}</span>
+        </p>
         <div
           v-for="(candidate, index) in candidates"
           :key="candidate.absolutePath"
@@ -2076,9 +2147,14 @@ defineExpose({
             <span v-if="smartContextDescription(candidate)" class="mention-smart-desc">{{ smartContextDescription(candidate) }}</span>
             <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'changed' ? 'warning' : 'primary'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : candidate.badge === "changed" ? "composer.mentionChanged" : "composer.mentionContext") }}</span>
           </button>
+          <CornerDownLeft :size="12" class="menu-enter-hint mention-enter-hint" aria-hidden="true" />
         </div>
         <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
-        <p v-if="candidates.length > 0" class="command-keys">{{ t("composer.mentionKeys") }}</p>
+        <div v-if="candidates.length > 0" class="cc-choice-footer composer-popover-footer" aria-hidden="true">
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("composer.keyInsert") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
+        </div>
       </div>
       <p v-if="shellCommand" class="composer-shell-hint"><span class="ui-badge" data-tone="info"><SquareTerminal :size="13" aria-hidden="true" />{{ t(shellCommand.mode === "private" ? "composer.shellPrivate" : "composer.shellRecord") }}</span></p>
       <p v-else-if="tokenTarget !== undefined" class="composer-shell-hint"><span class="ui-badge" data-tone="info" :title="t('budget.hint')"><Gauge :size="13" aria-hidden="true" />{{ t("budget.composerHint", { target: formatTokens(tokenTarget) }) }}</span></p>
@@ -2101,7 +2177,7 @@ defineExpose({
             @click="updateMention"
             @paste="onPaste"
             @focus="focused = true"
-            @blur="focused = false; composing = false"
+            @blur="focused = false; composing = false; lastEscape = Number.NEGATIVE_INFINITY; clearEscRewind()"
             @compositionstart="composing = true"
             @compositionend="composing = false"
           />
@@ -2109,7 +2185,15 @@ defineExpose({
         </div>
         <button v-if="offer" type="button" class="composer-suggestion-key" :aria-label="t('composer.useSuggestion')" v-tooltip="t('composer.useSuggestion')" @mousedown.prevent @click="acceptSuggestion"><kbd class="ui-kbd">Tab</kbd></button>
       </div>
-      <p v-if="runningHint && (!draftEmpty || offer !== undefined)" class="composer-running-hint" aria-hidden="true">{{ runningHint }}</p>
+      <p v-if="escRewindArmed" class="composer-rewind-hint" role="status">
+        <kbd class="ui-kbd">Esc</kbd>
+        <span>{{ t("composer.escRewindHint") }}</span>
+      </p>
+      <p v-else-if="runningHint && (!draftEmpty || offer !== undefined)" class="composer-running-hint" aria-hidden="true">
+        <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("composer.keyQueue") }}</span>
+        <span v-if="steered" class="cc-choice-hint"><kbd class="ui-kbd">{{ mac ? "⌥↵" : "Alt+↵" }}</kbd>{{ t("composer.keySteer") }}</span>
+        <span v-if="showStop && !prompted" class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyStop") }}</span>
+      </p>
       <div class="composer-controls" role="toolbar" :aria-label="t('composer.controls')">
         <div class="composer-controls-start">
           <input v-if="attachments" ref="upload" type="file" class="sr-only" tabindex="-1" :aria-label="t('composer.attachFiles')" :accept="FILE_ACCEPT" multiple @change="chooseFiles" />
@@ -2145,7 +2229,7 @@ defineExpose({
           </div>
           <span v-if="variant !== 'panel' && ((usageSummary && sessionId) || (contextShown && contextUsage) || compactChipVisible)" class="composer-divider" role="separator" aria-orientation="vertical" aria-hidden="true" />
           <ComposerModelMenu v-if="variant !== 'panel'" ref="modelMenu" :model="model" :selectable="modelSelectable" :disabled="changingModel || changingEffort || changingServiceTier" :effort="reasoningEffort" :effort-selectable="selectEffort !== undefined" :service-tier="serviceTier" :service-tier-selectable="selectServiceTier !== undefined" @select="onModel" @effort="onEffort" @service-tier="onServiceTier" />
-          <button v-if="showStop" class="ui-icon-button composer-stop" data-variant="contrast" data-size="md" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="stopping" @click.stop="stop()">
+          <button v-if="showStop" class="ui-icon-button composer-stop" data-variant="contrast" data-size="md" type="button" :aria-label="t('composer.stopResponse')" v-tooltip="prompted ? t('composer.stopResponse') : { text: t('composer.stopResponse'), keys: 'Esc' }" :disabled="stopping" @click.stop="stop()">
             <Square fill="currentColor" aria-hidden="true" />
           </button>
           <button v-if="showSteer" class="ui-button composer-steer composer-action" data-variant="secondary" data-size="md" type="button" :aria-label="t('composer.steerNow')" v-tooltip="t('composer.steerNow')" :disabled="!canSend" @click.stop="submit('steer')">

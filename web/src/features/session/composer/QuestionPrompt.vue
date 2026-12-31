@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronRight } from "lucide-vue-next"
+import { Check, ChevronRight, CornerDownLeft } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
@@ -125,6 +125,13 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (event.metaKey || event.ctrlKey || event.altKey) return
   if (textFocus()) return
+  if (event.key === "Escape" && !event.shiftKey && !event.repeat) {
+    if (typeof document !== "undefined" && document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
+    if (card.value?.closest(".main-region, .split-region")?.querySelector(".timeline-find") !== null) return
+    event.preventDefault()
+    void send(true)
+    return
+  }
   if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
     const count = totalChoices.value
     if (count > 0) {
@@ -246,6 +253,7 @@ watch(step, () => {
     if (element === undefined || doc == null) return
     const active = doc.activeElement
     if (active !== null && active !== doc.body && !element.contains(active)) return
+    if (active instanceof Element && active.closest(".question-steps") !== null) return
     const inputs = [...element.querySelectorAll<HTMLInputElement>(".question-item input")]
     ;(inputs.find((input) => input.checked) ?? inputs[0])?.focus()
   })
@@ -354,6 +362,25 @@ function answers(): QuestionAnswer[] {
   })
 }
 
+function onStepsKeydown(event: KeyboardEvent): void {
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  const count = total.value
+  if (count <= 1) return
+  let nextIdx: number | undefined
+  if (event.key === "ArrowRight") nextIdx = (step.value + 1) % count
+  else if (event.key === "ArrowLeft") nextIdx = (step.value - 1 + count) % count
+  else if (event.key === "Home") nextIdx = 0
+  else if (event.key === "End") nextIdx = count - 1
+  if (nextIdx === undefined) return
+  event.preventDefault()
+  event.stopPropagation()
+  goTo(nextIdx)
+  void nextTick(() => {
+    const tabs = [...(card.value?.querySelectorAll<HTMLButtonElement>(".question-step") ?? [])]
+    tabs[nextIdx]?.focus({ preventScroll: true })
+  })
+}
+
 async function send(decline: boolean): Promise<void> {
   const target = kept.value
   const key = draftKey.value
@@ -380,13 +407,14 @@ async function send(decline: boolean): Promise<void> {
       <span class="ui-badge" data-tone="warning">{{ badge }}</span>
     </header>
 
-    <nav v-if="total > 1" class="question-steps" role="tablist" :aria-label="t('question.steps')">
+    <nav v-if="total > 1" class="question-steps" role="tablist" :aria-label="t('question.steps')" @keydown="onStepsKeydown">
       <button
         v-for="(item, index) in question.questions"
         :key="item.id"
         type="button"
         role="tab"
         class="question-step"
+        :tabindex="index === step ? 0 : -1"
         :data-state="index === step ? 'active' : answered(item) ? 'answered' : 'unanswered'"
         :aria-selected="index === step"
         :aria-current="index === step ? 'step' : undefined"
@@ -436,6 +464,7 @@ async function send(decline: boolean): Promise<void> {
                   <small v-if="option.description" class="question-option-description">{{ option.description }}</small>
                 </span>
                 <Check v-if="!current.multiSelect && (selected[current.id] ?? []).includes(option.label)" class="question-option-check" :size="14" aria-hidden="true" />
+                <CornerDownLeft v-else-if="!current.multiSelect && activeIndex === index" class="question-option-enter" :size="13" aria-hidden="true" />
               </label>
               <label
                 v-if="current.allowCustom"
@@ -462,6 +491,13 @@ async function send(decline: boolean): Promise<void> {
                 >
               </label>
             </div>
+            <div v-if="keyboard !== false" class="cc-choice-footer" aria-hidden="true">
+              <span class="cc-choice-hint"><kbd class="ui-kbd">1–{{ Math.min(totalChoices, 9) }}</kbd>{{ t("question.keys.select") }}</span>
+              <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+              <span v-if="total > 1" class="cc-choice-hint"><kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd>{{ t("question.keys.steps") }}</span>
+              <span class="cc-choice-hint"><kbd class="ui-kbd">{{ mac ? "⌘" : "Ctrl" }}</kbd><kbd class="ui-kbd">↵</kbd>{{ t("question.keys.submit") }}</span>
+              <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("question.decline") }}</span>
+            </div>
           </div>
           <section v-if="previewed && shown" :id="previewId" ref="previewPane" class="question-preview" :aria-label="t('question.preview', { label: shown.label })">
             <p class="question-preview-caption" aria-hidden="true">{{ t("question.preview", { label: shown.label }) }}</p>
@@ -484,12 +520,6 @@ async function send(decline: boolean): Promise<void> {
 
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <div class="prompt-buttons">
-      <span class="prompt-keys" aria-hidden="true">
-        <span><kbd class="ui-kbd">1–{{ Math.min(totalChoices, 9) }}</kbd>{{ t("question.keys.select") }}</span>
-        <span><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
-        <span v-if="total > 1"><kbd class="ui-kbd">{{ mac ? "⌥" : "Alt" }}</kbd><kbd class="ui-kbd">←</kbd><kbd class="ui-kbd">→</kbd>{{ t("question.keys.steps") }}</span>
-        <span><kbd class="ui-kbd">{{ mac ? "⌘" : "Ctrl" }}</kbd><kbd class="ui-kbd">↵</kbd>{{ t("question.keys.submit") }}</span>
-      </span>
       <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="send(true)">{{ t("question.decline") }}</button>
       <button v-if="step > 0" type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="back">{{ t("question.back") }}</button>
       <button v-if="!last" type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent || !answered(current)" @click="next">{{ t("question.next") }}</button>
@@ -507,6 +537,7 @@ async function send(decline: boolean): Promise<void> {
 .question-choices-card { margin-top: 0; }
 .question-option { font-size: var(--text-md); }
 .question-option-check { flex: none; margin-left: auto; margin-top: 2px; color: var(--primary-ink); }
+.question-option-enter { flex: none; margin-left: auto; margin-top: 2px; color: var(--muted-foreground); opacity: .75; }
 .question-option-text { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .question-option-label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .question-option[data-selected] .question-option-label { font-weight: var(--weight-medium); }

@@ -2004,23 +2004,25 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <TimelineShellRun v-else-if="entry.row.kind === 'shell'" :command="entry.row.command" :output="entry.row.output" :outcome="entry.row" :session-id="sessionId" :cwd="shellCwd" :reveal="find.revealedShell.value?.key === entry.row.key ? find.revealedShell.value.seq : undefined" />
-            <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary">
+            <div v-else-if="entry.row.kind === 'turn-summary'" class="turn-summary" :data-latest="item.index === count - 1 || undefined">
               <span v-for="footer in [footerOf(entry.row.key)]" :key="entry.row.key" class="turn-footer">
-                <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">
-                  <Check v-if="copiedTurn === entry.row.key" class="is-copied" aria-hidden="true" />
-                  <Copy v-else aria-hidden="true" />
-                </button>
-                <button v-if="forkable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('timeline.forkHere')" :aria-label="t('timeline.forkHere')" @click="emit('fork', entry.row.sequence)">
-                  <GitFork aria-hidden="true" />
-                </button>
-                <RetryMenu v-if="retryTurn !== undefined && footer.promptKey !== undefined" :retry="retryTurn" :prompt-key="footer.promptKey" />
-                <button v-if="pinnable && footer.prompt !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" :aria-pressed="chapters.has(footer.prompt)" v-tooltip="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" :aria-label="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" @click="panes.toggleChapter(sessionId!, footer.prompt)">
-                  <Pin :class="{ 'is-pinned': chapters.has(footer.prompt) }" aria-hidden="true" />
-                </button>
-                <button v-if="speechAvailable && footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" :aria-pressed="reading === entry.row.key" v-tooltip="t(reading === entry.row.key ? 'timeline.stopReading' : 'timeline.readAloud')" :aria-label="t(reading === entry.row.key ? 'timeline.stopReading' : 'timeline.readAloud')" @click="readAloud(entry.row.key, footer.reply)">
-                  <Square v-if="reading === entry.row.key" aria-hidden="true" />
-                  <Volume2 v-else aria-hidden="true" />
-                </button>
+                <span class="turn-footer-actions">
+                  <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">
+                    <Check v-if="copiedTurn === entry.row.key" class="is-copied" aria-hidden="true" />
+                    <Copy v-else aria-hidden="true" />
+                  </button>
+                  <button v-if="forkable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('timeline.forkHere')" :aria-label="t('timeline.forkHere')" @click="emit('fork', entry.row.sequence)">
+                    <GitFork aria-hidden="true" />
+                  </button>
+                  <RetryMenu v-if="retryTurn !== undefined && footer.promptKey !== undefined" :retry="retryTurn" :prompt-key="footer.promptKey" />
+                  <button v-if="pinnable && footer.prompt !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" :aria-pressed="chapters.has(footer.prompt)" v-tooltip="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" :aria-label="t(chapters.has(footer.prompt) ? 'timeline.unpinChapter' : 'timeline.pinChapter')" @click="panes.toggleChapter(sessionId!, footer.prompt)">
+                    <Pin :class="{ 'is-pinned': chapters.has(footer.prompt) }" aria-hidden="true" />
+                  </button>
+                  <button v-if="speechAvailable && footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" :aria-pressed="reading === entry.row.key" v-tooltip="t(reading === entry.row.key ? 'timeline.stopReading' : 'timeline.readAloud')" :aria-label="t(reading === entry.row.key ? 'timeline.stopReading' : 'timeline.readAloud')" @click="readAloud(entry.row.key, footer.reply)">
+                    <Square v-if="reading === entry.row.key" aria-hidden="true" />
+                    <Volume2 v-else aria-hidden="true" />
+                  </button>
+                </span>
                 <time class="turn-footer-time" :datetime="new Date(entry.row.at).toISOString()" v-tooltip="turnTimeDetail(entry.row)">{{ turnTime(entry.row.at) }}</time>
                 <span v-if="entry.row.durationMs !== undefined" class="turn-footer-duration">{{ workedFor(entry.row.durationMs) }}</span>
                 <button v-if="entry.row.usage !== undefined" type="button" class="turn-footer-cache" :data-tone="cachePillTone(entry.row.usage)" :disabled="!detailAvailable" v-tooltip="turnUsageDetail(entry.row)" @click="openTurnDetails">{{ cachePillText(entry.row.usage) }}</button>
@@ -2157,6 +2159,11 @@ onBeforeUnmount(() => {
 .turn-summary { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); color: var(--muted-foreground); font-size: var(--text-sm); }
 .timeline-compaction .is-compaction-ok { color: var(--success); }
 .turn-footer { display: inline-flex; align-items: center; gap: var(--space-1); }
+.turn-footer-actions { display: inline-flex; align-items: center; gap: var(--space-1); opacity: 0.42; transition: opacity var(--duration-hover) ease; }
+.turn-summary:is(:hover, :focus-within, [data-latest]) .turn-footer-actions { opacity: 1; }
+@media (hover: none) {
+  .turn-footer-actions { opacity: 1; }
+}
 .turn-footer-time { margin-left: var(--space-1); font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration { font-size: var(--text-xs); white-space: nowrap; }
 .turn-footer-duration::before { margin-right: var(--space-1); content: "·"; }
@@ -2180,7 +2187,7 @@ onBeforeUnmount(() => {
 .jump-latest-pill.is-unread[data-variant] { border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: color-mix(in oklab, var(--primary) 12%, var(--card)); color: var(--primary-ink); }
 .jump-latest-pill.is-unread[data-variant]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); }
 @media (prefers-reduced-motion: reduce) {
-  .jump-latest-enter-active, .jump-latest-leave-active, .quote-pill-enter-active, .quote-pill-leave-active, .timeline-marker, .timeline-turn-files { transition: none; }
+  .jump-latest-enter-active, .jump-latest-leave-active, .quote-pill-enter-active, .quote-pill-leave-active, .timeline-marker, .timeline-turn-files, .turn-footer-actions { transition: none; }
   .timeline-turn-files:active { transform: none; }
   .timeline-older, .timeline-marker:hover .timeline-marker-card, .timeline-marker:focus-visible .timeline-marker-card { animation: none; }
 }
@@ -2189,8 +2196,8 @@ onBeforeUnmount(() => {
 .error-hint { margin: 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
 .error-actions { display: inline-flex; flex: none; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin-inline-start: auto; }
 .error-actions > .error-copy { flex: none; color: var(--muted-foreground); }
-.error-auto-recovery { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2); border-radius: var(--radius-pill); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--foreground); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.error-auto-recovery .is-spinning { color: var(--accent); animation: spin 1s linear infinite; }
+.error-auto-recovery { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2); border: 1px solid color-mix(in oklab, var(--primary) 26%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); color: var(--primary-ink); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.error-auto-recovery .is-spinning { color: var(--primary); }
 .processing-telemetry { font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 /* A turn Lacus cut off: the dashed notice, its words leading and "Continue" at the end. */
 .interrupted-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); text-align: start; }

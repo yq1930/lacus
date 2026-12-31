@@ -115,7 +115,9 @@ pub(crate) fn convert(
                     yield Ok(ModelChunk::MessageStart { message_id: message_id.clone() });
                 }
                 StreamPart::TextStart { id, provider_metadata } => {
-                    block_active.insert((false, id.clone()));
+                    if !block_active.insert((false, id.clone())) {
+                        break Some(Err(error(AiMuxError::invalid_response_data("Duplicate content block start"), &cancel)));
+                    }
                     if preserve {
                         let metadata = match content::metadata(protocol, provider_metadata.as_ref()) { Ok(metadata) => metadata, Err(error) => break Some(Err(error)) };
                         blocks.insert((false, id), parts.len());
@@ -123,7 +125,9 @@ pub(crate) fn convert(
                     }
                 }
                 StreamPart::ReasoningStart { id, provider_metadata } => {
-                    block_active.insert((true, id.clone()));
+                    if !block_active.insert((true, id.clone())) {
+                        break Some(Err(error(AiMuxError::invalid_response_data("Duplicate content block start"), &cancel)));
+                    }
                     thinking.insert(id.clone(), String::new());
                     if preserve {
                         let metadata = match reasoning_metadata(protocol, provider_metadata.as_ref()) { Ok(metadata) => metadata, Err(error) => break Some(Err(error)) };
@@ -177,6 +181,9 @@ pub(crate) fn convert(
                 StreamPart::ToolInputStart { id, tool_name, provider_executed, provider_metadata, .. } => {
                     if provider_executed == Some(true) {
                         break Some(Err(HostError::failed("Provider-executed tools are not supported")));
+                    }
+                    if completed_calls.contains(&id) || calls.contains_key(&id) {
+                        break Some(Err(error(AiMuxError::invalid_response_data("Duplicate tool call start"), &cancel)));
                     }
                     let name = tool_names.original(&tool_name).to_owned();
                     calls.insert(id.clone(), name.clone());

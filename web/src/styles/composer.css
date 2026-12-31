@@ -267,9 +267,26 @@
   border-color: color-mix(in oklab, var(--border-strong) 92%, var(--border));
   box-shadow: var(--shadow-sm);
 }
+.composer-surface[data-mode="plan"] {
+  border-color: color-mix(in oklab, var(--primary) 42%, var(--border));
+}
+.composer-surface[data-mode="workspace-write"] {
+  border-color: color-mix(in oklab, var(--success) 34%, var(--border));
+}
+.composer-surface[data-mode="full-access"] {
+  border-color: color-mix(in oklab, var(--warning) 48%, var(--border));
+}
 .composer-surface:focus-within {
   border-color: color-mix(in oklab, var(--primary) 54%, var(--border-strong));
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 11%, transparent), var(--shadow-sm);
+}
+.composer-surface[data-mode="full-access"]:focus-within {
+  border-color: color-mix(in oklab, var(--warning) 62%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--warning) 12%, transparent), var(--shadow-sm);
+}
+.composer-surface[data-mode="workspace-write"]:focus-within {
+  border-color: color-mix(in oklab, var(--success) 50%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--success) 10%, transparent), var(--shadow-sm);
 }
 .composer-surface.is-drag-active { border-style: dashed; border-color: var(--primary); background: var(--primary-soft); box-shadow: var(--focus-ring); }
 .composer-input-row { display: flex; min-width: 0; min-height: 40px; align-items: flex-start; gap: var(--space-2); padding: 2px 4px 0 2px; }
@@ -287,7 +304,15 @@
   box-shadow: none;
   opacity: 1;
 }
-.composer-running-hint { margin: 0; padding: 0 2px; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.composer-running-hint { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); margin: 0; padding: 2px 2px 0; color: var(--muted-foreground); font-size: var(--text-xs); line-height: var(--leading-snug); }
+.composer-rewind-hint { display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 2px 4px 0; color: var(--primary-ink); font-size: var(--text-xs); line-height: var(--leading-snug); animation: ui-rise-in var(--duration-fast) var(--ease-out) both; }
+.composer-rewind-hint .ui-kbd { min-width: 17px; height: 17px; padding: 0 4px; font-size: var(--text-2xs); }
+.composer-popover-footer { margin-top: 2px; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.menu-enter-hint { flex: none; margin-left: 4px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-hover) ease; }
+.mention-enter-hint { margin-right: var(--space-2); pointer-events: none; }
+.ui-menu-item[data-highlighted] .menu-enter-hint, .mention-entry[data-highlighted] .menu-enter-hint { opacity: .82; }
+.mention-searching-row { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px var(--space-3); border-bottom: 1px solid color-mix(in oklab, var(--border) 68%, transparent); color: var(--muted-foreground); font-size: var(--text-xs); }
+.mention-searching-row > svg { flex: none; color: var(--primary); }
 /* Steer and Queue sit side by side while a turn runs: Steer stays lake-tinted outline, Queue keeps the primary fill. */
 .ui-button.composer-steer[data-variant="secondary"] { border-radius: var(--control-lg-radius); border-color: color-mix(in oklab, var(--primary) 45%, var(--border)); background: var(--primary-soft); color: var(--primary-ink); }
 .ui-button.composer-steer[data-variant="secondary"]:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in oklab, var(--primary) 16%, var(--card)); color: var(--primary-ink); }
@@ -342,7 +367,7 @@
   .composer-panel .composer-popover > .composer-popover-content { right: 0; left: 0; width: auto; max-width: none; transform-origin: bottom center; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .prompt-card, .composer-dock-strip { animation: none; }
-  .composer-surface, .approval-panel.is-long-write, .question-step { transition: none; }
+  .prompt-card, .composer-dock-strip, .composer-rewind-hint { animation: none; }
+  .composer-surface, .approval-panel.is-long-write, .question-step, .menu-enter-hint { transition: none; }
   .question-step:active:not(:disabled) { transform: none; }
 }

@@ -1198,7 +1198,10 @@ impl Part {
                 )
                 .map_err(|()| "invalid"),
                 Ok(Err(reason)) => Err(reason),
-                Err(_) => Err("timeout"),
+                Err(_) => {
+                    token.cancel();
+                    Err("timeout")
+                }
             };
         #[cfg(feature = "testing")]
         let completion = testing::completion(&self.session_id).await;

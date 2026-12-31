@@ -282,3 +282,27 @@ pub fn remove_signal_guard() {
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
 }
+
+/// Ignores `SIGINT` and `SIGQUIT` in the parent process while a foreground
+/// external command (e.g. `$EDITOR`) owns the controlling terminal, restoring
+/// `SIG_DFL` on drop.
+pub struct ExternalSignalGuard;
+
+impl ExternalSignalGuard {
+    pub fn ignore() -> Self {
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: ignoring interactive job-control signals while child owns TTY.
+            unsafe { libc::signal(signal, libc::SIG_IGN) };
+        }
+        Self
+    }
+}
+
+impl Drop for ExternalSignalGuard {
+    fn drop(&mut self) {
+        for signal in [libc::SIGINT, libc::SIGQUIT] {
+            // SAFETY: restoring the default action before retaking the terminal.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+    }
+}

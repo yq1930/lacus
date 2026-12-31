@@ -1526,17 +1526,18 @@ impl BranchFold {
         text: &str,
         is_error: bool,
         exit_code: Option<i64>,
-        seq: u64,
-        verify_seq: u64,
+        event_pos: (u64, usize),
+        verify_pos: (u64, usize),
         background_tag: &str,
     ) {
+        let seq = event_pos.0;
         let compact_cmd: String = command.trim().chars().take(160).collect();
         for ext_path in extract_externally_modified_paths(text) {
             let norm = normalize_task_path(&ext_path, &self.cwd);
             if is_code_or_config_path(&norm) {
                 self.turn.code_files_edited.insert(norm.clone());
                 self.turn.task_code_files.insert(norm.clone());
-                self.turn.task_last_edit_seq = self.turn.task_last_edit_seq.max(seq);
+                self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(event_pos);
                 if is_test_file_path(&norm) {
                     self.turn.task_edited_test_file = true;
                 }
@@ -1615,7 +1616,7 @@ impl BranchFold {
                 Some(VerifyTier::BehavioralProbe | VerifyTier::BuildOrLint) => !requires_test_run,
                 None => false,
             };
-        let after_last_edit = verify_seq > 0 && verify_seq >= self.turn.task_last_edit_seq;
+        let after_last_edit = verify_pos.0 > 0 && verify_pos >= self.turn.task_last_edit_pos;
         let exploratory_only = tier.is_none() && is_exploratory_read_command(command);
         if !exploratory_only {
             self.turn.last_exec_satisfied_verify = satisfies_gate;
@@ -1625,8 +1626,8 @@ impl BranchFold {
             }
         }
         if satisfies_gate && after_last_edit {
-            self.turn.task_last_passing_verify_exec_seq =
-                self.turn.task_last_passing_verify_exec_seq.max(verify_seq);
+            self.turn.task_last_passing_verify_pos =
+                self.turn.task_last_passing_verify_pos.max(verify_pos);
             self.turn.task_last_exec_failed = None;
             self.turn.consecutive_build_failures = 0;
             if matches!(tier, Some(VerifyTier::TestRun)) {
@@ -1748,8 +1749,8 @@ struct TurnTelemetry {
     task_file_diffs: BTreeMap<String, FileDiffLog>,
     task_exec_history: VecDeque<String>,
     task_unresolved_diagnostics: HashMap<String, String>,
-    task_last_edit_seq: u64,
-    task_last_passing_verify_exec_seq: u64,
+    task_last_edit_pos: (u64, usize),
+    task_last_passing_verify_pos: (u64, usize),
     task_last_non_verify_exec_seq: u64,
     task_last_exec_failed: Option<String>,
     task_last_failed_was_test: bool,
@@ -1918,6 +1919,7 @@ impl BranchFold {
                                     // budgets so redirected work still gets verified.
                                     self.gate_follow_ups = 0;
                                     self.critic_follow_ups = 0;
+                                    self.escalation_follow_ups = 0;
                                     self.last_critic_issues = None;
                                     self.post_critic_hard_gate_used = false;
                                     self.spec_probe_follow_ups = 0;
@@ -1950,8 +1952,11 @@ impl BranchFold {
                             self.post_critic_hard_gate_used = false;
                         } else if text.starts_with(ESCALATION_RESCUE_OPEN) {
                             own_boost_msg = true;
-                            self.escalation_follow_ups =
-                                self.escalation_follow_ups.saturating_add(1);
+                            if !text.contains("diagnosis appended above has not been acted on yet")
+                            {
+                                self.escalation_follow_ups =
+                                    self.escalation_follow_ups.saturating_add(1);
+                            }
                             if data.effective_mode() == InputMode::Append {
                                 self.pending_unconsumed_escalation = Some((
                                     event.id.clone(),
@@ -1987,6 +1992,7 @@ impl BranchFold {
                                 } else if data.effective_mode() == InputMode::Steer {
                                     self.gate_follow_ups = 0;
                                     self.critic_follow_ups = 0;
+                                    self.escalation_follow_ups = 0;
                                     self.last_critic_issues = None;
                                     self.post_critic_hard_gate_used = false;
                                     self.spec_probe_follow_ups = 0;
@@ -2084,9 +2090,9 @@ impl BranchFold {
                     let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
                     let task_unresolved_diagnostics =
                         std::mem::take(&mut self.turn.task_unresolved_diagnostics);
-                    let task_last_edit_seq = self.turn.task_last_edit_seq;
-                    let task_last_passing_verify_exec_seq =
-                        self.turn.task_last_passing_verify_exec_seq;
+                    let task_last_edit_pos = self.turn.task_last_edit_pos;
+                    let task_last_passing_verify_pos =
+                        self.turn.task_last_passing_verify_pos;
                     let task_last_non_verify_exec_seq = self.turn.task_last_non_verify_exec_seq;
                     let task_last_exec_failed = self.turn.task_last_exec_failed.take();
                     let task_last_failed_was_test = self.turn.task_last_failed_was_test;
@@ -2108,8 +2114,8 @@ impl BranchFold {
                         task_file_diffs,
                         task_exec_history,
                         task_unresolved_diagnostics,
-                        task_last_edit_seq,
-                        task_last_passing_verify_exec_seq,
+                        task_last_edit_pos,
+                        task_last_passing_verify_pos,
                         task_last_non_verify_exec_seq,
                         task_last_exec_failed,
                         task_last_failed_was_test,
@@ -2153,7 +2159,8 @@ impl BranchFold {
                 if !self.turn.active {
                     return;
                 }
-                for item in &data.results {
+                for (result_idx, item) in data.results.iter().enumerate() {
+                    let item_pos = (event.sequence, result_idx);
                     let Some(call) = self.pending_calls.remove(&item.call_id) else {
                         continue;
                     };
@@ -2178,7 +2185,8 @@ impl BranchFold {
                             if is_code_or_config_path(&path) {
                                 self.turn.code_files_edited.insert(path.clone());
                                 self.turn.task_code_files.insert(path.clone());
-                                self.turn.task_last_edit_seq = event.sequence;
+                                self.turn.task_last_edit_pos =
+                                    self.turn.task_last_edit_pos.max(item_pos);
                                 self.turn.last_exec_satisfied_verify = false;
                                 if is_executable_code_path(&path) {
                                     self.turn.task_had_passing_test_run = false;
@@ -2296,8 +2304,8 @@ impl BranchFold {
                                     &text,
                                     is_error,
                                     exit_code,
-                                    event.sequence,
-                                    event.sequence,
+                                    item_pos,
+                                    item_pos,
                                     "",
                                 );
                             }
@@ -2315,7 +2323,7 @@ impl BranchFold {
                                 .and_then(serde_json::Value::as_array)
                             {
                                 for raw_path in files.iter().filter_map(serde_json::Value::as_str) {
-                                    self.record_external_code_edit(raw_path, event.sequence, true);
+                                    self.record_external_code_edit(raw_path, item_pos, true);
                                 }
                             }
                         }
@@ -2360,8 +2368,8 @@ impl BranchFold {
                         &text,
                         is_error,
                         exit_code,
-                        event.sequence,
-                        started_seq,
+                        (event.sequence, usize::MAX),
+                        (started_seq, 0),
                         " bg",
                     );
                 }
@@ -2372,10 +2380,15 @@ impl BranchFold {
                     if activity.shared_cwd {
                         self.turn.task_had_exec_or_external_mutation = true;
                         let invalidate_verify = !activity.verified_after_last_edit;
+                        if invalidate_verify
+                            || (activity.edited_files.is_empty() && !activity.exec_runs.is_empty())
+                        {
+                            self.turn.last_exec_satisfied_verify = false;
+                        }
                         for raw_path in &activity.edited_files {
                             self.record_external_code_edit(
                                 raw_path,
-                                event.sequence,
+                                (event.sequence, usize::MAX),
                                 invalidate_verify,
                             );
                         }
@@ -2388,7 +2401,11 @@ impl BranchFold {
                     }
                 } else {
                     for raw_path in extract_member_edited_paths(&data.text) {
-                        self.record_external_code_edit(&raw_path, event.sequence, true);
+                        self.record_external_code_edit(
+                            &raw_path,
+                            (event.sequence, usize::MAX),
+                            true,
+                        );
                     }
                 }
             }
@@ -2454,13 +2471,18 @@ impl BranchFold {
         }
     }
 
-    fn record_external_code_edit(&mut self, raw_path: &str, seq: u64, invalidate_verify: bool) {
+    fn record_external_code_edit(
+        &mut self,
+        raw_path: &str,
+        pos: (u64, usize),
+        invalidate_verify: bool,
+    ) {
         let norm = normalize_task_path(raw_path, &self.cwd);
         if is_code_or_config_path(&norm) {
             self.turn.code_files_edited.insert(norm.clone());
             self.turn.task_code_files.insert(norm.clone());
             if invalidate_verify {
-                self.turn.task_last_edit_seq = self.turn.task_last_edit_seq.max(seq);
+                self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(pos);
                 self.turn.last_exec_satisfied_verify = false;
                 if is_executable_code_path(&norm) {
                     self.turn.task_had_passing_test_run = false;
@@ -2518,7 +2540,7 @@ impl BranchFold {
             }
         }
         for path in paths {
-            self.record_external_code_edit(&path, seq, unverified);
+            self.record_external_code_edit(&path, (seq, usize::MAX), unverified);
         }
     }
 
@@ -2538,7 +2560,7 @@ impl BranchFold {
             return None;
         }
         let needs_post_edit_verification = !self.turn.task_code_files.is_empty()
-            && self.turn.task_last_passing_verify_exec_seq < self.turn.task_last_edit_seq;
+            && self.turn.task_last_passing_verify_pos < self.turn.task_last_edit_pos;
         let running_verify_bg_cmds: Vec<String> = self
             .pending_bg_execs
             .values()
@@ -2572,7 +2594,7 @@ impl BranchFold {
             Vec::new()
         };
         let post_critic_edit =
-            self.last_critic_seq > 0 && self.turn.task_last_edit_seq > self.last_critic_seq;
+            self.last_critic_seq > 0 && self.turn.task_last_edit_pos.0 > self.last_critic_seq;
         Some(TurnAuditSnapshot {
             turn_start_seq: self.turn_start_seq,
             trigger_seq,
@@ -2604,7 +2626,7 @@ impl BranchFold {
             task_had_passing_test_run: self.turn.task_had_passing_test_run,
             task_had_exec_or_external_mutation: self.turn.task_had_exec_or_external_mutation,
             last_exec_satisfied_verify: self.turn.last_exec_satisfied_verify,
-            task_last_passing_verify_exec_seq: self.turn.task_last_passing_verify_exec_seq,
+            task_last_passing_verify_exec_seq: self.turn.task_last_passing_verify_pos.0,
             task_last_non_verify_exec_seq: self.turn.task_last_non_verify_exec_seq,
             consecutive_exec_failures: self.turn.consecutive_exec_failures,
             last_exec_failed: self.turn.task_last_exec_failed.clone(),
@@ -2921,11 +2943,29 @@ impl BranchOwner {
                     for path in &discovered_files {
                         state.turn.task_code_files.insert(path.clone());
                     }
+                    let mut external_test_edit = false;
+                    for path in discovered_files.iter().chain(refreshed_files.iter()) {
+                        if is_test_file_path(path) {
+                            state.turn.task_edited_test_file = true;
+                            snapshot.needs_test_run = true;
+                            external_test_edit = true;
+                        }
+                        if is_executable_code_path(path) && !snapshot.last_exec_satisfied_verify {
+                            state.turn.task_had_passing_test_run = false;
+                            snapshot.task_had_passing_test_run = false;
+                        }
+                    }
                     let had_external_mutation =
                         !discovered_files.is_empty() || !refreshed_files.is_empty();
-                    if had_external_mutation && !snapshot.last_exec_satisfied_verify {
-                        state.turn.task_last_edit_seq =
-                            state.turn.task_last_edit_seq.max(snapshot.trigger_seq);
+                    if had_external_mutation
+                        && (!snapshot.last_exec_satisfied_verify
+                            || (external_test_edit && !snapshot.task_had_passing_test_run))
+                    {
+                        state.turn.task_last_edit_pos = state
+                            .turn
+                            .task_last_edit_pos
+                            .max((snapshot.trigger_seq, usize::MAX));
+                        snapshot.needs_post_edit_verification = true;
                     }
                     if had_external_mutation && last_critic_seq > 0 {
                         snapshot.post_critic_edit = true;
@@ -3008,7 +3048,7 @@ impl BranchOwner {
             && !self.is_member
             && !snapshot.task_code_files.is_empty()
             && unconsumed_matches_failure
-            && snapshot.escalation_follow_ups < 3
+            && snapshot.escalation_follow_ups <= 2
         {
             let body = format!(
                 "{ESCALATION_RESCUE_OPEN}\nThe independent root-cause diagnosis appended above has not been acted on yet. Follow that verified root cause, revert any diverged patch edits if recommended, apply the clean fix, and re-run verification before concluding.\n</lacus-escalation-rescue>"
@@ -3020,11 +3060,7 @@ impl BranchOwner {
         let escalation_fingerprint_matches = snapshot.last_exec_failed.as_deref()
             == snapshot.last_escalation_fingerprint.as_deref()
             && !snapshot.has_unconsumed_escalation;
-        let max_escalations = if snapshot.has_unconsumed_escalation {
-            3
-        } else {
-            2
-        };
+        let max_escalations = 2;
         let stalled_in_failure_spiral = !self.is_member
             && !snapshot.task_code_files.is_empty()
             && snapshot.last_exec_failed.is_some()
@@ -6067,8 +6103,41 @@ fn strip_leading_command_wrappers(segment: &str) -> &str {
     let mut rest = strip_leading_env_assignments(segment);
     loop {
         if let Some(after) = rest.strip_prefix("env ") {
-            rest = strip_leading_env_assignments(after);
-            continue;
+            let cursor = skip_wrapper_flags(
+                after,
+                &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+            );
+            if !cursor.is_empty() && cursor != rest {
+                rest = strip_leading_env_assignments(cursor);
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("time ") {
+            let cursor = skip_wrapper_flags(after, &["-f", "--format", "-o", "--output"]);
+            if !cursor.is_empty() && cursor != rest {
+                rest = strip_leading_env_assignments(cursor);
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("command ") {
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with("-v") && !trimmed.starts_with("-V") {
+                let cursor = skip_wrapper_flags(trimmed, &[]);
+                if !cursor.is_empty() && cursor != rest {
+                    rest = strip_leading_env_assignments(cursor);
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix("stdbuf ") {
+            let cursor = skip_wrapper_flags(
+                after,
+                &["-i", "--input", "-o", "--output", "-e", "--error"],
+            );
+            if !cursor.is_empty() && cursor != rest {
+                rest = strip_leading_env_assignments(cursor);
+                continue;
+            }
         }
         if let Some(after) = rest.strip_prefix("timeout ") {
             let cursor = skip_wrapper_flags(after, &["-k", "-s", "--kill-after", "--signal"]);

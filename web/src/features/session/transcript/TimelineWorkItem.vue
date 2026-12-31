@@ -4,6 +4,7 @@ import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, LoaderCircle, Maxim
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
@@ -212,10 +213,10 @@ const errorSummary = computed(() => {
   if (first === "") return ""
   return first.length <= 108 ? first : `${first.slice(0, 107).trimEnd()}…`
 })
-/** Concise 1-line Claude Code `⎿` result preview for standalone completed collapsed tool rows. */
+/** Concise 1-line Claude Code `⎿` result preview for completed collapsed tool rows (standalone or inside an expanded group). */
 const resultSummary = computed(() => {
   const call = tool.value
-  if (call === undefined || props.inGroup || props.live || props.expanded || running.value || isError.value) return ""
+  if (call === undefined || props.live || props.expanded || running.value || isError.value) return ""
   const raw = call.result?.text ?? ""
   if (raw === "") return ""
   const cleaned = stripAnsi(shown.value(raw))
@@ -230,6 +231,7 @@ const resultSummary = computed(() => {
     return lines.length > 0 ? t("work.resultMatches", { count: lines.length }, lines.length) : t("work.resultNoMatches")
   }
   if (call.category === "edit") return ""
+  if (props.inGroup && call.category !== "command") return ""
   const first = cleaned.split(/\r?\n/).map((line) => line.trim()).find((line) => line !== "") ?? ""
   if (first === "" || first.startsWith("{") || first.startsWith("[")) return ""
   return first.length <= 96 ? first : `${first.slice(0, 95).trimEnd()}…`
@@ -475,7 +477,7 @@ function toggleFilter(section: PanelSection): void {
   })
 }
 function onFilterKeydown(section: PanelSection, event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   event.stopPropagation()
   const current = sectionFilters.value[section.id] ?? ""

@@ -1175,7 +1175,7 @@ impl Worker {
                     session_id: String,
                 }
                 if !self.attached(&session_id, projection_id) {
-                    self.send(Update::Notice(
+                    self.send(Update::SwitchFailed(
                         "Session attachment changed; pick the message again".into(),
                     ));
                     return Ok(());
@@ -1191,10 +1191,10 @@ impl Worker {
                     Ok(forked) => {
                         if let Err(error) = self.attach(forked.session_id, SwitchKind::Forked).await
                         {
-                            self.send(Update::Notice(error.to_string()));
+                            self.send(Update::SwitchFailed(error.to_string()));
                         }
                     }
-                    Err(error) => self.send(Update::Notice(error.to_string())),
+                    Err(error) => self.send(Update::SwitchFailed(error.to_string())),
                 }
             }
             Command::Stop => {
@@ -1207,24 +1207,40 @@ impl Worker {
                 self.report_failure(result);
             }
             Command::RetryApproval {
+                session_id,
+                projection_id,
                 request_id,
                 branch_id,
             } => {
+                if !self.attached(&session_id, projection_id)
+                    || !self.projection.approvals().iter().any(|approval| {
+                        approval.request_id == request_id && approval.branch_id == branch_id
+                    })
+                {
+                    return Ok(());
+                }
                 self.read_member_approval(&branch_id, &request_id, false)
                     .await?;
             }
             Command::Approval {
+                session_id,
+                projection_id,
                 request_id,
                 branch_id,
                 allow,
                 remember,
                 grant,
             } => {
-                let is_member = self.projection.approvals().iter().any(|approval| {
-                    approval.request_id == request_id
-                        && approval.branch_id == branch_id
-                        && approval.tool_name == lacus_agent_types::MEMBER_APPROVAL_ALLOW
-                });
+                if !self.attached(&session_id, projection_id) {
+                    return Ok(());
+                }
+                let approvals = self.projection.approvals();
+                let Some(approval) = approvals.iter().find(|approval| {
+                    approval.request_id == request_id && approval.branch_id == branch_id
+                }) else {
+                    return Ok(());
+                };
+                let is_member = approval.tool_name == lacus_agent_types::MEMBER_APPROVAL_ALLOW;
                 if allow && is_member {
                     self.read_member_approval(&branch_id, &request_id, true)
                         .await?;
@@ -1310,7 +1326,7 @@ impl Worker {
             }
             Command::Resume(session_id) => {
                 if let Err(error) = self.attach(session_id, SwitchKind::Resumed).await {
-                    self.send(Update::Notice(error.to_string()));
+                    self.send(Update::SwitchFailed(error.to_string()));
                 }
             }
             Command::ListSessions {

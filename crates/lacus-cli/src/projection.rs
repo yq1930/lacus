@@ -961,9 +961,9 @@ impl Projection {
         self.tasks.truncate(unfinished + 50);
     }
 
-    /// A main-branch delegation's card.
+    /// A delegation card on a branch this projection owns.
     fn card(&mut self, branch_id: &str, request_event_id: &str) -> Option<&mut MemberCard> {
-        if branch_id != "main" {
+        if !self.owns(branch_id) {
             return None;
         }
         let index = *self.cards.get(request_event_id)?;

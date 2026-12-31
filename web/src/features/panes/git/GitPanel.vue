@@ -4,6 +4,7 @@ import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, MessageSquarePlus, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import DiffLines from "../../../components/DiffLines.vue"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { copyText } from "../../../clipboard"
@@ -352,7 +353,7 @@ function loadMoreCommits(): void {
 }
 
 function onCommitFilterKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || commitFilterComposing.value || event.keyCode === 229) return
+  if (event.isComposing || commitFilterComposing.value || event.keyCode === 229 || recentlyComposing()) return
   if (event.key !== "Escape") return
   if (commitFilter.value !== "") {
     event.preventDefault()
@@ -946,13 +947,13 @@ function saveNote(): void {
 }
 
 function onNoteKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   saveNote()
 }
 
 function onNoteEscape(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   event.stopPropagation()
   drafting.value = undefined
@@ -963,7 +964,7 @@ function clearTreeFilter(): void {
 }
 
 function onTreeFilterKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   event.preventDefault()
   event.stopPropagation()
   clearTreeFilter()

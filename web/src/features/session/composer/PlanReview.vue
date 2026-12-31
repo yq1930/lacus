@@ -153,6 +153,13 @@ function onKeydown(event: KeyboardEvent): void {
     return
   }
   if (event.metaKey || event.ctrlKey || event.altKey || textFocus()) return
+  if (event.key === "Escape" && !event.shiftKey && !event.repeat) {
+    if (typeof document !== "undefined" && document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
+    if (card.value?.closest(".main-region, .split-region")?.querySelector(".timeline-find") !== null) return
+    event.preventDefault()
+    void decide(false)
+    return
+  }
   if (event.key === "ArrowDown") {
     event.preventDefault()
     activeIndex.value = (activeIndex.value + 1) % 3
@@ -326,7 +333,7 @@ async function decide(approved: boolean): Promise<void> {
           <ChevronRight class="cc-choice-cursor" :size="14" :stroke-width="2.25" aria-hidden="true" />
           <span class="cc-choice-num" aria-hidden="true">2</span>
           <span class="plan-option-label">{{ t("plan.keepPlanning") }}</span>
-          <span v-if="keyboard !== false" class="plan-option-shortcut" aria-hidden="true">{{ reviseKeys }}</span>
+          <span v-if="keyboard !== false" class="plan-option-shortcut" aria-hidden="true">Esc · {{ reviseKeys }}</span>
         </button>
         <div
           class="cc-choice-row is-other is-inline-editing plan-feedback-row"
@@ -369,7 +376,7 @@ async function decide(approved: boolean): Promise<void> {
         <span class="cc-choice-hint"><kbd class="ui-kbd">1–3</kbd>{{ t("quickReply.keys.pick") }}</span>
         <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
         <span class="cc-choice-hint"><kbd class="ui-kbd">{{ approveKeys }}</kbd>{{ t(hasNotes ? "plan.approveWithNotes" : "plan.approve") }}</span>
-        <span class="cc-choice-hint"><kbd class="ui-kbd">{{ reviseKeys }}</kbd>{{ t("plan.keepPlanning") }}</span>
+        <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("plan.keepPlanning") }}</span>
       </div>
     </div>
   </article>

@@ -3191,24 +3191,17 @@ fn is_transient_member_error(error: &str) -> bool {
         "model not found",
         "not_found",
         "unsupported",
+        "not supported",
         "permission denied",
-        "400 ",
-        "401 ",
-        "403 ",
-        "404 ",
     ];
-    if permanent.iter().any(|needle| lower.contains(needle)) {
+    if permanent.iter().any(|needle| lower.contains(needle))
+        || ["400", "401", "403", "404"]
+            .iter()
+            .any(|code| has_http_status_code(&lower, code))
+    {
         return false;
     }
     [
-        "429",
-        "http 500",
-        "status 500",
-        "500 ",
-        "502",
-        "503",
-        "504",
-        "529",
         "overloaded",
         "rate limit",
         "rate_limit",
@@ -3234,6 +3227,29 @@ fn is_transient_member_error(error: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || ["429", "500", "502", "503", "504", "529"]
+            .iter()
+            .any(|code| has_http_status_code(&lower, code))
+}
+
+fn has_http_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(code) {
+        let idx = start + offset;
+        let end = idx + code_bytes.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 async fn member_last_transient_error(
@@ -3626,8 +3642,8 @@ async fn outcome(
     let mut edited_files: BTreeSet<String> = BTreeSet::new();
     let mut file_diagnostics: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exec_runs: Vec<String> = Vec::new();
-    let mut last_edit_seq = 0u64;
-    let mut last_pass_exec_seq = 0u64;
+    let mut last_edit_pos: (u64, usize) = (0, 0);
+    let mut last_pass_exec_pos: (u64, usize) = (0, 0);
     let mut last_verify_failed = false;
     let mut needs_test_run = false;
     let mut last = None;
@@ -3662,7 +3678,8 @@ async fn outcome(
                 }
             }
             EventKind::ToolResult(data) => {
-                for item in &data.results {
+                for (result_idx, item) in data.results.iter().enumerate() {
+                    let item_pos = (event.sequence, result_idx);
                     let Some(call) = pending_calls.remove(&item.call_id) else {
                         continue;
                     };
@@ -3683,7 +3700,7 @@ async fn outcome(
                                     crate::intelligence_boost::normalize_task_path(path, &member_cwd);
                                 edited_files.insert(norm.clone());
                                 if crate::intelligence_boost::is_code_or_config_path(&norm) {
-                                    last_edit_seq = event.sequence;
+                                    last_edit_pos = last_edit_pos.max(item_pos);
                                     if crate::intelligence_boost::is_test_file_path(&norm) {
                                         needs_test_run = true;
                                     }
@@ -3750,7 +3767,7 @@ async fn outcome(
                                         &member_cwd,
                                     );
                                     if crate::intelligence_boost::is_code_or_config_path(&norm) {
-                                        last_edit_seq = last_edit_seq.max(event.sequence);
+                                        last_edit_pos = last_edit_pos.max(item_pos);
                                         if crate::intelligence_boost::is_test_file_path(&norm) {
                                             needs_test_run = true;
                                         }
@@ -3767,7 +3784,7 @@ async fn outcome(
                                 } else if is_error || exit.is_some_and(|code| code != 0) {
                                     if tier.is_some() {
                                         last_verify_failed = true;
-                                        last_pass_exec_seq = 0;
+                                        last_pass_exec_pos = (0, 0);
                                         if matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -3800,16 +3817,15 @@ async fn outcome(
                                         );
                                     if is_real_verify && satisfies_tier {
                                         last_verify_failed = false;
-                                        last_pass_exec_seq =
-                                            last_pass_exec_seq.max(event.sequence);
+                                        last_pass_exec_pos = last_pass_exec_pos.max(item_pos);
                                         if matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
-                                        ) && event.sequence >= last_edit_seq
+                                        ) && item_pos > last_edit_pos
                                         {
                                             needs_test_run = false;
                                         }
-                                        if event.sequence >= last_edit_seq {
+                                        if item_pos > last_edit_pos {
                                             file_diagnostics.clear();
                                         }
                                     }
@@ -3858,7 +3874,7 @@ async fn outcome(
                     let norm =
                         crate::intelligence_boost::normalize_task_path(&ext_path, &member_cwd);
                     if crate::intelligence_boost::is_code_or_config_path(&norm) {
-                        last_edit_seq = last_edit_seq.max(event.sequence);
+                        last_edit_pos = last_edit_pos.max((event.sequence, usize::MAX));
                         if crate::intelligence_boost::is_test_file_path(&norm) {
                             needs_test_run = true;
                         }
@@ -3872,7 +3888,7 @@ async fn outcome(
                 let status = if failed {
                     if tier.is_some() {
                         last_verify_failed = true;
-                        last_pass_exec_seq = 0;
+                        last_pass_exec_pos = (0, 0);
                         if matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -3903,17 +3919,18 @@ async fn outcome(
                         );
                     // Use `started_seq` (not `ExecEnded` seq) so a background test
                     // launched before a later edit cannot falsely satisfy post-edit verification.
+                    let started_pos = (started_seq, 0usize);
                     if is_real_verify && satisfies_tier && started_seq > 0 {
                         last_verify_failed = false;
-                        last_pass_exec_seq = last_pass_exec_seq.max(started_seq);
+                        last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
                         if matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
-                        ) && started_seq >= last_edit_seq
+                        ) && started_pos > last_edit_pos
                         {
                             needs_test_run = false;
                         }
-                        if started_seq >= last_edit_seq {
+                        if started_pos > last_edit_pos {
                             file_diagnostics.clear();
                         }
                     }
@@ -3958,7 +3975,7 @@ async fn outcome(
                     unresolved_diagnostics,
                     exec_runs: exec_runs.clone(),
                     verified_after_last_edit: !last_verify_failed
-                        && (last_edit_seq == 0 || last_pass_exec_seq > last_edit_seq),
+                        && (last_edit_pos == (0, 0) || last_pass_exec_pos > last_edit_pos),
                     shared_cwd: false,
                 };
                 last = Some((Some(data.turn_id.clone()), turn_text, outcome, summary));

@@ -1942,12 +1942,28 @@ fn build_pruned_compaction_supplement(
             let rest = &tokens[pos + 1..];
             let seg_is_verify = match base {
                 "cargo" => {
-                    let sub = rest
-                        .iter()
-                        .copied()
-                        .find(|t| !t.starts_with('-') && !t.starts_with('+'));
+                    let mut i = 0usize;
+                    while i < rest.len() {
+                        let t = rest[i];
+                        if matches!(
+                            t,
+                            "--manifest-path"
+                                | "--target-dir"
+                                | "--config"
+                                | "--color"
+                                | "-c"
+                                | "-z"
+                        ) {
+                            i += 2;
+                        } else if t.starts_with('-') || t.starts_with('+') {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let sub = rest.get(i).copied();
                     matches!(sub, Some("test" | "check" | "clippy" | "build" | "nextest"))
-                        && !has_dry_run_flag(rest)
+                        && !has_dry_run_flag(&rest[i..])
                 }
                 "pytest" | "vitest" | "jest" | "tsc" | "vue-tsc" | "mypy" | "pyright"
                 | "ruff" | "eslint" => !has_dry_run_flag(rest),
@@ -1968,9 +1984,11 @@ fn build_pruned_compaction_supplement(
                         let t = rest[i];
                         if matches!(
                             t,
-                            "--prefix" | "--filter" | "--dir" | "--cwd" | "-C" | "-F"
+                            "--prefix" | "--filter" | "--dir" | "--cwd" | "--workspace" | "-c" | "-f"
                         ) || (base == "npm" && t == "-w")
                         {
+                            i += 2;
+                        } else if t == "workspace" {
                             i += 2;
                         } else if t.starts_with('-') {
                             i += 1;
@@ -1978,7 +1996,7 @@ fn build_pruned_compaction_supplement(
                             break;
                         }
                     }
-                    if rest.get(i).copied() == Some("run") {
+                    if matches!(rest.get(i).copied(), Some("run" | "exec" | "dlx")) {
                         i += 1;
                         while i < rest.len() && rest[i].starts_with('-') {
                             i += 1;
@@ -1986,8 +2004,20 @@ fn build_pruned_compaction_supplement(
                     }
                     let sub = rest.get(i).copied();
                     sub.is_some_and(|s| {
-                        matches!(s, "test" | "build" | "typecheck" | "lint" | "check")
-                            || s.starts_with("test:")
+                        matches!(
+                            s,
+                            "test"
+                                | "build"
+                                | "typecheck"
+                                | "lint"
+                                | "check"
+                                | "vitest"
+                                | "jest"
+                                | "tsc"
+                                | "vue-tsc"
+                                | "eslint"
+                                | "biome"
+                        ) || s.starts_with("test:")
                             || s.starts_with("build:")
                             || s.starts_with("typecheck:")
                             || s.starts_with("lint:")
@@ -2022,7 +2052,7 @@ fn build_pruned_compaction_supplement(
                     let mut hit = false;
                     while i < rest.len() {
                         let t = rest[i];
-                        if matches!(t, "-f" | "-C" | "-j" | "-I" | "-o" | "-W") {
+                        if matches!(t, "-f" | "-c" | "-j" | "-i" | "-o" | "-w") {
                             i += 2;
                             continue;
                         }

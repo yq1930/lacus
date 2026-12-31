@@ -78,10 +78,11 @@
 .session-list { margin: 0; padding: 0 0 var(--space-1) 14px; list-style: none; animation: ui-reveal-in var(--duration-hover) var(--ease-out) both; }
 .session-list:is(.pinned-sessions, .flat-sessions) { padding-left: 0; animation: none; }
 /* Sidebar session rows (sm 28 · r8): the title gives its room first, then the state mark and the row's actions. */
-.session-list .session-open { display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; line-height: 1.3; text-align: left; text-decoration: none; }
+.session-list .session-open { position: relative; display: flex; width: 100%; min-height: var(--control-sm); align-items: center; gap: var(--space-1); padding: 0 var(--space-2) 0 14px; border: 0; border-radius: var(--control-sm-radius); background: transparent; color: inherit; font: inherit; line-height: 1.3; text-align: left; text-decoration: none; }
 .session-list strong { min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-base); font-weight: var(--weight-regular); text-overflow: ellipsis; white-space: nowrap; }
 .session-list .session-open:hover, .session-list .session-row:is(:hover, :focus-within) .session-open:not([data-open="true"]) { background: var(--hover); }
 .session-list .session-open[data-open="true"] { background: var(--card); box-shadow: var(--shadow-xs); }
+.session-list .session-open[data-open="true"]::before { position: absolute; top: 5px; bottom: 5px; left: 4px; width: 2.5px; border-radius: var(--radius-pill); background: var(--primary); content: ""; }
 .dark .session-list .session-open[data-open="true"] { background: rgb(227 247 255 / 10%); box-shadow: none; }
 .session-list .session-open[data-open="true"] strong { font-weight: var(--weight-medium); }
 .session-list .session-row[data-waiting="true"] .session-open { background: color-mix(in oklab, var(--warning) 10%, transparent); }

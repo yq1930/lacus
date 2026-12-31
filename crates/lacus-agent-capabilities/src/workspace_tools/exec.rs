@@ -675,7 +675,7 @@ impl ShellScan {
                 }
                 '|' => {
                     if self.peek(1) == Some('&') && !self.reading.pipe_ampersand {
-                        self.mark(self.index);
+                        self.mark(self.at(0).unwrap_or(self.index));
                         self.skip(2);
                     } else {
                         let width = if matches!(self.peek(1), Some('&') | Some('|')) {
@@ -705,7 +705,7 @@ impl ShellScan {
                     } else if redirect {
                         if self.peek(2) == Some('>') { 3 } else { 2 }
                     } else {
-                        self.mark(self.index);
+                        self.mark(self.at(0).unwrap_or(self.index));
                         1
                     };
                     self.skip(width);
@@ -725,6 +725,7 @@ impl ShellScan {
     }
 
     fn comment(&mut self) {
+        self.index = self.at(0).unwrap_or(self.chars.len());
         while let Some(ch) = self.chars.get(self.index) {
             if *ch == '\n' {
                 return;
@@ -752,6 +753,11 @@ impl ShellScan {
     }
 
     fn single_quoted(&mut self) {
+        self.index = self.at(0).unwrap_or(self.chars.len());
+        if self.index >= self.chars.len() {
+            self.unclosed = true;
+            return;
+        }
         self.index += 1;
         loop {
             let Some(ch) = self.chars.get(self.index) else {
@@ -1109,8 +1115,8 @@ fn ends_in_continuation(line: &str) -> bool {
 
 const HIGH_COST_BASENAMES: [&str; 5] = ["node_modules", ".git", "dist", "build", "target"];
 
-fn check_heavy_search(command: &str, cwd: &str, home: &str) -> Option<ToolResult> {
-    let words = tokenize_shell_command(command);
+fn check_heavy_search(command: &str, cwd: &str, home: &str, posix: bool) -> Option<ToolResult> {
+    let words = tokenize_shell_command(command, posix);
     let first = words.first()?;
     let family = first
         .rsplit(['/', '\\'])
@@ -1494,14 +1500,36 @@ fn find_starting_points(args: &[String]) -> Vec<String> {
     }
 }
 
-fn tokenize_shell_command(command: &str) -> Vec<String> {
+fn tokenize_shell_command(command: &str, posix: bool) -> Vec<String> {
     let mut tokens = vec![];
     let mut current = String::new();
     let (mut single, mut double) = (false, false);
     // A redirect's target is a file the shell opens, not a word the command
     // reads: `>`, `>>`, `2>`, `<` and the attached `>file` alike.
     let mut target = false;
-    for ch in command.chars() {
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if posix && ch == '\\' && !single {
+            if double {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                {
+                    let escaped = chars.next().unwrap();
+                    if escaped != '\n' {
+                        current.push(escaped);
+                    }
+                    continue;
+                }
+                current.push(ch);
+                continue;
+            }
+            if let Some(next) = chars.next()
+                && next != '\n'
+            {
+                current.push(next);
+            }
+            continue;
+        }
         if ch == '\'' && !double {
             single = !single;
             continue;
@@ -3392,9 +3420,12 @@ pub(super) async fn execute(
         ));
     }
     let cwd_text = cwd.to_string_lossy().into_owned();
-    if let Some(refused) =
-        check_heavy_search(&input.command, &cwd_text, &platform.home.to_string_lossy())
-    {
+    if let Some(refused) = check_heavy_search(
+        &input.command,
+        &cwd_text,
+        &platform.home.to_string_lossy(),
+        kind == ShellKind::Posix,
+    ) {
         return Ok(refused);
     }
     let task_id = format!("exec-{}", uuid::Uuid::new_v4());

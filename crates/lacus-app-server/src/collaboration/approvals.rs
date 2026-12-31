@@ -868,13 +868,14 @@ fn is_transient_turn_error(error: &str) -> bool {
         "model not found",
         "not_found",
         "unsupported",
+        "not supported",
         "permission denied",
-        "400 ",
-        "401 ",
-        "403 ",
-        "404 ",
     ];
-    if permanent.iter().any(|needle| lower.contains(needle)) {
+    if permanent.iter().any(|needle| lower.contains(needle))
+        || ["400", "401", "403", "404"]
+            .iter()
+            .any(|code| has_http_status_code(&lower, code))
+    {
         return false;
     }
     let transient = [
@@ -882,12 +883,6 @@ fn is_transient_turn_error(error: &str) -> bool {
         "timed out",
         "rate limit",
         "rate_limit",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "529",
         "overloaded",
         "temporarily unavailable",
         "service unavailable",
@@ -897,12 +892,38 @@ fn is_transient_turn_error(error: &str) -> bool {
         "unexpected eof",
         "error decoding response body",
         "transport",
-        "stream",
+        "stream closed",
+        "stream error",
+        "without message_stop",
+        "delivered nothing for",
         "network",
         "try again",
         "retrying",
     ];
     transient.iter().any(|needle| lower.contains(needle))
+        || ["429", "500", "502", "503", "504", "529"]
+            .iter()
+            .any(|code| has_http_status_code(&lower, code))
+}
+
+fn has_http_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let code_bytes = code.as_bytes();
+    if code_bytes.is_empty() || bytes.len() < code_bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(code) {
+        let idx = start + offset;
+        let end = idx + code_bytes.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 pub(super) fn install(

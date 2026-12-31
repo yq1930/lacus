@@ -264,16 +264,27 @@ impl HooksRuntime {
             .run_prompt_handlers(&matching, &payload, &linked.token)
             .await;
         linked.finish();
-        if self.cancel.is_cancelled() {
-            return Ok(unfinished_prompt(&matching));
-        }
         if cancel.is_cancelled() {
             return Err(interrupted());
+        }
+        if self.cancel.is_cancelled() {
+            for decision in &decisions {
+                if let PromptDecision::Blocked {
+                    message,
+                    from_failure: false,
+                } = decision
+                {
+                    return Ok(SubmitCheckReply::Block {
+                        message: message.clone(),
+                    });
+                }
+            }
+            return Ok(unfinished_prompt(&matching));
         }
         let mut blocks = Vec::new();
         for decision in decisions {
             match decision {
-                PromptDecision::Blocked { message } => {
+                PromptDecision::Blocked { message, .. } => {
                     return Ok(SubmitCheckReply::Block { message });
                 }
                 PromptDecision::Context(context) => blocks.push(element(
@@ -791,7 +802,7 @@ fn unfinished_prompt(handlers: &[HookHandler]) -> SubmitCheckReply {
 
 /// What one `UserPromptSubmit` run does to the entry's input (A.4, A.5).
 enum PromptDecision {
-    Blocked { message: String },
+    Blocked { message: String, from_failure: bool },
     Context(String),
     None,
 }
@@ -799,6 +810,7 @@ enum PromptDecision {
 fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
     let blocked = |reason: &str| PromptDecision::Blocked {
         message: hook_message(&handler.source, reason),
+        from_failure: false,
     };
     match &run.result {
         HookResult::Blocked { reason } => blocked(reason),
@@ -807,6 +819,7 @@ fn prompt_decision(handler: &HookHandler, run: &HookRun) -> PromptDecision {
         HookResult::Failed { .. } if run.on_failure == OnFailure::Block => {
             PromptDecision::Blocked {
                 message: format!("Hook {} did not finish", handler.source),
+                from_failure: true,
             }
         }
         HookResult::Failed { .. } => PromptDecision::None,

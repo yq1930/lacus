@@ -444,6 +444,7 @@ pub(super) async fn run_tool_enabled_audit(
         Ok(Ok(reply))
             if reply.tool_calls.is_empty()
                 && reply.stop_reason != ModelStopReason::ToolUse
+                && reply.stop_reason != ModelStopReason::MaxTokens
                 && !reply.text.trim().is_empty() =>
         {
             return Ok(ToolAuditOutcome {

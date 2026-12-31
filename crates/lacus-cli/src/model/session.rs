@@ -112,6 +112,8 @@ pub enum Command {
     Stop,
     /// Answer an approval request.
     Approval {
+        session_id: String,
+        projection_id: u64,
         request_id: String,
         branch_id: String,
         allow: bool,
@@ -119,6 +121,8 @@ pub enum Command {
         grant: Option<GrantRequest>,
     },
     RetryApproval {
+        session_id: String,
+        projection_id: u64,
         request_id: String,
         branch_id: String,
     },
@@ -1106,6 +1110,8 @@ pub enum Update {
         session_id: String,
         kind: SwitchKind,
     },
+    /// A requested session switch (`/fork`, `/resume`) failed before switching.
+    SwitchFailed(String),
     /// The Session's Skills as the palette lists them: enabled and not
     /// shadowed. An empty list when the daemon has no catalog.
     Skills(Vec<crate::management::skills::Entry>),

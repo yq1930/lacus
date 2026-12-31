@@ -332,17 +332,6 @@ impl WorkspaceTools {
         } = params(value)?;
         let branch = self.turn_branch(&session_id, &branch_id, &turn_id)?;
         let rewound = self.files.rewind(&branch, &turn_id, paths, cancel).await?;
-        let invalidated: Vec<PathBuf> = rewound
-            .restored
-            .iter()
-            .chain(rewound.removed.iter())
-            .map(PathBuf::from)
-            .collect();
-        if !invalidated.is_empty()
-            && let Ok(reads) = branch.service::<FileReads>()
-        {
-            reads.invalidate_paths(&invalidated);
-        }
         reply(rewound)
     }
 
