@@ -411,7 +411,7 @@ impl EvaluateCandidatesHandler {
                 };
                 let verify = match (&verify_cmd, &wt_path) {
                     (Some(cmd), Some(path)) => {
-                        if uncommitted || (commits == 0 && files_changed.is_empty()) {
+                        if uncommitted || commits == 0 || files_changed.is_empty() {
                             // Short-circuit invalid candidates instead of burning
                             // up to 300s executing `verifyCommand` on a candidate
                             // that cannot pass objective verification.
@@ -425,8 +425,11 @@ impl EvaluateCandidatesHandler {
                                 output_excerpt: if uncommitted {
                                     "Skipped verification: candidate worktree has uncommitted changes."
                                         .into()
-                                } else {
+                                } else if commits == 0 {
                                     "Skipped verification: candidate branch has no committed changes."
+                                        .into()
+                                } else {
+                                    "Skipped verification: candidate branch has no committed file changes (net diff is empty)."
                                         .into()
                                 },
                             })
@@ -501,9 +504,11 @@ impl EvaluateCandidatesHandler {
             let rb = &reports[b];
             let pa = ra.verify.as_ref().is_some_and(|v| v.passed);
             let pb = rb.verify.as_ref().is_some_and(|v| v.passed);
+            let has_changes_a = ra.commits > 0 && !ra.files_changed.is_empty();
+            let has_changes_b = rb.commits > 0 && !rb.files_changed.is_empty();
             pb.cmp(&pa)
                 .then_with(|| ra.uncommitted.cmp(&rb.uncommitted))
-                .then_with(|| (rb.commits > 0).cmp(&(ra.commits > 0)))
+                .then_with(|| has_changes_b.cmp(&has_changes_a))
                 .then_with(|| ra.files_changed.len().cmp(&rb.files_changed.len()))
         });
 
@@ -512,7 +517,7 @@ impl EvaluateCandidatesHandler {
             .filter(|r| !r.uncommitted && r.verify.as_ref().is_some_and(|v| v.passed))
             .count();
         let candidate_is_actionable = |r: &CandidateReport| {
-            !r.uncommitted && (r.commits > 0 || !r.files_changed.is_empty())
+            !r.uncommitted && r.commits > 0 && !r.files_changed.is_empty()
         };
         let all_candidates_unactionable = !reports.iter().any(candidate_is_actionable);
         // Keep the comparative/anti-cheat Judge active even when only 1
@@ -581,8 +586,8 @@ impl EvaluateCandidatesHandler {
                     format!("REJECTED: UNCOMMITTED FILES ({} ms)", v.duration_ms)
                 }
                 Some(v) if v.passed => format!("PASS ({} ms)", v.duration_ms),
-                Some(v) if report.commits == 0 && report.files_changed.is_empty() => {
-                    format!("REJECTED: NO COMMITTED CHANGES ({} ms)", v.duration_ms)
+                Some(v) if report.commits == 0 || report.files_changed.is_empty() => {
+                    format!("REJECTED: NO COMMITTED FILE CHANGES ({} ms)", v.duration_ms)
                 }
                 Some(v) if v.timed_out => format!("TIMEOUT ({} ms)", v.duration_ms),
                 Some(v) if v.zero_test_false_pass => {
@@ -958,6 +963,11 @@ impl EvaluateCandidatesHandler {
                 }
             })
             .collect();
+        if merged_files.is_empty() {
+            return err_result(format!(
+                "Refused to merge winner branch `{winner}`: net diff against HEAD has 0 changed files (empty or reverted commits; no candidate branches were deleted)."
+            ));
+        }
         let mut merge_cmd = git_workspace::git(&repo_root);
         merge_cmd.args(["merge", "--no-edit", "--", &winner]);
         let merge_output = git_workspace::run_cancelled(merge_cmd, GIT_TIMEOUT, cancel).await;

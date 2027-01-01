@@ -129,6 +129,7 @@ impl Drop for Foreground {
 
 pub struct BackgroundExec {
     timeline: Arc<Timeline>,
+    dispatcher: Arc<Dispatcher>,
     /// Gives each task its Session hold.
     session: Arc<SessionLifecycle>,
     /// Cancelled on plugin unload; branch-scoped tokens live in `State`.
@@ -338,6 +339,9 @@ impl BackgroundExec {
         task_id: &str,
         cancel: &CancellationToken,
     ) -> Result<ExecEndedData, TaskError> {
+        if self.dispatcher.failure().is_some() {
+            return Err(TaskError::Closed);
+        }
         let mut ended = {
             let mut state = self.state.lock().unwrap();
             if state.closed {
@@ -350,9 +354,11 @@ impl BackgroundExec {
             task.cancel.cancel();
             task.ended.subscribe()
         };
+        let mut dispatch = self.dispatcher.watch();
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(TaskError::Cancelled),
+            _ = dispatch.wait_for(|state| state.failure.is_some()) => Err(TaskError::Closed),
             done = ended.wait_for(Option::is_some) => done
                 .map(|done| done.clone().expect("waited for Some"))
                 .map_err(|_| TaskError::Closed),
@@ -635,6 +641,7 @@ impl DynPlugin for BackgroundExecPlugin {
             let unload = CancellationToken::new();
             let service = Arc::new(BackgroundExec {
                 timeline,
+                dispatcher: dispatcher.clone(),
                 session,
                 state: Mutex::new(State::new(&unload)),
                 unload,

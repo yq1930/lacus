@@ -20,7 +20,7 @@ import { useToastStore } from "../../../stores/toast"
  * Rewind and send (use-rewind.ts `resend`); `editBlocked` says why not now.
  */
 const props = defineProps<{ text: string; skills?: string[]; images?: readonly ImageBlock[]; at: number; quotable: boolean; branchable: boolean; rewindable?: boolean; edit?: MessageEditing; editBlocked?: string; rowKey?: string; reveal?: boolean; loopRun?: number }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind: []; openImage: [src: string] }>()
+const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind: []; openImage: [src: string, gallery?: { items: readonly string[]; index: number }] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shown = useSecretMask()
@@ -239,7 +239,7 @@ defineExpose({ startEdit })
     </form>
     <template v-else>
       <div v-if="sources.length" class="user-images">
-        <button v-for="(src, index) in sources" :key="index" type="button" class="user-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', src)">
+        <button v-for="(src, index) in sources" :key="index" type="button" class="user-image" :aria-label="t('message.viewImage')" aria-haspopup="dialog" @click="emit('openImage', src, { items: sources, index })">
           <img :src="src" :alt="t('message.image')" width="96" height="96" decoding="async" draggable="false">
         </button>
       </div>

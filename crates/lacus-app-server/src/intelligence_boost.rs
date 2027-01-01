@@ -1120,6 +1120,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                             let mut inherited_plan_mode: Option<bool> = None;
                             let mut inherited_approved_plan: Option<Option<String>> = None;
                             let mut inherited_incomplete_todos: Option<Vec<String>> = None;
+                            let mut inherited_todo_verify_checks: Option<Vec<String>> = None;
                             let mut cursor: Option<String> = None;
                             const PLAN_PAGE: u64 = 128;
                             const MAX_ANCESTOR_PAGES: usize = 8;
@@ -1197,11 +1198,15 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         } else if inherited_incomplete_todos.is_none()
                                             && key.as_deref() == Some("todo:list")
                                         {
-                                            inherited_incomplete_todos = Some(if *retire {
-                                                Vec::new()
+                                            if *retire {
+                                                inherited_incomplete_todos = Some(Vec::new());
+                                                inherited_todo_verify_checks = Some(Vec::new());
                                             } else {
-                                                parse_incomplete_todos(text)
-                                            });
+                                                inherited_incomplete_todos =
+                                                    Some(parse_incomplete_todos(text));
+                                                inherited_todo_verify_checks =
+                                                    Some(parse_todo_verify_checks(text));
+                                            }
                                         }
                                         if inherited_plan_mode.is_some()
                                             && inherited_approved_plan.is_some()
@@ -1236,6 +1241,8 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                 state.approved_plan = inherited_approved_plan.flatten();
                                 state.incomplete_todos =
                                     inherited_incomplete_todos.unwrap_or_default();
+                                state.todo_verify_checks =
+                                    inherited_todo_verify_checks.unwrap_or_default();
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
@@ -1821,7 +1828,9 @@ impl BranchFold {
             self.turn.consecutive_diag_edits.retain(|path, _| {
                 !coverage.clears_diagnostic(path)
             });
-            if self.turn.consecutive_exec_failures == 0 {
+            if self.turn.consecutive_exec_failures == 0
+                && self.turn.max_diag_edit_streak() < 3
+            {
                 self.cancel_mid_turn_audit();
             }
         } else if !zero_test
@@ -1860,7 +1869,9 @@ impl BranchFold {
             self.turn.consecutive_diag_edits.retain(|path, _| {
                 !coverage.clears_diagnostic(path)
             });
-            if self.turn.consecutive_exec_failures == 0 {
+            if self.turn.consecutive_exec_failures == 0
+                && self.turn.max_diag_edit_streak() < 3
+            {
                 self.cancel_mid_turn_audit();
             }
         } else if tier.is_none()
@@ -1949,6 +1960,7 @@ struct TurnTelemetry {
     task_file_diffs: BTreeMap<String, FileDiffLog>,
     task_exec_history: VecDeque<String>,
     task_unresolved_diagnostics: HashMap<String, String>,
+    task_unresolved_edit_failures: BTreeMap<String, (u8, String)>,
     consecutive_diag_edits: HashMap<String, u8>,
     task_last_edit_pos: (u64, usize),
     task_last_unscoped_edit_pos: (u64, usize),
@@ -2033,6 +2045,7 @@ struct TurnAuditSnapshot {
     exec_history: Vec<String>,
     recent_failure_logs: Vec<String>,
     unresolved_diagnostics: Vec<(String, String)>,
+    unresolved_edit_failures: Vec<(String, u8, String)>,
     introduced_stubs: Vec<(String, Vec<String>)>,
     running_verify_bg_cmds: Vec<String>,
     needs_post_edit_verification: bool,
@@ -2198,7 +2211,7 @@ impl BranchFold {
                                 self.post_critic_hard_gate_used = true;
                             }
                             self.gate_follow_ups = self.gate_follow_ups.saturating_add(1);
-                            if text.contains("behavioral test suite or verification probe") {
+                            if text.contains("verification probe") {
                                 self.spec_probe_follow_ups =
                                     self.spec_probe_follow_ups.saturating_add(1);
                             }
@@ -2347,6 +2360,8 @@ impl BranchFold {
                     let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
                     let task_unresolved_diagnostics =
                         std::mem::take(&mut self.turn.task_unresolved_diagnostics);
+                    let task_unresolved_edit_failures =
+                        std::mem::take(&mut self.turn.task_unresolved_edit_failures);
                     let consecutive_diag_edits =
                         std::mem::take(&mut self.turn.consecutive_diag_edits);
                     let task_last_edit_pos = self.turn.task_last_edit_pos;
@@ -2382,6 +2397,7 @@ impl BranchFold {
                         task_file_diffs,
                         task_exec_history,
                         task_unresolved_diagnostics,
+                        task_unresolved_edit_failures,
                         consecutive_diag_edits,
                         task_last_edit_pos,
                         task_last_unscoped_edit_pos,
@@ -2456,6 +2472,7 @@ impl BranchFold {
                                 .unwrap_or("unknown");
                             let path = normalize_task_path(raw_path, &self.cwd);
                             self.turn.edited_files.insert(path.clone());
+                            self.turn.task_unresolved_edit_failures.remove(&path);
                             if is_code_or_config_path(&path) {
                                 self.turn.code_files_edited.insert(path.clone());
                                 self.turn.task_code_files.insert(path.clone());
@@ -2553,6 +2570,47 @@ impl BranchFold {
                                 } else {
                                     log.push_segment(crate::secret_mask::mask_secrets(&text));
                                 }
+                            }
+                        }
+                        "edit" | "write" if is_error => {
+                            let lower_err = text.to_ascii_lowercase();
+                            let permission_or_cancel = lower_err.contains("denied")
+                                || lower_err.contains("rejected")
+                                || lower_err.contains("cancelled")
+                                || lower_err.contains("canceled")
+                                || lower_err.contains("approval")
+                                || lower_err.contains("not allowed")
+                                || lower_err.contains("read-only");
+                            if !permission_or_cancel
+                                && let Some(raw_path) =
+                                    call.input.get("path").and_then(serde_json::Value::as_str)
+                            {
+                                let path = normalize_task_path(raw_path, &self.cwd);
+                                if is_code_or_config_path(&path) {
+                                    let reason = clip_chars(
+                                        text.lines()
+                                            .map(str::trim)
+                                            .find(|l| !l.is_empty())
+                                            .unwrap_or("edit failed"),
+                                        200,
+                                    );
+                                    let entry = self
+                                        .turn
+                                        .task_unresolved_edit_failures
+                                        .entry(path)
+                                        .or_insert_with(|| (0, String::new()));
+                                    entry.0 = entry.0.saturating_add(1);
+                                    entry.1 = reason;
+                                }
+                            }
+                        }
+                        "read" if !is_error => {
+                            if self.gate_follow_ups > 0
+                                && let Some(raw_path) =
+                                    call.input.get("path").and_then(serde_json::Value::as_str)
+                            {
+                                let path = normalize_task_path(raw_path, &self.cwd);
+                                self.turn.task_unresolved_edit_failures.remove(&path);
                             }
                         }
                         "exec" => {
@@ -3002,6 +3060,12 @@ impl BranchFold {
                 .task_unresolved_diagnostics
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            unresolved_edit_failures: self
+                .turn
+                .task_unresolved_edit_failures
+                .iter()
+                .map(|(path, (count, reason))| (path.clone(), *count, reason.clone()))
                 .collect(),
             introduced_stubs,
             running_verify_bg_cmds,
@@ -3622,7 +3686,9 @@ impl BranchOwner {
         // turn directly so Loop delivers the existing diagnosis with zero extra
         // LLM call and no duplicated rescue text.
         let has_pending_rescue_for_failure = snapshot.has_unconsumed_escalation
-            && snapshot.last_exec_failed.is_some();
+            && (snapshot.last_exec_failed.is_some()
+                || (snapshot.max_diag_edit_streak >= 3
+                    && !snapshot.unresolved_diagnostics.is_empty()));
         if config.effective_auto_escalation()
             && !self.is_member
             && !snapshot.task_code_files.is_empty()
@@ -3741,9 +3807,19 @@ impl BranchOwner {
                         }),
                     );
                     let plan = clip_chars(outcome.text.trim(), 3_200);
+                    let trigger_desc = if snapshot.consecutive_exec_failures > 0 {
+                        format!(
+                            "Consecutive verification failures ({})",
+                            snapshot.consecutive_exec_failures
+                        )
+                    } else {
+                        format!(
+                            "Repeated edit diagnostics ({} consecutive edits with errors)",
+                            snapshot.max_diag_edit_streak
+                        )
+                    };
                     let body = format!(
-                        "{ESCALATION_RESCUE_OPEN}\nConsecutive verification failures ({}) triggered an independent root-cause diagnosis ({model_label}):\n\n{plan}\n\nFollow the verified root cause above, revert any diverged patch edits if recommended, apply the clean fix, and re-run verification before concluding.\n</lacus-escalation-rescue>",
-                        snapshot.consecutive_exec_failures
+                        "{ESCALATION_RESCUE_OPEN}\n{trigger_desc} triggered an independent root-cause diagnosis ({model_label}):\n\n{plan}\n\nFollow the verified root cause above, revert any diverged patch edits if recommended, apply the clean fix, and re-run verification before concluding.\n</lacus-escalation-rescue>"
                     );
                     self.submit_followup(snapshot.turn_start_seq, snapshot.trigger_seq, body)
                         .await;
@@ -3824,6 +3900,18 @@ impl BranchOwner {
                 gaps.push(format!(
                     "Unresolved post-edit LSP/syntax errors remain:\n  - {}",
                     diag_list.join("\n  - ")
+                ));
+            }
+            if !snapshot.unresolved_edit_failures.is_empty() {
+                let edit_err_list: Vec<String> = snapshot
+                    .unresolved_edit_failures
+                    .iter()
+                    .take(4)
+                    .map(|(path, count, reason)| format!("{path} ({count}x failed): {reason}"))
+                    .collect();
+                gaps.push(format!(
+                    "Failed edit/write attempts were not followed by a successful edit on the same file(s):\n  - {}\nRe-read the exact target lines and apply the intended edit cleanly (or verify the file already matches the required state) before concluding.",
+                    edit_err_list.join("\n  - ")
                 ));
             }
             if !snapshot.introduced_stubs.is_empty() {
@@ -4258,13 +4346,17 @@ impl BranchOwner {
         if self.stop.is_cancelled() || state.moved_on(turn_start_seq, trigger_seq) {
             return None;
         }
-        if is_mid_turn
-            && (!state.turn.active
+        if is_mid_turn {
+            let exec_stuck = state.turn.consecutive_exec_failures > 0
+                && state.turn.task_last_exec_failed.is_some();
+            let diag_stuck = state.turn.max_diag_edit_streak() >= 3
+                && !state.turn.task_unresolved_diagnostics.is_empty();
+            if !state.turn.active
                 || state.turn_start_seq != turn_start_seq
-                || state.turn.consecutive_exec_failures == 0
-                || state.turn.task_last_exec_failed.is_none())
-        {
-            return None;
+                || (!exec_stuck && !diag_stuck)
+            {
+                return None;
+            }
         }
         state.cancel_active_audit();
         state.audit_gen = state.audit_gen.wrapping_add(1).max(1);
@@ -4449,6 +4541,13 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot, include_spec_checklist: boo
     if !snapshot.unresolved_diagnostics.is_empty() {
         for (path, err) in snapshot.unresolved_diagnostics.iter().take(4) {
             signals.push(format!("Unresolved diagnostic on {path}: {err}"));
+        }
+    }
+    if !snapshot.unresolved_edit_failures.is_empty() {
+        for (path, count, reason) in snapshot.unresolved_edit_failures.iter().take(4) {
+            signals.push(format!(
+                "Unresolved failed edit/write on {path} ({count}x): {reason}"
+            ));
         }
     }
     if !snapshot.introduced_stubs.is_empty() {
@@ -6135,6 +6234,17 @@ fn tool_content_text(content: &ToolContent) -> String {
     }
 }
 
+fn unescape_todo_text(text: &str) -> String {
+    text.replace("&#125;", "}")
+        .replace("&#123;", "{")
+        .replace("&#93;", "]")
+        .replace("&#91;", "[")
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
 fn parse_incomplete_todos(block: &str) -> Vec<String> {
     let mut unfinished = Vec::new();
     for line in block.lines() {
@@ -6143,8 +6253,9 @@ fn parse_incomplete_todos(block: &str) -> Vec<String> {
             .strip_prefix("[>] ")
             .or_else(|| trimmed.strip_prefix("[ ] "))
         {
-            if !rest.trim().is_empty() {
-                unfinished.push(rest.trim().to_owned());
+            let clean = unescape_todo_text(rest.trim());
+            if !clean.is_empty() {
+                unfinished.push(clean);
             }
         }
     }
@@ -6167,8 +6278,8 @@ fn parse_todo_verify_checks(block: &str) -> Vec<String> {
         if let Some(start) = lower.find("{verify:") {
             let after = &body[start + "{verify:".len()..];
             if let Some(end) = after.find('}') {
-                let verify = after[..end].trim();
-                let title = body[..start].trim();
+                let verify = unescape_todo_text(after[..end].trim());
+                let title = unescape_todo_text(body[..start].trim());
                 if !verify.is_empty() {
                     let entry = if title.is_empty() {
                         format!("Verify: {verify}")
@@ -8006,8 +8117,12 @@ fn is_inline_behavioral_probe(lower: &str, tokens: &[&str], edited_files: &BTree
         .first()
         .map(|t| t.rsplit('/').next().unwrap_or(t))
         .unwrap_or("");
+    let is_shell_inline = matches!(first_base, "bash" | "sh" | "zsh")
+        && tokens.iter().any(|t| *t == "-c");
     let is_inline_runner = if is_python_bin(first_base) {
         tokens.iter().any(|t| *t == "-c")
+    } else if is_shell_inline {
+        true
     } else {
         match first_base {
             "node" | "bun" | "tsx" | "ts-node" => {
@@ -8031,7 +8146,14 @@ fn is_inline_behavioral_probe(lower: &str, tokens: &[&str], edited_files: &BTree
         "deepequal",
         "deepequal(",
     ];
-    if !ASSERTION_SIGNALS.iter().any(|sig| lower.contains(sig)) {
+    const SHELL_ASSERTION_SIGNALS: &[&str] = &["test ", "[ ", "[[ ", "exit 1", "|| exit"];
+    let has_assertion = if is_shell_inline {
+        SHELL_ASSERTION_SIGNALS.iter().any(|sig| lower.contains(sig))
+            || ASSERTION_SIGNALS.iter().any(|sig| lower.contains(sig))
+    } else {
+        ASSERTION_SIGNALS.iter().any(|sig| lower.contains(sig))
+    };
+    if !has_assertion {
         return false;
     }
     const GENERIC_STEMS: &[&str] = &[
@@ -8043,13 +8165,29 @@ fn is_inline_behavioral_probe(lower: &str, tokens: &[&str], edited_files: &BTree
         if !basename.is_empty() && lower.contains(basename) {
             return true;
         }
+        if is_shell_inline {
+            return false;
+        }
         let stem = basename
             .rsplit_once('.')
             .map(|(s, _)| s)
             .unwrap_or(basename);
-        stem.len() >= 3
-            && !GENERIC_STEMS.contains(&stem)
-            && contains_ascii_word(lower, stem)
+        if stem.len() < 3 {
+            return false;
+        }
+        if GENERIC_STEMS.contains(&stem) {
+            // Allow generic stems (`main.py`, `app.js`, `index.ts`, etc.) only
+            // when loaded via explicit module import/require syntax.
+            return lower.contains(&format!("import {stem}"))
+                || lower.contains(&format!("from {stem} import"))
+                || lower.contains(&format!("require('./{stem}"))
+                || lower.contains(&format!("require(\"./{stem}"))
+                || lower.contains(&format!("from './{stem}"))
+                || lower.contains(&format!("from \"./{stem}"))
+                || lower.contains(&format!("import('./{stem}"))
+                || lower.contains(&format!("import(\"./{stem}"));
+        }
+        contains_ascii_word(lower, stem)
     })
 }
 

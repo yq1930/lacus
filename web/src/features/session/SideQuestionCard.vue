@@ -19,6 +19,7 @@ const props = defineProps<{
   historyIndex?: number
   historyCount?: number
   canConvertToBranch?: boolean
+  converting?: boolean
 }>()
 const emit = defineEmits<{
   close: []
@@ -159,7 +160,7 @@ onBeforeUnmount(() => {
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.promote')" v-tooltip="t('aside.promote')" @click="emit('promote', props.answer)">
           <CornerDownLeft aria-hidden="true" />
         </button>
-        <button v-if="props.canConvertToBranch" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.convertToBranch')" v-tooltip="t('aside.convertToBranch')" @click="emit('convertToBranch')">
+        <button v-if="props.canConvertToBranch" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="props.converting === true" :aria-label="t('aside.convertToBranch')" v-tooltip="t('aside.convertToBranch')" @click="emit('convertToBranch')">
           <GitBranch aria-hidden="true" />
         </button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('aside.followUp')" v-tooltip="t('aside.followUp')" @click="focusFollowUp">

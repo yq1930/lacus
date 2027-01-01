@@ -231,7 +231,7 @@ impl FileTools {
         let home = self.home.clone();
         let mut paths = blocking(move || {
             for path in &mut paths {
-                if let Ok(resolved) = super::resolve_path(&cwd, &home, path) {
+                if let Ok(resolved) = super::resolve_path_nofollow(&cwd, &home, path) {
                     *path = resolved.to_string_lossy().into_owned();
                 }
             }
@@ -394,7 +394,7 @@ async fn read_turn(
         let mut files: BTreeMap<String, Record> = BTreeMap::new();
         let mut key_to_path: HashMap<PathBuf, String> = HashMap::new();
         for (path, initial, revision) in raw_writes {
-            let resolved = super::resolve_path(&cwd_owned, &home_owned, &path)
+            let resolved = super::resolve_path_nofollow(&cwd_owned, &home_owned, &path)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(path);
             let norm_key = super::normalized_write_key(Path::new(&resolved));
@@ -484,9 +484,36 @@ fn file_revision(path: &Path, cancel: &CancellationToken) -> Option<[u8; 32]> {
     stream_revision(file, cancel).ok()?
 }
 
+/// Returns true if any existing ancestor directory of `path` deviates from its
+/// canonical path (for example, an intermediate directory was replaced with a
+/// symlink after the original write).
+fn parent_has_symlink(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.as_os_str().is_empty() {
+        return false;
+    }
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::canonicalize(dir) {
+            Ok(canon) => return canon != dir,
+            Err(error) if error.kind() == ErrorKind::NotFound => cur = dir.parent(),
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 fn current(path: &Path, cancel: &CancellationToken) -> Current {
     if cancel.is_cancelled() {
         return Current::Cancelled;
+    }
+    if parent_has_symlink(path) {
+        return Current::Other;
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Current::Absent,
@@ -641,6 +668,13 @@ fn put_back(
         cancelled,
         message,
     };
+    if parent_has_symlink(path) {
+        return Err(stop(
+            false,
+            false,
+            "Refusing to restore through a symlinked directory".into(),
+        ));
+    }
     let original = match open_regular(path) {
         Ok(Ok(file)) => file,
         Ok(Err(NotRegular)) => return Err(stop(false, false, "Not a regular file".into())),
@@ -692,6 +726,13 @@ fn remove(path: &Path, end: &[u8; 32], cancel: &CancellationToken) -> Result<(),
                 message: "The file changed while it was being restored".into(),
             });
         }
+    }
+    if parent_has_symlink(path) {
+        return Err(Stop {
+            done: false,
+            cancelled: false,
+            message: "Refusing to remove through a symlinked directory".into(),
+        });
     }
     if let Err(error) = std::fs::remove_file(path) {
         return Err(Stop {

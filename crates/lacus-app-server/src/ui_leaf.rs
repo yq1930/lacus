@@ -147,24 +147,23 @@ async fn dial(address: &str, product_home: Option<&Path>) -> std::io::Result<Cha
     #[cfg(unix)]
     if let Some(raw_path) = address.strip_prefix("unix:") {
         let path = Path::new(raw_path);
-        let connect_path = if let Some(home) = product_home {
-            if !path.is_absolute() {
-                return Err(incompatible(address));
-            }
-            let expected_dir =
-                std::fs::canonicalize(home.join("rust")).map_err(|_| incompatible(address))?;
-            let canonical = std::fs::canonicalize(path).map_err(|_| incompatible(address))?;
-            let name_ok = canonical
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("ui-"));
-            if canonical.parent() != Some(expected_dir.as_path()) || !name_ok {
-                return Err(incompatible(address));
-            }
-            canonical
-        } else {
-            path.to_path_buf()
+        let Some(home) = product_home else {
+            return Err(incompatible(address));
         };
+        if !path.is_absolute() {
+            return Err(incompatible(address));
+        }
+        let expected_dir =
+            std::fs::canonicalize(home.join("rust")).map_err(|_| incompatible(address))?;
+        let canonical = std::fs::canonicalize(path).map_err(|_| incompatible(address))?;
+        let name_ok = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("ui-"));
+        if canonical.parent() != Some(expected_dir.as_path()) || !name_ok {
+            return Err(incompatible(address));
+        }
+        let connect_path = canonical;
         let stream = tokio::net::UnixStream::connect(&connect_path)
             .await?
             .into_std()?;

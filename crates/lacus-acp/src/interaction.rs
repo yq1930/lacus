@@ -87,7 +87,7 @@ pub(crate) async fn approval(
             () = stop.cancelled() => return None,
             result = outbox.request(&cx,&message.method,message.params) => match result {
                 Ok(result) => result,
-                Err(_) => return member.then(|| args("deny")),
+                Err(_) => return Some(args("deny")),
             },
         };
         let decision = match result
@@ -97,7 +97,7 @@ pub(crate) async fn approval(
         {
             Some("allow_once") if can_allow => "allow",
             Some("reject_once") => "deny",
-            _ => return member.then(|| args("deny")),
+            _ => return Some(args("deny")),
         };
         if !member || decision == "deny" {
             return Some(args(decision));

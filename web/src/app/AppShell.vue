@@ -278,6 +278,13 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     if (!dry) ui.switcherOpen = !ui.switcherOpen
     return true
   },
+  switchPreviousSession: (dry) => {
+    if (soloWindow) return false
+    const target = ui.previousSessionId
+    if (target === undefined || target === sessionId.value || !sessions.byId.has(target)) return false
+    if (!dry) void router.push({ name: "chat-session", params: { sessionId: target } })
+    return true
+  },
   nextAttentionSession,
   openAttentionDock: (dry) => {
     if (soloWindow) return false
@@ -478,6 +485,19 @@ function onKey(event: KeyboardEvent): void {
   }
   const command = matchShortcut(event, keys)
   if (command === undefined) return
+  // On non-Mac, Ctrl+Shift+G is also Find Previous when an in-pane find bar is visibly open in the active region; yield to it.
+  if (!keys.mac && command === "toggleGit") {
+    const activeEl = document.activeElement
+    const activeRegion = (activeEl instanceof Element ? activeEl.closest(".detail-region, .split-region, .main-region") : null)
+      ?? root.value?.querySelector(panes.focused ? ".detail-region" : activePane.value === "split" ? ".split-region" : ".main-region")
+      ?? null
+    if (activeRegion !== null) {
+      const bars = activeRegion.querySelectorAll(".timeline-find, .file-find, .terminal-search")
+      for (const bar of bars) {
+        if (bar.getClientRects().length > 0) return
+      }
+    }
+  }
   // Alt+<key> without Cmd/Ctrl types dead-key accents on macOS (e.g. Option+E)
   // and AltGr (which sets ctrlKey+altKey on Windows) types characters — never
   // hijack editable fields or terminals.

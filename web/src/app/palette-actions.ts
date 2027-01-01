@@ -1,7 +1,7 @@
 import { computed, type Component, type ComputedRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, type RouteLocationRaw } from "vue-router"
-import { AppWindow, ArrowLeftRight, Bell, BellRing, Brain, CalendarClock, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
+import { AppWindow, ArrowLeftRight, Bell, BellRing, Brain, CalendarClock, CircleAlert, Eye, FileDiff, FileSearch, Files, FolderOpen, Gauge, GitPullRequest, History, Keyboard, ListTree, Maximize2, PanelLeft, PanelRightClose, Paperclip, Plus, Settings, ShieldCheck, SlidersHorizontal, Sparkles, SquareSlash, SquareTerminal, TextSearch, Wrench } from "lucide-vue-next"
 import { canChooseWorkspace, openSessionWindow, openWorkspacePath } from "../desktop"
 import en, { type TranslationKey } from "../i18n/en"
 import { settingsMessages } from "../i18n/settings"
@@ -52,6 +52,7 @@ export type ActionGroup = { id: "shell" | "efficiency" | "commands" | "preferenc
 const SHELL_COMMANDS: readonly { command: ShortcutCommand; icon: Component }[] = [
   { command: "findInSession", icon: TextSearch },
   { command: "jumpNextError", icon: CircleAlert },
+  { command: "switchPreviousSession", icon: History },
   { command: "nextAttentionSession", icon: Bell },
   { command: "openAttentionDock", icon: BellRing },
   { command: "toggleDiff", icon: FileDiff },
@@ -160,8 +161,17 @@ export function usePaletteActions(options: { pane: () => Pane; command: (command
           keywords: "context compact compression tokens",
           run: () => {
             void chat.compact(activeSessionId).then((result) => {
-              if (result.status === "completed") announce(t("command.compacted"))
-              else useToastStore().push({ tone: "info", title: t("command.compactSkipped"), description: result.reason })
+              if (result.status === "completed") {
+                announce(t("command.compacted"))
+                if (chat.views[activeSessionId]?.methods.includes("session.context.usage")) {
+                  void chat.usage(activeSessionId).then((reading) => {
+                    const target = chat.views[activeSessionId]
+                    if (target !== undefined) target.contextUsage = reading
+                  }).catch(() => undefined)
+                }
+              } else {
+                useToastStore().push({ tone: "info", title: t("command.compactSkipped"), description: result.reason })
+              }
             }).catch(failed)
           },
         })

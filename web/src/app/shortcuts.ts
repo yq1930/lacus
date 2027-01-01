@@ -8,7 +8,7 @@ import type { TranslationKey } from "../i18n"
  * the keys components handle themselves.
  */
 export type ShortcutCommand =
-  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode"
+  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "switchPreviousSession" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode"
   | "prevTurn" | "nextTurn" | "jumpNextError"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "goToSymbol"
@@ -34,6 +34,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "newSession", key: "cmd+n", code: "KeyN", matchBy: "char", when: "desktop" },
   { command: "newSession", key: "cmd+shift+o", code: "KeyO", matchBy: "char", when: "browser" },
   { command: "searchSessions", key: "cmd+k", code: "KeyK", matchBy: "char" },
+  { command: "switchPreviousSession", key: "cmd+alt+k", code: "KeyK", matchBy: "char", mac: true },
+  { command: "switchPreviousSession", key: "ctrl+alt+k", code: "KeyK", matchBy: "char", mac: false },
   { command: "nextAttentionSession", key: "cmd+shift+a", code: "KeyA", matchBy: "char" },
   { command: "openAttentionDock", key: "cmd+shift+e", code: "KeyE", matchBy: "char" },
   { command: "findInSession", key: "cmd+f", code: "KeyF", matchBy: "char" },
@@ -156,6 +158,7 @@ export type ShortcutHelp = { group: ShortcutGroup; label: TranslationKey } & ({ 
 export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.newSession", command: "newSession" },
   { group: "general", label: "shortcuts.searchSessions", command: "searchSessions" },
+  { group: "general", label: "shortcuts.switchPreviousSession", command: "switchPreviousSession" },
   { group: "general", label: "shortcuts.nextAttentionSession", command: "nextAttentionSession" },
   { group: "general", label: "shortcuts.openAttentionDock", command: "openAttentionDock" },
   { group: "general", label: "shortcuts.toggleSidebar", command: "toggleSidebar" },

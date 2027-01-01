@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, MessageSquarePlus, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -93,6 +93,7 @@ const props = defineProps<{
   /** Whether the Session supports context compaction for one-click context-limit recovery. */
   canCompact?: boolean
   quotable: boolean
+  asideAvailable?: boolean
   branchable?: boolean
   rewindable?: boolean
   edit?: MessageEditing
@@ -116,7 +117,7 @@ const props = defineProps<{
   shellRuns?: readonly ShellRun[]
   reply?: (text: string) => Promise<void>
 }>()
-const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; cancelAutoRecovery: []; openProviders: []; skipCritic: [] }>()
+const emit = defineEmits<{ quote: [text: string]; askAside: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; cancelAutoRecovery: []; openProviders: []; skipCritic: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shell = ref<HTMLElement>()
@@ -243,6 +244,14 @@ function quoteSelectedText(): void {
   const pill = quotePill.value
   if (pill === undefined) return
   emit("quote", pill.text)
+  if (typeof document !== "undefined") document.getSelection()?.removeAllRanges()
+  hideQuotePill()
+}
+
+function askAsideSelectedText(): void {
+  const pill = quotePill.value
+  if (pill === undefined) return
+  emit("askAside", pill.text)
   if (typeof document !== "undefined") document.getSelection()?.removeAllRanges()
   hideQuotePill()
 }
@@ -1873,7 +1882,7 @@ onBeforeUnmount(() => {
               <h2 class="timeline-chapter-title"><span data-find>{{ shown(entry.title) }}</span></h2>
               <p v-if="entry.summary" class="timeline-chapter-summary" data-find>{{ shown(entry.summary) }}</p>
             </div>
-            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :key="`${props.sessionId ?? ''}:${props.branchId ?? ''}:${entry.row.key}`" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" :edit="entry.row.midTurn === true ? undefined : edit" :edit-blocked="editBlocked" :row-key="entry.row.key" :ref="(row) => trackUserRow(entry.row.key, row)" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="imagePreview?.open($event)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
+            <TimelineUserMessage v-else-if="entry.row.kind === 'user'" :key="`${props.sessionId ?? ''}:${props.branchId ?? ''}:${entry.row.key}`" :reveal="find.revealedUser.value === entry.row.key" :loop-run="entry.row.loopRun" :text="entry.row.text" :skills="entry.row.skills" :images="entry.row.images" :at="entry.row.at" :quotable="quotable" :branchable="branchable === true" :rewindable="rewindable === true && entry.row.midTurn !== true" :edit="entry.row.midTurn === true ? undefined : edit" :edit-blocked="editBlocked" :row-key="entry.row.key" :ref="(row) => trackUserRow(entry.row.key, row)" @branch="onBranch(entry.row, $event)" @rewind="emit('rewind', entry.row)" @quote="emit('quote', $event)" @open-image="(src, gallery) => imagePreview?.open(src, gallery)" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <TimelineAssistantMessage v-else-if="entry.row.kind === 'assistant'" :text="entry.row.text" :final="!entry.row.streaming" :message-id="entry.row.key" :actions="!hasReplyActions(entry.row.key)" :reply="entry.row.key === replyKey ? reply : undefined" :quote="quotable ? quoteReply : undefined" @contextmenu.prevent="messageMenu?.open($event, entry.row)" />
             <button
               v-else-if="entry.row.kind === 'line'"
@@ -2124,6 +2133,9 @@ onBeforeUnmount(() => {
       <div v-if="quotePill" ref="quoteBar" class="quote-pill" :data-placement="quotePill.below ? 'below' : 'above'" :style="quotePillStyle" role="toolbar" :aria-label="t('timeline.selectionActions')">
         <button v-if="quotable" type="button" class="ui-button quote-pill-action" data-variant="primary" data-size="xs" @mousedown.prevent @click="quoteSelectedText">
           <TextQuote aria-hidden="true" />{{ t("timeline.quoteSelection") }}
+        </button>
+        <button v-if="asideAvailable" type="button" class="ui-button quote-pill-action" data-variant="secondary" data-size="xs" @mousedown.prevent @click="askAsideSelectedText">
+          <MessageSquarePlus aria-hidden="true" />{{ t("timeline.askAsideSelection") }}
         </button>
         <button type="button" class="ui-button quote-pill-action" data-variant="secondary" data-size="xs" @mousedown.prevent @click="copySelectedText">
           <Copy aria-hidden="true" />{{ t("timeline.copy") }}

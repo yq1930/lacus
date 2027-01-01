@@ -2784,14 +2784,23 @@ impl Worker {
             let callbacks = self.mcp_callbacks.0.clone();
             let attempt_id = started.attempt_id.clone();
             tokio::spawn(async move {
-                let callback = tokio::select! {
-                    callback = capture.receive() => callback,
-                    _ = tokio::time::sleep_until(deadline) => Err("Sign-in expired".into()),
-                };
-                let _ = callbacks.send(McpCallback {
-                    attempt_id,
-                    callback,
-                });
+                loop {
+                    let callback = tokio::select! {
+                        callback = capture.receive() => callback,
+                        _ = tokio::time::sleep_until(deadline) => Err("Sign-in expired".into()),
+                    };
+                    let terminal = callback.is_err();
+                    if callbacks
+                        .send(McpCallback {
+                            attempt_id: attempt_id.clone(),
+                            callback,
+                        })
+                        .is_err()
+                        || terminal
+                    {
+                        break;
+                    }
+                }
             })
         });
         lines.push(if listener.is_some() {
@@ -3666,14 +3675,23 @@ impl Worker {
                         let callbacks = self.login_callbacks.0.clone();
                         let attempt_id = browser.attempt_id.clone();
                         tokio::spawn(async move {
-                            let callback = tokio::select! {
-                                callback = capture.receive() => callback,
-                                _ = tokio::time::sleep_until(deadline) => Err("Sign-in expired".into()),
-                            };
-                            let _ = callbacks.send(McpCallback {
-                                attempt_id,
-                                callback,
-                            });
+                            loop {
+                                let callback = tokio::select! {
+                                    callback = capture.receive() => callback,
+                                    _ = tokio::time::sleep_until(deadline) => Err("Sign-in expired".into()),
+                                };
+                                let terminal = callback.is_err();
+                                if callbacks
+                                    .send(McpCallback {
+                                        attempt_id: attempt_id.clone(),
+                                        callback,
+                                    })
+                                    .is_err()
+                                    || terminal
+                                {
+                                    break;
+                                }
+                            }
                         })
                     });
                     let opened = local && crate::browser::open(&browser.authorization_url);
@@ -3741,27 +3759,59 @@ impl Worker {
     /// Completes a browser sign-in with its callback URL, pasted or caught
     /// by the listener (whose browser tab is then answered).
     async fn login_complete(&mut self, callback: String, browser: Option<tokio::net::TcpStream>) {
-        let Some(login) = self.login.take() else {
+        let Some(login_ref) = self.login.as_ref() else {
             return;
         };
-        self.login_event(login.tag, OauthEvent::Exchanging);
-        let mut params =
-            crate::login::attempt(&login.namespace, &login.provider_id, &login.attempt_id);
+        let tag = login_ref.tag;
+        let namespace = login_ref.namespace.clone();
+        let provider_id = login_ref.provider_id.clone();
+        let attempt_id = login_ref.attempt_id.clone();
+        let from_listener = browser.is_some();
+        if !from_listener {
+            self.login_event(tag, OauthEvent::Exchanging);
+        }
+        let mut params = crate::login::attempt(&namespace, &provider_id, &attempt_id);
         params["callbackUrl"] = json!(callback);
         let result = self
             .client
-            .rpc(
-                &format!("{}.login.browser.complete", login.namespace),
-                params,
-            )
+            .rpc(&format!("{namespace}.login.browser.complete"), params)
             .await;
         if let Some(stream) = browser {
             answer_browser(stream, result.is_ok()).await;
         }
         match result {
-            Ok(_) => self.login_done(login).await,
+            Ok(_) => {
+                if let Some(login) = self.login.take() {
+                    self.login_done(login).await;
+                }
+            }
             Err(error) => {
-                self.login_event(login.tag, OauthEvent::Done(Err(Some(error.to_string()))))
+                let invalid_callback = error
+                    .downcast_ref::<client::RpcError>()
+                    .is_some_and(|rpc| {
+                        rpc.code == -32602
+                            || matches!(
+                                app_error(rpc),
+                                Some("invalid_callback" | "invalid_params" | "callback_invalid")
+                            )
+                    })
+                    || error.to_string().to_ascii_lowercase().contains("invalid callback");
+                if from_listener
+                    && invalid_callback
+                    && self.login.as_ref().is_some_and(|l| l.listener.is_some())
+                {
+                    // Stray local callback hit: keep the pending login and its listener alive.
+                    return;
+                }
+                let _ = self.login.take();
+                let _ = self
+                    .client
+                    .rpc(
+                        &format!("{namespace}.login.cancel"),
+                        crate::login::attempt(&namespace, &provider_id, &attempt_id),
+                    )
+                    .await;
+                self.login_event(tag, OauthEvent::Done(Err(Some(error.to_string()))))
             }
         }
     }

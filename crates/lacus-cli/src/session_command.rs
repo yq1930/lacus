@@ -179,29 +179,44 @@ pub async fn cleanup(
             .then_with(|| left.session_id.cmp(&right.session_id))
     });
     let now = now_ms();
-    let (selected, nothing_selected): (Vec<Summary>, String) = match (older_than, keep) {
-        (Some(age), _) => {
-            let cutoff = now.saturating_sub(age.as_millis().try_into().unwrap_or(u64::MAX));
-            (
-                sessions
+    let (active, selected, nothing_selected): (Vec<Summary>, Vec<Summary>, String) =
+        match (older_than, keep) {
+            (Some(age), _) => {
+                let cutoff = now.saturating_sub(age.as_millis().try_into().unwrap_or(u64::MAX));
+                let matched: Vec<Summary> = sessions
                     .into_iter()
                     .filter(|session| session.updated_at <= cutoff)
-                    .collect(),
-                format!(
-                    "Nothing to delete: no Session is older than {}.",
-                    age_label(age)
-                ),
-            )
-        }
-        (None, Some(keep)) => (
-            sessions.into_iter().skip(keep).collect(),
-            format!("Nothing to delete: --keep {keep} keeps every Session."),
-        ),
-        (None, None) => return Err("session cleanup needs --older-than or --keep".into()),
-    };
-    let (active, selected): (Vec<Summary>, Vec<Summary>) = selected
-        .into_iter()
-        .partition(|session| session.active_reason().is_some());
+                    .collect();
+                let (active, selected) = matched
+                    .into_iter()
+                    .partition(|session| session.active_reason().is_some());
+                (
+                    active,
+                    selected,
+                    format!(
+                        "Nothing to delete: no Session is older than {}.",
+                        age_label(age)
+                    ),
+                )
+            }
+            (None, Some(keep)) => {
+                // Active sessions are always kept and never consume one of `--keep N`.
+                let total = sessions.len();
+                let (mut active, inactive): (Vec<Summary>, Vec<Summary>) = sessions
+                    .into_iter()
+                    .partition(|session| session.active_reason().is_some());
+                let selected: Vec<Summary> = inactive.into_iter().skip(keep).collect();
+                if selected.is_empty() && total <= keep {
+                    active.clear();
+                }
+                (
+                    active,
+                    selected,
+                    format!("Nothing to delete: --keep {keep} keeps every Session."),
+                )
+            }
+            (None, None) => return Err("session cleanup needs --older-than or --keep".into()),
+        };
     if selected.is_empty() && active.is_empty() {
         println!("{nothing_selected}");
         return Ok(0);

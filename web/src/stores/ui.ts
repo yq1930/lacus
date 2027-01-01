@@ -204,6 +204,8 @@ export const useUiStore = defineStore("ui", () => {
   const endingLine = ref<EndLineRequest | undefined>()
   /** The Session on screen, if any; a run that ends elsewhere leaves its Session unread. */
   const viewingSessionId = ref<string>()
+  /** The Session viewed immediately before the current one, for quick back-and-forth switching. */
+  const previousSessionId = ref<string>()
   /** Sessions whose run ended while another page was shown; kept for this page load only. */
   const unread = ref<string[]>([])
   /** Review comments per Session, for this page load only. */
@@ -234,8 +236,13 @@ export const useUiStore = defineStore("ui", () => {
   /** The Session shown beside the routed one, when the shell is wide enough. */
   const splitSessionId = ref(persisted.splitSessionId)
   const splitAvailable = computed(() => shellWidth.value >= SPLIT_MIN_WIDTH)
-  /** The split Session only counts while the shell shows it beside a routed Session. */
-  const visibleSplitSessionId = computed(() => viewingSessionId.value !== undefined && splitAvailable.value ? splitSessionId.value : undefined)
+  /** The split Session only counts while the shell shows it beside a different routed Session. */
+  const visibleSplitSessionId = computed<string | undefined>(() => {
+    if (viewingSessionId.value === undefined || !splitAvailable.value) return undefined
+    const id = splitSessionId.value
+    if (id === undefined || id === viewingSessionId.value) return undefined
+    return id
+  })
   watch(visibleSplitSessionId, (sessionId) => {
     if (sessionId !== undefined && unread.value.includes(sessionId)) unread.value = unread.value.filter((id) => id !== sessionId)
   })
@@ -370,6 +377,8 @@ export const useUiStore = defineStore("ui", () => {
   }
 
   function viewSession(sessionId: string | undefined): void {
+    const prior = viewingSessionId.value
+    if (prior !== undefined && prior !== sessionId) previousSessionId.value = prior
     viewingSessionId.value = sessionId
     if (sessionId !== undefined && unread.value.includes(sessionId)) unread.value = unread.value.filter((id) => id !== sessionId)
   }
@@ -393,9 +402,15 @@ export const useUiStore = defineStore("ui", () => {
   }
 
   function openSplit(sessionId: string): void {
+    if (sessionId === viewingSessionId.value) {
+      closeSplit()
+      return
+    }
     splitSessionId.value = sessionId
-    activePane.value = "split"
-    if (unread.value.includes(sessionId)) unread.value = unread.value.filter((id) => id !== sessionId)
+    if (splitAvailable.value) {
+      activePane.value = "split"
+      if (unread.value.includes(sessionId)) unread.value = unread.value.filter((id) => id !== sessionId)
+    }
   }
 
   function closeSplit(): void {
@@ -510,7 +525,7 @@ export const useUiStore = defineStore("ui", () => {
     detailWidth, splitRatio, setSplitRatio, newLine, endingLine, setDetailWidth,
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
-    viewingSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
+    viewingSessionId, previousSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
     reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,

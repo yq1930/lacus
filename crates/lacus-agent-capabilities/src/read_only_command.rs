@@ -1068,17 +1068,21 @@ impl Scope {
                         Some((name, value)) => (name, Some(value)),
                         None => (option, None),
                     };
+                    if name == "pretty" {
+                        // `--pretty` takes an optional `=<format>` value; bare `--pretty`
+                        // uses the default format and never consumes the following argument.
+                        continue;
+                    }
+                    if name == "format" {
+                        // `--format=<format>` requires an attached value in Git.
+                        if value.is_none() {
+                            return false;
+                        }
+                        continue;
+                    }
                     if matches!(
                         name,
-                        "grep"
-                            | "author"
-                            | "committer"
-                            | "format"
-                            | "pretty"
-                            | "since"
-                            | "until"
-                            | "after"
-                            | "before"
+                        "grep" | "author" | "committer" | "since" | "until" | "after" | "before"
                     ) {
                         if value.is_none() {
                             if index >= args.len() {
@@ -1095,21 +1099,16 @@ impl Scope {
                 }
                 if options && arg.text.starts_with('-') && arg.text != "-" {
                     let cluster = &arg.text[1..];
-                    let mut value_option = false;
-                    for (char_index, letter) in cluster.char_indices() {
-                        if letter == 'S' || letter == 'G' {
-                            let rest = &cluster[char_index + letter.len_utf8()..];
-                            if rest.is_empty() {
-                                if index >= args.len() {
-                                    return false;
-                                }
-                                index += 1;
+                    if cluster.starts_with('S') || cluster.starts_with('G') {
+                        if cluster.len() == 1 {
+                            if index >= args.len() {
+                                return false;
                             }
-                            value_option = true;
-                            break;
+                            index += 1;
                         }
+                        continue;
                     }
-                    if !value_option && !self.argument(&dir, arg) {
+                    if !self.argument(&dir, arg) {
                         return false;
                     }
                     continue;
@@ -1121,9 +1120,13 @@ impl Scope {
             true
         };
         match command {
-            "status" | "rev-parse" | "ls-files" | "ls-tree" | "blame" | "describe"
-            | "merge-base" | "rev-list" | "show-ref" | "for-each-ref" | "check-ignore"
-            | "name-rev" | "count-objects" => self.files(&dir, args),
+            "status" | "rev-parse" | "ls-files" | "ls-tree" | "describe" | "merge-base"
+            | "show-ref" | "for-each-ref" | "check-ignore" | "name-rev" | "count-objects" => {
+                self.files(&dir, args)
+            }
+            "blame" | "rev-list" => {
+                !long(args, &["output", "ext-diff", "show-signature"]) && self.files(&dir, args)
+            }
             "diff" | "log" | "show" | "shortlog" | "diff-tree" | "diff-index" | "diff-files" => {
                 shows(args)
             }

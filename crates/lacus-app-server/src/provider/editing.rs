@@ -219,12 +219,45 @@ impl ProviderPatch {
             }
             record.display_name = name;
         }
+        let updates_proxy = self
+            .network
+            .as_ref()
+            .and_then(|network| network.proxy.as_ref())
+            .is_some();
         if record.credential_authority != CredentialAuthority::Static
-            && (self.base_url.is_some() || self.headers.is_some() || self.credential.is_some())
+            && (self.base_url.is_some()
+                || self.headers.is_some()
+                || self.credential.is_some()
+                || updates_proxy)
         {
             return Err(ProviderError::Unsupported(
                 "Account connection belongs to its credential owner".into(),
             ));
+        }
+        let had_credential = record.credential.is_some();
+        let explicit_credential_update = self.credential.is_some();
+        if had_credential && !explicit_credential_update {
+            if let Some(new_base_url) = &self.base_url {
+                let prev_origin = url_origin(&record.base_url);
+                let next_origin = url_origin(new_base_url);
+                if next_origin.is_none() || prev_origin != next_origin {
+                    return Err(ProviderError::InvalidConfig(
+                        "Changing baseUrl origin requires explicitly setting or clearing the provider credential"
+                            .into(),
+                    ));
+                }
+            }
+            if let Some(FieldUpdate::Set { value: new_proxy }) = self
+                .network
+                .as_ref()
+                .and_then(|network| network.proxy.as_ref())
+                && record.network.proxy.as_deref() != Some(new_proxy.as_str())
+            {
+                return Err(ProviderError::InvalidConfig(
+                    "Changing network proxy requires explicitly setting or clearing the provider credential"
+                        .into(),
+                ));
+            }
         }
         if let Some(base_url) = self.base_url {
             record.base_url = base_url;
@@ -262,6 +295,16 @@ impl ProviderPatch {
         }
         Ok(())
     }
+}
+
+fn url_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+    ))
 }
 
 impl ProviderService {

@@ -3683,6 +3683,10 @@ async fn outcome(
         crate::intelligence_boost::VerifyEcosystem,
         (u64, usize),
     > = BTreeMap::new();
+    let mut last_test_pass_exec_pos_by_eco: BTreeMap<
+        crate::intelligence_boost::VerifyEcosystem,
+        (u64, usize),
+    > = BTreeMap::new();
     let mut test_required_ecos: BTreeSet<crate::intelligence_boost::VerifyEcosystem> =
         BTreeSet::new();
     let mut failed_ecos: BTreeSet<crate::intelligence_boost::VerifyEcosystem> = BTreeSet::new();
@@ -3868,6 +3872,7 @@ async fn outcome(
                                         last_pass_exec_pos = (0, 0);
                                         last_test_pass_exec_pos = (0, 0);
                                         last_pass_exec_pos_by_eco.clear();
+                                        last_test_pass_exec_pos_by_eco.clear();
                                         if matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -3943,6 +3948,12 @@ async fn outcome(
                                                     .entry(eco)
                                                     .or_insert((0, 0));
                                                 *slot = (*slot).max(item_pos);
+                                                if eco_is_test {
+                                                    let test_slot = last_test_pass_exec_pos_by_eco
+                                                        .entry(eco)
+                                                        .or_insert((0, 0));
+                                                    *test_slot = (*test_slot).max(item_pos);
+                                                }
                                                 if eco
                                                     == crate::intelligence_boost::VerifyEcosystem::All
                                                 {
@@ -4062,6 +4073,7 @@ async fn outcome(
                         last_pass_exec_pos = (0, 0);
                         last_test_pass_exec_pos = (0, 0);
                         last_pass_exec_pos_by_eco.clear();
+                        last_test_pass_exec_pos_by_eco.clear();
                         if matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -4132,6 +4144,12 @@ async fn outcome(
                                 let slot =
                                     last_pass_exec_pos_by_eco.entry(eco).or_insert((0, 0));
                                 *slot = (*slot).max(started_pos);
+                                if eco_is_test {
+                                    let test_slot = last_test_pass_exec_pos_by_eco
+                                        .entry(eco)
+                                        .or_insert((0, 0));
+                                    *test_slot = (*test_slot).max(started_pos);
+                                }
                                 if eco == crate::intelligence_boost::VerifyEcosystem::All {
                                     failed_ecos.clear();
                                     if eco_is_test {
@@ -4218,6 +4236,17 @@ async fn outcome(
                             .unwrap_or((0, 0));
                         eco_pass.max(all_pass) > edit_pos
                     });
+                let all_ecos_tested = last_edit_pos_by_eco.iter().all(|(eco, &edit_pos)| {
+                    let eco_test_pass = last_test_pass_exec_pos_by_eco
+                        .get(eco)
+                        .copied()
+                        .unwrap_or((0, 0));
+                    let all_test_pass = last_test_pass_exec_pos_by_eco
+                        .get(&crate::intelligence_boost::VerifyEcosystem::All)
+                        .copied()
+                        .unwrap_or((0, 0));
+                    eco_test_pass.max(all_test_pass) > edit_pos
+                });
                 let completed = matches!(outcome, CollaborationOutcome::Completed);
                 let verified_after_last_edit = completed
                     && !last_verify_failed
@@ -4225,11 +4254,9 @@ async fn outcome(
                     && test_required_ecos.is_empty()
                     && (last_edit_pos == (0, 0)
                         || (last_pass_exec_pos > last_edit_pos && all_ecos_verified));
-                let tested_after_last_edit = completed
-                    && !last_verify_failed
-                    && failed_ecos.is_empty()
-                    && test_required_ecos.is_empty()
-                    && (last_edit_pos == (0, 0) || last_test_pass_exec_pos > last_edit_pos);
+                let tested_after_last_edit = verified_after_last_edit
+                    && (last_edit_pos == (0, 0)
+                        || (last_test_pass_exec_pos > last_edit_pos && all_ecos_tested));
                 let summary = ActivitySummary {
                     edited_files: edited_files.iter().cloned().collect(),
                     unresolved_diagnostics,

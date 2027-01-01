@@ -1474,15 +1474,20 @@ impl Gateway {
                 }
             }
             Work::Answer { key, method, args } => {
-                if let Some(interaction) = self.interactions.get(&key) {
-                    let was_active = !interaction.token.is_cancelled();
-                    interaction.token.cancel();
-                    if was_active && let Some(args) = args {
+                if let Some(args) = args {
+                    // Keep the cancelled entry as a dedup tombstone until the server's
+                    // settlement event arrives so concurrent events cannot re-prompt.
+                    if let Some(interaction) = self.interactions.get(&key)
+                        && !interaction.token.is_cancelled()
+                    {
+                        interaction.token.cancel();
                         let rpc = self.rpc.clone();
                         self.tasks.spawn(async move {
                             let _ = rpc.call(method, args).await;
                         });
                     }
+                } else if let Some(interaction) = self.interactions.remove(&key) {
+                    interaction.token.cancel();
                 }
             }
             Work::Usage { id, result } => {

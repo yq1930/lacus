@@ -72,6 +72,12 @@ export const useSessionsStore = defineStore("sessions", () => {
   }
 
   const byId = computed(() => new Map([...summaries.value, ...members.value].map((session) => [session.sessionId, session])))
+  watch([loaded, byId], ([isLoaded, map]) => {
+    if (!isLoaded) return
+    const ui = useUiStore()
+    if (ui.splitSessionId !== undefined && !map.has(ui.splitSessionId)) ui.closeSplit()
+    if (ui.previousSessionId !== undefined && !map.has(ui.previousSessionId)) ui.previousSessionId = undefined
+  })
   /** The Sessions the sidebar and the switcher list: the operator's own, and the members where the sidebar shows them. */
   const listed = computed(() => useUiStore().sidebarShowMembers ? [...summaries.value, ...members.value] : summaries.value)
 

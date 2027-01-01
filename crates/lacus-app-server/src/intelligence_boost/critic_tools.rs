@@ -1581,7 +1581,13 @@ fn tool_search_code(
             }
         }
     }
-    let incomplete_note = if !hit_result_limit && (timed_out || collected.truncated_by_cap) {
+    let incomplete_note = if hit_result_limit {
+        let total = collected.total_candidates.max(collected.files.len());
+        Some(format!(
+            "[RESULTS TRUNCATED at {} matches (scanned {scanned}/{total} files); narrow `path` or `pattern` to inspect remaining callers]",
+            matches.len()
+        ))
+    } else if timed_out || collected.truncated_by_cap {
         let total = collected.total_candidates.max(collected.files.len());
         let reason = if timed_out { "time budget" } else { "file cap" };
         Some(format!(
@@ -1791,6 +1797,16 @@ async fn tool_git_diff(
             );
         }
         let range = format!("{base_ref}...{target_ref}");
+        let stat_summary = if scoped_rel.is_none() {
+            let mut stat_cmd = git_workspace::git(&root);
+            stat_cmd.args(["diff", "--stat", &range, "--", "."]);
+            git_workspace::run_cancelled(stat_cmd, Duration::from_secs(3), cancel)
+                .await
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let mut command = git_workspace::git(&root);
         command.args(["diff", "--no-color", &range, "--"]);
         if let Some(rel) = &scoped_rel {
@@ -1807,6 +1823,11 @@ async fn tool_git_diff(
                 let filtered = filter_sensitive_diff_hunks(&text);
                 if filtered.trim().is_empty() {
                     (format!("No diff found for `{range}`."), false)
+                } else if scoped_rel.is_none() {
+                    (
+                        prioritize_and_clip_git_diff(&filtered, &stat_summary, MAX_DIFF_CHARS),
+                        false,
+                    )
                 } else {
                     (clip_chars(&filtered, MAX_DIFF_CHARS), false)
                 }
@@ -1814,6 +1835,17 @@ async fn tool_git_diff(
             Err(err) => (format!("git diff `{range}` failed: {err}"), true),
         };
     }
+
+    let stat_summary = if scoped_rel.is_none() {
+        let mut stat_cmd = git_workspace::git(&root);
+        stat_cmd.args(["diff", base_ref, "--stat", "--", "."]);
+        git_workspace::run_cancelled(stat_cmd, Duration::from_secs(3), cancel)
+            .await
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let mut command = git_workspace::git(&root);
     command.args(["diff", base_ref, "--no-color", "--"]);
@@ -1927,14 +1959,178 @@ async fn tool_git_diff(
         return ("No diff or untracked changes found.".into(), false);
     }
     let masked = crate::secret_mask::mask_secrets(&combined);
-    let total = masked.chars().count();
-    if total <= MAX_DIFF_CHARS {
-        (masked, false)
+    let formatted = if scoped_rel.is_none() {
+        prioritize_and_clip_git_diff(&masked, &stat_summary, MAX_DIFF_CHARS)
     } else {
-        let clipped: String = masked.chars().take(MAX_DIFF_CHARS).collect();
-        (
-            format!("{clipped}\n... (diff truncated at {MAX_DIFF_CHARS} chars; pass a narrower `path` to inspect a specific file)"),
-            false,
-        )
+        let total = masked.chars().count();
+        if total <= MAX_DIFF_CHARS {
+            masked
+        } else {
+            let clipped: String = masked.chars().take(MAX_DIFF_CHARS).collect();
+            format!(
+                "{clipped}\n... (diff truncated at {MAX_DIFF_CHARS} chars; pass a narrower `path` to inspect a specific file)"
+            )
+        }
+    };
+    (formatted, false)
+}
+
+fn parse_diff_git_b_path(header_line: &str) -> String {
+    if let Some((_, b_part)) = header_line.rsplit_once(" b/") {
+        b_part.trim().trim_matches('"').to_owned()
+    } else {
+        header_line.to_owned()
     }
+}
+
+fn diff_section_priority(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let noisy = matches!(
+        basename,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "go.sum"
+            | "uv.lock"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "flake.lock"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".snap")
+        || lower.ends_with(".map");
+    if noisy {
+        return 4;
+    }
+    let is_doc_or_style = lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".css")
+        || lower.ends_with(".scss")
+        || lower.ends_with(".svg");
+    if is_doc_or_style {
+        return 3;
+    }
+    let is_test = lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.go");
+    if is_test { 2 } else { 1 }
+}
+
+/// Splits a multi-file git diff (plus optional untracked new file sections),
+/// skips lock/generated files, prepends `--stat`, and prioritizes production
+/// source diffs over tests/docs so lockfiles never blind Critic or Judge.
+pub(super) fn prioritize_and_clip_git_diff(
+    safe_diff: &str,
+    stat_summary: &str,
+    max_chars: usize,
+) -> String {
+    let trimmed = safe_diff.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut sections: Vec<(u8, String, String)> = Vec::new();
+    let mut current_path = String::new();
+    let mut current_buf = String::new();
+    for line in trimmed.lines() {
+        if line.starts_with("diff --git ") {
+            if !current_buf.is_empty() {
+                sections.push((
+                    diff_section_priority(&current_path),
+                    current_path.clone(),
+                    std::mem::take(&mut current_buf),
+                ));
+            }
+            current_path = parse_diff_git_b_path(line);
+        } else if let Some(rest) = line.strip_prefix("=== UNTRACKED NEW FILE: ") {
+            if !current_buf.is_empty() {
+                sections.push((
+                    diff_section_priority(&current_path),
+                    current_path.clone(),
+                    std::mem::take(&mut current_buf),
+                ));
+            }
+            current_path = rest.trim_end_matches(" ===").trim().to_owned();
+        }
+        current_buf.push_str(line);
+        current_buf.push('\n');
+    }
+    if !current_buf.is_empty() {
+        sections.push((
+            diff_section_priority(&current_path),
+            current_path,
+            current_buf,
+        ));
+    }
+    let mut skipped_noisy = Vec::new();
+    sections.retain(|(prio, path, _)| {
+        if *prio >= 4 {
+            skipped_noisy.push(path.clone());
+            false
+        } else {
+            true
+        }
+    });
+    sections.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = String::new();
+    if !stat_summary.trim().is_empty() {
+        out.push_str("Diff stat:\n");
+        out.push_str(&clip_chars(stat_summary.trim(), 1_500));
+        out.push_str("\n\n");
+    }
+    if !skipped_noisy.is_empty() {
+        out.push_str(&format!(
+            "[Skipped lock/generated diffs: {}]\n\n",
+            skipped_noisy.join(", ")
+        ));
+    }
+    let reserve_footer = 300usize;
+    let remaining = max_chars
+        .saturating_sub(out.chars().count())
+        .saturating_sub(reserve_footer);
+    let per_section_cap = if sections.is_empty() {
+        remaining
+    } else {
+        (remaining / sections.len()).max(1_600)
+    };
+    let mut used = 0usize;
+    let mut omitted_files = Vec::new();
+    for (_, path, body) in sections {
+        if used >= remaining {
+            omitted_files.push(path);
+            continue;
+        }
+        let budget = (remaining - used).min(per_section_cap);
+        let chunk = clip_chars(body.trim(), budget);
+        used += chunk.chars().count() + 2;
+        out.push_str(&chunk);
+        out.push_str("\n\n");
+    }
+    if !omitted_files.is_empty() {
+        let preview: Vec<&str> = omitted_files.iter().take(12).map(String::as_str).collect();
+        let extra = omitted_files.len().saturating_sub(preview.len());
+        if extra > 0 {
+            out.push_str(&format!(
+                "[Omitted diffs for {} file(s) due to budget: {}, ... +{} more; pass a narrower `path` to inspect]\n",
+                omitted_files.len(),
+                preview.join(", "),
+                extra
+            ));
+        } else {
+            out.push_str(&format!(
+                "[Omitted diffs for {} file(s) due to budget: {}; pass a narrower `path` to inspect]\n",
+                omitted_files.len(),
+                preview.join(", ")
+            ));
+        }
+    }
+    out.trim_end().to_owned()
 }

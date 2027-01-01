@@ -3,6 +3,7 @@ import { computed, ref } from "vue"
 import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Archive, LoaderCircle, TriangleAlert } from "lucide-vue-next"
+import { fuzzyMatch, fuzzySegments, type HighlightSegment } from "../../fuzzy-match"
 import type { TimelineRow } from "../../projection"
 import { useChatStore, type SessionView } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
@@ -42,22 +43,13 @@ const cost = computed(() => sessionEstimatedCost(view.value, (model) => models.p
 const costLabel = computed(() => cost.value !== undefined && cost.value >= 0.10 ? formatUsd(cost.value, locale.value) : undefined)
 const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
 const name = computed(() => sessionName(props.session))
-type TitleSegment = { text: string; hit: boolean }
-const titleSegments = computed<TitleSegment[]>(() => {
+const titleSegments = computed<HighlightSegment[]>(() => {
   const text = name.value
-  const needle = props.query?.trim().toLocaleLowerCase() ?? ""
+  const needle = props.query?.trim() ?? ""
   if (needle === "" || text === "") return [{ text, hit: false }]
-  const pattern = new RegExp(`(${needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi")
-  const segments: TitleSegment[] = []
-  let last = 0
-  for (const match of text.matchAll(pattern)) {
-    const index = match.index ?? 0
-    if (index > last) segments.push({ text: text.slice(last, index), hit: false })
-    segments.push({ text: match[0], hit: true })
-    last = index + match[0].length
-  }
-  if (last < text.length) segments.push({ text: text.slice(last), hit: false })
-  return segments.length === 0 ? [{ text, hit: false }] : segments
+  const matched = fuzzyMatch(needle, text)
+  if (matched === null || matched.ranges.length === 0) return [{ text, hit: false }]
+  return fuzzySegments(text, matched.ranges)
 })
 const git = useGitStore()
 /** A Session in a linked worktree sits under its main repository, marked with the worktree's branch. */

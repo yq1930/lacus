@@ -27,6 +27,8 @@ export const useGitStore = defineStore("git", () => {
   const changesRevision = ref<Record<string, number>>({})
   /** Latest `changes` request per normalized directory, so an older reply cannot overwrite a newer one. */
   const changesSeq: Record<string, number> = {}
+  /** Normalized repository root last reported for each normalized directory, for cross-subdirectory invalidation. */
+  const repoRootByDir: Record<string, string> = {}
 
   const STATUS_PRIORITY: Record<string, number> = { D: 5, R: 4, C: 4, U: 3, A: 2, "?": 2, M: 1 }
 
@@ -61,6 +63,7 @@ export const useGitStore = defineStore("git", () => {
     for (const file of found.unstaged) { addTo(map, file); addTo(unstagedMap, file) }
     for (const file of found.untracked) { addTo(map, file); addTo(unstagedMap, file) }
     const key = normalizeDir(cwd)
+    repoRootByDir[key] = normalizeDir(found.root)
     changedByRoot.value = { ...changedByRoot.value, [key]: map }
     stagedByRoot.value = { ...stagedByRoot.value, [key]: stagedMap }
     unstagedByRoot.value = { ...unstagedByRoot.value, [key]: unstagedMap }
@@ -86,23 +89,61 @@ export const useGitStore = defineStore("git", () => {
 
   function invalidateChanges(cwd: string): void {
     const key = normalizeDir(cwd)
-    changesRevision.value = { ...changesRevision.value, [key]: (changesRevision.value[key] ?? 0) + 1 }
-    if (changedByRoot.value[key] !== undefined) {
-      const { [key]: _, ...rest } = changedByRoot.value
-      changedByRoot.value = rest
+    const placeRoots = new Map<string, string>()
+    for (const [path, place] of Object.entries(places.value)) {
+      if (place.root !== undefined) {
+        const normalizedRoot = normalizeDir(place.root)
+        if (normalizedRoot !== "") placeRoots.set(normalizeDir(path), normalizedRoot)
+      }
     }
-    if (stagedByRoot.value[key] !== undefined) {
-      const { [key]: _, ...rest } = stagedByRoot.value
-      stagedByRoot.value = rest
+    const repoRoot = repoRootByDir[key] || placeRoots.get(key) || undefined
+    const knownDirs = new Set<string>([
+      key,
+      ...Object.keys(changedByRoot.value),
+      ...Object.keys(stagedByRoot.value),
+      ...Object.keys(unstagedByRoot.value),
+      ...Object.keys(repoPathByRoot.value),
+      ...Object.keys(changesRevision.value),
+      ...Object.keys(changesSeq),
+      ...Object.keys(repoRootByDir),
+      ...placeRoots.keys(),
+    ])
+    const affected: string[] = []
+    for (const dir of knownDirs) {
+      const dirRoot = repoRootByDir[dir] || placeRoots.get(dir) || undefined
+      let matches = dir === key
+      if (!matches) {
+        if (repoRoot !== undefined && dirRoot !== undefined) {
+          matches = dirRoot === repoRoot
+        } else if (repoRoot !== undefined && repoRoot !== "") {
+          matches = dir === repoRoot || dir.startsWith(`${repoRoot}/`)
+        } else if (dirRoot !== undefined && dirRoot !== "") {
+          matches = key === dirRoot || key.startsWith(`${dirRoot}/`)
+        }
+      }
+      if (matches) affected.push(dir)
     }
-    if (unstagedByRoot.value[key] !== undefined) {
-      const { [key]: _, ...rest } = unstagedByRoot.value
-      unstagedByRoot.value = rest
+    const nextRevisions = { ...changesRevision.value }
+    for (const dir of affected) nextRevisions[dir] = (nextRevisions[dir] ?? 0) + 1
+    changesRevision.value = nextRevisions
+    const affectedSet = new Set(affected)
+    const prune = (record: Record<string, Readonly<Record<string, string>>>): Record<string, Readonly<Record<string, string>>> | undefined => {
+      let changed = false
+      const next: Record<string, Readonly<Record<string, string>>> = {}
+      for (const [dir, value] of Object.entries(record)) {
+        if (affectedSet.has(dir)) changed = true
+        else next[dir] = value
+      }
+      return changed ? next : undefined
     }
-    if (repoPathByRoot.value[key] !== undefined) {
-      const { [key]: _, ...rest } = repoPathByRoot.value
-      repoPathByRoot.value = rest
-    }
+    const nextChanged = prune(changedByRoot.value)
+    if (nextChanged !== undefined) changedByRoot.value = nextChanged
+    const nextStaged = prune(stagedByRoot.value)
+    if (nextStaged !== undefined) stagedByRoot.value = nextStaged
+    const nextUnstaged = prune(unstagedByRoot.value)
+    if (nextUnstaged !== undefined) unstagedByRoot.value = nextUnstaged
+    const nextRepoPaths = prune(repoPathByRoot.value)
+    if (nextRepoPaths !== undefined) repoPathByRoot.value = nextRepoPaths
   }
 
   /** Matches the App Server's `git.inspect` per-request path cap (`MAX_PATHS = 200`). */
@@ -120,6 +161,10 @@ export const useGitStore = defineStore("git", () => {
     if (places.value[path] !== undefined) {
       const { [path]: _, ...rest } = places.value
       places.value = rest
+    }
+    const key = normalizeDir(path)
+    for (const dir of Object.keys(repoRootByDir)) {
+      if (dir === key || (key !== "" && dir.startsWith(`${key}/`))) delete repoRootByDir[dir]
     }
   }
 
@@ -171,6 +216,7 @@ export const useGitStore = defineStore("git", () => {
         stagedByRoot.value = {}
         unstagedByRoot.value = {}
         repoPathByRoot.value = {}
+        for (const dir of Object.keys(repoRootByDir)) delete repoRootByDir[dir]
       }
     }
   })

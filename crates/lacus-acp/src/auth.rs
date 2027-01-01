@@ -173,7 +173,7 @@ pub(crate) async fn authenticate(
         params["directory"] = json!(directory);
     }
     let browser: Browser = rpc.typed("account.login.browser.begin", params).await?;
-    let mut completing = false;
+    let mut completed = false;
     let result = async {
         if !login.open_browser.is_some_and(|open|open(&browser.authorization_url)) { return Err(failed("Cannot open the login browser")); }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|Error::internal_error())?.as_millis() as u64;
@@ -186,9 +186,8 @@ pub(crate) async fn authenticate(
                 () = cancel.cancelled() => return Err(Error::request_cancelled()),
                 () = stop.cancelled() => return Err(Error::request_cancelled()),
                 () = &mut deadline => return Err(failed("Login expired")),
-                callback = &mut callback => {
-                    let (url,mut stream) = callback.map_err(|_|failed("Cannot capture the login callback"))?;
-                    completing = true;
+                callback_res = &mut callback => {
+                    let (url, mut stream) = callback_res.map_err(|_|failed("Cannot capture the login callback"))?;
                     let result = tokio::select! {
                         () = cancel.cancelled()=>Err(Error::request_cancelled()),
                         () = stop.cancelled()=>Err(Error::request_cancelled()),
@@ -196,7 +195,19 @@ pub(crate) async fn authenticate(
                     };
                     let response = if result.is_ok() { b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice() } else { b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice() };
                     let _ = stream.write_all(response).await;
-                    result?;
+                    if let Err(err) = result {
+                        // Ignore stray/invalid local callback hits (e.g. browser prefetch or
+                        // stale tab) and keep listening until a valid callback or deadline.
+                        if err.code == agent_client_protocol::ErrorCode::InvalidParams
+                            || err.message.to_ascii_lowercase().contains("invalid")
+                            || err.message.to_ascii_lowercase().contains("state")
+                        {
+                            callback.set(capture.receive());
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    completed = true;
                     let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                     return if account.account.is_some() { Ok(json!({})) } else { Err(failed("Login did not produce an authenticated account")) };
                 }
@@ -210,6 +221,7 @@ pub(crate) async fn authenticate(
                     match state["status"].as_str() {
                         Some("pending")=>{},
                         Some("completed") => {
+                            completed = true;
                             let account: Account = rpc.typed("account.status",json!({"providerId":provider})).await?;
                             return if account.account.is_some() { Ok(json!({})) } else { Err(failed("Login completed without an account")) };
                         }
@@ -220,7 +232,7 @@ pub(crate) async fn authenticate(
             }
         }
     }.await;
-    if result.is_err() && !completing {
+    if result.is_err() && !completed {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             rpc.call(

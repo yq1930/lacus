@@ -1416,14 +1416,14 @@ impl Branch {
         if !FOLLOWED_EVENTS.contains(&event.kind.key()) {
             return;
         }
-        let (job, interrupted_seq) = {
+        let (job, moved_seq) = {
             let mut view = self.view.lock().unwrap();
-            let prev_interrupted = view.interrupted;
+            let prev_moved = view.interrupted.max(view.spoken);
             let job = view.fold(event).map(|job| self.with_aliases(&view, job));
-            let interrupted = (view.interrupted > prev_interrupted).then_some(event.sequence);
-            (job, interrupted)
+            let moved = (view.interrupted.max(view.spoken) > prev_moved).then_some(event.sequence);
+            (job, moved)
         };
-        if let Some(seq) = interrupted_seq {
+        if let Some(seq) = moved_seq {
             let mut active = self.active_job.lock().unwrap();
             if let Some((trigger, token)) = active.as_ref()
                 && seq > *trigger
@@ -1537,7 +1537,7 @@ impl Branch {
         };
         let job_cancel = {
             let view = self.view.lock().unwrap();
-            if view.interrupted > trigger {
+            if view.interrupted > trigger || view.spoken > trigger {
                 return;
             }
             let token = self.cancel.child_token();
@@ -1621,7 +1621,7 @@ impl Branch {
         }
         let job_cancel = {
             let view = self.view.lock().unwrap();
-            if view.interrupted > trigger {
+            if view.interrupted > trigger || view.spoken > trigger {
                 return;
             }
             let token = self.cancel.child_token();
@@ -1765,6 +1765,15 @@ impl Branch {
             payload.insert("tool_use_id".into(), Value::String(call_id.clone()));
             payload.insert("turn_id".into(), Value::String(turn_id.clone()));
         }
+        if self.cancel.is_cancelled() || self.runtime.cancel.is_cancelled() || cancel.is_cancelled() {
+            return ToolAdviceReply::None;
+        }
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
         let unload = async {
             tokio::select! {
                 _ = self.cancel.cancelled() => {}
@@ -1772,21 +1781,40 @@ impl Branch {
             }
         };
         let token = cancel.child_token();
-        let mut run = Box::pin(
-            self.runtime
-                .run_ordered(&matching, &payload, &token, |_, run| {
-                    let advice = advice_of(run);
-                    (matches!(advice, ToolAdviceReply::Deny { .. }), advice)
-                }),
-        );
+        let _drop_cancel = CancelOnDrop(token.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let runtime = self.runtime.clone();
+        let run_token = token.clone();
+        let branch_cancel = self.cancel.clone();
+        let runtime_cancel = self.runtime.cancel.clone();
+        self.tasks.spawn(async move {
+            let bridge = async {
+                tokio::select! {
+                    _ = branch_cancel.cancelled() => run_token.cancel(),
+                    _ = runtime_cancel.cancelled() => run_token.cancel(),
+                    _ = run_token.cancelled() => {}
+                }
+            };
+            let run = async {
+                let replies = runtime
+                    .run_ordered(&matching, &payload, &run_token, |_, run| {
+                        let advice = advice_of(run);
+                        (matches!(advice, ToolAdviceReply::Deny { .. }), advice)
+                    })
+                    .await;
+                run_token.cancel();
+                replies
+            };
+            let (_, replies) = tokio::join!(bridge, run);
+            let _ = tx.send(replies);
+        });
         let replies = tokio::select! {
             biased;
             _ = unload => None,
-            replies = &mut run => Some(replies),
+            replies = rx => replies.ok(),
         };
         let Some(replies) = replies else {
             token.cancel();
-            let _ = run.await;
             return ToolAdviceReply::None;
         };
         let (mut ask, mut allow) = (None, false);

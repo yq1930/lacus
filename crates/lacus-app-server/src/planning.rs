@@ -94,9 +94,23 @@ struct TodoItem {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TodoInputItem {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    status: TodoStatus,
+    #[serde(default)]
+    verify: Option<String>,
+    #[serde(default)]
+    owner_session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TodoInput {
-    todos: Vec<TodoItem>,
+    todos: Vec<TodoInputItem>,
     #[serde(default)]
     mode: TodoWriteMode,
 }
@@ -153,30 +167,44 @@ fn clean_optional_field(raw: Option<String>, max_chars: usize, name: &str) -> Re
 }
 
 /// The checked list and write mode, or the reason the model reads.
-fn parse_todos(call: &ToolCall) -> Result<(Vec<TodoItem>, TodoWriteMode), String> {
+fn parse_todos(call: &ToolCall) -> Result<(Vec<TodoInputItem>, TodoWriteMode), String> {
     let input: TodoInput = serde_json::from_value(Value::Object(call.input.clone()))
         .map_err(|error| format!("Invalid todo_write input: {error}"))?;
     if input.todos.len() > MAX_TODOS {
         return Err(format!("todos holds at most {MAX_TODOS} tasks"));
     }
-    let items: Result<Vec<TodoItem>, String> = input
+    let items: Result<Vec<TodoInputItem>, String> = input
         .todos
         .into_iter()
         .map(|item| {
-            let content = item
-                .content
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if content.is_empty() || content.chars().count() > MAX_TODO_CHARS {
+            let content = match item.content {
+                Some(raw) => {
+                    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if cleaned.is_empty() || cleaned.chars().count() > MAX_TODO_CHARS {
+                        return Err(format!(
+                            "each task's content must be 1 to {MAX_TODO_CHARS} characters"
+                        ));
+                    }
+                    Some(cleaned)
+                }
+                None => None,
+            };
+            let id = clean_optional_field(item.id, 64, "id")?;
+            if input.mode == TodoWriteMode::Replace && content.is_none() {
                 return Err(format!(
                     "each task's content must be 1 to {MAX_TODO_CHARS} characters"
                 ));
             }
-            let id = clean_optional_field(item.id, 64, "id")?;
+            if input.mode == TodoWriteMode::Patch && content.is_none() && id.is_none() {
+                return Err(
+                    "each patch item must include either `id` (to update an existing task) or `content`"
+                        .to_owned(),
+                );
+            }
             let verify = clean_optional_field(item.verify, 160, "verify")?;
-            let owner_session_id = clean_optional_field(item.owner_session_id, 128, "ownerSessionId")?;
-            Ok(TodoItem {
+            let owner_session_id =
+                clean_optional_field(item.owner_session_id, 128, "ownerSessionId")?;
+            Ok(TodoInputItem {
                 id,
                 content,
                 status: item.status,
@@ -695,7 +723,16 @@ impl Planning {
             Err(reason) => return ToolResult::error(reason),
         };
         let todos = match mode {
-            TodoWriteMode::Replace => incoming,
+            TodoWriteMode::Replace => incoming
+                .into_iter()
+                .map(|item| TodoItem {
+                    id: item.id,
+                    content: item.content.expect("replace mode validated content"),
+                    status: item.status,
+                    verify: item.verify,
+                    owner_session_id: item.owner_session_id,
+                })
+                .collect(),
             TodoWriteMode::Patch => {
                 let mut existing = match self.current_todos(&context.branch_id).await {
                     Ok(list) => list,
@@ -710,13 +747,17 @@ impl Planning {
                         existing
                             .iter_mut()
                             .find(|item| item.id.as_deref() == Some(patch_id.as_str()))
-                    } else {
+                    } else if let Some(ref patch_content) = patch.content {
                         existing
                             .iter_mut()
-                            .find(|item| item.content == patch.content)
+                            .find(|item| item.content == *patch_content)
+                    } else {
+                        None
                     };
                     if let Some(target) = matched {
-                        target.content = patch.content;
+                        if let Some(content) = patch.content {
+                            target.content = content;
+                        }
                         target.status = patch.status;
                         if patch.verify.is_some() {
                             target.verify = patch.verify;
@@ -725,7 +766,19 @@ impl Planning {
                             target.owner_session_id = patch.owner_session_id;
                         }
                     } else {
-                        existing.push(patch);
+                        let Some(content) = patch.content else {
+                            let id_label = patch.id.as_deref().unwrap_or("unknown");
+                            return ToolResult::error(format!(
+                                "Task id `{id_label}` does not exist; include `content` to add a new task."
+                            ));
+                        };
+                        existing.push(TodoItem {
+                            id: patch.id,
+                            content,
+                            status: patch.status,
+                            verify: patch.verify,
+                            owner_session_id: patch.owner_session_id,
+                        });
                     }
                 }
                 if existing.len() > MAX_TODOS {
@@ -1035,10 +1088,10 @@ fn todo_definition() -> ToolDefinition {
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["content", "status"],
+                        "required": ["status"],
                         "properties": {
                             "id": {"type": "string", "maxLength": 64, "description": "Optional stable task id for incremental patch updates."},
-                            "content": {"type": "string", "maxLength": MAX_TODO_CHARS, "description": "The task as a short imperative line."},
+                            "content": {"type": "string", "maxLength": MAX_TODO_CHARS, "description": "The task as a short imperative line (required for mode=\"replace\" and new items; optional in mode=\"patch\" when updating an existing item by id)."},
                             "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
                             "verify": {"type": "string", "maxLength": 160, "description": "Optional concrete verification command or acceptance check for this step."},
                             "ownerSessionId": {"type": "string", "maxLength": 128, "description": "Optional Collaboration member sessionId assigned to this step."}

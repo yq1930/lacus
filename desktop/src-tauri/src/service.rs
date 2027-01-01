@@ -118,6 +118,12 @@ impl Service {
             .is_some_and(|workspace| workspace.origin() == url.origin())
     }
 
+    /// Whether `url`'s origin was ever granted workspace capabilities in this process.
+    pub fn is_granted_origin(&self, url: &Url) -> bool {
+        let origin = url.origin().ascii_serialization();
+        self.granted.lock().unwrap().contains(&origin)
+    }
+
     /// Starts a run and opens its workspace in the main window once the
     /// service prints it.
     pub fn start(self: &Arc<Self>, app: &AppHandle, refresh_env: bool) {
@@ -407,6 +413,9 @@ impl Service {
         let previous = self.workspace.lock().unwrap().replace(url.clone());
         let result = (|| -> Result<()> {
             let origin = url.origin().ascii_serialization();
+            app.state::<Arc<crate::Desktop>>()
+                .previews
+                .remove_origin(&origin);
             if !self.granted.lock().unwrap().contains(&origin) {
                 app.add_capability(
                     tauri::ipc::CapabilityBuilder::new(format!(

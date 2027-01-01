@@ -335,6 +335,17 @@ impl Ssh {
             .is_some_and(|link| link.origin == origin)
     }
 
+    /// Whether `url`'s origin was ever granted remote window capabilities in this process.
+    pub fn is_granted_origin(&self, url: &Url) -> bool {
+        let origin = url.origin().ascii_serialization();
+        let suffix = format!(" {origin}");
+        self.granted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.ends_with(&suffix))
+    }
+
     /// Stops every link, kills any in-flight SSH tunnel children, waits briefly
     /// for in-flight connects, and drains pending remote stops; Lacus is
     /// quitting or restarting for an update.
@@ -665,6 +676,9 @@ async fn connect_and_show(app: &AppHandle, ssh: &Arc<Ssh>, host: &Host) -> Resul
 /// Lets the host's window drag and zoom itself and say how many Sessions
 /// run there, nothing else.
 fn grant(app: &AppHandle, ssh: &Ssh, label: &str, origin: &str) -> Result<(), Failure> {
+    app.state::<Arc<crate::Desktop>>()
+        .previews
+        .remove_origin(origin);
     let key = format!("{label} {origin}");
     if ssh.granted.lock().unwrap().contains(&key) {
         return Ok(());

@@ -199,7 +199,11 @@ fn workspace_window<'a>(
                 return true;
             }
             let desktop = navigation.state::<Arc<Desktop>>();
-            if desktop.service.in_workspace(url) || desktop.previews.allows(url) {
+            if desktop.service.in_workspace(url)
+                || (!desktop.service.is_granted_origin(url)
+                    && !desktop.ssh.is_granted_origin(url)
+                    && desktop.previews.allows(url))
+            {
                 return true;
             }
             open_external(&navigation, url);

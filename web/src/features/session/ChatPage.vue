@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch, type Component } from "vue"
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type Component } from "vue"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowLeftRight, Download, Gauge, ListChecks, Menu, PanelRight, Paperclip, Repeat, RotateCcw, Square, Target, TextSearch, Users, X } from "lucide-vue-next"
@@ -434,9 +434,12 @@ onBeforeUnmount(() => {
   detachNativeDrop()
   detachComposer()
 })
-const contextUsage = ref<ContextUsage>()
+const contextUsage = shallowRef<ContextUsage>()
 watch(contextUsage, (reading) => {
-  if (reading !== undefined && view.value?.sessionId === props.sessionId) view.value.contextUsage = reading
+  if (reading !== undefined && view.value?.sessionId === props.sessionId && view.value.contextUsage !== reading) view.value.contextUsage = reading
+})
+watch(() => view.value?.contextUsage, (reading) => {
+  if (reading !== undefined && reading !== contextUsage.value) contextUsage.value = reading
 })
 const branchable = computed(() => connection.supports("session.branch_end") && view.value?.status === "ready")
 const canNewLine = computed(() => connection.supports("session.branch_create") && view.value?.status === "ready")
@@ -520,6 +523,8 @@ const listSkills = computed(() => {
 })
 watch(() => props.sessionId, () => {
   contextUsage.value = view.value?.contextUsage
+  ++convertAsideSeq
+  convertingAside.value = false
 })
 watch(() => [props.sessionId, view.value?.status, view.value?.running] as const, async ([, status, running]) => {
   if (!active.value || status !== "ready" || running || !view.value?.methods.includes("session.context.usage")) return
@@ -887,21 +892,45 @@ function followUpAside(question: string): void {
   void askAside(question, wire)
 }
 
+const convertingAside = ref(false)
+let convertAsideSeq = 0
+
+/** Asks `/btw` to explain a highlighted passage from the transcript without touching the main draft. */
+function askAsideSelection(selected: string): void {
+  const trimmed = selected.trim()
+  if (trimmed === "") return
+  const oneLine = trimmed.replace(/\s+/g, " ")
+  const snippet = oneLine.length > 96 ? `${oneLine.slice(0, 96)}…` : oneLine
+  const display = t("aside.explainSelectionLabel", { snippet })
+  const clipped = trimmed.length > 2400 ? `${trimmed.slice(0, 2400)}…` : trimmed
+  const wire = `Explain this excerpt from the conversation concisely:\n\n> ${clipped.replace(/\n/g, "\n> ")}`
+  void askAside(display, wire)
+}
+
 /** Promotes the current `/btw` side question & answer into a dedicated child branch line. */
 async function convertAsideToBranch(): Promise<void> {
+  if (convertingAside.value) return
   const current = aside.value
   if (current === undefined) return
+  const targetSessionId = props.sessionId
+  const targetAsideId = current.id
+  const seq = ++convertAsideSeq
   const clippedAnswer = current.answer === undefined
     ? ""
     : (current.answer.length > 3000 ? `${current.answer.slice(0, 3000)}…` : current.answer)
   const prompt = clippedAnswer === ""
     ? current.question
     : `${t("aside.branchSeedHeader")}\n\n**Q:** ${current.question}\n\n**A:**\n${clippedAnswer}\n\n${t("aside.branchSeedFooter")}`
+  convertingAside.value = true
   try {
     await createBranch(prompt)
-    aside.value = undefined
+    if (!unmounted && seq === convertAsideSeq && props.sessionId === targetSessionId && aside.value?.id === targetAsideId) {
+      aside.value = undefined
+    }
   } catch (cause) {
     failure(cause)
+  } finally {
+    if (!unmounted && seq === convertAsideSeq && props.sessionId === targetSessionId) convertingAside.value = false
   }
 }
 
@@ -909,7 +938,7 @@ async function convertAsideToBranch(): Promise<void> {
 function retryAside(): void {
   const current = aside.value
   if (current === undefined) return
-  void askAside(current.question)
+  void askAside(current.question, current.wire)
 }
 
 const findKeys = shortcutText("findInSession")
@@ -1121,6 +1150,7 @@ async function pullLastQueued(): Promise<boolean> {
       :session-id="sessionId"
       :model="view.model"
       :quotable="!approval && questions.length === 0 && reviews.length === 0"
+      :aside-available="commands?.btw !== undefined"
       :continuable-turn="connection.phase === 'connected' ? view.lastTurnEnd : undefined"
       :branchable="branchable && !approval && questions.length === 0 && reviews.length === 0"
       :rewindable="rewindable && rewindUnavailable === undefined"
@@ -1145,6 +1175,7 @@ async function pullLastQueued(): Promise<boolean> {
       @open-line="openLine"
       @open-member="(requestId) => panes.openMember(sessionId, requestId)"
       @quote="composer?.quote($event)"
+      @ask-aside="askAsideSelection"
       @retry="retryTurn"
       @cancel-auto-recovery="cancelAutoRecovery(sessionId, MAIN_BRANCH)"
       @compact-and-retry="compactAndRetry"
@@ -1160,6 +1191,7 @@ async function pullLastQueued(): Promise<boolean> {
           :history-index="asideHistory.index"
           :history-count="asideHistory.count"
           :can-convert-to-branch="canNewLine && view.lastTurnEnd !== undefined"
+          :converting="convertingAside"
           @close="aside = undefined"
           @promote="promoteAside"
           @follow-up="followUpAside"

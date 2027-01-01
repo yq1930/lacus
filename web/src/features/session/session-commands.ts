@@ -19,7 +19,7 @@ import { formatTokens } from "./composer/usage-format"
 import { goalStatusWords } from "./goal-words"
 import { loopInterval, loopNext, loopPace } from "./loop-words"
 
-export type Aside = { id: number; question: string; answer?: string; error?: string }
+export type Aside = { id: number; question: string; wire?: string; answer?: string; error?: string }
 const MAX_ASIDE_HISTORY = 20
 /** Side questions asked on this page, counted across its Session pages so an answer finds its own. */
 let asked = 0
@@ -362,7 +362,8 @@ export function useSessionCommands(options: {
   async function askAsideWords(question: string, wireQuestion?: string): Promise<boolean> {
     const slot = shown.value
     const id = ++asked
-    slot.history.push({ id, question })
+    const wire = wireQuestion === undefined ? {} : { wire: wireQuestion }
+    slot.history.push({ id, question, ...wire })
     if (slot.history.length > MAX_ASIDE_HISTORY) slot.history.shift()
     slot.index = slot.history.length - 1
     slot.open = true
@@ -372,10 +373,10 @@ export function useSessionCommands(options: {
     }
     try {
       const answer = await chat.askAside(sessionId(), wireQuestion ?? question)
-      updateEntry({ id, question, answer })
+      updateEntry({ id, question, ...wire, answer })
       return true
     } catch (cause) {
-      updateEntry({ id, question, error: cause instanceof Error ? cause.message : String(cause) })
+      updateEntry({ id, question, ...wire, error: cause instanceof Error ? cause.message : String(cause) })
       return false
     }
   }

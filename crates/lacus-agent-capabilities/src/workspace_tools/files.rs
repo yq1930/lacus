@@ -305,6 +305,79 @@ pub(crate) fn resolve_path(cwd: &Path, home: &Path, input: &str) -> Result<PathB
     canonical_prefix(lexical(&cwd.join(expanded)))
 }
 
+/// Resolves a path without following symlinks in the target file or any
+/// subdirectories beneath `cwd`/`home`. Used by file rewind so replacing a
+/// previously written file or directory with a symlink cannot redirect a
+/// restore or delete onto a file outside the workspace.
+pub(crate) fn resolve_path_nofollow(
+    cwd: &Path,
+    home: &Path,
+    input: &str,
+) -> Result<PathBuf, String> {
+    let expanded = if input == "~" {
+        home.to_owned()
+    } else if let Some(rest) = input.strip_prefix("~/").or(input.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        windows_path(input)?
+    };
+    let joined = lexical(&cwd.join(expanded));
+    let lex_cwd = lexical(cwd);
+    let canon_cwd = canonical_prefix(lex_cwd.clone()).unwrap_or_else(|_| lex_cwd.clone());
+    if let Ok(rel) = joined
+        .strip_prefix(&lex_cwd)
+        .or_else(|_| joined.strip_prefix(&canon_cwd))
+    {
+        return Ok(if rel.as_os_str().is_empty() {
+            canon_cwd
+        } else {
+            canon_cwd.join(rel)
+        });
+    }
+    let lex_home = lexical(home);
+    let canon_home = canonical_prefix(lex_home.clone()).unwrap_or_else(|_| lex_home.clone());
+    if let Ok(rel) = joined
+        .strip_prefix(&lex_home)
+        .or_else(|_| joined.strip_prefix(&canon_home))
+    {
+        return Ok(if rel.as_os_str().is_empty() {
+            canon_home
+        } else {
+            canon_home.join(rel)
+        });
+    }
+    // Check if an ancestor prefix is an OS alias for `canon_cwd` or `canon_home`
+    // (e.g. `/var/...` vs `/private/var/...` on macOS) without following symlinks
+    // beneath those roots.
+    for ancestor in joined.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let Ok(canon_anc) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        if canon_anc == canon_cwd || canon_anc == canon_home {
+            if let Ok(rel) = joined.strip_prefix(ancestor) {
+                return Ok(if rel.as_os_str().is_empty() {
+                    canon_anc
+                } else {
+                    canon_anc.join(rel)
+                });
+            }
+        }
+    }
+    // Path lies outside `cwd` and `home`: canonicalize only the parent prefix
+    // (e.g. `/tmp` -> `/private/tmp`) and never follow a leaf symlink.
+    if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = canonical_prefix(parent.to_path_buf()) {
+                return Ok(canon_parent.join(name));
+            }
+        }
+    }
+    Ok(joined)
+}
+
 /// SHA-256 of raw file bytes.
 fn revision(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()

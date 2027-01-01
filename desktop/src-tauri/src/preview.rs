@@ -24,6 +24,10 @@ impl Previews {
                 .contains(&url.origin().ascii_serialization())
     }
 
+    pub fn remove_origin(&self, origin: &str) {
+        self.0.lock().unwrap().remove(origin);
+    }
+
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
@@ -45,7 +49,14 @@ pub fn show_preview(app: AppHandle, window: WebviewWindow, url: String) -> Resul
     if !local(&url) {
         return Err(format!("{url} is not on this computer"));
     }
-    app.state::<Arc<Desktop>>()
+    let desktop = app.state::<Arc<Desktop>>();
+    if desktop.service.in_workspace(&url)
+        || desktop.service.is_granted_origin(&url)
+        || desktop.ssh.is_granted_origin(&url)
+    {
+        return Err("Cannot preview a Lacus workspace origin".into());
+    }
+    desktop
         .previews
         .0
         .lock()

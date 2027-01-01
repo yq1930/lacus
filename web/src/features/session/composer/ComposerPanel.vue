@@ -455,8 +455,9 @@ const fileChips = computed(() => files.value.map((file) => ({ file, ...chipEstim
 
 function showImage(id: number): void {
   previewId.value = id
-  const image = images.value.find((candidate) => candidate.id === id)
-  if (image !== undefined) imagePreview.value?.open(image.url)
+  const index = images.value.findIndex((candidate) => candidate.id === id)
+  const image = index >= 0 ? images.value[index] : undefined
+  if (image !== undefined) imagePreview.value?.open(image.url, { items: images.value.map((candidate) => candidate.url), index })
 }
 
 function showPaste(id: number): void {
@@ -1027,6 +1028,7 @@ function builtInCommands(): CommandEntry[] {
     { category: "session", name: "branch", available: props.createBranch !== undefined },
     { category: "session", name: "compact", available: props.sessionCommands?.compact !== undefined },
     { category: "session", name: "usage", available: props.sessionCommands?.usage !== undefined },
+    { category: "session", name: "cost", available: props.usageReport !== undefined || props.sessionCommands?.usage !== undefined },
     { category: "session", name: "fork", available: props.sessionCommands?.fork !== undefined },
     { category: "session", name: "rewind", available: props.sessionCommands?.rewind !== undefined },
     { category: "session", name: "retry", available: props.sessionCommands?.retry !== undefined },
@@ -1529,6 +1531,12 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     await runCommand("branch")
     return
   }
+  const costAvailable = props.usageReport !== undefined || props.sessionCommands?.usage !== undefined
+  const costWords = dismissed.value || !costAvailable ? undefined : commandWords(message, "cost")
+  if (costWords === "") {
+    await runCommand("cost")
+    return
+  }
   for (const name of ["goal", "loop", "effort", "tier", "rename", "btw", "export", "retry"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
@@ -1861,7 +1869,17 @@ async function runCommand(name: string, palette = false): Promise<void> {
     if (soloWindow) giveBack()
     else ui.switcherOpen = true
   } else if (name === "help") ui.shortcutsOpen = true
-  else if (name === "context") {
+  else if (name === "cost") {
+    if (usageDetails.value) {
+      usageDetails.value.open = true
+      void onUsageToggle()
+      usageDetails.value.querySelector("summary")?.focus()
+    } else if (usageSummary.value !== undefined) {
+      toast.push({ tone: "info", title: t("usage.session"), description: usageSummary.value.text })
+    } else {
+      toast.push({ tone: "info", title: t("command.costUnavailable") })
+    }
+  } else if (name === "context") {
     if (contextMenu.value) contextMenu.value.open()
     else if (await props.sessionCommands?.usage?.() === false) giveBack()
   } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) {
