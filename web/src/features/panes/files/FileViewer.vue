@@ -5,8 +5,10 @@ import { AtSign, CaseSensitive, Check, ChevronDown, ChevronRight, ChevronUp, Cod
 import { codeToTokens } from "../../../vendor/shiki-web"
 import { copyText } from "../../../clipboard"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { keyText, shortcutContext, withKeys } from "../../../app/shortcuts"
+import { formatBytes } from "../../../rpc/storage"
 import { normalize, useFilesStore, type OpenFile } from "../../../stores/files"
 import { useConnectionStore } from "../../../stores/connection"
 import { useGitStore } from "../../../stores/git"
@@ -53,6 +55,7 @@ const view = computed(() => props.file.view)
 const text = computed(() => view.value?.kind === "text" ? view.value.text : undefined)
 const label = computed(() => view.value?.relativePath ?? props.file.path)
 const languageLabel = computed(() => fileLanguage(props.file.path))
+const fileSizeLabel = computed(() => view.value?.kind === "text" ? formatBytes(view.value.size) : undefined)
 type EditorCaret = { line: number; column: number; selectedChars: number; selectedLines: number; indent: string }
 const caret = ref<EditorCaret>({ line: 1, column: 1, selectedChars: 0, selectedLines: 0, indent: "" })
 const lineJumpOpen = ref(false)
@@ -279,7 +282,7 @@ function onCaret(value: EditorCaret): void {
 
 function openLineJump(): void {
   lineJumpOpen.value = true
-  lineQuery.value = String(caret.value.line)
+  lineQuery.value = editing.value ? String(caret.value.line) : selected.value !== undefined ? String(selected.value.line) : ""
   void nextTick(() => {
     lineJumpInput.value?.focus()
     lineJumpInput.value?.select?.()
@@ -296,12 +299,23 @@ function submitLineJump(): void {
   if (!/^\d+$/.test(raw)) return
   const line = Number(raw)
   if (!Number.isSafeInteger(line) || line < 1) return
-  editor.value?.focusLine(line)
+  if (editing.value) {
+    editor.value?.focusLine(line)
+  } else {
+    const maxLine = Math.max(1, lines.value.length)
+    jumpToCodeLine(Math.min(line, maxLine))
+  }
   closeLineJump()
 }
 
 function onLineJumpKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -423,7 +437,13 @@ function jumpToSymbol(symbol: FileSymbol): void {
 }
 
 function onOutlineKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   const list = filteredSymbols.value
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     if (list.length === 0) return
@@ -904,7 +924,13 @@ function replaceAll(): void {
 }
 
 function onReplaceKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Enter") {
     event.preventDefault()
     if (event.metaKey || event.ctrlKey) replaceAll()
@@ -942,7 +968,13 @@ function isFindStep(event: KeyboardEvent): boolean {
 }
 
 function onFindKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Enter") {
     event.preventDefault()
     const requested = lineJumpNumber(findQuery.value)
@@ -968,12 +1000,23 @@ function onFindKeydown(event: KeyboardEvent): void {
 /** ⌘G/⇧⌘G for find stepping and ⌘H/Ctrl+H for edit-mode find & replace while this file holds focus. */
 function onWindowKey(event: KeyboardEvent): void {
   if (root.value?.isConnected !== true) return
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
   const active = document.activeElement
   const inside = active !== null && active !== undefined && root.value.contains(active)
   const bodyOwned = panes?.focused === true && active === document.body
   if (!inside && !bodyOwned) return
+  if (
+    !editing.value
+    && selected.value !== undefined
+    && files.supports(props.sessionId, "session.files.read")
+    && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey
+    && (event.code !== "" ? event.code === "KeyL" : event.key.toLowerCase() === "l")
+  ) {
+    event.preventDefault()
+    referenceLines()
+    return
+  }
   const isReplace = editing.value && draftView.value === "edit"
     && (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
     && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h"
@@ -1011,14 +1054,20 @@ async function save(force = false): Promise<void> {
 
 /** Leaves editing, asking first when there are unsaved changes. */
 async function stopEditing(): Promise<void> {
+  const sessionId = props.sessionId
+  const path = props.file.path
   if (dirty.value && !await confirm.value?.open(t("files.discardConfirm", { name: label.value }), { confirmLabel: t("files.discard") })) return
-  if (dirty.value) await files.discard(props.sessionId, props.file.path)
-  else files.finish(props.sessionId, props.file.path)
+  if (unmounted || !viewerActive || props.sessionId !== sessionId || props.file.path !== path) return
+  if (dirty.value) await files.discard(sessionId, path)
+  else files.finish(sessionId, path)
 }
 
 async function discardChanges(): Promise<void> {
+  const sessionId = props.sessionId
+  const path = props.file.path
   if (!await confirm.value?.open(t("files.discardConfirm", { name: label.value }), { confirmLabel: t("files.discard") })) return
-  await files.discard(props.sessionId, props.file.path)
+  if (unmounted || !viewerActive || props.sessionId !== sessionId || props.file.path !== path) return
+  await files.discard(sessionId, path)
 }
 
 /** The selected lines of the file, and where to offer adding them to the message. */
@@ -1203,7 +1252,7 @@ function onBodyMousedown(event: MouseEvent): void {
 function onDocumentPointerDown(event: PointerEvent): void {
   if (selected.value?.fromGutter !== true) return
   const target = event.target
-  if (target instanceof Element && target.closest(".file-body") !== null) return
+  if (target instanceof Element && target.closest(".file-body, .file-status") !== null) return
   selected.value = undefined
 }
 
@@ -1626,7 +1675,7 @@ defineExpose({ openFind, openOutline })
       <div v-else-if="mode === 'preview' && text !== undefined" class="file-image is-svg" @contextmenu="imageMenu?.open($event, fileName)"><img :src="svgSource" :alt="label" /></div>
       <div v-else-if="text !== undefined" ref="code" class="file-code" :data-wrap="files.wrap" :data-long="lines.length > 2000 || undefined" :style="{ '--gutter': `${String(lines.length).length}ch` }" v-html="html" />
       <div v-if="selected && files.supports(sessionId, 'session.files.read')" class="file-add-selection" :style="selectionStyle" @mousedown.prevent>
-        <button type="button" class="ui-button" data-variant="primary" data-size="sm" :aria-label="t('files.referenceLines')" v-tooltip="t('files.referenceLines')" @click="referenceLines">
+        <button type="button" class="ui-button" data-variant="primary" data-size="sm" :aria-label="t('files.referenceLines')" v-tooltip="{ text: t('files.referenceLines'), keys: mac ? '⌥L' : 'Alt+L' }" @click="referenceLines">
           <AtSign aria-hidden="true" />{{ t("files.referenceLines") }}
         </button>
         <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :aria-label="t('files.pasteCode')" v-tooltip="t('files.pasteCode')" @click="addToMessage">
@@ -1640,22 +1689,32 @@ defineExpose({ openFind, openOutline })
         </button>
       </div>
     </div>
-    <footer v-if="editing" class="file-status" :aria-label="t('files.statusBar')">
+    <footer v-if="editing || (text !== undefined && fileMode === 'code' && mode === 'source')" class="file-status" :aria-label="t('files.statusBar')">
       <input v-if="lineJumpOpen" ref="lineJumpInput" v-model="lineQuery" class="file-status-input" type="text" inputmode="numeric" :aria-label="t('files.lineNumber')" :placeholder="t('files.lineNumber')" @keydown="onLineJumpKeydown" @blur="closeLineJump">
-      <button v-else type="button" class="file-status-position" :aria-label="t('files.goToLine')" v-tooltip="t('files.goToLine')" @click="openLineJump">
+      <button v-else-if="editing" type="button" class="file-status-position" :aria-label="t('files.goToLine')" v-tooltip="t('files.goToLine')" @click="openLineJump">
         {{ t("files.caretPosition", { line: caret.line, column: caret.column }) }}
       </button>
-      <span v-if="caret.selectedChars > 0" class="file-status-selection">
+      <button v-else type="button" class="file-status-position" :aria-label="t('files.goToLine')" v-tooltip="t('files.goToLineHint')" @mousedown.prevent @click="openLineJump">
+        {{ t("files.totalLines", { count: lines.length }, lines.length) }}
+      </button>
+      <span v-if="editing && caret.selectedChars > 0" class="file-status-selection">
         {{ t("files.selectedChars", { count: caret.selectedChars }, caret.selectedChars) }} · {{ t("files.selectedLines", { count: caret.selectedLines }, caret.selectedLines) }}
       </span>
-      <span v-if="caret.indent" class="file-status-meta">{{ caret.indent }}</span>
+      <span v-else-if="!editing && selected" class="file-status-selection">
+        {{ selected.endLine > selected.line ? `L${selected.line}–L${selected.endLine}` : `L${selected.line}` }}
+      </span>
+      <span v-if="editing && caret.indent" class="file-status-meta">{{ caret.indent }}</span>
       <span v-if="languageLabel" class="file-status-meta">{{ languageLabel }}</span>
-      <button type="button" class="ui-button file-status-quote" data-variant="ghost" data-size="xs" :aria-label="t('files.quoteLine')" v-tooltip="t('files.quoteLine')" @click="quoteLineToChat">
+      <span v-if="!editing && fileSizeLabel" class="file-status-meta">{{ fileSizeLabel }}</span>
+      <button v-if="editing" type="button" class="ui-button file-status-quote" data-variant="ghost" data-size="xs" :aria-label="t('files.quoteLine')" v-tooltip="t('files.quoteLine')" @click="quoteLineToChat">
         <MessageSquarePlus aria-hidden="true" />{{ t("files.quoteLine") }}
       </button>
-      <span v-if="dirty" class="file-status-dirty"><span class="file-status-dot" aria-hidden="true" />{{ t("files.unsaved") }}</span>
-      <span v-if="dirty" class="ui-badge file-status-diff" data-size="sm" data-tone="primary" data-mono>+{{ draftStats.added }} / -{{ draftStats.removed }}</span>
-      <button v-if="dirty" type="button" class="ui-button file-status-discard" data-variant="ghost" data-size="xs" :disabled="file.saving" @click="discardChanges">{{ t("files.discard") }}</button>
+      <button v-else-if="selected && files.supports(sessionId, 'session.files.read')" type="button" class="ui-button file-status-quote" data-variant="ghost" data-size="xs" :aria-label="t('files.referenceLines')" v-tooltip="{ text: t('files.referenceLines'), keys: mac ? '⌥L' : 'Alt+L' }" @mousedown.prevent @click="referenceLines">
+        <AtSign aria-hidden="true" />{{ t("files.referenceLines") }}
+      </button>
+      <span v-if="editing && dirty" class="file-status-dirty"><span class="file-status-dot" aria-hidden="true" />{{ t("files.unsaved") }}</span>
+      <span v-if="editing && dirty" class="ui-badge file-status-diff" data-size="sm" data-tone="primary" data-mono>+{{ draftStats.added }} / -{{ draftStats.removed }}</span>
+      <button v-if="editing && dirty" type="button" class="ui-button file-status-discard" data-variant="ghost" data-size="xs" :disabled="file.saving" @click="discardChanges">{{ t("files.discard") }}</button>
     </footer>
   </div>
 </template>

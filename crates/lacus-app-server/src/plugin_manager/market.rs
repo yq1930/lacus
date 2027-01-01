@@ -479,14 +479,22 @@ fn count_manifest_skills(paths: &[PathBuf]) -> usize {
 
 fn count_skills_at(path: &Path, seen: &mut BTreeSet<PathBuf>) -> usize {
     let skill = path.join("SKILL.md");
-    if skill.is_file() {
+    if std::fs::symlink_metadata(&skill).is_ok_and(|meta| meta.is_file()) {
         return if mark_seen(skill, seen) { 1 } else { 0 };
     }
-    count_skills(path, 0, seen)
+    let mut visited_dirs = 0usize;
+    count_skills(path, 0, seen, &mut visited_dirs)
 }
 
-fn count_skills(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize {
-    if depth > SKILL_DEPTH {
+const MAX_SKILL_SCAN_DIRS: usize = COUNT_LIMIT * 4;
+
+fn count_skills(
+    dir: &Path,
+    depth: usize,
+    seen: &mut BTreeSet<PathBuf>,
+    visited_dirs: &mut usize,
+) -> usize {
+    if depth > SKILL_DEPTH || *visited_dirs >= MAX_SKILL_SCAN_DIRS {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -494,15 +502,22 @@ fn count_skills(dir: &Path, depth: usize, seen: &mut BTreeSet<PathBuf>) -> usize
     };
     let mut count = 0;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        if *visited_dirs >= MAX_SKILL_SCAN_DIRS {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
+        *visited_dirs += 1;
+        let path = entry.path();
         let skill = path.join("SKILL.md");
-        count += if skill.is_file() {
+        count += if std::fs::symlink_metadata(&skill).is_ok_and(|meta| meta.is_file()) {
             if mark_seen(skill, seen) { 1 } else { 0 }
         } else {
-            count_skills(&path, depth + 1, seen)
+            count_skills(&path, depth + 1, seen, visited_dirs)
         };
         if count >= COUNT_LIMIT {
             return COUNT_LIMIT;

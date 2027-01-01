@@ -1498,16 +1498,20 @@ impl Connection {
         {
             return Err(RpcError::invalid("Tool names must not be empty"));
         }
-        let host = rpc.index.host(params.agent_id.as_deref()).ok_or_else(|| {
-            let agent_id = params
-                .agent_id
-                .as_deref()
-                .unwrap_or(rpc.index.default_agent_id());
-            match rpc.index.unavailable_agent(agent_id) {
-                Some(reason) => RpcError::from(AgentError::Storage(reason)),
-                None => agent_unknown(),
-            }
-        })?;
+        let host = rpc
+            .index
+            .host(params.agent_id.as_deref())
+            .filter(|host| host.owner.is_none())
+            .ok_or_else(|| {
+                let agent_id = params
+                    .agent_id
+                    .as_deref()
+                    .unwrap_or(rpc.index.default_agent_id());
+                match rpc.index.unavailable_agent(agent_id) {
+                    Some(reason) => RpcError::from(AgentError::Storage(reason)),
+                    None => agent_unknown(),
+                }
+            })?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
         config.cwd = cwd.clone();
         let mut startup_admission = None;

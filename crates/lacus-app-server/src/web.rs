@@ -1,5 +1,5 @@
 mod content;
-mod network;
+pub(crate) mod network;
 
 use crate::{
     managed_provider::{ManagedProviders, ManagedSearchError, WebSearchRequest},

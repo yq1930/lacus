@@ -991,6 +991,33 @@ async function setPermissionFor(sessionId: string, preset: PermissionPreset): Pr
     toast.push({ tone: "info", title: t("permission.conflict") })
   }
 }
+
+let pullingQueued = false
+async function pullLastQueued(): Promise<boolean> {
+  const sessionId = props.sessionId
+  const item = chat.views[sessionId]?.queued.at(-1)
+  if (item === undefined) return false
+  if (pullingQueued) return true
+  pullingQueued = true
+  try {
+    const result = await chat.withdrawInput(sessionId, item.id, undefined)
+    if (result.status === "deleted") {
+      restoreQueued(drafts.get(`session:${sessionId}:main`), [item])
+      return true
+    }
+    if (active.value && props.sessionId === sessionId) {
+      toast.push({ tone: "info", title: t("queue.notHeld") })
+    }
+    return false
+  } catch (cause) {
+    if (active.value && props.sessionId === sessionId) {
+      toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+    }
+    return false
+  } finally {
+    pullingQueued = false
+  }
+}
 </script>
 
 <template>
@@ -1121,7 +1148,7 @@ async function setPermissionFor(sessionId: string, preset: PermissionPreset): Pr
       @dismiss-shell="(runId) => shellRuns.dismiss(sessionId, runId)"
     />
     <div class="composer-dock">
-      <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" />
+      <QueuedInputs :session-id="sessionId" :items="view.queued" :running="view.running" :editable="view.methods.includes('session.input.edit')" @pulled="composer?.focus()" />
       <div v-if="aside" class="composer-panel">
         <SideQuestionCard
           v-bind="aside"
@@ -1193,6 +1220,7 @@ async function setPermissionFor(sessionId: string, preset: PermissionPreset): Pr
       :history="sentMessages"
       :shell="shellControl"
       :suggestion="suggestion"
+      :pull-queued="view.queued.length > 0 ? pullLastQueued : undefined"
     />
     <!-- Over the whole pane while files are dragged in; its children take no pointer, so leaving it means leaving the pane. -->
     <div v-if="dropping" class="chat-drop-zone" @dragenter.prevent @dragover.prevent="onDropOver" @dragleave.self="dropping = false" @drop.prevent="dropFiles">

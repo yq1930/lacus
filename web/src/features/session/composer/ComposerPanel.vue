@@ -143,6 +143,8 @@ const props = withDefaults(defineProps<{
   shell?: { run: (command: string, mode: ShellMode) => Promise<void>; busy: boolean }
   /** The message the Session suggests sending next; `accept` and `dismiss` hide it and report which. */
   suggestion?: { text: string; accept: () => void; dismiss: () => void }
+  /** Withdraws the latest queued message back into the draft when ↑ is pressed in an empty composer. */
+  pullQueued?: () => Promise<boolean>
 }>(), { attachments: true })
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -181,6 +183,7 @@ const shellCommand = computed(() => {
 // A token target the message sets (`+500k`, budget.ts): the App Server continues the reply until it is spent.
 const tokenTarget = computed(() => shellCommand.value === undefined ? parseTokenTarget(text.value) : undefined)
 const sending = computed({ get: () => draft.value.sending, set: (value) => { draft.value.sending = value } })
+let controlEpoch = 0
 const changingModel = ref(false)
 const changingEffort = ref(false)
 const changingServiceTier = ref(false)
@@ -293,13 +296,14 @@ const compactChipVisible = computed(() => {
 async function compactContextNow(): Promise<void> {
   const run = props.contextActions?.compact
   if (run === undefined || compactingContext.value || props.running) return
+  const epoch = controlEpoch
   compactingContext.value = true
   try {
     await run()
   } catch {
     // The action reports its own failure.
   } finally {
-    compactingContext.value = false
+    if (epoch === controlEpoch) compactingContext.value = false
   }
 }
 
@@ -986,6 +990,12 @@ function onHistorySearchKeydown(event: KeyboardEvent): void {
 
 watch(() => props.draftKey, () => {
   smartContextSeq++
+  ++controlEpoch
+  changingModel.value = false
+  changingEffort.value = false
+  changingServiceTier.value = false
+  changingMode.value = false
+  compactingContext.value = false
   composing.value = false
   resetMention()
   forgetRecall()
@@ -1171,6 +1181,12 @@ onActivated(() => {
 onDeactivated(() => {
   composerActive = false
   smartContextSeq++
+  ++controlEpoch
+  changingModel.value = false
+  changingEffort.value = false
+  changingServiceTier.value = false
+  changingMode.value = false
+  compactingContext.value = false
   composing.value = false
   focused.value = false
   lastEscape = Number.NEGATIVE_INFINITY
@@ -1189,6 +1205,7 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   composerActive = false
   smartContextSeq++
+  ++controlEpoch
   lastEscape = Number.NEGATIVE_INFINITY
   clearEscRewind()
   dismissModeToast()
@@ -1468,16 +1485,18 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
 }
 
 async function stop(): Promise<void> {
-  error.value = ""
+  const target = draft.value
+  target.error = ""
   try {
     await props.stop?.()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    target.error = cause instanceof Error ? cause.message : String(cause)
   }
 }
 
 async function onModel(model: ModelId): Promise<void> {
   if (changingModel.value || changingEffort.value || changingServiceTier.value) return
+  const epoch = controlEpoch
   const target = draft.value
   changingModel.value = true
   target.error = ""
@@ -1486,7 +1505,7 @@ async function onModel(model: ModelId): Promise<void> {
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    changingModel.value = false
+    if (epoch === controlEpoch) changingModel.value = false
   }
 }
 
@@ -1503,12 +1522,13 @@ const COMPOSER_EFFORT_LABELS: Record<string, string> = {
 
 async function onEffort(effort: string | undefined, notify = false): Promise<void> {
   if (!props.selectEffort || changingEffort.value || changingModel.value || changingServiceTier.value) return
+  const epoch = controlEpoch
   const target = draft.value
   changingEffort.value = true
   target.error = ""
   try {
     const outcome = await props.selectEffort(effort)
-    if (notify && outcome !== "unchanged") {
+    if (composerActive && epoch === controlEpoch && notify && outcome !== "unchanged") {
       const name = effort === undefined
         ? t("composer.effortDefault")
         : (COMPOSER_EFFORT_LABELS[effort] ? t(COMPOSER_EFFORT_LABELS[effort]!) : effort)
@@ -1517,12 +1537,13 @@ async function onEffort(effort: string | undefined, notify = false): Promise<voi
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    changingEffort.value = false
+    if (epoch === controlEpoch) changingEffort.value = false
   }
 }
 
 async function onServiceTier(tier: string | undefined): Promise<void> {
   if (!props.selectServiceTier || changingServiceTier.value || changingModel.value || changingEffort.value) return
+  const epoch = controlEpoch
   const target = draft.value
   changingServiceTier.value = true
   target.error = ""
@@ -1531,28 +1552,30 @@ async function onServiceTier(tier: string | undefined): Promise<void> {
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    changingServiceTier.value = false
+    if (epoch === controlEpoch) changingServiceTier.value = false
   }
 }
 
 /** The context menu reports tier failures beside its Flex shortcut, so let the error propagate. */
 async function onContextSwitchTier(tier: string): Promise<void> {
   if (!props.selectServiceTier || changingServiceTier.value || changingModel.value || changingEffort.value) return
+  const epoch = controlEpoch
   const target = draft.value
   changingServiceTier.value = true
   target.error = ""
   try {
     await props.selectServiceTier(tier)
   } finally {
-    changingServiceTier.value = false
+    if (epoch === controlEpoch) changingServiceTier.value = false
   }
 }
 
 async function togglePlan(): Promise<void> {
+  const target = draft.value
   try {
     await props.planMode?.toggle()
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    target.error = cause instanceof Error ? cause.message : String(cause)
   }
 }
 
@@ -1562,6 +1585,7 @@ async function togglePlan(): Promise<void> {
  */
 async function onMode(mode: WorkMode): Promise<void> {
   if (changingMode.value) return
+  const epoch = controlEpoch
   const target = draft.value
   const planMode = props.planMode
   const permission = props.permission
@@ -1578,7 +1602,7 @@ async function onMode(mode: WorkMode): Promise<void> {
   } catch (cause) {
     target.error = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    changingMode.value = false
+    if (epoch === controlEpoch) changingMode.value = false
   }
 }
 
@@ -1668,7 +1692,7 @@ async function runCommand(name: string, palette = false): Promise<void> {
       const cwd = activeId === undefined ? undefined : sessions.byId.get(activeId)?.cwd
       await router.push({ name: "chat-new", ...(cwd === undefined ? {} : { query: { cwd } }) })
     } catch (cause) {
-      error.value = cause instanceof Error ? cause.message : String(cause)
+      target.error = cause instanceof Error ? cause.message : String(cause)
       giveBack()
     }
   } else if (name === "permissions") modeMenu.value?.open()
@@ -1686,12 +1710,12 @@ async function runCommand(name: string, palette = false): Promise<void> {
     else if (await props.sessionCommands?.usage?.() === false) giveBack()
   } else if (Object.hasOwn(SETTINGS_COMMANDS, name)) {
     if (soloWindow) giveBack()
-    else await openSettings(name, giveBack)
+    else await openSettings(name, giveBack, target)
   }
 }
 
 /** Opens the Settings page a command names, as Claude Code's `/config`, `/mcp` and the like open theirs; a failed navigation gives the command back. */
-async function openSettings(name: string, giveBack: () => void): Promise<void> {
+async function openSettings(name: string, giveBack: () => void, target = draft.value): Promise<void> {
   if (soloWindow) {
     giveBack()
     return
@@ -1700,7 +1724,7 @@ async function openSettings(name: string, giveBack: () => void): Promise<void> {
   try {
     await router.push(page ? `/settings/${page}` : "/settings")
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : String(cause)
+    target.error = cause instanceof Error ? cause.message : String(cause)
     giveBack()
   }
 }
@@ -1864,6 +1888,25 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape" && plain && (props.running || props.criticActive) && !props.prompted && props.stop !== undefined && !props.stopping && !popoverOpen()) {
     event.preventDefault()
     void stop()
+    return
+  }
+  if (event.key === "ArrowUp" && plain && !event.shiftKey && draftEmpty.value && props.pullQueued !== undefined) {
+    event.preventDefault()
+    const key = props.draftKey
+    void props.pullQueued().then((pulled) => {
+      if (!composerActive || props.draftKey !== key) return
+      if (pulled) {
+        forgetRecall()
+        void nextTick(() => {
+          resize()
+          const element = field.value
+          element?.focus()
+          element?.setSelectionRange(text.value.length, text.value.length)
+        })
+      } else {
+        recall(-1)
+      }
+    })
     return
   }
   if ((event.key === "ArrowUp" || event.key === "ArrowDown") && plain && !event.shiftKey && recall(event.key === "ArrowUp" ? -1 : 1)) {

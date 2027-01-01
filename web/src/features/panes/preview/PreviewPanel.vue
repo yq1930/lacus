@@ -197,29 +197,37 @@ async function go(): Promise<void> {
     toast.push({ tone: "danger", title: t("preview.notLocal") })
     return
   }
+  const sessionId = props.sessionId
   try {
-    await previews.show(props.sessionId, url)
+    await previews.show(sessionId, url)
   } catch (cause) {
+    if (!active || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: failure(cause) })
   }
 }
 
 async function start(config: LaunchConfig): Promise<void> {
-  if (cwd.value === undefined || busy.value !== undefined) return
+  const dir = cwd.value
+  if (dir === undefined || busy.value !== undefined) return
+  const sessionId = props.sessionId
+  const epoch = opEpoch
   busy.value = config.name
   try {
-    await previews.start(props.sessionId, cwd.value, config)
+    await previews.start(sessionId, dir, config)
   } catch (cause) {
+    if (!active || epoch !== opEpoch || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("preview.startFailed", { name: config.name }), description: failure(cause) })
   } finally {
-    busy.value = undefined
+    if (epoch === opEpoch && props.sessionId === sessionId) busy.value = undefined
   }
 }
 
 async function stop(terminalId: string): Promise<void> {
+  const sessionId = props.sessionId
   try {
-    await previews.stop(props.sessionId, terminalId)
+    await previews.stop(sessionId, terminalId)
   } catch (cause) {
+    if (!active || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("preview.stopFailed"), description: failure(cause) })
   }
 }
@@ -235,9 +243,11 @@ async function restart(): Promise<void> {
 async function openServer(terminalId: string): Promise<void> {
   const server = servers.value.find((entry) => entry.terminalId === terminalId)
   if (server?.url === undefined) return
+  const sessionId = props.sessionId
   try {
-    await previews.show(props.sessionId, server.url, terminalId)
+    await previews.show(sessionId, server.url, terminalId)
   } catch (cause) {
+    if (!active || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: failure(cause) })
   }
 }
@@ -245,17 +255,18 @@ async function openServer(terminalId: string): Promise<void> {
 /** Asks the main line to find the project's dev server and declare it, as Claude Code's "Detect dev server" does. */
 async function detect(): Promise<void> {
   if (detecting.value) return
-  detecting.value = true
   const sessionId = props.sessionId
+  const epoch = opEpoch
+  detecting.value = true
   try {
     await chat.submit(sessionId, MAIN_BRANCH, t("preview.detectPrompt", { format: LAUNCH_EXAMPLE }))
-    if (props.sessionId !== sessionId) return
+    if (!active || epoch !== opEpoch || props.sessionId !== sessionId) return
     toast.push({ tone: "info", title: t("preview.detectSent") })
   } catch (cause) {
-    if (props.sessionId !== sessionId) return
+    if (!active || epoch !== opEpoch || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("preview.detectFailed"), description: failure(cause) })
   } finally {
-    detecting.value = false
+    if (epoch === opEpoch && props.sessionId === sessionId) detecting.value = false
   }
 }
 
@@ -367,11 +378,26 @@ function requestArtifactHandshake(): void {
 let active = true
 let restoreReady = false
 let restoreSeq = 0
+let staleReconnect = false
+let opEpoch = 0
 
 function requestRestore(): void {
   const sessionId = props.sessionId
   if (!active || !restoreReady) return
   void previews.restore(sessionId, () => active && props.sessionId === sessionId).catch(() => undefined)
+}
+
+function rediscoverAndRestore(sessionId: string): void {
+  const seq = ++restoreSeq
+  restoreReady = false
+  if (previews.configs[sessionId] === undefined || previews.configs[sessionId]?.error !== undefined) {
+    void previews.loadConfigs(sessionId)
+  }
+  void previews.discover(sessionId).then(() => {
+    if (seq !== restoreSeq || props.sessionId !== sessionId) return
+    restoreReady = true
+    requestRestore()
+  }).catch(() => undefined)
 }
 
 onMounted(() => {
@@ -382,7 +408,12 @@ onActivated(() => {
   active = true
   attachFrameListener()
   attachSurfaceObserver()
-  requestRestore()
+  if (staleReconnect && connection.phase === "connected") {
+    staleReconnect = false
+    rediscoverAndRestore(props.sessionId)
+  } else {
+    requestRestore()
+  }
   void nextTick(() => {
     attachSurfaceObserver()
     syncStageSize()
@@ -391,6 +422,9 @@ onActivated(() => {
 })
 onDeactivated(() => {
   active = false
+  ++opEpoch
+  busy.value = undefined
+  detecting.value = false
   detachFrameListener()
   detachSurfaceObserver()
   clearTimeout(logsCopiedTimer)
@@ -400,7 +434,9 @@ onDeactivated(() => {
 })
 onBeforeUnmount(() => {
   active = false
+  staleReconnect = false
   ++restoreSeq
+  ++opEpoch
   detachFrameListener()
   detachSurfaceObserver()
   clearTimeout(logsCopiedTimer)
@@ -409,8 +445,10 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.sessionId, (sessionId) => {
-  const seq = ++restoreSeq
-  restoreReady = false
+  ++opEpoch
+  busy.value = undefined
+  detecting.value = false
+  staleReconnect = false
   delivered = undefined
   browserUrl.value = undefined
   browserHud.value = { width: 1280, height: 800, live: false }
@@ -418,26 +456,17 @@ watch(() => props.sessionId, (sessionId) => {
   logQuery.value = ""
   logsCopied.value = false
   clearTimeout(logsCopiedTimer)
-  if (previews.configs[sessionId] === undefined) void previews.loadConfigs(sessionId)
-  void previews.discover(sessionId).then(() => {
-    if (seq !== restoreSeq || props.sessionId !== sessionId) return
-    restoreReady = true
-    requestRestore()
-  }).catch(() => undefined)
+  rediscoverAndRestore(sessionId)
 }, { immediate: true })
 watch(() => preview.value.url, (url) => { address.value = url ?? "" }, { immediate: true })
 watch(() => connection.phase, (phase, before) => {
   if (phase !== "connected" || before === "connected") return
-  const sessionId = props.sessionId
-  if (configs.value?.error !== undefined) void previews.loadConfigs(sessionId)
-  if (!restoreReady) {
-    const seq = ++restoreSeq
-    void previews.discover(sessionId).then(() => {
-      if (seq !== restoreSeq || props.sessionId !== sessionId) return
-      restoreReady = true
-      requestRestore()
-    }).catch(() => undefined)
+  if (!active) {
+    staleReconnect = true
+    return
   }
+  staleReconnect = false
+  rediscoverAndRestore(props.sessionId)
 })
 // The logs follow the end of the output while the reader is there.
 watch(() => shown.value?.logs, async () => {

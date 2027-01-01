@@ -818,7 +818,12 @@ fn has_ambient_proxy_for(url: &url::Url) -> bool {
     let Some(host) = url.host_str() else {
         return true;
     };
-    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let host_lower = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let url_port = url.port_or_known_default();
     for key in ["NO_PROXY", "no_proxy"] {
         if let Ok(no_proxy) = std::env::var(key) {
             for raw in no_proxy.split(',') {
@@ -829,8 +834,37 @@ fn has_ambient_proxy_for(url: &url::Url) -> bool {
                 if entry == "*" {
                     return false;
                 }
-                let entry_host = entry.split(':').next().unwrap_or(&entry);
-                let bare = entry_host.trim_start_matches('.');
+                let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+                    let Some((ipv6, after)) = rest.split_once(']') else {
+                        continue;
+                    };
+                    let port = match after.strip_prefix(':') {
+                        Some(p) => match p.parse::<u16>() {
+                            Ok(port) => Some(port),
+                            Err(_) => continue,
+                        },
+                        None if after.is_empty() => None,
+                        None => continue,
+                    };
+                    (ipv6, port)
+                } else if entry.matches(':').count() == 1 {
+                    let (h, p) = entry.split_once(':').unwrap();
+                    match p.parse::<u16>() {
+                        Ok(port) => (h, Some(port)),
+                        Err(_) => continue,
+                    }
+                } else {
+                    (entry.as_str(), None)
+                };
+                if let Some(port) = entry_port
+                    && url_port != Some(port)
+                {
+                    continue;
+                }
+                let bare = entry_host.trim_start_matches('.').trim_end_matches('.');
+                if bare.is_empty() {
+                    continue;
+                }
                 if host_lower == bare || host_lower.ends_with(&format!(".{bare}")) {
                     return false;
                 }

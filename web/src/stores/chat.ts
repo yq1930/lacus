@@ -186,6 +186,8 @@ type Channel = {
     reasoningEffort?: { value: string | undefined }
     serviceTier?: { value: string | undefined }
   }
+  /** Locally adopted `session.plan.set` toggle not yet persisted as a `plan:mode` block, preserved across `readOlder()` rebuilds. */
+  adoptedPlanning?: boolean
 }
 
 const HISTORY_PAGE = 256
@@ -262,6 +264,7 @@ export const useChatStore = defineStore("chat", () => {
     adoptPlanning(sessionId, active) {
       const channel = channels.get(sessionId)
       if (channel === undefined) return
+      channel.adoptedPlanning = active
       channel.main.projection.planningFold.adoptPlanning(active)
       channel.view.planning = active
       flush(channel)
@@ -626,6 +629,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.history = undefined
     channel.olderRequest = undefined
     channel.adoptedConfig = undefined
+    channel.adoptedPlanning = undefined
     channel.main.projection = new Projection()
     channel.branches.clear()
     channel.lines = new Lines()
@@ -913,6 +917,14 @@ export const useChatStore = defineStore("chat", () => {
     if (branchId === MAIN_BRANCH && event.content.kind === "context-configured") {
       channel.adoptedConfig = undefined
     }
+    if (
+      branchId === MAIN_BRANCH
+      && (event.content.kind === "branch-start"
+        || ((event.content.kind === "input" || event.content.kind === "source-input")
+          && event.content.blocks.some((block) => block.key === "plan:mode")))
+    ) {
+      channel.adoptedPlanning = undefined
+    }
     if (event.content.kind === "turn-end" || (event.content.kind === "model-end" && branch.progress?.requestId === event.content.requestId)) {
       branch.progress = undefined
     }
@@ -1057,6 +1069,7 @@ export const useChatStore = defineStore("chat", () => {
       if (channel.adoptedConfig?.model !== undefined) projection.model = channel.adoptedConfig.model.value
       if (channel.adoptedConfig?.reasoningEffort !== undefined) projection.reasoningEffort = channel.adoptedConfig.reasoningEffort.value
       if (channel.adoptedConfig?.serviceTier !== undefined) projection.serviceTier = channel.adoptedConfig.serviceTier.value
+      if (channel.adoptedPlanning !== undefined) projection.planningFold.adoptPlanning(channel.adoptedPlanning)
       if (main.progress !== undefined) projection.restoreProgress(main.progress)
       projection.cursor = main.projection.cursor
       main.projection = projection

@@ -83,6 +83,8 @@ const emit = defineEmits<{ select: [model: ModelId]; effort: [effort: string | u
 const { t } = useI18n()
 const models = useModelsStore()
 const connection = useConnectionStore()
+const ime = useDialogImeGuard()
+let unmounted = false
 const savingDefault = ref(false)
 const details = ref<HTMLDetailsElement>()
 const content = ref<HTMLElement>()
@@ -157,7 +159,7 @@ async function onBoostToggle(): Promise<void> {
   if (details.value?.open === true) close()
   if (currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
   await nextTick()
-  if (boostDetails.value?.open !== true) return
+  if (unmounted || boostDetails.value?.isConnected !== true || boostDetails.value?.open !== true) return
   boostShiftX.value = clampPopoverX(boostContent.value)
   if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   const panel = boostContent.value
@@ -168,9 +170,10 @@ async function onBoostToggle(): Promise<void> {
 }
 function onBoostKey(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
-  if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+  if (ime.active(event) || event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault?.()
+    event.stopPropagation?.()
     closeBoost(true)
     return
   }
@@ -184,11 +187,11 @@ async function chooseBoostLevel(level: BoostLevelSetting, origin: "model" | "boo
   savingBoost.value = true
   try {
     await editIntelligenceBoost({ level })
-    useToastStore().push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLabel(level) }) })
+    if (!unmounted) useToastStore().push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: boostLabel(level) }) })
   } catch (cause) {
-    useToastStore().push({ tone: "danger", title: t("composer.boostFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) useToastStore().push({ tone: "danger", title: t("composer.boostFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    savingBoost.value = false
+    if (!unmounted) savingBoost.value = false
   }
 }
 let submenuCloseTimer: ReturnType<typeof setTimeout> | undefined
@@ -219,6 +222,7 @@ onDeactivated(() => {
 })
 let stopPinnedSync: (() => void) | undefined
 onBeforeUnmount(() => {
+  unmounted = true
   detachResize()
   clearSubmenuClose()
   stopPinnedSync?.()
@@ -593,7 +597,7 @@ async function onToggle(): Promise<void> {
   if (currentIntelligenceBoost.value === undefined) void hydrateIntelligenceBoost()
   if (models.providers === undefined) await models.load()
   await nextTick()
-  if (details.value?.open !== true) return
+  if (unmounted || details.value?.isConnected !== true || details.value?.open !== true) return
   shiftX.value = clampPopoverX(content.value)
   if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   if (typeof content.value?.querySelector !== "function") return
@@ -658,13 +662,12 @@ async function makeDefault(): Promise<void> {
   savingDefault.value = true
   try {
     await models.setGlobalDefault(model)
+    if (unmounted) return
     close()
     useToastStore().push({ tone: "success", title: t("composer.defaultSaved", { model: models.nameOf(model) }) })
-  } catch (cause) { useToastStore().push({ tone: "danger", title: t("composer.defaultFailed"), description: cause instanceof Error ? cause.message : String(cause) }) }
-  finally { savingDefault.value = false }
+  } catch (cause) { if (!unmounted) useToastStore().push({ tone: "danger", title: t("composer.defaultFailed"), description: cause instanceof Error ? cause.message : String(cause) }) }
+  finally { if (!unmounted) savingDefault.value = false }
 }
-
-const ime = useDialogImeGuard()
 
 /** Number keys pick a listed model; ArrowRight opens a submenu; Escape backs out one layer at a time. */
 function onKey(event: KeyboardEvent, fromInput = false): void {
@@ -679,6 +682,7 @@ function onKey(event: KeyboardEvent, fromInput = false): void {
   if (event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault?.()
+    event.stopPropagation?.()
     if (openSubmenu.value !== null) {
       closeSubmenu(openSubmenu.value, true)
       return

@@ -1250,9 +1250,16 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                     Arc::new(move |event| {
                         let owner = event_owner.clone();
                         Box::pin(async move {
-                            let (model_changed, capture_base_head, mid_turn_escalation, decision) = {
+                            let (
+                                model_changed,
+                                capture_base_head,
+                                verified_code_files,
+                                mid_turn_escalation,
+                                decision,
+                            ) = {
                                 let mut state = owner.state.lock().unwrap();
                                 let prev_model = state.active_model.clone();
+                                let prev_verify_pos = state.turn.task_last_passing_verify_pos;
                                 let was_fresh_task = matches!(&event.kind, EventKind::TurnStart(_))
                                     && state.reset_task_on_next_turn;
                                 state.apply(&event);
@@ -1267,14 +1274,50 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         && !state.task_baseline_captured);
                                 let capture_base_head =
                                     need_head.then_some(state.turn_start_seq);
+                                let verified_code_files = (state.turn.task_last_passing_verify_pos
+                                    > prev_verify_pos
+                                    && !state.turn.task_code_files.is_empty())
+                                .then(|| {
+                                    (
+                                        state.turn_start_seq,
+                                        state
+                                            .turn
+                                            .task_code_files
+                                            .iter()
+                                            .cloned()
+                                            .collect::<Vec<_>>(),
+                                    )
+                                });
                                 let mid_turn = state.mid_turn_escalation_snapshot(&event);
                                 (
                                     next_model,
                                     capture_base_head,
+                                    verified_code_files,
                                     mid_turn,
                                     state.on_event_decision(&event),
                                 )
                             };
+                            if let Some((verified_turn_start_seq, paths)) = verified_code_files {
+                                let cwd = PathBuf::from(&owner.cwd);
+                                if let Ok(fps) = tokio::task::spawn_blocking(move || {
+                                    paths
+                                        .into_iter()
+                                        .map(|rel| {
+                                            let fp = fingerprint_worktree_file(&cwd.join(&rel));
+                                            (rel, fp)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .await
+                                {
+                                    let mut state = owner.state.lock().unwrap();
+                                    if state.turn_start_seq == verified_turn_start_seq {
+                                        for (rel, fp) in fps {
+                                            state.task_observed_fingerprints.insert(rel, fp);
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(captured_turn_start_seq) = capture_base_head {
                                 let head_owner = owner.clone();
                                 owner.tasks.spawn(async move {
@@ -1426,7 +1469,7 @@ struct BranchFold {
     next_turn_is_repeat_run: bool,
     /// Unconsumed mid-turn `Append` escalation `(input_id, failure_fingerprint)`
     /// that has not yet been acknowledged by `InputConsumed` or `InputDeleted`.
-    pending_unconsumed_escalation: Option<(String, Option<String>)>,
+    pending_unconsumed_escalation: Option<String>,
     /// Set when a new queued operator prompt is applied so the next `turn/start`
     /// starts a fresh task audit scope without wiping an in-flight turn.
     reset_task_on_next_turn: bool,
@@ -1798,7 +1841,6 @@ struct TurnAuditSnapshot {
     task_total_tool_calls: usize,
     turn_is_repeat_run: bool,
     has_unconsumed_escalation: bool,
-    unconsumed_escalation_fingerprint: Option<String>,
     reply_text: String,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
@@ -1961,10 +2003,7 @@ impl BranchFold {
                                     self.escalation_follow_ups.saturating_add(1);
                             }
                             if data.effective_mode() == InputMode::Append {
-                                self.pending_unconsumed_escalation = Some((
-                                    event.id.clone(),
-                                    self.turn.task_last_exec_failed.clone(),
-                                ));
+                                self.pending_unconsumed_escalation = Some(event.id.clone());
                             }
                         } else if self.is_member && text.starts_with("<lacus-agent-message ") {
                             let summary = extract_agent_message_summary(text);
@@ -2015,8 +2054,8 @@ impl BranchFold {
                 self.pending_repeat_run_ids.remove(&data.input_id);
                 if self
                     .pending_unconsumed_escalation
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &data.input_id)
+                    .as_deref()
+                    .is_some_and(|id| id == data.input_id)
                 {
                     self.pending_unconsumed_escalation = None;
                 }
@@ -2025,8 +2064,8 @@ impl BranchFold {
                 self.pending_non_operator_queues.remove(&data.input_id);
                 if self
                     .pending_unconsumed_escalation
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &data.input_id)
+                    .as_deref()
+                    .is_some_and(|id| id == data.input_id)
                 {
                     self.pending_unconsumed_escalation = None;
                 }
@@ -2660,10 +2699,6 @@ impl BranchFold {
             task_total_tool_calls: self.turn.task_total_tool_calls,
             turn_is_repeat_run: self.turn.turn_is_repeat_run,
             has_unconsumed_escalation: self.pending_unconsumed_escalation.is_some(),
-            unconsumed_escalation_fingerprint: self
-                .pending_unconsumed_escalation
-                .as_ref()
-                .and_then(|(_, fp)| fp.clone()),
             reply_text: self.turn.reply_text.clone(),
             gate_follow_ups: self.gate_follow_ups,
             critic_follow_ups: self.critic_follow_ups,
@@ -2854,9 +2889,6 @@ impl BranchOwner {
                             state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
                             state.last_mid_turn_attempt_fingerprint =
                                 snapshot.last_exec_failed.clone();
-                            if let Some((_, ref mut fp)) = state.pending_unconsumed_escalation {
-                                *fp = snapshot.last_exec_failed.clone();
-                            }
                         }
                     }
                     Err(error) => {
@@ -2957,6 +2989,41 @@ impl BranchOwner {
                 || !next_fingerprints.is_empty()
                 || !cleared_fingerprints.is_empty()
             {
+                let untracked_paths: Vec<String> = discovered_files
+                    .iter()
+                    .chain(refreshed_files.iter())
+                    .filter(|path| {
+                        is_executable_code_path(path)
+                            && snapshot
+                                .file_diffs
+                                .iter()
+                                .find(|(p, _)| p == *path)
+                                .is_some_and(|(_, d)| d.starts_with("=== UNTRACKED NEW FILE:"))
+                    })
+                    .cloned()
+                    .collect();
+                let untracked_contents: HashMap<String, String> = if untracked_paths.is_empty() {
+                    HashMap::new()
+                } else {
+                    let cwd = PathBuf::from(&self.cwd);
+                    tokio::task::spawn_blocking(move || {
+                        let mut map = HashMap::new();
+                        for rel in untracked_paths {
+                            let full = cwd.join(&rel);
+                            if let Ok(meta) = std::fs::symlink_metadata(&full)
+                                && !meta.file_type().is_symlink()
+                                && meta.is_file()
+                                && meta.len() <= 256 * 1024
+                                && let Ok(text) = std::fs::read_to_string(&full)
+                            {
+                                map.insert(rel, text);
+                            }
+                        }
+                        map
+                    })
+                    .await
+                    .unwrap_or_default()
+                };
                 let mut state = self.state.lock().unwrap();
                 if state.turn_start_seq == snapshot.turn_start_seq {
                     for path in cleared_fingerprints {
@@ -2969,16 +3036,56 @@ impl BranchOwner {
                         state.turn.task_code_files.insert(path.clone());
                     }
                     let mut external_test_edit = false;
+                    let mut stubs_updated = false;
                     for path in discovered_files.iter().chain(refreshed_files.iter()) {
                         if is_test_file_path(path) {
                             state.turn.task_edited_test_file = true;
                             snapshot.needs_test_run = true;
                             external_test_edit = true;
                         }
-                        if is_executable_code_path(path) && !snapshot.last_exec_satisfied_verify {
-                            state.turn.task_had_passing_test_run = false;
-                            snapshot.task_had_passing_test_run = false;
+                        if is_executable_code_path(path) {
+                            if !snapshot.last_exec_satisfied_verify {
+                                state.turn.task_had_passing_test_run = false;
+                                snapshot.task_had_passing_test_run = false;
+                            }
+                            if let Some(content) = untracked_contents.get(path) {
+                                state.turn.introduced_stubs.remove(path);
+                                update_introduced_stubs(
+                                    &mut state.turn.introduced_stubs,
+                                    path,
+                                    None,
+                                    Some(content),
+                                    true,
+                                );
+                                stubs_updated = true;
+                            } else if let Some((_, diff_text)) =
+                                snapshot.file_diffs.iter().find(|(p, _)| p == path)
+                            {
+                                if !diff_text.starts_with("=== UNTRACKED NEW FILE:") {
+                                    state.turn.introduced_stubs.remove(path);
+                                    update_introduced_stubs(
+                                        &mut state.turn.introduced_stubs,
+                                        path,
+                                        Some(diff_text),
+                                        None,
+                                        false,
+                                    );
+                                    stubs_updated = true;
+                                }
+                            } else if state.turn.introduced_stubs.remove(path).is_some() {
+                                // Tracked file reverted to baseline via `exec`; clear prior stub entries.
+                                stubs_updated = true;
+                            }
                         }
+                    }
+                    if stubs_updated {
+                        snapshot.introduced_stubs = state
+                            .turn
+                            .introduced_stubs
+                            .iter()
+                            .filter(|(_, markers)| !markers.is_empty())
+                            .map(|(p, markers)| (p.clone(), markers.keys().cloned().collect()))
+                            .collect();
                     }
                     let had_external_mutation =
                         !discovered_files.is_empty() || !refreshed_files.is_empty();
@@ -3068,14 +3175,12 @@ impl BranchOwner {
         // is still waiting in Loop's pending buffer unconsumed, trigger a queued
         // turn directly so Loop delivers the existing diagnosis with zero extra
         // LLM call and no duplicated rescue text.
-        let unconsumed_matches_failure = snapshot
-            .unconsumed_escalation_fingerprint
-            .as_deref()
-            .is_some_and(|fp| Some(fp) == snapshot.last_exec_failed.as_deref());
+        let has_pending_rescue_for_failure = snapshot.has_unconsumed_escalation
+            && snapshot.last_exec_failed.is_some();
         if config.effective_auto_escalation()
             && !self.is_member
             && !snapshot.task_code_files.is_empty()
-            && unconsumed_matches_failure
+            && has_pending_rescue_for_failure
             && snapshot.escalation_follow_ups <= 2
         {
             let body = format!(

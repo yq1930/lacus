@@ -259,8 +259,9 @@ fn attribute(text: &str, name: &str) -> Option<String> {
     while let Some(found) = attrs[offset..].find("=\"") {
         let eq = offset + found;
         let start = attrs[..eq]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |at| at + 1);
+            .char_indices()
+            .rfind(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_'))
+            .map_or(0, |(at, ch)| at + ch.len_utf8());
         let quote = eq + 2;
         let end = attrs[quote..].find('"')? + quote;
         if &attrs[start..eq] == name {

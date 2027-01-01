@@ -421,7 +421,7 @@ fn quote_only_marker(script: &str, reading: ShellReading) -> Option<BackgroundMa
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '$' && chars.get(i + 1) == Some(&'\'') && reading.ansi_c_quote && !double {
+        if ch == '$' && chars.get(i + 1) == Some(&'\'') && reading.ansi_c_quote && !single && !double {
             i += 2;
             while let Some(inner) = chars.get(i) {
                 i += 1;
@@ -2585,10 +2585,12 @@ struct Capture {
     inline_units: usize,
     preview: String,
     head: String,
+    head_full: bool,
     last_output_at: Instant,
     partial_line: String,
     recent_lines: std::collections::VecDeque<String>,
     first_failure_excerpt: Option<String>,
+    first_failure_excerpt_full: bool,
     inline_cleanup_at: Option<u64>,
     file: Option<tokio::fs::File>,
     file_bytes: u64,
@@ -2599,10 +2601,14 @@ struct Capture {
 impl Capture {
     fn track_failure_window(&mut self, text: &str) {
         if let Some(excerpt) = self.first_failure_excerpt.as_mut() {
-            if excerpt.len() < FIRST_FAILURE_EXCERPT_MAX_BYTES {
-                let remaining = FIRST_FAILURE_EXCERPT_MAX_BYTES - excerpt.len();
+            if !self.first_failure_excerpt_full {
+                let remaining = FIRST_FAILURE_EXCERPT_MAX_BYTES.saturating_sub(excerpt.len());
                 let cleaned = sanitize(text);
-                excerpt.push_str(head_bytes(&cleaned, remaining));
+                let chunk = head_bytes(&cleaned, remaining);
+                excerpt.push_str(chunk);
+                if chunk.len() < cleaned.len() || excerpt.len() >= FIRST_FAILURE_EXCERPT_MAX_BYTES {
+                    self.first_failure_excerpt_full = true;
+                }
             }
             return;
         }
@@ -2619,10 +2625,17 @@ impl Capture {
                 }
                 excerpt.push_str(&line);
                 excerpt.push('\n');
-                if !self.partial_line.is_empty() && excerpt.len() < FIRST_FAILURE_EXCERPT_MAX_BYTES
-                {
+                if excerpt.len() >= FIRST_FAILURE_EXCERPT_MAX_BYTES {
+                    self.first_failure_excerpt_full = true;
+                } else if !self.partial_line.is_empty() {
                     let remaining = FIRST_FAILURE_EXCERPT_MAX_BYTES - excerpt.len();
-                    excerpt.push_str(head_bytes(&self.partial_line, remaining));
+                    let chunk = head_bytes(&self.partial_line, remaining);
+                    excerpt.push_str(chunk);
+                    if chunk.len() < self.partial_line.len()
+                        || excerpt.len() >= FIRST_FAILURE_EXCERPT_MAX_BYTES
+                    {
+                        self.first_failure_excerpt_full = true;
+                    }
                 }
                 self.first_failure_excerpt = Some(excerpt);
                 self.recent_lines.clear();
@@ -2696,9 +2709,13 @@ impl Capture {
         self.output_bytes += text.len() as u64;
         self.last_output_at = Instant::now();
         self.track_failure_window(text);
-        if self.head.len() < OFFLOAD_HEAD_BYTES {
-            let remaining = OFFLOAD_HEAD_BYTES - self.head.len();
-            self.head.push_str(head_bytes(text, remaining));
+        if !self.head_full {
+            let remaining = OFFLOAD_HEAD_BYTES.saturating_sub(self.head.len());
+            let chunk = head_bytes(text, remaining);
+            self.head.push_str(chunk);
+            if chunk.len() < text.len() || self.head.len() >= OFFLOAD_HEAD_BYTES {
+                self.head_full = true;
+            }
         }
         if self.file.is_none() {
             self.inline.push_str(text);
@@ -3500,10 +3517,12 @@ async fn run_process(
             inline_units: 0,
             preview: String::new(),
             head: String::new(),
+            head_full: false,
             last_output_at: started,
             partial_line: String::new(),
             recent_lines: std::collections::VecDeque::new(),
             first_failure_excerpt: None,
+            first_failure_excerpt_full: false,
             inline_cleanup_at: None,
             file: None,
             file_bytes: 0,

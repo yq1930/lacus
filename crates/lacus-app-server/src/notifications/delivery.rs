@@ -5,7 +5,8 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +62,101 @@ const RATE_LIMITED: [i64; 4] = [45009, 130101, 9499, 11232];
 const WECOM_BYTES: usize = 2000;
 /// The most of a webhook's JSON reply the client reads.
 const REPLY_BYTES: usize = 64 * 1024;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_benchmark_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_benchmark_ip(IpAddr::V4(v4))),
+    }
+}
+
+fn is_blocked_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+}
+
+/// Validates that a webhook URL targets a public endpoint (blocking userinfo,
+/// fragments, loopback, RFC1918/link-local/metadata/CGNAT/NAT64 IPs) and
+/// returns a DNS-pinned client for domain hosts to prevent DNS rebinding.
+async fn validated_client(
+    base: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<reqwest::Client, Failure> {
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err(Failure::new(
+            false,
+            "the webhook URL must not contain credentials or a fragment",
+        ));
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if !crate::web::network::is_public_ip(IpAddr::V4(v4)) {
+                return Err(Failure::new(
+                    false,
+                    "the webhook URL must target a public address",
+                ));
+            }
+            Ok(base.clone())
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if !crate::web::network::is_public_ip(IpAddr::V6(v6)) {
+                return Err(Failure::new(
+                    false,
+                    "the webhook URL must target a public address",
+                ));
+            }
+            Ok(base.clone())
+        }
+        Some(url::Host::Domain(host)) => {
+            if is_blocked_hostname(host) {
+                return Err(Failure::new(
+                    false,
+                    "the webhook URL must target a public host",
+                ));
+            }
+            let port = url.port_or_known_default().unwrap_or(443);
+            let lookup = tokio::time::timeout(
+                DNS_LOOKUP_TIMEOUT,
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| Failure::new(true, "webhook DNS lookup timed out"))?
+            .map_err(|error| Failure::new(true, format!("webhook DNS lookup failed: {error}")))?;
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(Failure::new(true, "webhook host resolved to no addresses"));
+            }
+            let all_fake_ip = addrs.iter().all(|addr| is_benchmark_ip(addr.ip()));
+            if !all_fake_ip
+                && addrs
+                    .iter()
+                    .any(|addr| !crate::web::network::is_public_ip(addr.ip()))
+            {
+                return Err(Failure::new(
+                    false,
+                    "the webhook host resolved to a non-public address",
+                ));
+            }
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(host, &addrs)
+                .build()
+                .map_err(|error| Failure::new(true, error.to_string()))
+        }
+        None => Err(Failure::new(false, "the webhook URL has no host")),
+    }
+}
 
 /// Posts `text` to `bot` once.
 pub(crate) async fn post(
@@ -77,6 +173,7 @@ pub(crate) async fn post(
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| Failure::new(false, "the webhook is not an http(s) URL"))?;
+    let pinned_client = validated_client(client, &url).await?;
     let secret = bot.secret.as_deref().filter(|secret| !secret.is_empty());
     let body = match channel {
         Channel::Wecom => json!({"msgtype": "text", "text": {"content": clip(text, WECOM_BYTES)}}),
@@ -99,7 +196,7 @@ pub(crate) async fn post(
             body
         }
     };
-    let mut response = client
+    let mut response = pinned_client
         .post(url)
         .json(&body)
         .send()

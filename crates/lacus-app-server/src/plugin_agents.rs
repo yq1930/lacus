@@ -138,6 +138,8 @@ pub fn read_agents(sources: &PluginAgentSources) -> (Vec<PluginAgent>, Vec<Strin
         agents: Vec::new(),
         issues: Vec::new(),
         names: BTreeSet::new(),
+        visited_dirs: BTreeSet::new(),
+        entries_visited: 0,
         files: 0,
         stopped: false,
     };
@@ -185,12 +187,17 @@ pub fn read_agent_dir(dir: &Path) -> (Vec<PluginAgent>, Vec<String>) {
         agents: Vec::new(),
         issues: Vec::new(),
         names: BTreeSet::new(),
+        visited_dirs: BTreeSet::new(),
+        entries_visited: 0,
         files: 0,
         stopped: false,
     };
+    reader.visited_dirs.insert(canonical.clone());
     reader.walk(&canonical, &mut Vec::new(), 0);
     (reader.agents, reader.issues)
 }
+
+const MAX_SCAN_ENTRIES: usize = 2_000;
 
 struct Reader<'a> {
     dir: &'a Path,
@@ -199,6 +206,8 @@ struct Reader<'a> {
     agents: Vec<PluginAgent>,
     issues: Vec<String>,
     names: BTreeSet<String>,
+    visited_dirs: BTreeSet<PathBuf>,
+    entries_visited: usize,
     files: usize,
     stopped: bool,
 }
@@ -208,19 +217,21 @@ impl Reader<'_> {
     }
 
     fn read_source(&mut self, path: &Path) {
-        let Some(metadata) = self.resolve(path) else {
+        let Some((canonical, metadata)) = self.resolve(path) else {
             return;
         };
         if metadata.is_dir() {
-            self.walk(path, &mut Vec::new(), 0);
+            if self.visited_dirs.insert(canonical) {
+                self.walk(path, &mut Vec::new(), 0);
+            }
         } else if metadata.is_file() {
             self.read_file(path, &[]);
         }
     }
 
     /// Canonicalizes `path`, checks that it stays inside the reader's root
-    /// directory and returns its metadata.
-    fn resolve(&mut self, path: &Path) -> Option<std::fs::Metadata> {
+    /// directory and returns its canonical path and metadata.
+    fn resolve(&mut self, path: &Path) -> Option<(PathBuf, std::fs::Metadata)> {
         let canonical = match std::fs::canonicalize(path) {
             Ok(canonical) => canonical,
             Err(error) => {
@@ -238,7 +249,7 @@ impl Reader<'_> {
             return None;
         }
         match std::fs::metadata(&canonical) {
-            Ok(metadata) => Some(metadata),
+            Ok(metadata) => Some((canonical, metadata)),
             Err(error) => {
                 self.issue(path, error.kind());
                 None
@@ -272,12 +283,22 @@ impl Reader<'_> {
             if name.to_string_lossy().starts_with('.') {
                 continue;
             }
+            if self.entries_visited >= MAX_SCAN_ENTRIES {
+                self.issues
+                    .push(format!("{}: agent scan limit reached", self.dir.display()));
+                self.stopped = true;
+                return;
+            }
+            self.entries_visited += 1;
             let path = dir.join(&name);
-            let Some(metadata) = self.resolve(&path) else {
+            let Some((canonical, metadata)) = self.resolve(&path) else {
                 continue;
             };
             if metadata.is_dir() {
                 if depth >= MAX_DEPTH {
+                    continue;
+                }
+                if !self.visited_dirs.insert(canonical) {
                     continue;
                 }
                 let folder = match name.to_str() {

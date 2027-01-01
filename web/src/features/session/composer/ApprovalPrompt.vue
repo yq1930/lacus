@@ -166,18 +166,25 @@ const writePath = computed(() => fileKind.value === "write" ? filePath.value : u
 const existingWriteContent = ref<string>()
 const writeView = ref<"diff" | "full">("diff")
 let writeReadSeq = 0
+let writeReadPending = false
+let interruptedMemberLoad = false
+let interruptedWriteRead = false
 
 async function loadExistingWriteFile(): Promise<void> {
   const seq = ++writeReadSeq
   existingWriteContent.value = undefined
+  writeReadPending = false
   const path = writePath.value
   if (path === undefined || content.value === undefined || typeof chat.readFile !== "function") return
+  writeReadPending = true
   try {
     const view = await chat.readFile(props.sessionId, path)
     if (unmounted || seq !== writeReadSeq) return
     if (view.kind === "text" && !view.truncated) existingWriteContent.value = view.text
   } catch {
     // New file or unreadable target: fall back cleanly to full-content preview.
+  } finally {
+    if (seq === writeReadSeq) writeReadPending = false
   }
 }
 
@@ -423,7 +430,8 @@ function onKeydown(event: KeyboardEvent): void {
   }
   const dialogOpen = typeof document !== "undefined" && document.querySelector("dialog[open]") !== null
   if (props.keyboard === false || pending.value || dialogOpen) return
-  if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (!event.metaKey && !event.ctrlKey && !event.altKey) {
     const total = decisionIds.value.length
     if (event.key === "ArrowDown") {
       event.preventDefault()
@@ -476,6 +484,12 @@ function onKeydown(event: KeyboardEvent): void {
       }
     }
   }
+  if (
+    event.key === "Escape"
+    && typeof document !== "undefined"
+    && (document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null
+      || card.value?.closest(".main-region, .split-region, .detail-panel")?.querySelector(".timeline-find") != null)
+  ) return
   const decision = approvalKeyDecision(event, {
     keyboard: props.keyboard,
     pending: pending.value,
@@ -527,9 +541,27 @@ onMounted(() => {
 onActivated(() => {
   active = true
   attach()
+  if (interruptedMemberLoad) {
+    interruptedMemberLoad = false
+    if (isMember.value) void loadMember()
+  }
+  if (interruptedWriteRead) {
+    interruptedWriteRead = false
+    void loadExistingWriteFile()
+  }
 })
 onDeactivated(() => {
   active = false
+  interruptedMemberLoad = loading.value
+  interruptedWriteRead = writeReadPending
+  ++memberLoadSeq
+  ++writeReadSeq
+  loading.value = false
+  writeReadPending = false
+  clearTimeout(dangerPulseTimer)
+  dangerPulseTimer = undefined
+  dangerBlockedPulse.value = false
+  feedbackComposing.value = false
   detach()
 })
 

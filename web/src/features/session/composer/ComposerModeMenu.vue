@@ -110,6 +110,7 @@ function onKey(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault()
+    event.stopPropagation()
     shiftX.value = 0
     if (details.value) details.value.open = false
     details.value?.querySelector("summary")?.focus()

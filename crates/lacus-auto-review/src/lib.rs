@@ -983,8 +983,8 @@ fn extract_goal_objective(text: &str) -> Option<String> {
         .map(|(_, rest)| rest)
         .unwrap_or(text);
     let end = body
-        .find("\n\n")
-        .or_else(|| body.find("\n</lacus-goal>"))
+        .rfind("\n\n")
+        .or_else(|| body.rfind("\n</lacus-goal>"))
         .unwrap_or(body.len());
     let cleaned = body[..end]
         .replace("&quot;", "\"")

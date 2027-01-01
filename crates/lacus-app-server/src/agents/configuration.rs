@@ -82,6 +82,7 @@ impl DynPlugin for AgentsSessionPlugin {
                         }
                         let profile = index
                             .host(Some(&agent_id))
+                            .filter(|host| host.owner.is_none())
                             .ok_or_else(crate::protocol::agent_unknown)?
                             .profile
                             .clone();

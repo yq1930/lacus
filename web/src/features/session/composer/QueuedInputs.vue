@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowDown, ArrowUp, Paperclip } from "lucide-vue-next"
+import { ArrowDown, ArrowDownToLine, ArrowUp, Paperclip } from "lucide-vue-next"
 import { shortcutContext } from "../../../app/shortcuts"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
 import type { QueuedInput } from "../../../rpc/protocol"
@@ -12,6 +12,7 @@ import { useComposerDrafts } from "./composer-drafts"
 import { restoreQueued } from "./queued-draft"
 
 const props = defineProps<{ sessionId: string; items: readonly QueuedInput[]; running: boolean; editable: boolean }>()
+const emit = defineEmits<{ pulled: [] }>()
 const { t } = useI18n()
 const ime = useDialogImeGuard()
 const chat = useChatStore()
@@ -190,6 +191,26 @@ function editKeys(event: KeyboardEvent): void {
   }
 }
 
+async function pullToDraft(item: QueuedInput): Promise<void> {
+  if (busy.value) return
+  const op = ++activeOp
+  busy.value = true
+  const sessionId = props.sessionId
+  try {
+    const result = await chat.withdrawInput(sessionId, item.id, undefined)
+    if (result.status === "deleted") {
+      restoreQueued(drafts.get(`session:${sessionId}:main`), [item])
+      if (!unmounted && props.sessionId === sessionId) emit("pulled")
+    } else if (!unmounted) {
+      toast.push({ tone: "info", title: t("queue.notHeld") })
+    }
+  } catch (cause) {
+    if (!unmounted) toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+  } finally {
+    if (!unmounted && op === activeOp && props.sessionId === sessionId) busy.value = false
+  }
+}
+
 async function withdraw(item: QueuedInput, steer: boolean): Promise<void> {
   if (busy.value) return
   const op = ++activeOp
@@ -365,6 +386,7 @@ onBeforeUnmount(() => {
       <div class="queued-title">
         <span class="queued-title-label">{{ t("queue.title") }}</span>
         <span v-if="items.length >= 2" class="ui-badge queued-count-pill" data-tone="primary" data-size="sm" data-mono>{{ items.length }}</span>
+        <span v-if="items.length > 0" class="queued-pull-hint"><kbd class="ui-kbd">↑</kbd> {{ t("queue.pullHint") }}</span>
         <div v-if="items.length >= 2" class="queued-title-actions">
           <button v-if="editable" type="button" class="ui-button queued-merge-all" data-variant="ghost" data-size="xs" :disabled="busy || draft !== undefined" @click="mergeAll">{{ t("queue.mergeAll") }}</button>
           <button type="button" class="ui-button queued-withdraw-all" data-variant="ghost" data-size="xs" :disabled="busy" @click="withdrawAll">{{ t("queue.withdrawAll") }}</button>
@@ -390,6 +412,7 @@ onBeforeUnmount(() => {
             <button type="button" class="ui-icon-button" data-size="xs" data-variant="ghost" :disabled="busy || draft !== undefined || index === 0" :aria-label="t('queue.moveUp')" v-tooltip="t('queue.moveUp')" @click="moveItem(index, -1)"><ArrowUp aria-hidden="true" /></button>
             <button type="button" class="ui-icon-button" data-size="xs" data-variant="ghost" :disabled="busy || draft !== undefined || index === items.length - 1" :aria-label="t('queue.moveDown')" v-tooltip="t('queue.moveDown')" @click="moveItem(index, 1)"><ArrowDown aria-hidden="true" /></button>
           </span>
+          <button type="button" class="ui-icon-button queued-pull-btn" data-size="xs" data-variant="ghost" :disabled="busy || draft !== undefined" :aria-label="t('queue.pullToDraft')" v-tooltip="t('queue.pullToDraft')" @click="pullToDraft(item)"><ArrowDownToLine aria-hidden="true" /></button>
           <button v-if="editable" type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy || draft !== undefined" @click="edit(item, $event)">{{ t("queue.edit") }}</button>
           <button v-if="running" type="button" class="ui-button" data-size="sm" data-variant="secondary" :disabled="busy" @click="withdraw(item, true)">{{ t("queue.steer") }}</button>
           <button type="button" class="ui-button" data-size="sm" data-variant="ghost" :disabled="busy" @click="withdraw(item, false)">{{ t("queue.remove") }}</button>
@@ -417,6 +440,10 @@ onBeforeUnmount(() => {
 .queued-title { display: flex; min-width: 0; align-items: center; gap: var(--space-2); color: var(--muted-foreground); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .queued-title-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queued-count-pill { flex: none; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.queued-pull-hint { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--muted-foreground); font-size: var(--text-2xs); font-weight: var(--weight-regular); white-space: nowrap; }
+.queued-pull-hint .ui-kbd { height: 15px; min-width: 15px; padding: 0 3px; font-size: 10px; }
+.queued-pull-btn { flex: none; color: var(--muted-foreground); }
+.queued-pull-btn:hover:not(:disabled) { color: var(--primary-ink); }
 .queued-title-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
 .queued-merge-all, .queued-withdraw-all { flex: none; color: var(--primary-ink); }
 .queued-merge-all:hover:not(:disabled), .queued-withdraw-all:hover:not(:disabled) { background: var(--primary-soft); color: var(--primary-ink); }

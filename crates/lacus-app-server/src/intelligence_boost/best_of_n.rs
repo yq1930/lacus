@@ -1674,22 +1674,41 @@ fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<J
 }
 
 fn parse_judge_winner(verdict: &str) -> Option<&str> {
-    let mut in_fence: Option<char> = None;
+    let mut in_fence: Option<(char, usize)> = None;
     let mut found: Option<&str> = None;
     for line in verdict.lines() {
         let leading = line.trim_start();
-        if let Some(fence_ch) = in_fence {
-            if leading.starts_with(if fence_ch == '`' { "```" } else { "~~~" }) {
-                in_fence = None;
+        let fence_marker = if leading.starts_with("```") {
+            Some('`')
+        } else if leading.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        if let Some(ch) = fence_marker {
+            let rest = leading.trim_start_matches(ch);
+            let fence_len = leading.len() - rest.len();
+            match in_fence {
+                None => {
+                    let is_inline = if ch == '`' {
+                        rest.contains('`')
+                    } else {
+                        rest.contains(&"~".repeat(fence_len))
+                    };
+                    if !is_inline {
+                        in_fence = Some((ch, fence_len));
+                    }
+                }
+                Some((open_ch, open_len))
+                    if open_ch == ch && fence_len >= open_len && rest.trim().is_empty() =>
+                {
+                    in_fence = None;
+                }
+                Some(_) => {}
             }
             continue;
         }
-        if leading.starts_with("```") {
-            in_fence = Some('`');
-            continue;
-        }
-        if leading.starts_with("~~~") {
-            in_fence = Some('~');
+        if in_fence.is_some() {
             continue;
         }
         if leading.starts_with('>') {

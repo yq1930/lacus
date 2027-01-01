@@ -338,15 +338,18 @@ impl AgentIndex {
                 }) {
                     return Err(SessionsError::rejected("Tool names must not be empty"));
                 }
-                let host = self.host(request.agent.as_deref()).ok_or_else(|| {
-                    let id = request.agent.as_deref().unwrap_or(self.default_agent_id());
-                    match self.unavailable_agent(id) {
-                        Some(reason) => SessionsError::Failed { message: reason },
-                        None => SessionsError::AgentUnknown {
-                            message: format!("unknown agent: {id}"),
-                        },
-                    }
-                })?;
+                let host = self
+                    .host(request.agent.as_deref())
+                    .filter(|host| host.owner.is_none())
+                    .ok_or_else(|| {
+                        let id = request.agent.as_deref().unwrap_or(self.default_agent_id());
+                        match self.unavailable_agent(id) {
+                            Some(reason) => SessionsError::Failed { message: reason },
+                            None => SessionsError::AgentUnknown {
+                                message: format!("unknown agent: {id}"),
+                            },
+                        }
+                    })?;
                 let cwd = session_cwd(&request.cwd)
                     .await
                     .map_err(|error| SessionsError::rejected(error.message))?;

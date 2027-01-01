@@ -346,7 +346,7 @@ fn effective_ip(ip: IpAddr) -> IpAddr {
 
 const BENCHMARK_V4: Cidr = Cidr::V4(0xc612_0000, 15);
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match effective_ip(ip) {
         IpAddr::V4(v4) => {
             let bits = u32::from(v4);

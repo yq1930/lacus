@@ -391,11 +391,11 @@ fn reasoning_explicitly_disabled(config: &ModelConfig) -> bool {
 }
 
 fn reasoning_is_active(config: &ModelConfig, snapshot: Option<&ModelCapabilitySnapshot>) -> bool {
-    if thinking_budget(config).is_some() {
-        return true;
-    }
     if reasoning_explicitly_disabled(config) {
         return false;
+    }
+    if thinking_budget(config).is_some() {
+        return true;
     }
     if active_effort(config).is_some()
         || config.reasoning.as_ref().is_some_and(|r| r.enabled.is_some())
@@ -423,6 +423,9 @@ fn reasoning_is_active(config: &ModelConfig, snapshot: Option<&ModelCapabilitySn
 /// generic reasoning field or the native Anthropic thinking configuration.
 /// Bedrock carries its thinking budget in `config.reasoning`.
 pub(crate) fn thinking_budget(config: &ModelConfig) -> Option<u64> {
+    if reasoning_explicitly_disabled(config) {
+        return None;
+    }
     let positive = |value: Option<f64>| {
         value
             .filter(|budget| budget.is_finite() && *budget > 0.0)
@@ -440,6 +443,7 @@ pub(crate) fn thinking_budget(config: &ModelConfig) -> Option<u64> {
             .as_ref()
             .and_then(|options| options.anthropic.as_ref())
             .and_then(|anthropic| anthropic.thinking.as_ref())
+            .filter(|thinking| thinking.thinking_type != Some(AnthropicThinkingType::Disabled))
             .and_then(|thinking| thinking.budget_tokens),
     );
     generic.into_iter().chain(anthropic).max()

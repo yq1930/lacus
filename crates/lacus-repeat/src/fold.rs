@@ -164,24 +164,50 @@ impl Fold {
             EventKind::TurnEnd(data) => {
                 self.open = false;
                 let skip_duplicate = std::mem::take(&mut self.interrupted_start);
+                let aborted = matches!(
+                    data.outcome,
+                    TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. }
+                );
+                let mut aborted_queued_run = false;
+                if aborted
+                    && let Some(looped) = &self.looped
+                    && looped.run == RunState::Queued
+                    && self.pending_queues.get(&looped.last_run_id) == Some(&true)
+                {
+                    aborted_queued_run = true;
+                }
+                if aborted {
+                    self.pending_queues.retain(|_, applied| !*applied);
+                }
                 if let Some(looped) = &mut self.looped {
                     if looped.run == RunState::Running {
                         looped.run = RunState::Done;
                         looped.ended_at = event.create_at;
-                        looped.failed = match data.outcome {
-                            TurnOutcome::Completed { .. } => 0,
-                            TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. } => {
-                                looped.failed.saturating_add(1)
-                            }
+                        looped.failed = if aborted {
+                            looped.failed.saturating_add(1)
+                        } else {
+                            0
                         };
+                    } else if aborted_queued_run {
+                        if looped.runs == 1 {
+                            self.looped = None;
+                        } else {
+                            looped.run = RunState::Done;
+                            looped.last_run_at = event.create_at;
+                            if looped.every.is_none() {
+                                looped.ended_at = event.create_at;
+                                if !skip_duplicate {
+                                    looped.failed = looped.failed.saturating_add(1);
+                                }
+                            } else {
+                                looped.failed = 0;
+                            }
+                        }
                     } else if !skip_duplicate
                         && looped.run == RunState::Done
                         && looped.every.is_none()
                         && looped.wake.is_none()
-                        && matches!(
-                            data.outcome,
-                            TurnOutcome::Failed { .. } | TurnOutcome::Cancelled { .. }
-                        )
+                        && aborted
                     {
                         looped.ended_at = event.create_at;
                         looped.failed = looped.failed.saturating_add(1);

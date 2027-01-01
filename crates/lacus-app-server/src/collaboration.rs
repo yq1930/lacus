@@ -3662,6 +3662,7 @@ async fn outcome(
     let mut current_turn: Option<String> = None;
     let mut text = String::new();
     let mut last_non_empty_text = String::new();
+    let mut last_turn_non_empty_text = String::new();
     let mut pending_calls: HashMap<String, ToolCall> = HashMap::new();
     let mut exec_cmds_by_call: HashMap<String, String> = HashMap::new();
     let mut bg_exec_cmds: HashMap<String, (String, u64)> = HashMap::new();
@@ -3980,7 +3981,7 @@ async fn outcome(
                         reason: reason.clone(),
                     },
                 };
-                let turn_text = if current_turn.as_ref() == Some(&data.turn_id) {
+                let raw_turn_text = if current_turn.as_ref() == Some(&data.turn_id) {
                     if !text.trim().is_empty() {
                         text.clone()
                     } else {
@@ -3988,6 +3989,12 @@ async fn outcome(
                     }
                 } else {
                     String::new()
+                };
+                let turn_text = if !raw_turn_text.trim().is_empty() {
+                    last_turn_non_empty_text = raw_turn_text.clone();
+                    raw_turn_text
+                } else {
+                    last_turn_non_empty_text.clone()
                 };
                 let unresolved_diagnostics: Vec<String> = file_diagnostics
                     .iter()

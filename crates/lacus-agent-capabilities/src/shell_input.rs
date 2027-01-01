@@ -16,8 +16,8 @@ use crate::{
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     timeline_tree::TreeCommands,
     workspace_tools::exec::{
-        OutputSink, capture_preview, pump, sanitize, signal_name, tail_bytes,
-        truncate_preview_uncollapsed,
+        OutputSink, capture_preview, pump, sanitize, signal_name, split_incomplete_escape,
+        tail_bytes, truncate_preview_uncollapsed,
     },
 };
 use futures_util::FutureExt;
@@ -368,7 +368,7 @@ impl ShellInput {
             futures_util::future::join_all(pumps).await;
             drop(tree);
             if !self.ending()
-                && let Some(item) = output.take_progress()
+                && let Some(item) = output.flush_and_take_progress()
             {
                 if let Some(sent) = sent {
                     tokio::time::sleep_until(sent + PROGRESS_INTERVAL).await;
@@ -536,19 +536,39 @@ struct Captured {
     decoded: usize,
     /// Sanitized text since the last item, within its last 64 KiB.
     pending: String,
+    /// Trailing incomplete ANSI escape sequence or lone `\r` held across chunks.
+    pending_tail: String,
     /// Bytes left out before `pending`.
     skipped: usize,
 }
+impl Captured {
+    fn push_sanitized(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.pending.push_str(&sanitize(text));
+        if self.pending.len() > PROGRESS_MAX_BYTES {
+            let kept = tail_bytes(&self.pending, PROGRESS_MAX_BYTES).to_owned();
+            self.skipped += self.pending.len() - kept.len();
+            self.pending = kept;
+        }
+    }
+}
+const MAX_PENDING_TAIL_BYTES: usize = 1024;
+
 impl OutputSink for RunOutput {
     async fn push(&self, text: &str) {
         let mut captured = self.0.lock().unwrap();
         captured.decoded += text.len();
         capture_preview(&mut captured.preview, text);
-        captured.pending.push_str(&sanitize(text));
-        if captured.pending.len() > PROGRESS_MAX_BYTES {
-            let kept = tail_bytes(&captured.pending, PROGRESS_MAX_BYTES).to_owned();
-            captured.skipped += captured.pending.len() - kept.len();
-            captured.pending = kept;
+        let mut combined = std::mem::take(&mut captured.pending_tail);
+        combined.push_str(text);
+        let (complete, tail) = split_incomplete_escape(&combined);
+        if tail.len() > MAX_PENDING_TAIL_BYTES {
+            captured.push_sanitized(&combined);
+        } else {
+            captured.pending_tail = tail.to_owned();
+            captured.push_sanitized(complete);
         }
     }
 }
@@ -556,6 +576,16 @@ impl RunOutput {
     /// The next progress item `{text, skipped?}`, if there is new text.
     fn take_progress(&self) -> Option<Value> {
         let mut captured = self.0.lock().unwrap();
+        Self::drain_progress(&mut captured)
+    }
+    /// Flushes any trailing incomplete escape/CR sequence and drains remaining progress.
+    fn flush_and_take_progress(&self) -> Option<Value> {
+        let mut captured = self.0.lock().unwrap();
+        let tail = std::mem::take(&mut captured.pending_tail);
+        captured.push_sanitized(&tail);
+        Self::drain_progress(&mut captured)
+    }
+    fn drain_progress(captured: &mut Captured) -> Option<Value> {
         if captured.pending.is_empty() {
             return None;
         }

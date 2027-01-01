@@ -636,7 +636,16 @@ fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
         ("GIT_PAGER", "cat"),
         ("GH_PAGER", "cat"),
     ];
-    env.retain(|(key, _)| key != "FORCE_COLOR" && !forced.iter().any(|(name, _)| key == name));
+    let key_matches = |key: &OsString, name: &str| {
+        if platform.os == Os::Windows {
+            key.to_str().is_some_and(|k| k.eq_ignore_ascii_case(name))
+        } else {
+            key == name
+        }
+    };
+    env.retain(|(key, _)| {
+        !key_matches(key, "FORCE_COLOR") && !forced.iter().any(|(name, _)| key_matches(key, name))
+    });
     env.extend(
         forced
             .iter()

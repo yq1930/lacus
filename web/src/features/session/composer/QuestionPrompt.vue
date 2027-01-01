@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronRight, CornerDownLeft } from "lucide-vue-next"
+import { AlertCircle, Check, ChevronRight, CornerDownLeft } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import type { AskQuestion, PendingQuestion, QuestionAnswer } from "../../../rpc/protocol"
@@ -127,7 +127,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (textFocus()) return
   if (event.key === "Escape" && !event.shiftKey && !event.repeat) {
     if (typeof document !== "undefined" && document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
-    if (card.value?.closest(".main-region, .split-region")?.querySelector(".timeline-find") !== null) return
+    if (card.value?.closest(".main-region, .split-region, .detail-panel")?.querySelector(".timeline-find") != null) return
     event.preventDefault()
     void send(true)
     return
@@ -281,6 +281,8 @@ function answered(question: AskQuestion): boolean {
 }
 
 const complete = computed(() => props.question.questions.every(answered))
+const otherUnanswered = computed(() => props.question.questions.flatMap((q, index) => index !== step.value && !answered(q) ? [index] : []))
+const currentSelectedCount = computed(() => (selected.value[current.value.id]?.length ?? 0) + (typedAnswer(current.value) !== undefined ? 1 : 0))
 
 function point(): void {
   pointedAt = performance.now()
@@ -434,6 +436,7 @@ async function send(decline: boolean): Promise<void> {
           <span v-if="current.header" class="question-header">{{ current.header }}</span>
           {{ current.question }}
           <small v-if="current.multiSelect" class="question-hint">{{ t("question.selectMany") }}</small>
+          <span v-if="current.multiSelect && currentSelectedCount > 0" class="ui-badge question-selected-badge" data-tone="primary" data-size="sm" data-mono>{{ t("question.selectedCount", { count: currentSelectedCount }, currentSelectedCount) }}</span>
         </legend>
         <div class="question-body">
           <div class="cc-choice-card question-choices-card" @pointerleave="hovered = undefined">
@@ -520,10 +523,14 @@ async function send(decline: boolean): Promise<void> {
 
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <div class="prompt-buttons">
+      <button v-if="total > 1 && last && otherUnanswered.length > 0" type="button" class="ui-button question-unanswered-jump" data-size="sm" data-variant="ghost" :disabled="busy || sent" @click="goTo(otherUnanswered[0]!)">
+        <AlertCircle :size="14" aria-hidden="true" />
+        <span>{{ t("question.unansweredJump", { count: otherUnanswered.length, step: otherUnanswered[0]! + 1 }, otherUnanswered.length) }}</span>
+      </button>
       <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="send(true)">{{ t("question.decline") }}</button>
       <button v-if="step > 0" type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || sent" @click="back">{{ t("question.back") }}</button>
-      <button v-if="!last" type="button" class="ui-button" data-size="md" data-variant="primary" :disabled="busy || sent || !answered(current)" @click="next">{{ t("question.next") }}</button>
-      <button v-else type="button" class="ui-button" data-size="md" data-variant="primary" :aria-label="t('question.submit')" :disabled="busy || sent || !complete" @click="send(false)">{{ t("question.submit") }}</button>
+      <button v-if="!last" type="button" class="ui-button question-primary-btn" data-size="md" data-variant="primary" :disabled="busy || sent || !answered(current)" @click="next">{{ t("question.next") }}<kbd v-if="keyboard !== false" class="ui-kbd question-btn-kbd" aria-hidden="true">↵</kbd></button>
+      <button v-else type="button" class="ui-button question-primary-btn" data-size="md" data-variant="primary" :aria-label="t('question.submit')" :disabled="busy || sent || !complete" @click="send(false)">{{ t("question.submit") }}<kbd v-if="keyboard !== false" class="ui-kbd question-btn-kbd" aria-hidden="true">{{ mac ? "⌘↵" : "Ctrl+↵" }}</kbd></button>
     </div>
   </article>
 </template>
@@ -534,6 +541,10 @@ async function send(decline: boolean): Promise<void> {
 .question-item legend { margin-bottom: var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .question-header { margin-right: var(--space-2); color: var(--muted-foreground); }
 .question-hint { margin-left: var(--space-2); color: var(--muted-foreground); font-weight: var(--weight-regular); }
+.question-selected-badge { margin-left: var(--space-2); vertical-align: middle; }
+.question-unanswered-jump { margin-right: auto; gap: 5px; color: var(--warning); }
+.question-primary-btn { gap: 6px; }
+.question-btn-kbd { height: 16px; min-width: 16px; padding: 0 4px; border-color: color-mix(in oklab, var(--primary-foreground) 35%, transparent); background: color-mix(in oklab, var(--primary-foreground) 16%, transparent); color: var(--primary-foreground); }
 .question-choices-card { margin-top: 0; }
 .question-option { font-size: var(--text-md); }
 .question-option-check { flex: none; margin-left: auto; margin-top: 2px; color: var(--primary-ink); }

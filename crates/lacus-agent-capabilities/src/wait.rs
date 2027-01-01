@@ -56,6 +56,7 @@ enum Arrival {
 struct PendingArrival {
     input_id: String,
     arrival: Arrival,
+    reserved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +95,8 @@ pub struct Wait {
 
 impl Wait {
     /// The last `turn/start` or `turn/end` of this branch decides whether a
-    /// turn is open.
+    /// turn is open, and an open turn replays any unconsumed arrivals after
+    /// `turn/start` so reloads never lose pending task notifications or steers.
     async fn rebuild(&self, timeline: &Timeline) -> lacus_agent_runtime::Result<u64> {
         let reply = timeline
             .query(TimelineQuery {
@@ -113,11 +115,56 @@ impl Wait {
                 offset: 0,
             })
             .await?;
-        let open = matches!(
-            reply.events.first().map(|event| &event.kind),
-            Some(EventKind::TurnStart(_))
-        );
-        self.state.lock().unwrap().open = open;
+        let turn_start_seq = reply.events.first().and_then(|event| {
+            matches!(event.kind, EventKind::TurnStart(_)).then_some(event.sequence)
+        });
+        {
+            let mut state = self.state.lock().unwrap();
+            state.open = turn_start_seq.is_some();
+            state.pending.clear();
+        }
+        if let Some(start_seq) = turn_start_seq {
+            let page_limit = NonZeroU64::new(256).unwrap();
+            let mut cursor = start_seq.saturating_add(1);
+            'pages: while cursor <= reply.through {
+                let page = timeline
+                    .query(TimelineQuery {
+                        omit_request_bodies: false,
+                        scope: TimelineQueryScope::Branch,
+                        include_publishing: true,
+                        from_event: None,
+                        from_sequence: Some(cursor),
+                        order_by: TimelineQueryOrderBy::Sequence,
+                        direction: TimelineQueryDirection::Ascending,
+                        kinds: vec![
+                            "input/message".into(),
+                            "input/consumed".into(),
+                            "input/deleted".into(),
+                        ],
+                        flags: Vec::new(),
+                        event_id: None,
+                        predicate: None,
+                        limit: page_limit,
+                        offset: 0,
+                    })
+                    .await?;
+                if page.events.is_empty() {
+                    break;
+                }
+                let mut last_seq = cursor;
+                for event in &page.events {
+                    if event.sequence > reply.through {
+                        break 'pages;
+                    }
+                    last_seq = event.sequence;
+                    self.consume(event);
+                }
+                if (page.events.len() as u64) < page_limit.get() || last_seq >= reply.through {
+                    break;
+                }
+                cursor = last_seq.saturating_add(1);
+            }
+        }
         Ok(reply.through)
     }
     fn consume(&self, event: &AgentEvent) {
@@ -142,6 +189,7 @@ impl Wait {
                 state.pending.push_back(PendingArrival {
                     input_id: event.id.clone(),
                     arrival,
+                    reserved: false,
                 });
                 drop(state);
                 self.arrived.notify_waiters();
@@ -161,31 +209,37 @@ impl Wait {
     }
 
     /// TS `takeMatchingInput`: any steer first, then a matching task.
-    fn take_matching(&self, wanted: &[String]) -> Option<PendingArrival> {
+    /// When `reserve_only` is true, matched background tasks stay in
+    /// `state.pending` marked `reserved` so `InputConsumed` / `InputDeleted` /
+    /// `TurnEnd` can still clear them and dropping the wait future releases them.
+    fn take_matching(&self, wanted: &[String], reserve_only: bool) -> Option<Arrival> {
         let mut state = self.state.lock().unwrap();
         let index = state
             .pending
             .iter()
-            .position(|entry| entry.arrival == Arrival::Steer)
+            .position(|entry| !entry.reserved && entry.arrival == Arrival::Steer)
             .or_else(|| {
-                state.pending.iter().position(|entry| match &entry.arrival {
-                    Arrival::BackgroundTask(id) => {
-                        wanted.is_empty() || wanted.iter().any(|target| target == id)
-                    }
-                    Arrival::Steer => false,
+                state.pending.iter().position(|entry| {
+                    !entry.reserved
+                        && match &entry.arrival {
+                            Arrival::BackgroundTask(id) => {
+                                wanted.is_empty() || wanted.iter().any(|target| target == id)
+                            }
+                            Arrival::Steer => false,
+                        }
                 })
             })?;
-        state.pending.remove(index)
+        if reserve_only && matches!(state.pending[index].arrival, Arrival::BackgroundTask(_)) {
+            state.pending[index].reserved = true;
+            Some(state.pending[index].arrival.clone())
+        } else {
+            state.pending.remove(index).map(|entry| entry.arrival)
+        }
     }
 
-    fn restore_pending(&self, entries: Vec<PendingArrival>) {
-        if entries.is_empty() {
-            return;
-        }
+    fn commit_reserved(&self) {
         let mut state = self.state.lock().unwrap();
-        for entry in entries.into_iter().rev() {
-            state.pending.push_front(entry);
-        }
+        state.pending.retain(|entry| !entry.reserved);
     }
 
     /// Waits for the next matching arrival, the timeout or `cancel`.
@@ -218,7 +272,11 @@ impl Wait {
         struct Release<'a>(&'a Mutex<State>);
         impl Drop for Release<'_> {
             fn drop(&mut self) {
-                self.0.lock().unwrap().waiting = false;
+                let mut state = self.0.lock().unwrap();
+                state.waiting = false;
+                for entry in &mut state.pending {
+                    entry.reserved = false;
+                }
             }
         }
         let _release = Release(&self.state);
@@ -235,7 +293,6 @@ impl Wait {
                 remaining.push(id.clone());
             }
         }
-        let mut arrived_entries: Vec<PendingArrival> = Vec::new();
         let mut arrived_ids: Vec<String> = Vec::new();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -248,23 +305,19 @@ impl Wait {
             } else {
                 task_ids
             };
-            if let Some(entry) = self.take_matching(filter) {
-                match &entry.arrival {
+            if let Some(arrival) = self.take_matching(filter, wait_all) {
+                match arrival {
                     Arrival::Steer => {
-                        // Put back any already-arrived task completions collected
-                        // in `mode: "all"` so a subsequent `wait` never loses them.
-                        self.restore_pending(arrived_entries);
                         return Ok(WaitResult::UserSteer {
                             waited_ms: waited(),
                         });
                     }
                     Arrival::BackgroundTask(id) => {
-                        let id = id.clone();
-                        arrived_entries.push(entry);
                         if !arrived_ids.iter().any(|existing| existing == &id) {
                             arrived_ids.push(id.clone());
                         }
                         if !wait_all || remaining.is_empty() {
+                            self.commit_reserved();
                             return Ok(WaitResult::Notification {
                                 task_ids: arrived_ids,
                                 waited_ms: waited(),
@@ -272,6 +325,7 @@ impl Wait {
                         }
                         remaining.retain(|target| target != &id);
                         if remaining.is_empty() {
+                            self.commit_reserved();
                             return Ok(WaitResult::Notification {
                                 task_ids: arrived_ids,
                                 waited_ms: waited(),
@@ -285,6 +339,7 @@ impl Wait {
                 _ = &mut arrived => {}
                 _ = &mut deadline => {
                     if !arrived_ids.is_empty() {
+                        self.commit_reserved();
                         return Ok(WaitResult::Notification {
                             task_ids: arrived_ids,
                             waited_ms: waited(),
@@ -293,7 +348,6 @@ impl Wait {
                     return Ok(WaitResult::Timeout { waited_ms: waited() });
                 }
                 _ = cancel.cancelled() => {
-                    self.restore_pending(arrived_entries);
                     return Ok(WaitResult::Interrupted { waited_ms: waited() });
                 }
             }
