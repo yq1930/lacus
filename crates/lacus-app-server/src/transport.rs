@@ -12,6 +12,8 @@ use axum::{
         State as AxumState,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::{HeaderMap, StatusCode, header},
+    middleware,
     response::IntoResponse,
     routing::get,
 };
@@ -467,6 +469,7 @@ impl DynPlugin for TransportPlugin {
             if let Some(listener) = websocket {
                 let hub = hub.clone();
                 let stop = stop.clone();
+                let bound_addr = addresses.websocket_address;
                 listeners.spawn(async move {
                     let shutdown = hub.control.shutdown().clone();
                     tokio::select! {
@@ -477,6 +480,9 @@ impl DynPlugin for TransportPlugin {
                     let router = Router::new()
                         .route("/ws", get(upgrade))
                         .route("/health", get(health))
+                        .layer(middleware::from_fn(move |req, next| {
+                            guard_ws_host(bound_addr, req, next)
+                        }))
                         .with_state(hub);
                     axum::serve(listener, router)
                         .with_graceful_shutdown(async move {
@@ -510,19 +516,56 @@ impl DynPlugin for TransportPlugin {
         })
     }
 }
+fn ws_host_allowed(bound: SocketAddr, host: &str) -> bool {
+    if !bound.ip().is_loopback() {
+        return true;
+    }
+    let host = host.trim().to_ascii_lowercase();
+    let port = bound.port();
+    let allowed_with_port = host == format!("127.0.0.1:{port}")
+        || host == format!("localhost:{port}")
+        || host == format!("[::1]:{port}")
+        || host == bound.to_string().to_ascii_lowercase();
+    if allowed_with_port {
+        return true;
+    }
+    port == 80 && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+async fn guard_ws_host(
+    bound: Option<SocketAddr>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if let Some(bound) = bound {
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok());
+        if !host.is_some_and(|host| ws_host_allowed(bound, host)) {
+            return StatusCode::MISDIRECTED_REQUEST.into_response();
+        }
+    }
+    next.run(request).await
+}
+
 async fn health(AxumState(hub): AxumState<Arc<ConnectionHub>>) -> impl IntoResponse {
     if hub.control.is_ready() {
-        (axum::http::StatusCode::OK, "ready")
+        (StatusCode::OK, "ready")
     } else {
-        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "closing")
+        (StatusCode::SERVICE_UNAVAILABLE, "closing")
     }
 }
 async fn upgrade(
     AxumState(hub): AxumState<Arc<ConnectionHub>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> axum::response::Response {
+    if headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if hub.control.shutdown().is_cancelled() {
-        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
@@ -750,7 +793,11 @@ async fn run_connection(
                             continue;
                         }
                     };
-                    let (executable, executable_identity) = executable_info();
+                    let (executable, executable_identity) = if entry == Entry::Bare {
+                        (None, None)
+                    } else {
+                        executable_info()
+                    };
                     let _ = connection.sender.send(
                         Outbound::result(
                             request.id,

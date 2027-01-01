@@ -3922,7 +3922,14 @@ async fn outcome(
                                         let all_needs_test = test_required_ecos.contains(
                                             &crate::intelligence_boost::VerifyEcosystem::All,
                                         );
+                                        let mut any_eco_ran_test = false;
                                         for &eco in &covered_ecos {
+                                            let eco_is_test = coverage.tier_for(eco)
+                                                == Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                                || (coverage.is_empty() && is_test_run);
+                                            if eco_is_test {
+                                                any_eco_ran_test = true;
+                                            }
                                             let eco_needs_test = if eco
                                                 == crate::intelligence_boost::VerifyEcosystem::All
                                             {
@@ -3931,7 +3938,7 @@ async fn outcome(
                                                 all_needs_test
                                                     || test_required_ecos.contains(&eco)
                                             };
-                                            if is_test_run || !eco_needs_test {
+                                            if eco_is_test || !eco_needs_test {
                                                 let slot = last_pass_exec_pos_by_eco
                                                     .entry(eco)
                                                     .or_insert((0, 0));
@@ -3940,12 +3947,12 @@ async fn outcome(
                                                     == crate::intelligence_boost::VerifyEcosystem::All
                                                 {
                                                     failed_ecos.clear();
-                                                    if is_test_run {
+                                                    if eco_is_test {
                                                         test_required_ecos.clear();
                                                     }
                                                 } else {
                                                     failed_ecos.remove(&eco);
-                                                    if is_test_run {
+                                                    if eco_is_test {
                                                         test_required_ecos.remove(&eco);
                                                     }
                                                 }
@@ -3959,10 +3966,10 @@ async fn outcome(
                                         {
                                             last_verify_failed = false;
                                         }
-                                        let satisfies_tier = !needs_test_run || is_test_run;
+                                        let satisfies_tier = !needs_test_run || any_eco_ran_test;
                                         if satisfies_tier && !covered_ecos.is_empty() && covers_relevant {
                                             last_pass_exec_pos = last_pass_exec_pos.max(item_pos);
-                                            if is_test_run && test_required_ecos.is_empty() {
+                                            if any_eco_ran_test && test_required_ecos.is_empty() {
                                                 last_test_pass_exec_pos =
                                                     last_test_pass_exec_pos.max(item_pos);
                                             }
@@ -4107,25 +4114,32 @@ async fn outcome(
                     if is_real_verify && started_seq > 0 && started_pos > last_edit_pos {
                         let all_needs_test = test_required_ecos
                             .contains(&crate::intelligence_boost::VerifyEcosystem::All);
+                        let mut any_eco_ran_test = false;
                         for &eco in &covered_ecos {
+                            let eco_is_test = coverage.tier_for(eco)
+                                == Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                || (coverage.is_empty() && is_test_run);
+                            if eco_is_test {
+                                any_eco_ran_test = true;
+                            }
                             let eco_needs_test =
                                 if eco == crate::intelligence_boost::VerifyEcosystem::All {
                                     !test_required_ecos.is_empty()
                                 } else {
                                     all_needs_test || test_required_ecos.contains(&eco)
                                 };
-                            if is_test_run || !eco_needs_test {
+                            if eco_is_test || !eco_needs_test {
                                 let slot =
                                     last_pass_exec_pos_by_eco.entry(eco).or_insert((0, 0));
                                 *slot = (*slot).max(started_pos);
                                 if eco == crate::intelligence_boost::VerifyEcosystem::All {
                                     failed_ecos.clear();
-                                    if is_test_run {
+                                    if eco_is_test {
                                         test_required_ecos.clear();
                                     }
                                 } else {
                                     failed_ecos.remove(&eco);
-                                    if is_test_run {
+                                    if eco_is_test {
                                         test_required_ecos.remove(&eco);
                                     }
                                 }
@@ -4140,10 +4154,10 @@ async fn outcome(
                         {
                             last_verify_failed = false;
                         }
-                        let satisfies_tier = !needs_test_run || is_test_run;
+                        let satisfies_tier = !needs_test_run || any_eco_ran_test;
                         if satisfies_tier && !covered_ecos.is_empty() && covers_relevant {
                             last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
-                            if is_test_run && test_required_ecos.is_empty() {
+                            if any_eco_ran_test && test_required_ecos.is_empty() {
                                 last_test_pass_exec_pos =
                                     last_test_pass_exec_pos.max(started_pos);
                             }

@@ -156,7 +156,6 @@ pub(crate) struct Output {
     committed_text: String,
     committed_thinking: String,
     committed_calls: HashMap<String, ToolCall>,
-    committed_usage: bool,
     /// Committed output still shown as progress, by event sequence.
     handoffs: VecDeque<(u64, Handoff)>,
 }
@@ -187,7 +186,6 @@ impl Output {
             committed_text: String::new(),
             committed_thinking: String::new(),
             committed_calls: HashMap::new(),
-            committed_usage: false,
             handoffs: VecDeque::new(),
         }
     }
@@ -597,7 +595,15 @@ pub(crate) async fn consume_output(
     replay_safe: &mut bool,
 ) -> Result<FinishReason, HostError> {
     let mut stream = stream.fuse();
-    let mut result = parse_output(&mut stream, output, cancel.clone(), replay_safe).await;
+    let mut attempt_committed_usage = false;
+    let mut result = parse_output(
+        &mut stream,
+        output,
+        cancel.clone(),
+        replay_safe,
+        &mut attempt_committed_usage,
+    )
+    .await;
     if result.is_err() {
         cancel.cancel();
         // Do not commit pure-whitespace buffered text when nothing has been
@@ -617,8 +623,9 @@ pub(crate) async fn consume_output(
         model: Some(facts), ..
     }) = &mut result
     {
-        let uncommitted_only =
-            output.committed_nothing() && !output.committed_usage && output.text.trim().is_empty();
+        let uncommitted_only = output.committed_nothing()
+            && !attempt_committed_usage
+            && output.text.trim().is_empty();
         if (*replay_safe || uncommitted_only) && facts.truncated() {
             facts.transient = true;
             *replay_safe = true;
@@ -648,6 +655,7 @@ async fn parse_output(
     output: &mut Output,
     cancel: CancellationToken,
     replay_safe: &mut bool,
+    attempt_committed_usage: &mut bool,
 ) -> Result<FinishReason, HostError> {
     let mut message_id = None;
     let mut finish = None;
@@ -690,7 +698,7 @@ async fn parse_output(
             *replay_safe = false;
         }
         if let ModelChunk::Usage(usage) = chunk {
-            output.committed_usage = true;
+            *attempt_committed_usage = true;
             output
                 .timeline
                 .append(

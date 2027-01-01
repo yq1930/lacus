@@ -220,6 +220,8 @@ struct State {
     /// The opening event the fold started at.
     start: Option<u64>,
     role: Option<Role>,
+    /// Latest local `turn/end` `(turn_start, end_seq, data)` for evaluator reload recovery.
+    last_turn_end: Option<(u64, u64, TurnEndData)>,
     /// The decision keys whose work is running: each runs once at a time.
     in_flight: HashSet<String>,
 }
@@ -334,6 +336,7 @@ impl Owner {
         // The decisions the previous generation owed are taken once, before
         // any live event.
         self.decide_end();
+        self.recover_evaluator();
         self.recover_evaluations();
         self.settle();
         self.budget_decide();
@@ -354,8 +357,15 @@ impl Owner {
             state.budget.apply(event);
         }
         let sequence = event.sequence;
+        if let EventKind::TurnEnd(data) = &event.kind {
+            self.state.lock().unwrap().last_turn_end =
+                Some((turn_start, sequence, data.clone()));
+        }
         if fold::is_opening(&event.kind) {
-            self.state.lock().unwrap().start = Some(sequence);
+            let mut state = self.state.lock().unwrap();
+            state.start = Some(sequence);
+            state.last_turn_end = None;
+            drop(state);
             if live {
                 self.decide_start(sequence);
             }
@@ -625,6 +635,51 @@ impl Owner {
         });
     }
 
+    /// Recovers an evaluator branch whose latest `turn/end` landed before a
+    /// reload/restart without yet emitting its `evaluate_again`/`evaluate_retry`
+    /// follow-up or reporting its conclusion to the parent branch.
+    fn recover_evaluator(self: &Arc<Self>) {
+        let pending = {
+            let state = self.state.lock().unwrap();
+            if state.fold.turn_open() || state.fold.pending_driving() {
+                None
+            } else {
+                state
+                    .last_turn_end
+                    .as_ref()
+                    .filter(|(_, end_seq, _)| {
+                        !state.fold.is_decided(*end_seq)
+                            && state.fold.turn_end.map(|end| end.sequence) == Some(*end_seq)
+                    })
+                    .cloned()
+            }
+        };
+        let Some((turn_start, end_seq, end_data)) = pending else {
+            return;
+        };
+        self.task(format!("eval-recover:{end_seq}"), move |owner| {
+            Box::pin(async move {
+                owner.resolved().await;
+                if owner.stopped() {
+                    return Ok(());
+                }
+                let should_eval = {
+                    let state = owner.state.lock().unwrap();
+                    state.role.is_some()
+                        && !state.fold.turn_open()
+                        && !state.fold.pending_driving()
+                        && !state.fold.is_decided(end_seq)
+                        && state.fold.turn_end.map(|end| end.sequence) == Some(end_seq)
+                };
+                if should_eval {
+                    owner.evaluated(end_seq, turn_start, &end_data).await
+                } else {
+                    Ok(())
+                }
+            })
+        });
+    }
+
     /// Recovers pending evaluator conclusions and ended/failed evaluations that
     /// were not yet acted upon before a reload.
     fn recover_evaluations(self: &Arc<Self>) {
@@ -745,7 +800,7 @@ impl Owner {
         if let Some((result, body)) = fold::reply_conclusion(&text) {
             return self.report(&role, result_name(result), &body).await;
         }
-        if self.state.lock().unwrap().fold.turn_ends == 1 {
+        if self.state.lock().unwrap().fold.completed_turns == 1 {
             self.tree
                 .input(
                     self.branch_id.clone(),

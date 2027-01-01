@@ -105,7 +105,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   if (!inDetailPanel() && panes?.focused) return
   if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
-  if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open], details.session-menu[open], details.composer-popover[open], .history-search-popover") !== null) return
   if (outsideCard(event.target)) return
   if (busy.value || sent.value) return
   // A key means the keyboard drives the next choice; an earlier pointer press must not make it advance.

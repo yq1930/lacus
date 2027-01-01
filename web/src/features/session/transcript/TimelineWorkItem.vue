@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
-import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, LoaderCircle, Maximize2, MessageSquarePlus, Minimize2, Search, SquareTerminal, WrapText, Wrench, X } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, FileDiff, LoaderCircle, Maximize2, MessageSquarePlus, Minimize2, Search, SquareTerminal, WrapText, Wrench, X } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -166,6 +166,26 @@ async function moveToBackground(): Promise<void> {
 }
 
 const isError = computed(() => tool.value?.status === "error")
+const commandExitCode = computed<number | undefined>(() => {
+  const call = tool.value
+  if (call === undefined || call.category !== "command" || !isError.value || running.value) return undefined
+  const raw = stripAnsi(call.result?.text ?? "")
+  if (raw === "") return undefined
+  const anchored = [...raw.matchAll(/^Command exited with code (-?\d+)\b/gm)]
+  const fallback = anchored.length > 0
+    ? anchored
+    : [...raw.matchAll(/\b(?:exit(?:ed with)?\s+code|exit\s+status|returned\s+exit\s+code)\s*[:=]?\s*(-?\d+)\b/gi)]
+  const last = fallback.at(-1)
+  if (last === undefined) return undefined
+  const code = Number.parseInt(last[1]!, 10)
+  return Number.isFinite(code) && code !== 0 ? code : undefined
+})
+const canOpenChanges = computed(() => tool.value?.category === "edit" && !props.live && fileSession.value !== undefined)
+function openInChanges(): void {
+  const sessionId = fileSession.value
+  if (sessionId === undefined) return
+  panes.show(sessionId, "changes")
+}
 const commandCopyText = computed(() => {
   const call = tool.value
   if (call === undefined || display.value?.renderer !== "command") return undefined
@@ -629,6 +649,7 @@ async function copy(section: PanelSection): Promise<void> {
             <span class="timeline-work-stat" data-tone="success">+{{ stats.added }}</span>
             <span v-if="stats.removed" class="timeline-work-stat" data-tone="danger">−{{ stats.removed }}</span>
           </template>
+          <span v-if="commandExitCode !== undefined" class="ui-badge timeline-work-exit" data-size="sm" data-tone="danger" data-mono>{{ t("work.exitCode", { code: commandExitCode }) }}</span>
           <span v-if="durationLabel" class="timeline-work-duration">{{ durationLabel }}</span>
           <ChevronRight v-if="interactive" :size="14" class="timeline-work-chevron" :class="{ 'is-expanded': !live && expanded }" aria-hidden="true" />
         </button>
@@ -644,6 +665,9 @@ async function copy(section: PanelSection): Promise<void> {
         </button>
         <button v-if="fileTarget && !live" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openFile')" v-tooltip="t('work.openFile')" @click.stop="openFile">
           <ExternalLink :size="12" aria-hidden="true" />
+        </button>
+        <button v-if="canOpenChanges" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :aria-label="t('work.openInChanges')" v-tooltip="t('work.openInChanges')" @click.stop="openInChanges">
+          <FileDiff :size="12" aria-hidden="true" />
         </button>
         <button v-if="rerunCommand" type="button" class="ui-icon-button timeline-work-open" data-variant="ghost" data-size="xs" :disabled="sendingCommand" :aria-label="t('markdown.sendToTerminal')" v-tooltip="t('markdown.sendToTerminal')" @click.stop="sendToTerminal">
           <LoaderCircle v-if="sendingCommand" :size="12" class="is-spinning" aria-hidden="true" />

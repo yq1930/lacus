@@ -619,10 +619,15 @@ async function compactContext(): Promise<void> {
     const result = await chat.compact(sessionId)
     if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: result.status === "completed" ? "success" : "info", title: t(result.status === "completed" ? "context.compacted" : "context.compactSkipped") })
-    await readContext()
   } catch (cause) {
     if (unmounted || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("context.compactFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    return
+  }
+  try {
+    await readContext()
+  } catch {
+    // Compaction already succeeded; keep existing reading if usage refresh fails.
   }
 }
 

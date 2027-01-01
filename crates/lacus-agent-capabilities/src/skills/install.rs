@@ -3,7 +3,7 @@
 use super::SkillsError;
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -198,17 +198,12 @@ struct CopyBudget {
     files: usize,
 }
 
-/// Copies one Skill directory tree, refusing anything that is not a directory
-/// or a regular file.
-pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), SkillsError> {
-    copy_tree_at(from, to, 0, &mut CopyBudget::default())
-}
-
 fn copy_tree_at(
     from: &Path,
     to: &Path,
     depth: usize,
     budget: &mut CopyBudget,
+    buffer: &mut [u8],
 ) -> Result<(), SkillsError> {
     if depth > MAX_TREE_DEPTH {
         return Err(SkillsError::SelectionInvalid(format!(
@@ -229,8 +224,14 @@ fn copy_tree_at(
         let source = from.join(&name);
         let target = to.join(&name);
         let meta = std::fs::symlink_metadata(&source).map_err(|error| unusable(&source, error))?;
+        if meta.file_type().is_symlink() {
+            return Err(SkillsError::SelectionInvalid(format!(
+                "{}: a symbolic link is not installed",
+                source.display()
+            )));
+        }
         if meta.is_dir() {
-            copy_tree_at(&source, &target, depth + 1, budget)?;
+            copy_tree_at(&source, &target, depth + 1, budget, buffer)?;
         } else if meta.is_file() {
             let size = meta.len();
             if size > MAX_FILE_BYTES {
@@ -246,20 +247,80 @@ fn copy_tree_at(
                     source.display()
                 )));
             }
-            budget.bytes = budget.bytes.saturating_add(size);
-            if budget.bytes > MAX_TREE_BYTES {
+            if budget.bytes.saturating_add(size) > MAX_TREE_BYTES {
                 return Err(SkillsError::SelectionInvalid(format!(
                     "{}: the Skill exceeds {MAX_TREE_BYTES} bytes",
                     source.display()
                 )));
             }
-            std::fs::copy(&source, &target).map_err(|error| unusable(&target, error))?;
+            copy_regular_file(&source, &target, budget, buffer)?;
         } else {
             return Err(SkillsError::SelectionInvalid(format!(
                 "{}: only regular files are installed",
                 source.display()
             )));
         }
+    }
+    Ok(())
+}
+
+/// Copies a single regular file without following symlinks and enforces both
+/// per-file and whole-installation byte limits on actual bytes read.
+fn copy_regular_file(
+    source: &Path,
+    target: &Path,
+    budget: &mut CopyBudget,
+    buffer: &mut [u8],
+) -> Result<(), SkillsError> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut input = open.open(source).map_err(|error| unusable(source, error))?;
+    let meta = input.metadata().map_err(|error| unusable(source, error))?;
+    if !meta.is_file() {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{}: only regular files are installed",
+            source.display()
+        )));
+    }
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|error| unusable(target, error))?;
+    let mut total = 0u64;
+    loop {
+        let read = match input.read(buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(unusable(source, error)),
+        };
+        total = total.saturating_add(read as u64);
+        if total > MAX_FILE_BYTES {
+            return Err(SkillsError::SelectionInvalid(format!(
+                "{}: a file larger than {MAX_FILE_BYTES} bytes is not installed",
+                source.display()
+            )));
+        }
+        budget.bytes = budget.bytes.saturating_add(read as u64);
+        if budget.bytes > MAX_TREE_BYTES {
+            return Err(SkillsError::SelectionInvalid(format!(
+                "{}: the Skill exceeds {MAX_TREE_BYTES} bytes",
+                source.display()
+            )));
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| unusable(target, error))?;
+    }
+    #[cfg(unix)]
+    {
+        let _ = output.set_permissions(meta.permissions());
     }
     Ok(())
 }
@@ -292,12 +353,19 @@ pub(crate) fn place(
     skills: &[(PathBuf, String)],
     replace: bool,
 ) -> Result<Placed, SkillsError> {
+    if !valid_id(id) {
+        return Err(SkillsError::SelectionInvalid(format!(
+            "{id:?} is not an installation id"
+        )));
+    }
     let place = operation_dir.join("place");
     std::fs::create_dir_all(&place).map_err(|error| unusable(&place, error))?;
+    let mut budget = CopyBudget::default();
+    let mut buffer = vec![0u8; CHUNK_BYTES];
     for (from, path) in skills {
         let relative = selection_path(path)
             .ok_or_else(|| SkillsError::SelectionInvalid(format!("{path:?} is not relative")))?;
-        copy_tree(from, &place.join(relative))?;
+        copy_tree_at(from, &place.join(relative), 0, &mut budget, &mut buffer)?;
     }
     let dest = user_root.join(id);
     if let Some(parent) = user_root.parent() {

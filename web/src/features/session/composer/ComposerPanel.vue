@@ -12,6 +12,7 @@ import { copyText } from "../../../clipboard"
 import { soloWindow } from "../../../desktop"
 import { recentlyComposing, useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
+import { useAppearanceStore } from "../../../stores/appearance"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -159,6 +160,7 @@ const outputStyle = useOutputStyleCommand()
 const contextMenu = ref<InstanceType<typeof ComposerContextMenu>>()
 
 const models = useModelsStore()
+const appearance = useAppearanceStore()
 const chat = useChatStore()
 const sessions = useSessionsStore()
 const filesStore = useFilesStore()
@@ -1081,6 +1083,7 @@ const argDismissed = ref<string>()
 const argParsed = computed(() => (menuOpen.value || composing.value || dismissed.value ? undefined : parseCommandArgument(text.value)))
 watch(() => argParsed.value?.command, (cmd) => {
   if (argDismissed.value !== undefined && cmd !== argDismissed.value) argDismissed.value = undefined
+  if (cmd === "retry" && models.providers === undefined && models.available) void models.load()
 }, { flush: "sync" })
 const argOptions = computed<CommandArgOption[]>(() => {
   const parsed = argParsed.value
@@ -1135,6 +1138,36 @@ const argOptions = computed<CommandArgOption[]>(() => {
       description: style.name,
       immediate: true,
     }))
+  } else if (parsed.command === "retry" && props.sessionCommands?.retry !== undefined) {
+    const providerList = models.providers ?? []
+    const idCounts = new Map<string, number>()
+    for (const provider of providerList) {
+      for (const model of provider.models) {
+        idCounts.set(model.id, (idCounts.get(model.id) ?? 0) + 1)
+      }
+    }
+    const seen = new Set<string>()
+    for (const provider of providerList) {
+      for (const model of provider.models) {
+        const qualified = `${provider.providerId}/${model.id}`
+        if (seen.has(qualified)) continue
+        seen.add(qualified)
+        const value = (idCounts.get(model.id) ?? 0) > 1 ? qualified : model.id
+        options.push({
+          value,
+          label: model.name || model.id,
+          description: provider.name,
+          active: props.model?.providerId === provider.providerId && props.model?.modelId === model.id,
+          immediate: true,
+        })
+      }
+    }
+  } else if (parsed.command === "theme") {
+    options = [
+      { value: "system", label: "system", description: t("composer.commandArg.themeSystem"), active: appearance.theme === "system", immediate: true },
+      { value: "light", label: "light", description: t("composer.commandArg.themeLight"), active: appearance.theme === "light", immediate: true },
+      { value: "dark", label: "dark", description: t("composer.commandArg.themeDark"), active: appearance.theme === "dark", immediate: true },
+    ]
   }
   const query = parsed.query
   if (query === "") return options
@@ -1516,6 +1549,27 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     resize()
     if (styleWords === "") await openSettings("output-style", () => restoreCommand(target, "/output-style"))
     else if (!await outputStyle.choose(styleWords)) restoreCommand(target, message)
+    return
+  }
+  // `/theme <system|light|dark>` switches appearance inline without leaving the session; bare `/theme` opens Settings.
+  const themeWords = dismissed.value ? undefined : commandWords(message, "theme")
+  if (themeWords !== undefined) {
+    noteRecentCommand("theme")
+    text.value = ""
+    await nextTick()
+    resize()
+    if (themeWords === "") {
+      await openSettings("theme", () => restoreCommand(target, "/theme"))
+    } else {
+      const normalized = themeWords.toLowerCase()
+      if (normalized === "system" || normalized === "light" || normalized === "dark") {
+        appearance.theme = normalized
+        toast.push({ tone: "success", title: t("command.themeSet", { theme: normalized }) })
+      } else {
+        toast.push({ tone: "info", title: t("command.themeUnknown") })
+        restoreCommand(target, message)
+      }
+    }
     return
   }
   const draftKey = props.draftKey

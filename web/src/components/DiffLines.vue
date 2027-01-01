@@ -1097,8 +1097,11 @@ function showMoreLines(): void {
 function showAllLines(): void {
   renderLimit.value = totalVisibleUnits.value
 }
+function toggleChangesOnly(): void {
+  if (canFilterContext.value) changesOnly.value = !changesOnly.value
+}
 watch([() => props.lines, layout, renderLimit, changesOnly], observeHunks, { flush: "post" })
-defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload })
+defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, toggleWrap, toggleChangesOnly, activeHunkPayload })
 </script>
 
 <template>

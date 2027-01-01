@@ -9,6 +9,8 @@ export type DiffKeyboardHandlers = {
   onUnstage?: () => void
   onToggleReviewed?: () => void
   onToggleDiffMode?: () => void
+  onToggleWrap?: () => void
+  onToggleChangesOnly?: () => void
   onToggleFold?: () => void
   onOpen?: () => void
   onToggleHelp?: () => void
@@ -99,6 +101,18 @@ export function useDiffListKeyboard(handlers: DiffKeyboardHandlers): (event: Key
         if (handlers.onToggleDiffMode !== undefined) {
           event.preventDefault()
           handlers.onToggleDiffMode()
+        }
+        break
+      case "w":
+        if (handlers.onToggleWrap !== undefined) {
+          event.preventDefault()
+          handlers.onToggleWrap()
+        }
+        break
+      case "c":
+        if (handlers.onToggleChangesOnly !== undefined) {
+          event.preventDefault()
+          handlers.onToggleChangesOnly()
         }
         break
       case "o":

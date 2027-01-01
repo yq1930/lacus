@@ -366,6 +366,14 @@ struct McpAttempt {
     listener: Option<tokio::task::JoinHandle<()>>,
 }
 
+impl Drop for McpAttempt {
+    fn drop(&mut self) {
+        if let Some(listener) = self.listener.take() {
+            listener.abort();
+        }
+    }
+}
+
 /// What the local callback listener heard for `attempt_id`.
 struct McpCallback {
     attempt_id: String,
@@ -2807,9 +2815,7 @@ impl Worker {
 
     /// Forgets the sign-in, closing its listener.
     fn end_mcp_attempt(&mut self) {
-        if let Some(listener) = self.mcp_attempt.take().and_then(|attempt| attempt.listener) {
-            listener.abort();
-        }
+        self.mcp_attempt = None;
     }
 
     async fn mcp_callback(&mut self, callback: McpCallback) {

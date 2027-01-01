@@ -88,13 +88,13 @@ function ownsKeyboard(): boolean {
   const el = root.value
   if (el?.isConnected !== true) return false
   if (typeof document !== "undefined") {
-    if (document.querySelector("dialog[open]") !== null) return false
+    if (document.querySelector("dialog[open], details.composer-popover[open], details.session-menu[open], .history-search-popover") !== null) return false
     if (document.querySelector("[data-inline-interaction-prompt]") !== null) return false
   }
   const inDetail = el.closest(".detail-panel") !== null
   if (!inDetail && panes?.focused) return false
   const inSplit = el.closest(".split-region") !== null
-  if (ui?.splitSessionId !== undefined) {
+  if (ui?.visibleSplitSessionId !== undefined) {
     const activeSplit = ui.activePane === "split"
     if (inSplit !== activeSplit) return false
   }

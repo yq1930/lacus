@@ -60,8 +60,13 @@ export function modelsNamed(words: string, choices: readonly ModelChoice[]): Mod
   const plain = (text: string) => text.toLocaleLowerCase().replace(/\s+/gu, "")
   const wanted = plain(words)
   if (wanted === "") return []
+  const qualified = (choice: ModelChoice) => plain(`${choice.providerId}/${choice.modelId}`)
+  const exactQualified = choices.filter((choice) => qualified(choice) === wanted)
+  if (exactQualified.length > 0) return exactQualified
   const exact = choices.filter((choice) => plain(choice.name) === wanted || plain(choice.modelId) === wanted)
-  return exact.length > 0 ? exact : choices.filter((choice) => plain(choice.name).includes(wanted) || plain(choice.modelId).includes(wanted))
+  return exact.length > 0
+    ? exact
+    : choices.filter((choice) => plain(choice.name).includes(wanted) || plain(choice.modelId).includes(wanted) || qualified(choice).includes(wanted))
 }
 
 /** An edit under way while its row is off the list: its words, their file links, its pictures and its choice of files. */

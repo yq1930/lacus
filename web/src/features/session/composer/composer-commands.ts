@@ -13,7 +13,7 @@ export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
   branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
   "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
-  "output-style": "[style]", retry: "[model]",
+  "output-style": "[style]", retry: "[model]", theme: "[mode]",
 }
 
 /**
@@ -120,7 +120,7 @@ export type CommandArgOption = {
   immediate?: boolean
 }
 
-const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["effort", "tier", "goal", "loop", "output-style"])
+const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["effort", "tier", "goal", "loop", "output-style", "retry", "theme"])
 
 /** Parses `/<command> <partialArg>` when the command supports inline argument completion (single argument token only). */
 export function parseCommandArgument(text: string): { command: string; query: string } | undefined {

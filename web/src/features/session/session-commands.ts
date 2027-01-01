@@ -95,11 +95,19 @@ export function useSessionCommands(options: {
   }
 
   async function compact(): Promise<boolean> {
+    const id = sessionId()
     try {
-      const result = await chat.compact(sessionId())
+      const result = await chat.compact(id)
       if (result.status === "completed") {
         toast.push({ tone: "success", title: t("command.compacted") })
-        contextUsage.value = await chat.usage(sessionId())
+        if (sessionId() === id && view.value?.methods.includes("session.context.usage")) {
+          try {
+            const reading = await chat.usage(id)
+            if (sessionId() === id) contextUsage.value = reading
+          } catch {
+            // Compaction already succeeded; leave the last usage reading until the next refresh.
+          }
+        }
       }
       else toast.push({ tone: "info", title: t("command.compactSkipped"), description: result.reason })
       return true

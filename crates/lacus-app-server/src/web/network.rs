@@ -206,7 +206,11 @@ fn env_proxy(target_url: &Url, host: &str) -> Option<Url> {
 fn is_restricted_hostname(host: &str) -> bool {
     matches!(
         host,
-        "localhost" | "metadata.google.internal" | "metadata.goog" | "instance-data"
+        "localhost"
+            | "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
     ) || [".localhost", ".local", ".internal", ".home.arpa"]
         .iter()
         .any(|suffix| host.ends_with(suffix))
@@ -219,7 +223,7 @@ fn ambient_proxy_eligible(host: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return is_public_ip(ip);
     }
-    if is_restricted_hostname(host) || matches!(host, "test" | "local" | "invalid") {
+    if !host.contains('.') || is_restricted_hostname(host) || matches!(host, "test" | "local" | "invalid") {
         return false;
     }
     ![".test", ".invalid"]
@@ -1324,6 +1328,7 @@ async fn send_once(
 
 fn is_tunnel_hostname(host: &str) -> bool {
     !host.is_empty()
+        && host.contains('.')
         && !is_restricted_hostname(host)
         && host.parse::<IpAddr>().is_err()
         && domain(host).as_deref() == Some(host)

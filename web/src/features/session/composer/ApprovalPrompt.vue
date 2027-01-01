@@ -430,6 +430,10 @@ function onKeydown(event: KeyboardEvent): void {
   }
   const dialogOpen = typeof document !== "undefined" && document.querySelector("dialog[open]") !== null
   if (props.keyboard === false || pending.value || dialogOpen) return
+  if (
+    typeof document !== "undefined"
+    && document.querySelector("details.session-menu[open], details.composer-popover[open], .history-search-popover") !== null
+  ) return
   if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (!event.metaKey && !event.ctrlKey && !event.altKey) {
     const total = decisionIds.value.length

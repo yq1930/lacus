@@ -250,11 +250,20 @@ impl Transport<RoleClient> for StdioTransport {
                     {
                         Ok(Ok(status)) => {
                             #[cfg(unix)]
-                            kill_process_group(self.pid.take());
+                            let _ = self.pid.take();
                             format!("MCP server exited ({status})")
                         }
-                        Ok(Err(_)) => "MCP server exited; status unavailable".into(),
-                        Err(_) => "MCP server output closed while it is still running".into(),
+                        Ok(Err(_)) => {
+                            #[cfg(unix)]
+                            let _ = self.pid.take();
+                            "MCP server exited; status unavailable".into()
+                        }
+                        Err(_) => {
+                            #[cfg(unix)]
+                            kill_process_group(self.pid.take());
+                            let _ = self.child.start_kill();
+                            "MCP server output closed while it is still running".into()
+                        }
                     };
                 let status = if is_decode_error {
                     format!("MCP server emitted invalid JSON-RPC on stdout; {base_status}")
@@ -284,7 +293,7 @@ impl Transport<RoleClient> for StdioTransport {
         match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
             Ok(result) => {
                 #[cfg(unix)]
-                kill_process_group(self.pid.take());
+                let _ = self.pid.take();
                 result.map_err(|_| McpServerError::Cleanup)?;
             }
             Err(_) => {
@@ -312,11 +321,14 @@ impl Drop for StdioTransport {
 /// process (`npx`, `uvx`, a shell) cannot outlive the transport.
 #[cfg(unix)]
 fn kill_process_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
+    if let Some(pgid) = pid
+        .and_then(|p| libc::pid_t::try_from(p).ok())
+        .filter(|&p| p > 0)
+    {
         // SAFETY: `kill` with a negative pid signals the process group our
         // child leads; the group is ours and no memory is involved.
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
 }

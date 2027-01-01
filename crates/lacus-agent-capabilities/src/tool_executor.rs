@@ -273,7 +273,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                     &runtime.binding,
                                                     &batch.request_id,
                                                     call,
-                                                ) || call.name == "wait"
+                                                )
                                             })
                                             .collect();
                                         if count > 1
@@ -891,7 +891,6 @@ async fn concurrent_execution_wave(
                                 | "terminal"
                                 | "settings"
                                 | "tool_search"
-                                | "wait"
                         );
                         Some(Prepared::Read {
                             offset,

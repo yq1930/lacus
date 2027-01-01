@@ -569,7 +569,11 @@ impl McpAuth {
                 return Err(McpAuthError::Closed);
             }
         };
-        let mut locked = match self.store.lock(&CancellationToken::new()).await {
+        let mut locked = match self
+            .store
+            .lock_for_persist(std::time::Duration::from_secs(5))
+            .await
+        {
             Ok(locked) => locked,
             Err(error) => {
                 {
@@ -827,7 +831,7 @@ impl McpAuth {
                 let access = tokens.access_token.clone();
                 let mut locked = self
                     .store
-                    .lock(&CancellationToken::new())
+                    .lock_for_persist(std::time::Duration::from_secs(5))
                     .await
                     .map_err(|_| Refusal::Unavailable)?;
                 if TokenStamp::of(&locked.document, &key) != stamp {
@@ -851,7 +855,7 @@ impl McpAuth {
             Err(error @ (oauth::TokenError::Rejected | oauth::TokenError::InvalidClient)) => {
                 let mut locked = self
                     .store
-                    .lock(&CancellationToken::new())
+                    .lock_for_persist(std::time::Duration::from_secs(5))
                     .await
                     .map_err(|_| Refusal::Unavailable)?;
                 if TokenStamp::of(&locked.document, &key) == stamp {

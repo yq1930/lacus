@@ -26,10 +26,11 @@ const CLIENT_NAME: &str = "Lacus";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Every OAuth request: no redirects, no retries, the 30 s budget rmcp
-/// also uses.
+/// Base OAuth HTTP client builder: no redirects, no retries, no ambient proxy
+/// bypass, and the 30 s budget rmcp also uses.
 fn http_builder() -> reqwest_mcp::ClientBuilder {
     Http::builder()
+        .no_proxy()
         .redirect(reqwest_mcp::redirect::Policy::none())
         .retry(reqwest_mcp::retry::never())
         .connect_timeout(Duration::from_secs(15))
@@ -186,6 +187,12 @@ fn no_proxy_entry_matches(host: &str, raw: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
+    if let (Ok(host_ip), Ok(pattern_ip)) = (
+        host.parse::<std::net::IpAddr>(),
+        pattern.parse::<std::net::IpAddr>(),
+    ) {
+        return host_ip == pattern_ip;
+    }
     host == pattern || host.ends_with(&format!(".{pattern}"))
 }
 
@@ -200,17 +207,33 @@ fn no_proxy_matches(host: &str) -> bool {
     })
 }
 
-fn ambient_proxy_configured(url: &Url, host: &str) -> bool {
+fn parse_proxy_url(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains("://") {
+        return Url::parse(&format!("http://{trimmed}")).ok();
+    }
+    Url::parse(trimmed).ok()
+}
+
+fn ambient_loopback_proxy(url: &Url, host: &str) -> Option<Url> {
     if no_proxy_matches(host) {
-        return false;
+        return None;
     }
     let vars: &[&str] = match url.scheme() {
         "https" => &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"],
         "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
         _ => &[],
     };
-    vars.iter()
-        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+    let candidate = vars.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    })?;
+    let parsed = parse_proxy_url(&candidate)?;
+    loopback(&parsed).then_some(parsed)
 }
 
 enum TargetError {
@@ -220,7 +243,8 @@ enum TargetError {
 
 /// Validates an OAuth endpoint URL syntactically AND via DNS resolution,
 /// returning a client pinned to the validated public addresses (against DNS
-/// rebinding) when not routing through an ambient proxy or loopback dev target.
+/// rebinding). Only dotted public domains resolved to synthetic Fake-IP
+/// (`198.18.0.0/15`) may pass through an explicit loopback proxy.
 async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, TargetError> {
     if !trusted(url, local) {
         return Err(TargetError::Untrusted);
@@ -232,7 +256,6 @@ async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, Target
         return Ok(base.clone());
     };
     let port = url.port_or_known_default().unwrap_or(443);
-    let has_proxy = ambient_proxy_configured(url, host);
     let lookup =
         tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await;
     match lookup {
@@ -242,25 +265,27 @@ async fn pinned_http(base: &Http, url: &Url, local: bool) -> Result<Http, Target
                 return Err(TargetError::Unavailable);
             }
             if addrs.iter().all(|addr| is_benchmark_ip(addr.ip())) {
-                // Fake-IP DNS proxies (e.g. Clash/Surge/Mihomo in TUN or system-proxy mode)
-                // synthesize 198.18.0.0/15 locally for public domains. When an env proxy is
-                // active let the proxy resolve the hostname; otherwise pin the Fake-IP addrs
-                // so a subsequent request still cannot rebind to loopback/LAN/metadata.
-                return if has_proxy {
-                    Ok(base.clone())
-                } else {
-                    http_builder()
-                        .resolve_to_addrs(host, &addrs)
+                // Fake-IP DNS proxies (e.g. Clash/Surge/Mihomo on loopback)
+                // synthesize 198.18.0.0/15 locally for public domains. Only
+                // dotted hostnames with an explicit loopback proxy may route
+                // through that proxy; direct access to 198.18.0.0/15 is
+                // refused below by `restricted_ip`.
+                if host.contains('.')
+                    && let Some(proxy_url) = ambient_loopback_proxy(url, host)
+                {
+                    let proxy = reqwest_mcp::Proxy::all(proxy_url.as_str())
+                        .map_err(|_| TargetError::Unavailable)?;
+                    return http_builder()
+                        .proxy(proxy)
                         .build()
-                        .map_err(|_| TargetError::Unavailable)
-                };
+                        .map_err(|_| TargetError::Unavailable);
+                }
             }
             if addrs.iter().any(|addr| restricted_ip(addr.ip())) {
                 return Err(TargetError::Untrusted);
             }
-            // Pin resolved public addresses even when an ambient proxy is
-            // present so direct fallbacks cannot rebind, and never bypass local
-            // DNS validation on lookup errors.
+            // Pin resolved public addresses with `.no_proxy()` so ambient
+            // proxies cannot bypass DNS pinning via rebinding/split-horizon.
             http_builder()
                 .resolve_to_addrs(host, &addrs)
                 .build()

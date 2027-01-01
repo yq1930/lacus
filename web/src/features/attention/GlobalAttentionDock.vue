@@ -4,6 +4,7 @@ import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { ArrowUpRight, BellRing, Check, CheckCheck, CheckCircle2, ChevronDown, ChevronRight, FileText, HelpCircle, ShieldAlert, ShieldCheck, X } from "lucide-vue-next"
 import { MAIN_BRANCH } from "../../rpc/protocol"
+import { shortcutContext } from "../../app/shortcuts"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSecretMask } from "../../secret-mask"
 import { useChatStore } from "../../stores/chat"
@@ -29,11 +30,14 @@ const panes = usePanesStore()
 const toast = useToastStore()
 const shown = useSecretMask()
 const ime = useDialogImeGuard()
+const mac = shortcutContext().mac
 const titleId = useId()
 const dialog = ref<HTMLDialogElement>()
 const bodyEl = ref<HTMLElement>()
 const filter = ref<FilterKind>("all")
 const activeId = ref<string>()
+const revisingPlanId = ref<string>()
+const planFeedback = ref("")
 const busyIds = ref<Record<string, boolean>>({})
 const expandedDiffs = ref<Record<string, boolean>>({})
 const batchProgress = ref<{ done: number; total: number }>()
@@ -172,10 +176,25 @@ watch(() => filteredItems.value.map((item) => item.id), (ids) => {
   activeId.value = ids[0]
 }, { immediate: true })
 
+function onDialogClose(): void {
+  revisingPlanId.value = undefined
+  planFeedback.value = ""
+  ui.attentionDockOpen = false
+}
+
 function close(): void {
+  revisingPlanId.value = undefined
+  planFeedback.value = ""
   if (dialog.value?.open === true) dialog.value.close()
   ui.attentionDockOpen = false
 }
+
+watch(activeId, (next) => {
+  if (revisingPlanId.value !== undefined && revisingPlanId.value !== next) {
+    revisingPlanId.value = undefined
+    planFeedback.value = ""
+  }
+})
 
 watch(() => ui.attentionDockOpen, async (open) => {
   await nextTick()
@@ -199,7 +218,10 @@ onBeforeUnmount(() => {
 })
 
 function onCancel(event: Event): void {
-  ime.cancel(event, () => close())
+  ime.cancel(event, () => {
+    if (revisingPlanId.value !== undefined) cancelPlanRevision()
+    else close()
+  })
 }
 
 /** Fallback light-dismiss for browsers without native `closedby="any"` support (e.g. Safari/WKWebView). */
@@ -292,6 +314,56 @@ function approvePlan(item: Extract<AttentionItem, { kind: "plan" }>): void {
   }, t("attention.planApproved"))
 }
 
+function openPlanRevision(item: Extract<AttentionItem, { kind: "plan" }>): void {
+  activeId.value = item.id
+  if (revisingPlanId.value !== item.id) planFeedback.value = ""
+  revisingPlanId.value = item.id
+  void nextTick(() => {
+    dialog.value?.querySelector<HTMLInputElement>("[data-plan-revise-input]")?.focus()
+  })
+}
+
+function cancelPlanRevision(): void {
+  revisingPlanId.value = undefined
+  planFeedback.value = ""
+  bodyEl.value?.focus({ preventScroll: true })
+}
+
+function submitPlanRevision(item: Extract<AttentionItem, { kind: "plan" }>): void {
+  const feedback = planFeedback.value.trim()
+  if (feedback === "" || isBusy(item.id)) return
+  void runItemAction(item.id, async () => {
+    await chat.reviewPlan(item.sessionId, item.review, false, feedback)
+    if (!unmounted && revisingPlanId.value === item.id) {
+      revisingPlanId.value = undefined
+      planFeedback.value = ""
+    }
+  }, t("attention.planRevised"))
+}
+
+function onPlanFeedbackKeydown(event: KeyboardEvent, item: Extract<AttentionItem, { kind: "plan" }>): void {
+  if (ime.active(event)) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    cancelPlanRevision()
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (planFeedback.value.trim() !== "") {
+      event.preventDefault()
+      event.stopPropagation()
+      submitPlanRevision(item)
+    }
+  }
+}
+
 function inlineQuestion(item: Extract<AttentionItem, { kind: "question" }>) {
   const questions = item.question.questions
   if (questions.length !== 1) return undefined
@@ -341,16 +413,31 @@ const activeApprovalDiffToggleable = computed(() => {
   const diff = approvalDiff(current)
   return diff !== undefined && diff.total > DIFF_PREVIEW_LINES
 })
+const activeInlineQuestion = computed(() => {
+  const current = activeItem.value
+  return current?.kind === "question" ? inlineQuestion(current) : undefined
+})
 
 function onDialogKeydown(event: KeyboardEvent): void {
   if (ime.active(event)) {
     if (event.key === "Escape") event.stopPropagation()
     return
   }
-  if (event.metaKey || event.ctrlKey || event.altKey) return
   const target = event.target
   if (target instanceof HTMLElement && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return
   const current = activeItem.value
+  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.repeat && /^Digit[1-9]$/.test(event.code)) {
+    if (current?.kind === "question" && !isBusy(current.id)) {
+      const single = inlineQuestion(current)
+      const option = single?.options[Number(event.code.slice(5)) - 1]
+      if (single !== undefined && option !== undefined) {
+        event.preventDefault()
+        answerQuickOption(current, single.id, option.label)
+      }
+    }
+    return
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return
   const lowerKey = event.key.toLowerCase()
   if (event.key === "ArrowDown" || (!event.shiftKey && lowerKey === "j")) {
     event.preventDefault()
@@ -368,6 +455,17 @@ function onDialogKeydown(event: KeyboardEvent): void {
       event.preventDefault()
       filter.value = nextFilter
       return
+    }
+  }
+  if (!showFilters.value && !event.shiftKey && !event.repeat && /^[1-9]$/.test(event.key)) {
+    if (current?.kind === "question" && !isBusy(current.id)) {
+      const single = inlineQuestion(current)
+      const option = single?.options[Number(event.key) - 1]
+      if (single !== undefined && option !== undefined) {
+        event.preventDefault()
+        answerQuickOption(current, single.id, option.label)
+        return
+      }
     }
   }
   if (current === undefined) return
@@ -399,9 +497,14 @@ function onDialogKeydown(event: KeyboardEvent): void {
       event.preventDefault()
       toggleDiffExpand(current.id)
     }
-  } else if (current.kind === "plan" && !isBusy(current.id) && lowerKey === "y") {
-    event.preventDefault()
-    approvePlan(current)
+  } else if (current.kind === "plan" && !isBusy(current.id)) {
+    if (lowerKey === "y") {
+      event.preventDefault()
+      approvePlan(current)
+    } else if (lowerKey === "r") {
+      event.preventDefault()
+      openPlanRevision(current)
+    }
   } else if (current.kind === "question" && !isBusy(current.id) && lowerKey === "n") {
     event.preventDefault()
     declineQuestion(current)
@@ -419,7 +522,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
     @cancel="onCancel"
     @compositionstart="ime.onCompositionStart"
     @compositionend="ime.onCompositionEnd"
-    @close="ui.attentionDockOpen = false"
+    @close="onDialogClose"
     @pointerdown="onDialogPointerDown"
     @pointerup="onDialogPointerUp"
     @keydown="onDialogKeydown"
@@ -483,7 +586,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
           class="attention-card"
           :class="{ 'is-active': item.id === activeId, 'is-danger': item.kind === 'approval' && item.risk?.level === 'danger' }"
           :data-attention-id="item.id"
-          @mouseenter="activeId = item.id"
+          @mouseenter="revisingPlanId === undefined && (activeId = item.id)"
         >
           <div class="attention-card-head">
             <div class="attention-card-meta">
@@ -620,10 +723,35 @@ function onDialogKeydown(event: KeyboardEvent): void {
               <button type="button" class="ui-button" data-variant="primary" data-size="sm" :disabled="isBusy(item.id)" @click="approvePlan(item)">
                 <Check :size="14" aria-hidden="true" />{{ t("attention.approvePlan") }}<kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">Y</kbd>
               </button>
-              <button type="button" class="ui-button" data-variant="secondary" data-size="sm" @click="jumpTo(item)">
+              <button type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="isBusy(item.id)" :aria-expanded="revisingPlanId === item.id" @click="revisingPlanId === item.id ? cancelPlanRevision() : openPlanRevision(item)">
+                {{ t("attention.revisePlan") }}<kbd v-if="item.id === activeId" class="ui-kbd attention-btn-kbd" aria-hidden="true">R</kbd>
+              </button>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="jumpTo(item)">
                 {{ t("attention.openPlan") }}
               </button>
             </div>
+            <form v-if="revisingPlanId === item.id" class="attention-revise-form" @submit.prevent="submitPlanRevision(item)">
+              <input
+                v-model="planFeedback"
+                data-plan-revise-input
+                type="text"
+                class="ui-field attention-revise-input"
+                data-size="sm"
+                :placeholder="t('attention.planFeedbackPlaceholder')"
+                :aria-label="t('attention.planFeedbackPlaceholder')"
+                :disabled="isBusy(item.id)"
+                @keydown="onPlanFeedbackKeydown($event, item)"
+                @compositionstart="ime.onCompositionStart"
+                @compositionend="ime.onCompositionEnd"
+                @blur="ime.composing.value = false"
+              >
+              <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="isBusy(item.id) || planFeedback.trim() === ''">
+                {{ t("attention.sendRevision") }}
+              </button>
+              <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="isBusy(item.id)" @click="cancelPlanRevision">
+                {{ t("common.cancel") }}
+              </button>
+            </form>
           </template>
 
           <template v-else>
@@ -642,6 +770,7 @@ function onDialogKeydown(event: KeyboardEvent): void {
                   @click="answerQuickOption(item, single.id, option.label)"
                 >
                   <span class="attention-quick-option-label">{{ shown(option.label) }}</span>
+                  <kbd v-if="item.id === activeId && optIdx < 9" class="ui-kbd attention-btn-kbd" aria-hidden="true">{{ showFilters ? (mac ? "⌥" : "Alt+") : "" }}{{ optIdx + 1 }}</kbd>
                 </button>
               </div>
             </template>
@@ -664,6 +793,8 @@ function onDialogKeydown(event: KeyboardEvent): void {
         <span>{{ t("attention.keys.select") }} <kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd><kbd class="ui-kbd">J</kbd><kbd class="ui-kbd">K</kbd></span>
         <span v-if="activeItem">{{ t("attention.keys.open") }} <kbd class="ui-kbd">↵</kbd></span>
         <span v-if="(activeItem?.kind === 'approval' && !activeItem.isMember && activeItem.risk?.level !== 'danger') || activeItem?.kind === 'plan'">{{ t("attention.keys.allow") }} <kbd class="ui-kbd">Y</kbd></span>
+        <span v-if="activeItem?.kind === 'plan'">{{ t("attention.keys.revise") }} <kbd class="ui-kbd">R</kbd></span>
+        <span v-if="activeInlineQuestion">{{ t("attention.keys.pickOption") }} <kbd class="ui-kbd">{{ showFilters ? (mac ? "⌥" : "Alt+") : "" }}{{ activeInlineQuestion.options.length === 1 ? "1" : `1–${Math.min(9, activeInlineQuestion.options.length)}` }}</kbd></span>
         <span v-if="activeItem?.kind === 'approval' && !activeItem.isMember && activeItem.canSessionGrant && activeItem.risk?.level !== 'danger'">{{ t("attention.keys.session") }} <kbd class="ui-kbd">S</kbd></span>
         <span v-if="(activeItem?.kind === 'approval' && !activeItem.isMember) || activeItem?.kind === 'question'">{{ t("attention.keys.deny") }} <kbd class="ui-kbd">N</kbd></span>
         <span v-if="activeApprovalDiffToggleable">{{ t("attention.keys.diff") }} <kbd class="ui-kbd">D</kbd></span>
@@ -718,6 +849,8 @@ function onDialogKeydown(event: KeyboardEvent): void {
 .attention-quick-option { max-width: 100%; }
 .attention-quick-option-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .attention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: 2px; }
+.attention-revise-form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin-top: 2px; }
+.attention-revise-input { flex: 1 1 160px; min-width: 160px; }
 .attention-btn-kbd { margin-left: 4px; opacity: 0.8; }
 .attention-actions .ui-button[data-variant="primary"] .attention-btn-kbd { border-color: color-mix(in oklab, currentColor 35%, transparent); background: color-mix(in oklab, currentColor 14%, transparent); color: inherit; }
 .attention-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding-top: var(--space-2); margin-top: var(--space-2); border-top: 1px solid var(--border); color: var(--muted-foreground); font-size: var(--text-xs); }

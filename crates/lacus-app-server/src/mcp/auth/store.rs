@@ -230,6 +230,19 @@ impl Store {
             home: &self.home,
         })
     }
+
+    /// Acquires the lock for persisting a completed token exchange or refresh,
+    /// bounding lock contention so shutdown/reload cannot hang indefinitely.
+    pub async fn lock_for_persist(&self, timeout: Duration) -> Result<Locked<'_>, McpAuthError> {
+        let cancel = CancellationToken::new();
+        match tokio::time::timeout(timeout, self.lock(&cancel)).await {
+            Ok(result) => result,
+            Err(_) => {
+                cancel.cancel();
+                Err(McpAuthError::Unavailable)
+            }
+        }
+    }
 }
 
 /// An unknown version or an unreadable document is never overwritten.

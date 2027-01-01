@@ -335,6 +335,8 @@ pub struct Fold {
     pub failed: HashSet<String>,
     /// Turn ends in this branch's local events.
     pub turn_ends: usize,
+    /// Completed turns in this branch's local events (excludes failed/cancelled turns).
+    pub completed_turns: usize,
     /// Error text of the latest failed turn, if any.
     last_turn_error: Option<String>,
     /// Number of automatic transient-failure recovery continuations issued
@@ -694,6 +696,7 @@ impl Fold {
                 self.last_turn_error = error.clone();
                 if *status == TurnStatus::Completed {
                     self.transient_retries = 0;
+                    self.completed_turns += 1;
                 }
                 self.turn_ends += 1;
             }

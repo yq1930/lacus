@@ -8,6 +8,7 @@ use tokio::process::Command;
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// `[a-z0-9_-]{1,64}`, not `builtin` or `default`.
 pub fn check_id(id: &str) -> Result<(), PluginError> {
@@ -554,17 +555,65 @@ fn git(hooks: &Path) -> Command {
     command
 }
 
-async fn run(mut command: Command, timeout: Duration) -> Result<String, PluginError> {
-    let output = tokio::time::timeout(timeout, command.output())
-        .await
-        .map_err(|_| acquire_failed("git command timed out"))?
-        .map_err(acquire_failed)?;
-    if !output.status.success() {
-        return Err(acquire_failed(
-            String::from_utf8_lossy(&output.stderr).trim(),
-        ));
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&buf[..n.min(remaining)]);
+        }
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(out)
+}
+
+async fn run(mut command: Command, timeout: Duration) -> Result<String, PluginError> {
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(acquire_failed)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| acquire_failed("missing git stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| acquire_failed("missing git stderr pipe"))?;
+    let result = tokio::time::timeout(timeout, async {
+        let (status, out, err) = tokio::try_join!(
+            child.wait(),
+            read_pipe_bounded(stdout, MAX_GIT_OUTPUT_BYTES),
+            read_pipe_bounded(stderr, MAX_GIT_OUTPUT_BYTES),
+        )?;
+        Ok::<_, std::io::Error>((status, out, err))
+    })
+    .await;
+    let (status, out, err) = match result {
+        Ok(Ok(done)) => done,
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(acquire_failed(error));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(acquire_failed("git command timed out"));
+        }
+    };
+    if !status.success() {
+        return Err(acquire_failed(String::from_utf8_lossy(&err).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 /// Clones `url` at `reference` into `staging` and returns the commit. The

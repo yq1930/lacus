@@ -16,6 +16,7 @@ import DiffLines from "../../../components/DiffLines.vue"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import { parseGitDiff, type GitChangedFile, type GitChanges, type GitDiff } from "../../../rpc/git"
+import { fencedBlock } from "../../session/composer/composer-commands"
 import type { DiffLine } from "../../session/transcript/tool-display"
 import FileContextMenu from "../files/FileContextMenu.vue"
 import { fileLanguage } from "../files/file-language"
@@ -393,7 +394,7 @@ function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | 
 
 function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
   const base = tree.value?.root
-  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(hunkFilePatch(row.file, hunk))}\n\`\`\``)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askHunkPrompt")}\n\n${fencedBlock(clipPromptDiff(hunkFilePatch(row.file, hunk)), "diff")}`)
 }
 
 function askAiReviewTurn(file: { path: string; edits: readonly FileEdit[] }): void {
@@ -403,7 +404,7 @@ function askAiReviewTurn(file: { path: string; edits: readonly FileEdit[] }): vo
     return
   }
   const patch = `${unifiedHeader(file.path)}${body}`
-  ui.requestComposerInsert(props.sessionId, `${mentionFor(file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(patch)}\n\`\`\``)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(patch), "diff")}`)
 }
 
 async function askAiReviewTree(row: TreeRow, staged: boolean): Promise<void> {
@@ -426,7 +427,7 @@ async function askAiReviewTree(row: TreeRow, staged: boolean): Promise<void> {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
   }
-  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(text)}\n\`\`\``)
+  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(text), "diff")}`)
 }
 
 async function applyHunk(row: TreeRow, mode: "stage" | "unstage", hunk: { header: string; patch: string }): Promise<void> {
@@ -904,6 +905,8 @@ const onPanelKeydown = useDiffListKeyboard({
   onUnstage: () => stageSelectedChange(false),
   onToggleReviewed: toggleSelectedReviewedChange,
   onToggleDiffMode: () => activeDiffViewer()?.toggleMode(),
+  onToggleWrap: () => activeDiffViewer()?.toggleWrap(),
+  onToggleChangesOnly: () => activeDiffViewer()?.toggleChangesOnly(),
   onToggleFold: toggleSelectedChangeFold,
   onOpen: openSelectedChange,
   onToggleHelp: () => { shortcutsOpen.value = !shortcutsOpen.value },
@@ -1109,11 +1112,17 @@ function noteByKey(key: string): ReviewNote | undefined {
 }
 
 function marked(edit: FileEdit): Set<number> {
-  return new Set(edit.lines.flatMap((_, index) => noteByKey(noteKey(edit, index)) ? [index] : []))
+  return new Set(edit.lines.flatMap((_, index) => {
+    const key = noteKey(edit, index)
+    return noteByKey(key) || drafting.value?.key === key ? [index] : []
+  }))
 }
 
 function treeMarked(rowKey: string, lines: readonly DiffLine[]): Set<number> {
-  return new Set(lines.flatMap((_, index) => noteByKey(treeNoteKey(rowKey, index)) ? [index] : []))
+  return new Set(lines.flatMap((_, index) => {
+    const key = treeNoteKey(rowKey, index)
+    return noteByKey(key) || drafting.value?.key === key ? [index] : []
+  }))
 }
 
 function pick(file: string, key: string, lines: readonly DiffLine[], index: number): void {
@@ -1325,6 +1334,8 @@ function toggleShortcutLegend(): void {
               <div v-if="mode === 'tree'"><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
               <div><dt><kbd class="ui-kbd">v</kbd></dt><dd>{{ t("diff.legendReview") }}</dd></div>
               <div><dt><kbd class="ui-kbd">d</kbd></dt><dd>{{ t("diff.legendMode") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">w</kbd></dt><dd>{{ t("diff.legendWrap") }}</dd></div>
+              <div><dt><kbd class="ui-kbd">c</kbd></dt><dd>{{ t("diff.legendChangesOnly") }}</dd></div>
               <div><dt><kbd class="ui-kbd">o</kbd></dt><dd>{{ t("diff.legendOpen") }}</dd></div>
               <div><dt><kbd class="ui-kbd">↵</kbd></dt><dd>{{ t("diff.legendToggle") }}</dd></div>
             </dl>

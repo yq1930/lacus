@@ -1457,6 +1457,7 @@ struct BranchFold {
     active_goal_evaluators: HashSet<String>,
     budget_active: bool,
     incomplete_todos: Vec<String>,
+    todo_verify_checks: Vec<String>,
     gate_follow_ups: u8,
     critic_follow_ups: u8,
     last_critic_seq: u64,
@@ -1529,6 +1530,7 @@ impl BranchFold {
             active_goal_evaluators: HashSet::new(),
             budget_active: false,
             incomplete_todos: Vec::new(),
+            todo_verify_checks: Vec::new(),
             gate_follow_ups: 0,
             critic_follow_ups: 0,
             last_critic_seq: 0,
@@ -1612,6 +1614,9 @@ impl BranchFold {
                         .entry(eco)
                         .or_insert((0, 0));
                     *slot = (*slot).max(event_pos);
+                } else {
+                    self.turn.task_last_unscoped_edit_pos =
+                        self.turn.task_last_unscoped_edit_pos.max(event_pos);
                 }
                 if is_test_file_path(&norm) {
                     self.turn.task_edited_test_file = true;
@@ -1701,8 +1706,21 @@ impl BranchFold {
         let ecosystems = coverage.ecosystems();
         let covered_ecos = coverage.fully_covered_ecosystems(&self.turn.task_code_files);
         let partial_single_file = covered_ecos.is_empty() && !ecosystems.is_empty();
-        let requires_test_run =
-            self.turn.task_last_failed_was_test || self.turn.task_edited_test_file;
+        let is_test_run = matches!(tier, Some(VerifyTier::TestRun));
+        let required_ecos_snapshot = self.turn.task_test_required_ecosystems.clone();
+        let last_failed_was_test = self.turn.task_last_failed_was_test;
+        let all_needs_test = required_ecos_snapshot.contains(&VerifyEcosystem::All);
+        let eco_is_test_for = |eco: VerifyEcosystem| -> bool {
+            coverage.tier_for(eco) == Some(VerifyTier::TestRun)
+                || (coverage.is_empty() && is_test_run)
+        };
+        let eco_needs_test_for = |eco: VerifyEcosystem| -> bool {
+            if eco == VerifyEcosystem::All {
+                !required_ecos_snapshot.is_empty() || last_failed_was_test
+            } else {
+                all_needs_test || required_ecos_snapshot.contains(&eco)
+            }
+        };
         let covers_relevant_eco = self.turn.task_last_edit_pos_by_eco.is_empty()
             || covered_ecos.contains(&VerifyEcosystem::All)
             || covered_ecos.iter().any(|eco| {
@@ -1710,16 +1728,16 @@ impl BranchFold {
                     || self.turn.task_failed_ecosystems.contains(eco)
                     || self.turn.task_test_required_ecosystems.contains(eco)
             });
+        let any_covered_eco_satisfies = covered_ecos
+            .iter()
+            .any(|&eco| eco_is_test_for(eco) || !eco_needs_test_for(eco));
         let satisfies_gate = !zero_test
             && !hides_failure
             && !modified_code_on_disk
             && !partial_single_file
             && covers_relevant_eco
-            && match tier {
-                Some(VerifyTier::TestRun) => true,
-                Some(VerifyTier::BehavioralProbe | VerifyTier::BuildOrLint) => !requires_test_run,
-                None => false,
-            };
+            && tier.is_some()
+            && any_covered_eco_satisfies;
         let after_last_edit = !modified_code_on_disk
             && verify_pos.0 > 0
             && verify_pos > self.turn.task_last_edit_pos;
@@ -1732,19 +1750,14 @@ impl BranchFold {
             }
         }
         if satisfies_gate && after_last_edit {
-            self.turn.task_last_passing_verify_pos =
-                self.turn.task_last_passing_verify_pos.max(verify_pos);
-            let is_test_run = matches!(tier, Some(VerifyTier::TestRun));
+            let mut any_eco_ran_test = false;
             for &eco in &covered_ecos {
-                let eco_needs_test = if eco == VerifyEcosystem::All {
-                    !self.turn.task_test_required_ecosystems.is_empty()
-                } else {
-                    self.turn
-                        .task_test_required_ecosystems
-                        .contains(&VerifyEcosystem::All)
-                        || self.turn.task_test_required_ecosystems.contains(&eco)
-                };
-                if is_test_run || !eco_needs_test {
+                let eco_is_test = eco_is_test_for(eco);
+                let eco_needs_test = eco_needs_test_for(eco);
+                if eco_is_test {
+                    any_eco_ran_test = true;
+                }
+                if eco_is_test || !eco_needs_test {
                     let slot = self
                         .turn
                         .task_last_passing_verify_pos_by_eco
@@ -1752,7 +1765,7 @@ impl BranchFold {
                         .or_insert((0, 0));
                     *slot = (*slot).max(verify_pos);
                 }
-                if is_test_run {
+                if eco_is_test {
                     if eco == VerifyEcosystem::All {
                         self.turn.task_test_required_ecosystems.clear();
                         self.turn.task_failed_ecosystems.clear();
@@ -1768,6 +1781,15 @@ impl BranchFold {
                     }
                 }
             }
+            if self.turn.task_test_required_ecosystems.is_empty() {
+                self.turn.task_edited_test_file = false;
+            }
+            if self.turn.task_test_required_ecosystems.is_empty()
+                && (!self.turn.task_last_failed_was_test || any_eco_ran_test)
+            {
+                self.turn.task_last_passing_verify_pos =
+                    self.turn.task_last_passing_verify_pos.max(verify_pos);
+            }
             if self.turn.task_failed_ecosystems.is_empty()
                 && self.turn.task_test_required_ecosystems.is_empty()
             {
@@ -1776,7 +1798,7 @@ impl BranchFold {
             if self.turn.task_failed_ecosystems.is_empty() {
                 self.turn.consecutive_build_failures = 0;
             }
-            if is_test_run {
+            if any_eco_ran_test {
                 if self.turn.task_test_required_ecosystems.is_empty() {
                     self.turn.consecutive_test_failures = 0;
                     self.turn.task_last_failed_was_test = false;
@@ -1796,6 +1818,9 @@ impl BranchFold {
             self.turn.task_unresolved_diagnostics.retain(|path, _| {
                 !coverage.clears_diagnostic(path)
             });
+            self.turn.consecutive_diag_edits.retain(|path, _| {
+                !coverage.clears_diagnostic(path)
+            });
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
@@ -1806,16 +1831,8 @@ impl BranchFold {
         {
             // A passing build/lint clears build failures and matching diagnostics
             // for non-test-required ecosystems without masking persistent test failures.
-            let all_needs_test = self
-                .turn
-                .task_test_required_ecosystems
-                .contains(&VerifyEcosystem::All);
             for &eco in &covered_ecos {
-                let eco_needs_test = if eco == VerifyEcosystem::All {
-                    !self.turn.task_test_required_ecosystems.is_empty()
-                } else {
-                    all_needs_test || self.turn.task_test_required_ecosystems.contains(&eco)
-                };
+                let eco_needs_test = eco_needs_test_for(eco);
                 if !eco_needs_test {
                     let slot = self
                         .turn
@@ -1838,6 +1855,9 @@ impl BranchFold {
                 .consecutive_build_failures
                 .max(self.turn.consecutive_test_failures);
             self.turn.task_unresolved_diagnostics.retain(|path, _| {
+                !coverage.clears_diagnostic(path)
+            });
+            self.turn.consecutive_diag_edits.retain(|path, _| {
                 !coverage.clears_diagnostic(path)
             });
             if self.turn.consecutive_exec_failures == 0 {
@@ -1929,7 +1949,9 @@ struct TurnTelemetry {
     task_file_diffs: BTreeMap<String, FileDiffLog>,
     task_exec_history: VecDeque<String>,
     task_unresolved_diagnostics: HashMap<String, String>,
+    consecutive_diag_edits: HashMap<String, u8>,
     task_last_edit_pos: (u64, usize),
+    task_last_unscoped_edit_pos: (u64, usize),
     task_last_passing_verify_pos: (u64, usize),
     task_last_edit_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
     task_last_passing_verify_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
@@ -1947,6 +1969,54 @@ struct TurnTelemetry {
     consecutive_exec_failures: u8,
     recent_failure_logs: VecDeque<String>,
     introduced_stubs: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl TurnTelemetry {
+    fn max_diag_edit_streak(&self) -> u8 {
+        self.consecutive_diag_edits
+            .iter()
+            .filter(|(path, _)| self.task_unresolved_diagnostics.contains_key(*path))
+            .map(|(_, &count)| count)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn escalation_fingerprint(&self, include_single_exec_failure: bool) -> Option<String> {
+        let exec_ready = if include_single_exec_failure {
+            self.consecutive_exec_failures >= 1
+        } else {
+            self.consecutive_exec_failures >= 2
+        };
+        if exec_ready
+            && let Some(raw) = self.task_last_exec_failed.as_deref()
+        {
+            return Some(format!(
+                "exec:{}:{}:{}",
+                self.task_last_edit_pos.0,
+                self.task_last_edit_pos.1,
+                normalize_failure_fingerprint(raw)
+            ));
+        }
+        let mut best_diag: Option<(&String, u8, &String)> = None;
+        for (path, &count) in &self.consecutive_diag_edits {
+            if count >= 3
+                && let Some(diag) = self.task_unresolved_diagnostics.get(path)
+                && best_diag.is_none_or(|(best_p, best_c, _)| {
+                    count > best_c || (count == best_c && path < best_p)
+                })
+            {
+                best_diag = Some((path, count, diag));
+            }
+        }
+        best_diag.map(|(path, _, diag)| {
+            format!(
+                "diag:{path}:{}:{}:{}",
+                self.task_last_edit_pos.0,
+                self.task_last_edit_pos.1,
+                normalize_failure_fingerprint(diag)
+            )
+        })
+    }
 }
 
 struct TurnAuditSnapshot {
@@ -1973,8 +2043,11 @@ struct TurnAuditSnapshot {
     task_last_passing_verify_exec_seq: u64,
     task_last_non_verify_exec_seq: u64,
     consecutive_exec_failures: u8,
+    max_diag_edit_streak: u8,
     last_exec_failed: Option<String>,
+    escalation_fingerprint: Option<String>,
     incomplete_todos: Vec<String>,
+    todo_verify_checks: Vec<String>,
     total_tool_calls: usize,
     task_total_tool_calls: usize,
     turn_is_repeat_run: bool,
@@ -2061,11 +2134,13 @@ impl BranchFold {
                         }
                     } else if key.as_deref() == Some("todo:list") {
                         self.todo_updated_seq = event.sequence;
-                        self.incomplete_todos = if *retire {
-                            Vec::new()
+                        if *retire {
+                            self.incomplete_todos.clear();
+                            self.todo_verify_checks.clear();
                         } else {
-                            parse_incomplete_todos(text)
-                        };
+                            self.incomplete_todos = parse_incomplete_todos(text);
+                            self.todo_verify_checks = parse_todo_verify_checks(text);
+                        }
                     } else if text.contains("<lacus-agent-report") {
                         self.ingest_agent_report(text, event.sequence);
                     } else if text.starts_with("<lacus-repeat") && text.contains("kind=\"run\"") {
@@ -2272,7 +2347,10 @@ impl BranchFold {
                     let task_exec_history = std::mem::take(&mut self.turn.task_exec_history);
                     let task_unresolved_diagnostics =
                         std::mem::take(&mut self.turn.task_unresolved_diagnostics);
+                    let consecutive_diag_edits =
+                        std::mem::take(&mut self.turn.consecutive_diag_edits);
                     let task_last_edit_pos = self.turn.task_last_edit_pos;
+                    let task_last_unscoped_edit_pos = self.turn.task_last_unscoped_edit_pos;
                     let task_last_edit_pos_by_eco =
                         std::mem::take(&mut self.turn.task_last_edit_pos_by_eco);
                     let task_last_passing_verify_pos =
@@ -2304,7 +2382,9 @@ impl BranchFold {
                         task_file_diffs,
                         task_exec_history,
                         task_unresolved_diagnostics,
+                        consecutive_diag_edits,
                         task_last_edit_pos,
+                        task_last_unscoped_edit_pos,
                         task_last_edit_pos_by_eco,
                         task_last_passing_verify_pos,
                         task_last_passing_verify_pos_by_eco,
@@ -2388,6 +2468,9 @@ impl BranchFold {
                                         .entry(eco)
                                         .or_insert((0, 0));
                                     *slot = (*slot).max(item_pos);
+                                } else {
+                                    self.turn.task_last_unscoped_edit_pos =
+                                        self.turn.task_last_unscoped_edit_pos.max(item_pos);
                                 }
                                 self.turn.last_exec_satisfied_verify = false;
                                 if is_executable_code_path(&path) {
@@ -2405,8 +2488,15 @@ impl BranchFold {
                                 self.turn
                                     .task_unresolved_diagnostics
                                     .insert(path.clone(), diag);
+                                let streak = self
+                                    .turn
+                                    .consecutive_diag_edits
+                                    .entry(path.clone())
+                                    .or_insert(0);
+                                *streak = streak.saturating_add(1);
                             } else {
                                 self.turn.task_unresolved_diagnostics.remove(&path);
+                                self.turn.consecutive_diag_edits.remove(&path);
                             }
                             let structured_diff = item
                                 .result
@@ -2733,6 +2823,9 @@ impl BranchFold {
                         .entry(eco)
                         .or_insert((0, 0));
                     *slot = (*slot).max(pos);
+                } else {
+                    self.turn.task_last_unscoped_edit_pos =
+                        self.turn.task_last_unscoped_edit_pos.max(pos);
                 }
                 self.turn.last_exec_satisfied_verify = false;
                 if is_executable_code_path(&norm) {
@@ -2798,7 +2891,11 @@ impl BranchFold {
         }
     }
 
-    fn build_snapshot(&self, trigger_seq: u64) -> Option<TurnAuditSnapshot> {
+    fn build_snapshot(
+        &self,
+        trigger_seq: u64,
+        include_single_exec_failure: bool,
+    ) -> Option<TurnAuditSnapshot> {
         let latest_prompt = if self.is_member {
             self.latest_operator_prompt()
                 .map(str::trim)
@@ -2832,9 +2929,14 @@ impl BranchFold {
                     .unwrap_or((0, 0));
                 eco_pass.max(all_pass) < edit_pos
             });
+        let unscoped_unverified = self.turn.task_last_unscoped_edit_pos > (0, 0)
+            && self.turn.task_last_passing_verify_pos < self.turn.task_last_unscoped_edit_pos;
         let needs_post_edit_verification = !self.turn.task_code_files.is_empty()
-            && (self.turn.task_last_passing_verify_pos < self.turn.task_last_edit_pos
-                || eco_unverified);
+            && (eco_unverified
+                || unscoped_unverified
+                || !self.turn.task_test_required_ecosystems.is_empty()
+                || (self.turn.task_last_edit_pos_by_eco.is_empty()
+                    && self.turn.task_last_passing_verify_pos < self.turn.task_last_edit_pos));
         let running_verify_bg_cmds: Vec<String> = self
             .pending_bg_execs
             .values()
@@ -2859,7 +2961,8 @@ impl BranchFold {
         // Preserve active incomplete todos across short mid-task operator
         // nudges/clarifications when the current turn is still editing the same
         // task rather than discarding them whenever `operator_input_seq` rises.
-        let keep_todos_across_nudge = !self.incomplete_todos.is_empty()
+        let keep_todos_across_nudge = (!self.incomplete_todos.is_empty()
+            || !self.todo_verify_checks.is_empty())
             && (self.todo_updated_seq >= self.operator_input_seq
                 || (latest_prompt.chars().count() <= 160 && !self.turn.task_code_files.is_empty()));
         let active_todos = if keep_todos_across_nudge {
@@ -2867,6 +2970,13 @@ impl BranchFold {
         } else {
             Vec::new()
         };
+        let active_todo_verify_checks = if keep_todos_across_nudge {
+            self.todo_verify_checks.clone()
+        } else {
+            Vec::new()
+        };
+        let max_diag_edit_streak = self.turn.max_diag_edit_streak();
+        let escalation_fingerprint = self.turn.escalation_fingerprint(include_single_exec_failure);
         let post_critic_edit =
             self.last_critic_seq > 0 && self.turn.task_last_edit_pos.0 > self.last_critic_seq;
         Some(TurnAuditSnapshot {
@@ -2896,15 +3006,19 @@ impl BranchFold {
             introduced_stubs,
             running_verify_bg_cmds,
             needs_post_edit_verification,
-            needs_test_run: self.turn.task_last_failed_was_test || self.turn.task_edited_test_file,
+            needs_test_run: !self.turn.task_test_required_ecosystems.is_empty()
+                || self.turn.task_last_failed_was_test,
             task_had_passing_test_run: self.turn.task_had_passing_test_run,
             task_had_exec_or_external_mutation: self.turn.task_had_exec_or_external_mutation,
             last_exec_satisfied_verify: self.turn.last_exec_satisfied_verify,
             task_last_passing_verify_exec_seq: self.turn.task_last_passing_verify_pos.0,
             task_last_non_verify_exec_seq: self.turn.task_last_non_verify_exec_seq,
             consecutive_exec_failures: self.turn.consecutive_exec_failures,
+            max_diag_edit_streak,
             last_exec_failed: self.turn.task_last_exec_failed.clone(),
+            escalation_fingerprint,
             incomplete_todos: active_todos,
+            todo_verify_checks: active_todo_verify_checks,
             total_tool_calls: self.turn.total_tool_calls,
             task_total_tool_calls: self.turn.task_total_tool_calls,
             turn_is_repeat_run: self.turn.turn_is_repeat_run,
@@ -2928,22 +3042,26 @@ impl BranchFold {
         if !matches!(event.kind, EventKind::ToolResult(_) | EventKind::ExecEnded(_)) {
             return None;
         }
+        let exec_stuck = self.turn.consecutive_exec_failures >= 2
+            && self.turn.task_last_exec_failed.is_some();
+        let diag_stuck = self.turn.max_diag_edit_streak() >= 3
+            && !self.turn.task_unresolved_diagnostics.is_empty();
         if !self.turn.active
             || self.turn.task_code_files.is_empty()
             || self.active_audit.is_some()
             || self.escalation_follow_ups >= 2
-            || self.turn.consecutive_exec_failures < 2
+            || (!exec_stuck && !diag_stuck)
             || !self.active_goal_evaluators.is_empty()
         {
             return None;
         }
-        let fingerprint = self.turn.task_last_exec_failed.clone()?;
+        let fingerprint = self.turn.escalation_fingerprint(false)?;
         if self.last_escalation_fingerprint.as_deref() == Some(fingerprint.as_str())
             || self.last_mid_turn_attempt_fingerprint.as_deref() == Some(fingerprint.as_str())
         {
             return None;
         }
-        self.build_snapshot(event.sequence)
+        self.build_snapshot(event.sequence, false)
     }
 
     fn on_event_decision(&self, event: &AgentEvent) -> Option<TurnAuditSnapshot> {
@@ -2963,7 +3081,7 @@ impl BranchFold {
         {
             return None;
         }
-        self.build_snapshot(event.sequence)
+        self.build_snapshot(event.sequence, self.gate_follow_ups >= 1)
     }
 }
 
@@ -2977,10 +3095,13 @@ impl BranchOwner {
 
     fn mid_turn_still_stuck(&self, turn_start_seq: u64, trigger_seq: u64) -> bool {
         let state = self.state.lock().unwrap();
+        let exec_stuck = state.turn.consecutive_exec_failures > 0
+            && state.turn.task_last_exec_failed.is_some();
+        let diag_stuck = state.turn.max_diag_edit_streak() >= 3
+            && !state.turn.task_unresolved_diagnostics.is_empty();
         state.turn.active
             && state.turn_start_seq == turn_start_seq
-            && state.turn.consecutive_exec_failures > 0
-            && state.turn.task_last_exec_failed.is_some()
+            && (exec_stuck || diag_stuck)
             && !state.moved_on(turn_start_seq, trigger_seq)
     }
 
@@ -3078,9 +3199,16 @@ impl BranchOwner {
                     }),
                 );
                 let plan = clip_chars(outcome.text.trim(), 3_200);
+                let trigger_desc = if snapshot.consecutive_exec_failures >= 2 {
+                    format!("{} consecutive failures", snapshot.consecutive_exec_failures)
+                } else {
+                    format!(
+                        "{} consecutive edit diagnostics on the same file",
+                        snapshot.max_diag_edit_streak
+                    )
+                };
                 let body = format!(
-                    "{ESCALATION_RESCUE_OPEN}\nMid-turn patch-spiral intervention ({} consecutive failures) via {model_label}:\n\n{plan}\n\nPause incremental patching, follow the verified root cause above, revert diverged edits if advised, apply the clean fix, and re-run verification.\n</lacus-escalation-rescue>",
-                    snapshot.consecutive_exec_failures
+                    "{ESCALATION_RESCUE_OPEN}\nMid-turn patch-spiral intervention ({trigger_desc}) via {model_label}:\n\n{plan}\n\nPause incremental patching, follow the verified root cause above, revert diverged edits if advised, apply the clean fix, and re-run verification.\n</lacus-escalation-rescue>"
                 );
                 let input = InputMessageData {
                     submission_id: Some(format!("intelligence-boost:{}", uuid::Uuid::new_v4())),
@@ -3092,20 +3220,22 @@ impl BranchOwner {
                     }],
                     mode: Some(InputMode::Append),
                 };
+                let fp = snapshot
+                    .escalation_fingerprint
+                    .clone()
+                    .or_else(|| snapshot.last_exec_failed.clone());
                 match self.tree.input(self.branch_id.clone(), input).await {
                     Ok(_) => {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_escalation_fingerprint = snapshot.last_exec_failed.clone();
-                            state.last_mid_turn_attempt_fingerprint =
-                                snapshot.last_exec_failed.clone();
+                            state.last_escalation_fingerprint = fp.clone();
+                            state.last_mid_turn_attempt_fingerprint = fp;
                         }
                     }
                     Err(error) => {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_mid_turn_attempt_fingerprint =
-                                snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint = fp;
                         }
                         tracing::debug!(error = %error, "Mid-turn escalation append skipped");
                     }
@@ -3116,8 +3246,10 @@ impl BranchOwner {
                     if !audit_cancel.is_cancelled() {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_mid_turn_attempt_fingerprint =
-                                snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint = snapshot
+                                .escalation_fingerprint
+                                .clone()
+                                .or_else(|| snapshot.last_exec_failed.clone());
                         }
                     }
                     self.emit_notice(
@@ -3139,8 +3271,10 @@ impl BranchOwner {
                     if !audit_cancel.is_cancelled() {
                         let mut state = self.state.lock().unwrap();
                         if state.turn_start_seq == snapshot.turn_start_seq {
-                            state.last_mid_turn_attempt_fingerprint =
-                                snapshot.last_exec_failed.clone();
+                            state.last_mid_turn_attempt_fingerprint = snapshot
+                                .escalation_fingerprint
+                                .clone()
+                                .or_else(|| snapshot.last_exec_failed.clone());
                         }
                     }
                     self.emit_notice(
@@ -3245,9 +3379,12 @@ impl BranchOwner {
                 };
                 let mut state = self.state.lock().unwrap();
                 if state.turn_start_seq == snapshot.turn_start_seq {
-                    for path in cleared_fingerprints {
-                        state.task_observed_fingerprints.remove(&path);
-                        state.task_diff_fingerprints.remove(&path);
+                    for path in &cleared_fingerprints {
+                        state.task_observed_fingerprints.remove(path);
+                        state.task_diff_fingerprints.remove(path);
+                        if !snapshot.file_diffs.iter().any(|(p, _)| p == path) {
+                            state.turn.task_file_diffs.remove(path);
+                        }
                     }
                     for (path, fp) in next_fingerprints {
                         state.task_observed_fingerprints.insert(path.clone(), fp);
@@ -3266,6 +3403,27 @@ impl BranchOwner {
                     {
                         if !all_touched.contains(path) {
                             all_touched.push(path.clone());
+                        }
+                    }
+                    // Write refreshed/cleared git diffs back into `task_file_diffs`
+                    // so a subsequent turn after Stage A verification never hands
+                    // stale or reverted diffs to Stage B Critic.
+                    for path in &all_touched {
+                        if let Some((_, refreshed_diff)) =
+                            snapshot.file_diffs.iter().find(|(p, _)| p == path)
+                        {
+                            if state.turn.task_file_diffs.contains_key(path)
+                                || state.turn.task_file_diffs.len() < MAX_TASK_FILE_DIFFS
+                            {
+                                state
+                                    .turn
+                                    .task_file_diffs
+                                    .entry(path.clone())
+                                    .or_default()
+                                    .replace_with(refreshed_diff.clone());
+                            }
+                        } else {
+                            state.turn.task_file_diffs.remove(path);
                         }
                     }
                     let all_pass_seq = state
@@ -3383,6 +3541,9 @@ impl BranchOwner {
                                         .or_insert((0, 0));
                                     *slot = (*slot).max(edit_pos);
                                 }
+                            } else if unverified_exec_window {
+                                state.turn.task_last_unscoped_edit_pos =
+                                    state.turn.task_last_unscoped_edit_pos.max(edit_pos);
                             }
                         }
                         snapshot.needs_post_edit_verification = true;
@@ -3475,16 +3636,24 @@ impl BranchOwner {
                 .await;
             return;
         }
-        let escalation_fingerprint_matches = snapshot.last_exec_failed.as_deref()
-            == snapshot.last_escalation_fingerprint.as_deref()
+        let active_escalation_fp = snapshot
+            .escalation_fingerprint
+            .as_deref()
+            .or(snapshot.last_exec_failed.as_deref());
+        let escalation_fingerprint_matches = active_escalation_fp.is_some()
+            && active_escalation_fp == snapshot.last_escalation_fingerprint.as_deref()
             && !snapshot.has_unconsumed_escalation;
         let max_escalations = 2;
         let stalled_in_failure_spiral = !self.is_member
             && !snapshot.task_code_files.is_empty()
-            && snapshot.last_exec_failed.is_some()
+            && active_escalation_fp.is_some()
             && !escalation_fingerprint_matches
-            && (snapshot.consecutive_exec_failures >= 2
-                || (snapshot.gate_follow_ups >= 1 && snapshot.consecutive_exec_failures >= 1));
+            && ((snapshot.last_exec_failed.is_some()
+                && (snapshot.consecutive_exec_failures >= 2
+                    || (snapshot.gate_follow_ups >= 1
+                        && snapshot.consecutive_exec_failures >= 1)))
+                || (snapshot.max_diag_edit_streak >= 3
+                    && !snapshot.unresolved_diagnostics.is_empty()));
         if config.effective_auto_escalation()
             && stalled_in_failure_spiral
             && snapshot.escalation_follow_ups < max_escalations
@@ -3548,8 +3717,10 @@ impl BranchOwner {
             let superseded = self.is_audit_superseded(audit_id);
             self.finish_audit(audit_id);
             if !audit_cancel.is_cancelled() && !superseded {
-                self.state.lock().unwrap().last_escalation_fingerprint =
-                    snapshot.last_exec_failed.clone();
+                self.state.lock().unwrap().last_escalation_fingerprint = snapshot
+                    .escalation_fingerprint
+                    .clone()
+                    .or_else(|| snapshot.last_exec_failed.clone());
             }
             match rescue {
                 Ok(outcome)
@@ -3713,18 +3884,34 @@ impl BranchOwner {
                         .to_owned(),
                 );
             }
+            let exec_code_file_count = snapshot
+                .task_code_files
+                .iter()
+                .filter(|path| is_executable_code_path(path))
+                .count();
+            let require_behavioral_probe_for_level = config.level == BoostLevel::Max
+                || (config.level == BoostLevel::Balanced
+                    && (is_fast_or_flash_model(&snapshot.model) || exec_code_file_count >= 2));
             if regular_gate_allowed
                 && config.effective_spec_verification_gate()
-                && config.level == BoostLevel::Max
+                && require_behavioral_probe_for_level
                 && gaps.is_empty()
                 && snapshot.spec_probe_follow_ups == 0
                 && !snapshot.task_had_passing_test_run
                 && should_require_behavioral_test(&snapshot, Path::new(&self.cwd))
             {
-                gaps.push(format!(
-                    "Non-trivial code edits ({}) were checked with build/typecheck only—run a targeted behavioral test suite or verification probe after your final edit to confirm the actual logic and edge cases pass.",
-                    snapshot.task_code_files.join(", ")
-                ));
+                let has_harness = repo_has_test_harness(Path::new(&self.cwd));
+                if has_harness {
+                    gaps.push(format!(
+                        "Non-trivial code edits ({}) were checked with build/typecheck only—run a targeted behavioral test suite or verification probe after your final edit to confirm the actual logic and edge cases pass.",
+                        snapshot.task_code_files.join(", ")
+                    ));
+                } else {
+                    gaps.push(format!(
+                        "Script/code edits ({}) were not behaviorally verified—run a lightweight inline assertion verification probe (without leaving stray files in the workspace) after your final edit to confirm the actual logic and edge cases pass.",
+                        snapshot.task_code_files.join(", ")
+                    ));
+                }
             }
             if !self.is_member
                 && snapshot.total_tool_calls > 0
@@ -4209,6 +4396,11 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot, include_spec_checklist: boo
                 }
             }
         }
+        for check in &snapshot.todo_verify_checks {
+            if !checklist.contains(check) && checklist.len() < 16 {
+                checklist.push(check.clone());
+            }
+        }
         if !checklist.is_empty() {
             prefix_sections.push(format!(
                 "## Extracted Acceptance Checklist (verify every item)\n- {}",
@@ -4521,17 +4713,25 @@ fn repo_has_test_harness(cwd: &Path) -> bool {
     false
 }
 
+fn is_interpreted_script_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let Some((_, ext)) = lower.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "py" | "pyw" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "sh" | "bash" | "zsh"
+    )
+}
+
 fn should_require_behavioral_test(snapshot: &TurnAuditSnapshot, cwd: &Path) -> bool {
     let exec_files = snapshot
         .task_code_files
         .iter()
         .filter(|path| is_executable_code_path(path))
         .count();
-    if exec_files == 0 || !repo_has_test_harness(cwd) {
+    if exec_files == 0 {
         return false;
-    }
-    if exec_files >= 2 {
-        return true;
     }
     let lower = snapshot.user_prompt.to_ascii_lowercase();
     let asks_behavior_change = lower.contains("fix")
@@ -4544,6 +4744,16 @@ fn should_require_behavioral_test(snapshot: &TurnAuditSnapshot, cwd: &Path) -> b
         || snapshot.user_prompt.contains("实现")
         || snapshot.user_prompt.contains("重构")
         || snapshot.user_prompt.contains("测试");
+    if !repo_has_test_harness(cwd) {
+        return asks_behavior_change
+            && snapshot
+                .task_code_files
+                .iter()
+                .any(|path| is_interpreted_script_path(path));
+    }
+    if exec_files >= 2 {
+        return true;
+    }
     asks_behavior_change
 }
 
@@ -5040,10 +5250,22 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         }
         clean
     };
-    let cargo_has_positive_pass = lower
-        .lines()
-        .filter_map(cargo_summary_counts)
-        .any(|(passed, _, _)| passed > 0);
+    let cargo_nextest_has_positive_pass = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        trimmed.starts_with("summary ")
+            && trimmed.contains(" tests run:")
+            && trimmed
+                .split_once(" passed")
+                .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+                .and_then(|tok| tok.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+    });
+    let cargo_has_positive_pass = cargo_nextest_has_positive_pass
+        || lower
+            .lines()
+            .filter_map(cargo_summary_counts)
+            .any(|(passed, _, _)| passed > 0);
     // Node built-in test runner (`# pass 0` with no positive `# pass N` line).
     let node_has_positive_pass = lower.lines().any(|line| {
         line.trim()
@@ -5051,50 +5273,65 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
             .and_then(|rest| rest.trim().parse::<u64>().ok())
             .is_some_and(|n| n > 0)
     });
-    let runner_has_positive_pass = cargo_has_positive_pass
-        || node_has_positive_pass
-        || lower.contains("--- pass:")
-        || lower.lines().any(|raw_line| {
-            let clean = strip_ansi(raw_line);
-            let trimmed = clean.trim();
-            // bun test (`3 pass`)
-            if let Some(before) = trimmed.strip_suffix(" pass")
-                && before.trim().parse::<u64>().is_ok_and(|n| n > 0)
-            {
-                return true;
-            }
-            // cargo nextest (`Summary [ 0.123s] 5 tests run: 5 passed, 0 skipped`)
-            if trimmed.starts_with("summary ")
-                && trimmed.contains(" tests run:")
-                && let Some((before, _)) = trimmed.split_once(" passed")
-                && before
-                    .trim_end()
-                    .split_whitespace()
-                    .last()
-                    .and_then(|tok| tok.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
-            {
-                return true;
-            }
-            // pytest (`3 passed in 0.12s` / `== 3 passed, 1 skipped ==`),
-            // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
-            let is_summary_line = trimmed.contains(" passed")
-                && (trimmed.starts_with("tests")
-                    || trimmed.starts_with("test suites")
-                    || trimmed.contains(" in ")
-                    || trimmed.starts_with('='));
-            is_summary_line
-                && trimmed
-                    .split_once(" passed")
-                    .and_then(|(before, _)| before.trim_end().split_whitespace().last())
-                    .and_then(|tok| tok.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
+    let go_has_positive_pass = lower.contains("--- pass:")
+        || lower.lines().any(|line| {
+            let trimmed = line.trim_start();
+            (trimmed.starts_with("ok\t") || trimmed.starts_with("ok  "))
+                && !trimmed.contains("[no test files]")
+                && !trimmed.contains("[no tests to run]")
         });
+    let js_has_positive_pass = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        // bun test (`3 pass`)
+        if let Some(before) = trimmed.strip_suffix(" pass")
+            && before.trim().parse::<u64>().is_ok_and(|n| n > 0)
+        {
+            return true;
+        }
+        // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
+        (trimmed.starts_with("tests") || trimmed.starts_with("test suites"))
+            && trimmed
+                .split_once(" passed")
+                .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+                .and_then(|tok| tok.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+    });
+    let pytest_has_positive_pass = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        !trimmed.starts_with("tests")
+            && !trimmed.starts_with("test suites")
+            && !trimmed.starts_with("test result:")
+            && trimmed.contains(" passed")
+            && (trimmed.contains(" in ") || trimmed.starts_with('='))
+            && trimmed
+                .split_once(" passed")
+                .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+                .and_then(|tok| tok.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+    });
+    let unittest_has_positive_pass = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        trimmed
+            .strip_prefix("ran ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|tok| tok.parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+    });
+    let any_positive_pass = cargo_has_positive_pass
+        || node_has_positive_pass
+        || go_has_positive_pass
+        || js_has_positive_pass
+        || pytest_has_positive_pass
+        || unittest_has_positive_pass;
     if lower.contains("running 0 tests") {
-        // Cargo or multi-runner invocations may emit `running 0 tests` for one
-        // target while another target or runner (e.g. nextest, pytest, vitest,
-        // bun test) reports passing tests.
-        return !runner_has_positive_pass;
+        // Cargo may emit `running 0 tests` for one crate target while another
+        // Cargo target in the same run reports passing tests, but a passing
+        // pytest/vitest run in a chained command must never excuse a 0-test
+        // `cargo test` filter typo.
+        return !cargo_has_positive_pass;
     }
     // Cargo test where every test was ignored (`0 passed; 0 failed; N ignored`).
     let cargo_all_ignored = lower
@@ -5153,55 +5390,54 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
             return true;
         }
     }
-    // If a test runner already reported positive passing tests, do not let
-    // arbitrary test names or stdout logs trigger substring false-pass checks.
-    if runner_has_positive_pass {
+    // Family-scoped zero/all-skipped checks so a passing runner in one
+    // ecosystem cannot mask a 0-test or all-skipped runner in another ecosystem
+    // within a chained command (`cargo test && pytest -m skipped`).
+    let js_zero_or_all_skipped = !js_has_positive_pass
+        && (lower.contains("no test files found")
+            || lower.lines().any(|raw_line| {
+                let clean = strip_ansi(raw_line);
+                let trimmed = clean.trim();
+                trimmed == "0 pass"
+                    || (trimmed.starts_with("tests")
+                        && (trimmed.contains(" skipped") || trimmed.contains(" todo"))
+                        && !trimmed.contains(" passed"))
+            }));
+    if js_zero_or_all_skipped {
+        return true;
+    }
+    let pytest_zero_or_all_skipped = !pytest_has_positive_pass
+        && (lower.contains("collected 0 items")
+            || lower.contains("no tests ran")
+            || lower.lines().any(|raw_line| {
+                let clean = strip_ansi(raw_line);
+                let trimmed = clean.trim();
+                if trimmed.contains("/ 0 selected") && !trimmed.contains(" passed") {
+                    return true;
+                }
+                trimmed.contains(" in ")
+                    && !trimmed.contains(" passed")
+                    && [" skipped", " deselected", " xfailed"].iter().any(|needle| {
+                        trimmed.match_indices(needle).any(|(idx, _)| {
+                            let after = &trimmed[idx + needle.len()..];
+                            after.starts_with(" in ") || after.starts_with(',')
+                        })
+                    })
+            }));
+    if pytest_zero_or_all_skipped {
+        return true;
+    }
+    if !unittest_has_positive_pass && lower.contains("ran 0 tests") {
+        return true;
+    }
+    if any_positive_pass {
         return false;
     }
-    let runner_zero_or_all_skipped = lower.lines().any(|raw_line| {
-        let clean = strip_ansi(raw_line);
-        let trimmed = clean.trim();
-        // bun test (`0 pass`)
-        if trimmed == "0 pass" {
-            return true;
-        }
-        // jest / vitest all-skipped summary (`Tests: 5 skipped, 5 total` / `Tests  5 skipped (5)`)
-        if trimmed.starts_with("tests")
-            && (trimmed.contains(" skipped") || trimmed.contains(" todo"))
-            && !trimmed.contains(" passed")
-        {
-            return true;
-        }
-        // pytest all-skipped / deselected / xfailed summary (including when
-        // followed by `, N warning(s)` or another status token before ` in `).
-        if trimmed.contains(" in ")
-            && !trimmed.contains(" passed")
-            && [" skipped", " deselected", " xfailed"].iter().any(|needle| {
-                trimmed
-                    .match_indices(needle)
-                    .any(|(idx, _)| {
-                        let after = &trimmed[idx + needle.len()..];
-                        after.starts_with(" in ") || after.starts_with(',')
-                    })
-            })
-        {
-            return true;
-        }
-        if trimmed.contains("/ 0 selected") && !trimmed.contains(" passed") {
-            return true;
-        }
-        false
-    });
-    runner_zero_or_all_skipped
-        || lower.contains("collected 0 items")
-        || lower.contains("no tests ran")
-        || lower.contains("no test files found")
-        || lower.contains("no tests found")
+    lower.contains("no tests found")
         || lower.contains("no test matches the given testcase filter")
         || contains_zero_phrase(&lower, "total tests: 0")
         || contains_zero_phrase(&lower, "tests run: 0")
         || contains_zero_phrase(&lower, "0 tests run")
-        || lower.contains("ran 0 tests")
         || contains_zero_phrase(&lower, "0 examples, 0 failures")
 }
 
@@ -5915,6 +6151,84 @@ fn parse_incomplete_todos(block: &str) -> Vec<String> {
     unfinished
 }
 
+fn parse_todo_verify_checks(block: &str) -> Vec<String> {
+    let mut checks = Vec::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix("[x] ")
+            .or_else(|| trimmed.strip_prefix("[X] "))
+            .or_else(|| trimmed.strip_prefix("[>] "))
+            .or_else(|| trimmed.strip_prefix("[ ] "));
+        let Some(body) = body else {
+            continue;
+        };
+        let lower = body.to_ascii_lowercase();
+        if let Some(start) = lower.find("{verify:") {
+            let after = &body[start + "{verify:".len()..];
+            if let Some(end) = after.find('}') {
+                let verify = after[..end].trim();
+                let title = body[..start].trim();
+                if !verify.is_empty() {
+                    let entry = if title.is_empty() {
+                        format!("Verify: {verify}")
+                    } else {
+                        format!("{title} — verify: {verify}")
+                    };
+                    let clipped = clip_chars(&entry, 200);
+                    if !checks.contains(&clipped) {
+                        checks.push(clipped);
+                        if checks.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    checks
+}
+
+/// Normalizes volatile runtime tokens (durations, hex addresses, random temp
+/// path components) in failure summaries so escalation deduplication is stable
+/// across repeated identical failures while still refreshing after code edits.
+fn normalize_failure_fingerprint(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(240));
+    for token in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | ':' | '[' | ']'));
+        let lower = trimmed.to_ascii_lowercase();
+        let is_duration = ["ms", "us", "ns", "s"].iter().any(|unit| {
+            lower.strip_suffix(unit).is_some_and(|num| {
+                !num.is_empty()
+                    && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && num.bytes().any(|b| b.is_ascii_digit())
+            })
+        });
+        let is_hex_addr = lower
+            .strip_prefix("0x")
+            .is_some_and(|hex| hex.len() >= 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        let is_temp_path = token.starts_with("/tmp/")
+            || token.starts_with("/var/folders/")
+            || token.starts_with("/private/tmp/");
+        if is_duration {
+            out.push_str("<dur>");
+        } else if is_hex_addr {
+            out.push_str("<hex>");
+        } else if is_temp_path {
+            out.push_str("<tmp>");
+        } else {
+            out.push_str(token);
+        }
+        if out.len() >= 240 {
+            break;
+        }
+    }
+    clip_chars(&out, 240)
+}
+
 fn extract_post_edit_diagnostic(text: &str) -> Option<String> {
     for marker in [
         "LSP errors after edit:\n",
@@ -6188,10 +6502,33 @@ fn segment_is_single_file_syntax_checker(normalized_lower: &str) -> bool {
     }
 }
 
+fn verify_tier_rank(tier: VerifyTier) -> u8 {
+    match tier {
+        VerifyTier::BuildOrLint => 1,
+        VerifyTier::BehavioralProbe => 2,
+        VerifyTier::TestRun => 3,
+    }
+}
+
+fn max_verify_tier(a: Option<VerifyTier>, b: Option<VerifyTier>) -> Option<VerifyTier> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if verify_tier_rank(x) >= verify_tier_rank(y) {
+                Some(x)
+            } else {
+                Some(y)
+            }
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct VerifyEcoCoverage {
     has_full: bool,
     single_file_segments: Vec<String>,
+    max_tier: Option<VerifyTier>,
 }
 
 #[derive(Default, Clone)]
@@ -6200,6 +6537,19 @@ pub(crate) struct VerifyCommandCoverage {
 }
 
 impl VerifyCommandCoverage {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_eco.is_empty()
+    }
+
+    pub(crate) fn tier_for(&self, eco: VerifyEcosystem) -> Option<VerifyTier> {
+        let own = self.by_eco.get(&eco).and_then(|c| c.max_tier);
+        let all = self
+            .by_eco
+            .get(&VerifyEcosystem::All)
+            .and_then(|c| c.max_tier);
+        max_verify_tier(own, all)
+    }
+
     pub(crate) fn ecosystems(&self) -> BTreeSet<VerifyEcosystem> {
         let mut out: BTreeSet<VerifyEcosystem> = self.by_eco.keys().copied().collect();
         if out.is_empty() {
@@ -6286,9 +6636,9 @@ fn collect_verify_segment_coverage(
             collect_verify_segment_coverage(&inner, edited_files, out, depth + 1);
             continue;
         }
-        if classify_verification_command_inner(seg, edited_files, depth).is_none() {
+        let Some(seg_tier) = classify_verification_command_inner(seg, edited_files, depth) else {
             continue;
-        }
+        };
         let raw_lower = seg.to_ascii_lowercase();
         let first_raw = raw_lower.split_whitespace().next().unwrap_or("");
         let first_base = if first_raw.contains('/') && !first_raw.starts_with("./") {
@@ -6323,6 +6673,7 @@ fn collect_verify_segment_coverage(
             _ => VerifyEcosystem::All,
         };
         let entry = out.entry(eco).or_default();
+        entry.max_tier = max_verify_tier(entry.max_tier, Some(seg_tier));
         if is_single_file {
             entry.single_file_segments.push(seg.to_owned());
         } else {

@@ -201,7 +201,9 @@ pub(crate) fn convert(
                     yield Ok(ModelChunk::ToolArguments { id, name, delta });
                 }
                 StreamPart::ToolInputEnd { id, .. } => {
-                    ended_inputs.insert(id);
+                    if !completed_calls.contains(&id) {
+                        ended_inputs.insert(id);
+                    }
                 }
                 StreamPart::ToolCall(raw) => {
                     let RawToolCall { tool_call_id, tool_name, input, provider_executed, dynamic, provider_metadata } = raw;

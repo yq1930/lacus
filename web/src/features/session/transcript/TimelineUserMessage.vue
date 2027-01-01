@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Copy, GitBranch, Pencil, Quote, Repeat, Undo2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
-import { recentlyComposing } from "../../../components/dialog-ime"
+import { useDialogImeGuard } from "../../../components/dialog-ime"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
 import type { ImageBlock } from "../../../rpc/protocol"
 import type { MessageEditing } from "../rewind"
@@ -24,6 +24,7 @@ const emit = defineEmits<{ quote: [text: string]; branch: [text: string]; rewind
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shown = useSecretMask()
+const ime = useDialogImeGuard()
 const content = ref<HTMLElement>()
 const overflows = ref(false)
 const expanded = ref(false)
@@ -92,10 +93,17 @@ if (parked !== undefined && props.rowKey !== undefined) {
   restoreCount.value = parked.restoreCount
   editing.value = true
 }
+function resetTransientState(): void {
+  clearTimeout(copiedTimer)
+  copiedTimer = undefined
+  copied.value = false
+  ime.composing.value = false
+}
+onDeactivated(resetTransientState)
 onBeforeUnmount(() => {
   unmounted = true
   ++editSeq
-  clearTimeout(copiedTimer)
+  resetTransientState()
   const key = props.rowKey
   if (editing.value && key !== undefined) props.edit?.parked.set(key, { draft: draft.value, mentions, images: kept.value, restoreCode: restoreCode.value, restoreCount: restoreCount.value })
 })
@@ -159,7 +167,13 @@ async function sendEdit(): Promise<void> {
 
 /** Enter sends and Shift+Enter breaks the line, as in the composer; Escape leaves the edit. */
 function onEditKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (ime.active(event)) {
+    if (event.key === "Enter" || event.key === "Escape") {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()
@@ -213,7 +227,7 @@ defineExpose({ startEdit })
           <button type="button" class="ui-icon-button user-edit-remove" data-variant="secondary" data-size="sm" :disabled="sending" v-tooltip="t('message.editRemoveImage')" :aria-label="t('message.editRemoveImage')" @click="kept.splice(index, 1)"><X aria-hidden="true" /></button>
         </div>
       </div>
-      <textarea ref="field" v-model="draft" class="user-edit-field" rows="1" :aria-label="t('message.editLabel')" :readonly="sending" @keydown="onEditKey" />
+      <textarea ref="field" v-model="draft" class="user-edit-field" rows="1" :aria-label="t('message.editLabel')" :readonly="sending" @keydown="onEditKey" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @blur="ime.composing.value = false" />
       <label v-if="restoreCount > 0" class="ui-choice user-edit-code"><input v-model="restoreCode" class="ui-check" type="checkbox" :disabled="sending">{{ t("message.editRestore", { count: restoreCount }, restoreCount) }}</label>
       <p class="user-edit-note" :data-blocked="editBlocked === undefined ? undefined : ''">{{ editBlocked ?? t("message.editNote") }}</p>
       <p v-if="failure" class="user-edit-error" role="alert">{{ shown(failure) }}</p>

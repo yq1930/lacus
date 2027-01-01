@@ -141,6 +141,14 @@ const onGitTreeKeydown = useDiffListKeyboard({
     const picked = selectedGitRow()
     if (picked !== undefined) gitDiffRefs.get(picked.row.key)?.toggleMode()
   },
+  onToggleWrap: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) gitDiffRefs.get(picked.row.key)?.toggleWrap()
+  },
+  onToggleChangesOnly: () => {
+    const picked = selectedGitRow()
+    if (picked !== undefined) gitDiffRefs.get(picked.row.key)?.toggleChangesOnly()
+  },
   onStage: () => {
     const picked = selectedGitRow()
     if (picked !== undefined && !picked.group.staged) void stageFile(picked.row.file)
@@ -954,7 +962,10 @@ function noteAt(rowKey: string, index: number): ReviewNote | undefined {
 }
 
 function marked(rowKey: string, lines: readonly DiffLine[]): Set<number> {
-  return new Set(lines.flatMap((_, index) => noteAt(rowKey, index) ? [index] : []))
+  return new Set(lines.flatMap((_, index) => {
+    const key = noteKey(rowKey, index)
+    return noteAt(rowKey, index) || drafting.value?.key === key ? [index] : []
+  }))
 }
 
 function pick(rowKey: string, path: string, lines: readonly DiffLine[], index: number): void {
@@ -1478,6 +1489,8 @@ async function removeWorktree(): Promise<void> {
                 <div><dt><kbd class="ui-kbd">]</kbd><kbd class="ui-kbd">[</kbd></dt><dd>{{ t("diff.legendHunks") }}</dd></div>
                 <div><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
                 <div><dt><kbd class="ui-kbd">d</kbd></dt><dd>{{ t("diff.legendMode") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">w</kbd></dt><dd>{{ t("diff.legendWrap") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">c</kbd></dt><dd>{{ t("diff.legendChangesOnly") }}</dd></div>
                 <div><dt><kbd class="ui-kbd">o</kbd></dt><dd>{{ t("diff.legendOpen") }}</dd></div>
                 <div><dt><kbd class="ui-kbd">↵</kbd></dt><dd>{{ t("diff.legendToggle") }}</dd></div>
               </dl>

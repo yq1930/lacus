@@ -665,7 +665,12 @@ impl Permission {
             // written and, when the read-only rule can read the script, against
             // each command's words as the shell reads them, split again at
             // whitespace, so quoting or escaping a word does not hide a command.
+            // Segments that immediately follow a redirection operator (`<`, `>`,
+            // `>&`, etc.) are also checked after stripping the leading
+            // redirection target token so prefixes like `</dev/null rm -rf` or
+            // `2>&1 git push` cannot hide the command behind the target word.
             let shell_words = read_only_command::script_words(command).unwrap_or_default();
+            let redir_tails = redir_tail_segments(command);
             if let Some(rule) = rules.iter().find(|rule| {
                 rule.decision == CommandRuleDecision::Deny
                     && (command
@@ -673,6 +678,10 @@ impl Permission {
                         .flat_map(|segment| segment.split(['{', '}']))
                         .any(|segment| {
                             denies(rule, &segment.split_whitespace().collect::<Vec<_>>())
+                        })
+                        || redir_tails.iter().any(|tail| {
+                            let words = tail.split_whitespace().collect::<Vec<_>>();
+                            !words.is_empty() && denies(rule, &words)
                         })
                         || shell_words.iter().any(|words| {
                             denies(
@@ -1280,6 +1289,193 @@ impl PermissionPlugin {
         })
     }
 }
+/// Scans `command` with shell quote/escape awareness for redirection operators
+/// (`<`, `>`, `>>`, `>&`, `<&`, `&>`, `>|`, etc. — excluding process
+/// substitutions `<(` / `>(`), skips the single redirection target shell word
+/// (even when it contains quoted separators, `$VAR`, or `{a,b}`), and yields
+/// the remaining command tail up to the next unquoted command separator.
+fn redir_tail_segments(command: &str) -> Vec<&str> {
+    let mut tails = Vec::new();
+    let bytes = command.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < len {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'<' | b'>' => {
+                // Consume the full redirection operator (e.g. `<<`, `>>`, `>&`, `<&`, `>|`, `<<<`).
+                let mut op_end = i + 1;
+                while op_end < len && matches!(bytes[op_end], b'<' | b'>' | b'&' | b'|') {
+                    op_end += 1;
+                }
+                // Process substitution `<(` / `>(` is not a file redirection target.
+                if op_end < len && bytes[op_end] == b'(' {
+                    i = op_end + 1;
+                    continue;
+                }
+                // Skip optional whitespace between redirection operator and target word.
+                let mut target_start = op_end;
+                while target_start < len && matches!(bytes[target_start], b' ' | b'\t') {
+                    target_start += 1;
+                }
+                // Advance past one full shell word (honoring quotes and escapes).
+                let target_end = scan_shell_word_end(command, target_start);
+                if target_end > target_start {
+                    // Find the end of the current command (up to the next unquoted command separator).
+                    let tail_end = scan_command_tail_end(command, target_end);
+                    let tail = command[target_end..tail_end].trim();
+                    if !tail.is_empty() {
+                        tails.push(tail);
+                    }
+                    i = target_end;
+                } else {
+                    i = op_end;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    tails
+}
+
+fn scan_shell_word_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < len {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => {
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn scan_command_tail_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < len {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' => break,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
 impl DynPlugin for PermissionPlugin {
     fn name(&self) -> &str {
         "Permission"
