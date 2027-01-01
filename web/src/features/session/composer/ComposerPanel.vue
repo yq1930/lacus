@@ -34,7 +34,9 @@ import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
 import { carriesFiles } from "./file-drop"
-import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, highlightParts, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandEntry, type MenuEntry } from "./composer-commands"
+import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, fencedBlock, highlightParts, parseCommandArgument, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandArgOption, type CommandEntry, type MenuEntry } from "./composer-commands"
+import { builtInStyles } from "../../settings/output-styles"
+import { useSettingsText } from "../../../i18n/settings-general"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { estimateMentionTokens, mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
@@ -147,6 +149,7 @@ const props = withDefaults(defineProps<{
   pullQueued?: () => Promise<boolean>
 }>(), { attachments: true })
 const { t, locale } = useI18n()
+const settingsText = useSettingsText()
 const route = useRoute()
 const router = useRouter()
 const ui = useUiStore()
@@ -374,12 +377,14 @@ async function openMention(mention: FileMention): Promise<void> {
       ? undefined
       : target.range.end > target.range.start ? { line: target.range.start, endLine: target.range.end } : { line: target.range.start }
     const opened = await filesStore.open(sessionId, target.path, range)
+    if (!composerActive || props.sessionId !== sessionId) return
     if (!opened) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: target.path })
       return
     }
     panes.show(sessionId, "files")
   } catch (cause) {
+    if (!composerActive || props.sessionId !== sessionId) return
     toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
@@ -635,7 +640,7 @@ async function resolveSmartContext(id: SmartContextId, isCurrent: () => boolean)
       .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined && entry.diff.trim() !== "")
       .map((entry) => `# ${entry.path}\n${entry.diff.trim()}`)
     const body = chunks.length > 0 ? `${header}\n\n${chunks.join("\n\n")}` : header
-    return `\`\`\`diff\n${clipSmartContext(body)}\n\`\`\`\n`
+    return `${fencedBlock(clipSmartContext(body), "diff")}\n`
   }
   if (id === "terminal") {
     if (sessionId === undefined || terminalsStore === undefined) {
@@ -657,7 +662,7 @@ async function resolveSmartContext(id: SmartContextId, isCurrent: () => boolean)
       if (isCurrent()) toast.push({ tone: "info", title: t("composer.smartContext.emptyTerminal") })
       return undefined
     }
-    return `\`\`\`text\n${clipSmartContext(output)}\n\`\`\`\n`
+    return `${fencedBlock(clipSmartContext(output), "text")}\n`
   }
   const view = sessionId === undefined ? undefined : chat.views[sessionId]
   const rows = view?.structuralRows ?? view?.rows ?? []
@@ -675,7 +680,7 @@ async function resolveSmartContext(id: SmartContextId, isCurrent: () => boolean)
     if (isCurrent()) toast.push({ tone: "info", title: t("composer.smartContext.emptyErrors") })
     return undefined
   }
-  return `\`\`\`text\n${clipSmartContext(errors.reverse().join("\n\n"))}\n\`\`\`\n`
+  return `${fencedBlock(clipSmartContext(errors.reverse().join("\n\n")), "text")}\n`
 }
 
 function acceptSmartContext(candidate: FileCandidate, replace: (inserted: string) => void): boolean {
@@ -997,6 +1002,7 @@ watch(() => props.draftKey, () => {
   changingMode.value = false
   compactingContext.value = false
   composing.value = false
+  argDismissed.value = undefined
   resetMention()
   forgetRecall()
   if (historySearchOpen.value) {
@@ -1070,6 +1076,102 @@ const { matches, commandMode, open: menuOpen, active: activeIndex, query: comman
   recent: () => recentCommands.value,
 })
 const commandQueryText = computed(() => commandQuery.value ?? "")
+const argMenuId = useId()
+const argDismissed = ref<string>()
+const argParsed = computed(() => (menuOpen.value || composing.value || dismissed.value ? undefined : parseCommandArgument(text.value)))
+watch(() => argParsed.value?.command, (cmd) => {
+  if (argDismissed.value !== undefined && cmd !== argDismissed.value) argDismissed.value = undefined
+}, { flush: "sync" })
+const argOptions = computed<CommandArgOption[]>(() => {
+  const parsed = argParsed.value
+  if (parsed === undefined) return []
+  let options: CommandArgOption[] = []
+  if (parsed.command === "effort" && props.sessionCommands?.effort !== undefined) {
+    const info = props.model === undefined ? undefined : models.infoOf(props.model)
+    const levels = info?.reasoningEfforts ?? ["low", "medium", "high"]
+    options = [
+      { value: "default", label: "default", description: t("composer.effortDefault"), active: props.reasoningEffort === undefined, immediate: true },
+      ...levels.filter((level) => level !== "default").map((level) => ({
+        value: level,
+        label: level,
+        description: COMPOSER_EFFORT_LABELS[level] ? t(COMPOSER_EFFORT_LABELS[level]!) : level,
+        active: props.reasoningEffort === level,
+        immediate: true,
+      })),
+    ]
+  } else if (parsed.command === "tier" && props.sessionCommands?.tier !== undefined) {
+    const info = props.model === undefined ? undefined : models.infoOf(props.model)
+    const tiers = info?.serviceTiers ?? []
+    options = [
+      { value: "default", label: "default", description: t("composer.commandArg.default"), active: props.serviceTier === undefined || props.serviceTier === "default", immediate: true },
+      ...tiers.filter((tier) => tier !== "default").map((tier) => ({
+        value: tier,
+        label: tier,
+        active: props.serviceTier === tier,
+        immediate: true,
+      })),
+    ]
+  } else if (parsed.command === "goal" && props.sessionCommands?.goal !== undefined) {
+    options = [
+      { value: "", label: "status", description: t("composer.commandArg.goalStatus"), immediate: true },
+      { value: "pause", label: "pause", description: t("composer.commandArg.goalPause"), immediate: true },
+      { value: "resume", label: "resume", description: t("composer.commandArg.goalResume"), immediate: true },
+      { value: "clear", label: "clear", description: t("composer.commandArg.goalClear"), immediate: true },
+    ]
+  } else if (parsed.command === "loop" && props.sessionCommands?.loop !== undefined) {
+    options = [
+      ...["5m", "15m", "30m", "1h"].map((interval) => ({
+        value: interval,
+        label: interval,
+        description: t("composer.commandArg.loopPreset", { interval }),
+        immediate: false,
+      })),
+      { value: "stop", label: "stop", description: t("composer.commandArg.loopStop"), immediate: true },
+    ]
+  } else if (parsed.command === "output-style" && connection.supports("settings.view")) {
+    options = builtInStyles(settingsText).map((style) => ({
+      value: style.value || "default",
+      label: style.value || "default",
+      description: style.name,
+      immediate: true,
+    }))
+  }
+  const query = parsed.query
+  if (query === "") return options
+  return options.filter((opt) =>
+    opt.label.toLowerCase().includes(query)
+    || opt.value.toLowerCase().includes(query)
+    || (opt.description ?? "").toLowerCase().includes(query),
+  )
+})
+const argActiveIndex = ref(0)
+const argMenuOpen = computed(() => focused.value && !menuOpen.value && !mentionOpen.value && argParsed.value !== undefined && argDismissed.value !== argParsed.value.command && argOptions.value.length > 0)
+watch(argOptions, () => { argActiveIndex.value = 0 }, { flush: "sync" })
+function moveArgOption(step: 1 | -1): void {
+  const count = argOptions.value.length
+  if (count === 0) return
+  argActiveIndex.value = (argActiveIndex.value + step + count) % count
+}
+async function applyArgOption(option: CommandArgOption, runNow: boolean): Promise<void> {
+  const parsed = argParsed.value
+  if (parsed === undefined || composing.value) return
+  const shouldSubmit = runNow && option.immediate === true
+  if (option.value === "") {
+    text.value = `/${parsed.command}`
+  } else {
+    text.value = shouldSubmit ? `/${parsed.command} ${option.value}` : `/${parsed.command} ${option.value} `
+  }
+  forgetRecall()
+  await nextTick()
+  resize()
+  if (shouldSubmit) {
+    await submit()
+    return
+  }
+  const element = field.value
+  element?.focus()
+  element?.setSelectionRange(text.value.length, text.value.length)
+}
 const COMMAND_SHORTCUTS: Partial<Record<string, ShortcutCommand>> = {
   diff: "toggleDiff",
   models: "openModelMenu",
@@ -1847,6 +1949,31 @@ function onKeydown(event: KeyboardEvent): void {
     moveCommand(event.key === "ArrowDown" ? 1 : -1)
     return
   }
+  if (argMenuOpen.value && event.key === "Tab" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault()
+    const option = argOptions.value[argActiveIndex.value]
+    if (option !== undefined) void applyArgOption(option, false)
+    return
+  }
+  if (argMenuOpen.value && event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    argDismissed.value = argParsed.value?.command
+    return
+  }
+  if (argMenuOpen.value && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+    event.preventDefault()
+    moveArgOption(event.key === "ArrowDown" ? 1 : -1)
+    return
+  }
+  if (argMenuOpen.value && event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+    const option = argOptions.value[argActiveIndex.value]
+    if (option !== undefined) {
+      event.preventDefault()
+      void applyArgOption(option, true)
+      return
+    }
+  }
   const plain = !event.altKey && !event.ctrlKey && !event.metaKey
   if (offer.value !== undefined && plain && !event.shiftKey && (event.key === "Tab" || event.key === "ArrowRight")) {
     event.preventDefault()
@@ -2012,6 +2139,7 @@ function onDragOver(event: DragEvent): void {
 
 defineExpose({
   focus: () => field.value?.focus(), quote, insert, insertMentions, openMenu, paletteCommands,
+  openContext: () => contextMenu.value?.open(),
   /** Runs a command the command palette chose, leaving the draft as it is. */
   runFromPalette: (name: string) => { void runCommand(name, true) },
   /** Files dropped elsewhere on the pane attach here, as a drop on the composer would. */
@@ -2153,6 +2281,36 @@ defineExpose({
           <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
         </div>
       </div>
+      <div v-if="argMenuOpen && argParsed" :id="argMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.commandArgHeading', { command: argParsed.command })">
+        <div class="command-group-head">
+          <span class="command-group-title">{{ t("composer.commandArgHeading", { command: argParsed.command }) }}</span>
+          <span class="command-group-hint" aria-hidden="true"><kbd class="ui-kbd">Tab</kbd><span>·</span><kbd class="ui-kbd">Enter</kbd></span>
+        </div>
+        <button
+          v-for="(option, index) in argOptions"
+          :id="`${argMenuId}-${index}`"
+          :key="option.value"
+          type="button"
+          role="option"
+          class="ui-menu-item command-item"
+          :aria-selected="index === argActiveIndex"
+          :data-highlighted="index === argActiveIndex ? '' : undefined"
+          @mousedown.prevent
+          @mouseenter="argActiveIndex = index"
+          @click.stop="applyArgOption(option, true)"
+        >
+          <span class="command-name"><template v-for="(part, partIndex) in highlightParts(option.label, argParsed.query)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+          <span v-if="option.description" class="command-description">{{ option.description }}</span>
+          <Check v-if="option.active" :size="13" class="command-shortcut" aria-hidden="true" />
+          <CornerDownLeft v-else :size="12" class="menu-enter-hint command-shortcut" aria-hidden="true" />
+        </button>
+        <div class="cc-choice-footer composer-popover-footer" aria-hidden="true">
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Tab</kbd>{{ t("composer.keyComplete") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("quickReply.keys.pick") }}</span>
+          <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
+        </div>
+      </div>
       <div v-if="mentionShown" :id="mentionMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.files')">
         <div v-if="mentionRange !== undefined" class="mention-header">
           <span class="ui-badge mention-range-badge" data-tone="primary" data-size="sm" data-mono :aria-label="t('composer.mentionLineRange', { range: mentionRangeLabel })">{{ mentionRangeLabel }}</span>
@@ -2211,9 +2369,9 @@ defineExpose({
             :placeholder="inputPlaceholder"
             :data-offer="offer ? '' : undefined"
             :aria-label="placeholder ?? t('composer.sendMessage')"
-            :aria-controls="menuOpen ? menuId : mentionShown ? mentionMenuId : undefined"
-            :aria-expanded="menuOpen || mentionShown"
-            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : mentionShown && candidates.length > 0 ? `${mentionMenuId}-${candidateActive}` : undefined"
+            :aria-controls="menuOpen ? menuId : argMenuOpen ? argMenuId : mentionShown ? mentionMenuId : undefined"
+            :aria-expanded="menuOpen || argMenuOpen || mentionShown"
+            :aria-activedescendant="menuOpen ? `${menuId}-${activeIndex}` : argMenuOpen ? `${argMenuId}-${argActiveIndex}` : mentionShown && candidates.length > 0 ? `${mentionMenuId}-${candidateActive}` : undefined"
             @input="resize(); updateMention()"
             @keydown="onKeydown"
             @keyup="updateMention"

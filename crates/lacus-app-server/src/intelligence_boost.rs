@@ -1436,6 +1436,12 @@ struct BranchFold {
     task_baseline_dirty: Option<BTreeMap<String, [u8; 32]>>,
     task_baseline_captured: bool,
     task_observed_fingerprints: BTreeMap<String, [u8; 32]>,
+    /// Fingerprints corresponding to the diffs currently captured in
+    /// `task_file_diffs` / Critic snapshots. Unlike `task_observed_fingerprints`,
+    /// this is NOT overwritten when verification passes, so `exec` mutations
+    /// made before a passing verify still refresh Critic diffs and trigger
+    /// post-critic confirmation.
+    task_diff_fingerprints: BTreeMap<String, [u8; 32]>,
     last_seq: u64,
     turn_start_seq: u64,
     interrupted_seq: u64,
@@ -1507,6 +1513,7 @@ impl BranchFold {
             task_baseline_dirty: None,
             task_baseline_captured: false,
             task_observed_fingerprints: BTreeMap::new(),
+            task_diff_fingerprints: BTreeMap::new(),
             last_seq: 0,
             turn_start_seq: 0,
             interrupted_seq: 0,
@@ -1608,6 +1615,9 @@ impl BranchFold {
                 }
                 if is_test_file_path(&norm) {
                     self.turn.task_edited_test_file = true;
+                    self.turn
+                        .task_test_required_ecosystems
+                        .insert(file_verify_ecosystem(&norm).unwrap_or(VerifyEcosystem::All));
                 }
                 if is_executable_code_path(&norm) {
                     self.turn.task_had_passing_test_run = false;
@@ -1631,14 +1641,26 @@ impl BranchFold {
             if !exploratory_only {
                 self.turn.task_last_exec_failed =
                     Some(format!("`{compact_cmd}`{exit_tag} -> {preview}"));
+                let failed_ecos = if tier.is_some() {
+                    command_verify_ecosystems(command, &self.turn.task_code_files)
+                } else {
+                    BTreeSet::new()
+                };
                 match tier {
                     Some(VerifyTier::TestRun) => {
                         self.turn.consecutive_test_failures =
                             self.turn.consecutive_test_failures.saturating_add(1);
+                        for eco in &failed_ecos {
+                            self.turn.task_failed_ecosystems.insert(*eco);
+                            self.turn.task_test_required_ecosystems.insert(*eco);
+                        }
                     }
                     Some(_) => {
                         self.turn.consecutive_build_failures =
                             self.turn.consecutive_build_failures.saturating_add(1);
+                        for eco in &failed_ecos {
+                            self.turn.task_failed_ecosystems.insert(*eco);
+                        }
                     }
                     None if !self.turn.task_code_files.is_empty() => {
                         self.turn.consecutive_build_failures =
@@ -1675,15 +1697,24 @@ impl BranchFold {
         let zero_test = is_zero_test_false_pass(command, text);
         let hides_failure =
             shell_hides_failure_with_files(command, &self.turn.task_code_files, false);
-        let ecosystems = command_verify_ecosystems(command, &self.turn.task_code_files);
-        let partial_single_file =
-            is_partial_single_file_verify(command, &self.turn.task_code_files, &ecosystems);
+        let coverage = command_verify_coverage(command, &self.turn.task_code_files);
+        let ecosystems = coverage.ecosystems();
+        let covered_ecos = coverage.fully_covered_ecosystems(&self.turn.task_code_files);
+        let partial_single_file = covered_ecos.is_empty() && !ecosystems.is_empty();
         let requires_test_run =
             self.turn.task_last_failed_was_test || self.turn.task_edited_test_file;
+        let covers_relevant_eco = self.turn.task_last_edit_pos_by_eco.is_empty()
+            || covered_ecos.contains(&VerifyEcosystem::All)
+            || covered_ecos.iter().any(|eco| {
+                self.turn.task_last_edit_pos_by_eco.contains_key(eco)
+                    || self.turn.task_failed_ecosystems.contains(eco)
+                    || self.turn.task_test_required_ecosystems.contains(eco)
+            });
         let satisfies_gate = !zero_test
             && !hides_failure
             && !modified_code_on_disk
             && !partial_single_file
+            && covers_relevant_eco
             && match tier {
                 Some(VerifyTier::TestRun) => true,
                 Some(VerifyTier::BehavioralProbe | VerifyTier::BuildOrLint) => !requires_test_run,
@@ -1703,21 +1734,57 @@ impl BranchFold {
         if satisfies_gate && after_last_edit {
             self.turn.task_last_passing_verify_pos =
                 self.turn.task_last_passing_verify_pos.max(verify_pos);
-            for &eco in &ecosystems {
-                let slot = self
-                    .turn
-                    .task_last_passing_verify_pos_by_eco
-                    .entry(eco)
-                    .or_insert((0, 0));
-                *slot = (*slot).max(verify_pos);
+            let is_test_run = matches!(tier, Some(VerifyTier::TestRun));
+            for &eco in &covered_ecos {
+                let eco_needs_test = if eco == VerifyEcosystem::All {
+                    !self.turn.task_test_required_ecosystems.is_empty()
+                } else {
+                    self.turn
+                        .task_test_required_ecosystems
+                        .contains(&VerifyEcosystem::All)
+                        || self.turn.task_test_required_ecosystems.contains(&eco)
+                };
+                if is_test_run || !eco_needs_test {
+                    let slot = self
+                        .turn
+                        .task_last_passing_verify_pos_by_eco
+                        .entry(eco)
+                        .or_insert((0, 0));
+                    *slot = (*slot).max(verify_pos);
+                }
+                if is_test_run {
+                    if eco == VerifyEcosystem::All {
+                        self.turn.task_test_required_ecosystems.clear();
+                        self.turn.task_failed_ecosystems.clear();
+                    } else {
+                        self.turn.task_test_required_ecosystems.remove(&eco);
+                        self.turn.task_failed_ecosystems.remove(&eco);
+                    }
+                } else if !eco_needs_test {
+                    if eco == VerifyEcosystem::All {
+                        self.turn.task_failed_ecosystems.clear();
+                    } else {
+                        self.turn.task_failed_ecosystems.remove(&eco);
+                    }
+                }
             }
-            self.turn.task_last_exec_failed = None;
-            self.turn.consecutive_build_failures = 0;
-            if matches!(tier, Some(VerifyTier::TestRun)) {
-                self.turn.consecutive_test_failures = 0;
-                self.turn.task_last_failed_was_test = false;
-                self.turn.task_had_passing_test_run = true;
-            } else if matches!(tier, Some(VerifyTier::BehavioralProbe)) {
+            if self.turn.task_failed_ecosystems.is_empty()
+                && self.turn.task_test_required_ecosystems.is_empty()
+            {
+                self.turn.task_last_exec_failed = None;
+            }
+            if self.turn.task_failed_ecosystems.is_empty() {
+                self.turn.consecutive_build_failures = 0;
+            }
+            if is_test_run {
+                if self.turn.task_test_required_ecosystems.is_empty() {
+                    self.turn.consecutive_test_failures = 0;
+                    self.turn.task_last_failed_was_test = false;
+                    self.turn.task_had_passing_test_run = true;
+                }
+            } else if matches!(tier, Some(VerifyTier::BehavioralProbe))
+                && self.turn.task_test_required_ecosystems.is_empty()
+            {
                 self.turn.task_had_passing_test_run = true;
             }
             self.turn.consecutive_exec_failures = self
@@ -1726,16 +1793,9 @@ impl BranchFold {
                 .max(self.turn.consecutive_test_failures);
             // A passing build/test clears matching-ecosystem diagnostics and any
             // in-flight mid-turn escalation launched during the earlier streak.
-            self.turn
-                .task_unresolved_diagnostics
-                .retain(|path, _| {
-                    !diagnostic_cleared_by_command(
-                        path,
-                        command,
-                        &self.turn.task_code_files,
-                        &ecosystems,
-                    )
-                });
+            self.turn.task_unresolved_diagnostics.retain(|path, _| {
+                !coverage.clears_diagnostic(path)
+            });
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
@@ -1745,32 +1805,41 @@ impl BranchFold {
             && matches!(tier, Some(VerifyTier::BuildOrLint | VerifyTier::BehavioralProbe))
         {
             // A passing build/lint clears build failures and matching diagnostics
-            // without masking persistent test failures in a patch spiral.
-            self.turn.consecutive_build_failures = 0;
-            self.turn.consecutive_exec_failures = self
+            // for non-test-required ecosystems without masking persistent test failures.
+            let all_needs_test = self
                 .turn
-                .consecutive_build_failures
-                .max(self.turn.consecutive_test_failures);
-            if !partial_single_file {
-                for &eco in &ecosystems {
+                .task_test_required_ecosystems
+                .contains(&VerifyEcosystem::All);
+            for &eco in &covered_ecos {
+                let eco_needs_test = if eco == VerifyEcosystem::All {
+                    !self.turn.task_test_required_ecosystems.is_empty()
+                } else {
+                    all_needs_test || self.turn.task_test_required_ecosystems.contains(&eco)
+                };
+                if !eco_needs_test {
                     let slot = self
                         .turn
                         .task_last_passing_verify_pos_by_eco
                         .entry(eco)
                         .or_insert((0, 0));
                     *slot = (*slot).max(verify_pos);
+                    if eco == VerifyEcosystem::All {
+                        self.turn.task_failed_ecosystems.clear();
+                    } else {
+                        self.turn.task_failed_ecosystems.remove(&eco);
+                    }
                 }
             }
-            self.turn
-                .task_unresolved_diagnostics
-                .retain(|path, _| {
-                    !diagnostic_cleared_by_command(
-                        path,
-                        command,
-                        &self.turn.task_code_files,
-                        &ecosystems,
-                    )
-                });
+            if self.turn.task_failed_ecosystems.is_empty() {
+                self.turn.consecutive_build_failures = 0;
+            }
+            self.turn.consecutive_exec_failures = self
+                .turn
+                .consecutive_build_failures
+                .max(self.turn.consecutive_test_failures);
+            self.turn.task_unresolved_diagnostics.retain(|path, _| {
+                !coverage.clears_diagnostic(path)
+            });
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
@@ -1864,6 +1933,8 @@ struct TurnTelemetry {
     task_last_passing_verify_pos: (u64, usize),
     task_last_edit_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
     task_last_passing_verify_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
+    task_test_required_ecosystems: BTreeSet<VerifyEcosystem>,
+    task_failed_ecosystems: BTreeSet<VerifyEcosystem>,
     task_last_non_verify_exec_seq: u64,
     task_last_exec_failed: Option<String>,
     task_last_failed_was_test: bool,
@@ -2177,6 +2248,7 @@ impl BranchFold {
                     self.task_baseline_dirty = None;
                     self.task_baseline_captured = false;
                     self.task_observed_fingerprints.clear();
+                    self.task_diff_fingerprints.clear();
                     self.gate_follow_ups = 0;
                     self.critic_follow_ups = 0;
                     self.last_critic_seq = 0;
@@ -2207,6 +2279,10 @@ impl BranchFold {
                         self.turn.task_last_passing_verify_pos;
                     let task_last_passing_verify_pos_by_eco =
                         std::mem::take(&mut self.turn.task_last_passing_verify_pos_by_eco);
+                    let task_test_required_ecosystems =
+                        std::mem::take(&mut self.turn.task_test_required_ecosystems);
+                    let task_failed_ecosystems =
+                        std::mem::take(&mut self.turn.task_failed_ecosystems);
                     let task_last_non_verify_exec_seq = self.turn.task_last_non_verify_exec_seq;
                     let task_last_exec_failed = self.turn.task_last_exec_failed.take();
                     let task_last_failed_was_test = self.turn.task_last_failed_was_test;
@@ -2232,6 +2308,8 @@ impl BranchFold {
                         task_last_edit_pos_by_eco,
                         task_last_passing_verify_pos,
                         task_last_passing_verify_pos_by_eco,
+                        task_test_required_ecosystems,
+                        task_failed_ecosystems,
                         task_last_non_verify_exec_seq,
                         task_last_exec_failed,
                         task_last_failed_was_test,
@@ -2317,6 +2395,10 @@ impl BranchFold {
                                 }
                                 if is_test_file_path(&path) {
                                     self.turn.task_edited_test_file = true;
+                                    self.turn.task_test_required_ecosystems.insert(
+                                        file_verify_ecosystem(&path)
+                                            .unwrap_or(VerifyEcosystem::All),
+                                    );
                                 }
                             }
                             if let Some(diag) = extract_post_edit_diagnostic(&text) {
@@ -2659,6 +2741,9 @@ impl BranchFold {
             }
             if is_test_file_path(&norm) {
                 self.turn.task_edited_test_file = true;
+                self.turn
+                    .task_test_required_ecosystems
+                    .insert(file_verify_ecosystem(&norm).unwrap_or(VerifyEcosystem::All));
             }
         }
     }
@@ -3092,31 +3177,40 @@ impl BranchOwner {
         if !self.is_member
             && (snapshot.task_had_exec_or_external_mutation || !snapshot.task_code_files.is_empty())
         {
-            let (baseline_dirty, observed_fingerprints, last_critic_seq) = {
+            let (baseline_dirty, observed_fingerprints, diff_fingerprints, last_critic_seq) = {
                 let state = self.state.lock().unwrap();
                 (
                     state.task_baseline_dirty.clone(),
                     state.task_observed_fingerprints.clone(),
+                    state.task_diff_fingerprints.clone(),
                     state.last_critic_seq,
                 )
             };
-            let (discovered_files, refreshed_files, next_fingerprints, cleared_fingerprints) =
-                discover_and_backfill_git_edits(
-                    Path::new(&self.cwd),
-                    baseline_dirty.as_ref(),
-                    &observed_fingerprints,
-                    &mut snapshot,
-                    &self.stop,
-                )
-                .await;
+            let (
+                discovered_files,
+                refreshed_files,
+                diff_refreshed_files,
+                next_fingerprints,
+                cleared_fingerprints,
+            ) = discover_and_backfill_git_edits(
+                Path::new(&self.cwd),
+                baseline_dirty.as_ref(),
+                &observed_fingerprints,
+                &diff_fingerprints,
+                &mut snapshot,
+                &self.stop,
+            )
+            .await;
             if !discovered_files.is_empty()
                 || !refreshed_files.is_empty()
+                || !diff_refreshed_files.is_empty()
                 || !next_fingerprints.is_empty()
                 || !cleared_fingerprints.is_empty()
             {
                 let untracked_paths: Vec<String> = discovered_files
                     .iter()
                     .chain(refreshed_files.iter())
+                    .chain(diff_refreshed_files.iter())
                     .filter(|path| {
                         is_executable_code_path(path)
                             && snapshot
@@ -3153,20 +3247,54 @@ impl BranchOwner {
                 if state.turn_start_seq == snapshot.turn_start_seq {
                     for path in cleared_fingerprints {
                         state.task_observed_fingerprints.remove(&path);
+                        state.task_diff_fingerprints.remove(&path);
                     }
                     for (path, fp) in next_fingerprints {
-                        state.task_observed_fingerprints.insert(path, fp);
+                        state.task_observed_fingerprints.insert(path.clone(), fp);
+                        state.task_diff_fingerprints.insert(path, fp);
                     }
                     for path in &discovered_files {
                         state.turn.task_code_files.insert(path.clone());
                     }
                     let mut external_test_edit = false;
                     let mut stubs_updated = false;
-                    for path in discovered_files.iter().chain(refreshed_files.iter()) {
+                    let mut all_touched: Vec<String> = Vec::new();
+                    for path in discovered_files
+                        .iter()
+                        .chain(refreshed_files.iter())
+                        .chain(diff_refreshed_files.iter())
+                    {
+                        if !all_touched.contains(path) {
+                            all_touched.push(path.clone());
+                        }
+                    }
+                    let all_pass_seq = state
+                        .turn
+                        .task_last_passing_verify_pos_by_eco
+                        .get(&VerifyEcosystem::All)
+                        .map_or(0, |p| p.0);
+                    let unverified_exec_window = snapshot.task_last_passing_verify_exec_seq == 0
+                        || snapshot.task_last_non_verify_exec_seq
+                            > snapshot.task_last_passing_verify_exec_seq;
+                    for path in &all_touched {
                         if is_test_file_path(path) {
                             state.turn.task_edited_test_file = true;
-                            snapshot.needs_test_run = true;
-                            external_test_edit = true;
+                            let eco = file_verify_ecosystem(path).unwrap_or(VerifyEcosystem::All);
+                            let eco_pass_seq = state
+                                .turn
+                                .task_last_passing_verify_pos_by_eco
+                                .get(&eco)
+                                .map_or(0, |p| p.0)
+                                .max(all_pass_seq);
+                            if !snapshot.task_had_passing_test_run
+                                || unverified_exec_window
+                                || eco_pass_seq == 0
+                                || eco_pass_seq <= snapshot.task_last_non_verify_exec_seq
+                            {
+                                state.turn.task_test_required_ecosystems.insert(eco);
+                                snapshot.needs_test_run = true;
+                                external_test_edit = true;
+                            }
                         }
                         if is_executable_code_path(path) {
                             if !snapshot.last_exec_satisfied_verify {
@@ -3212,31 +3340,54 @@ impl BranchOwner {
                             .map(|(p, markers)| (p.clone(), markers.keys().cloned().collect()))
                             .collect();
                     }
+                    let eco_uncovered = all_touched.iter().any(|path| {
+                        let Some(eco) = file_verify_ecosystem(path) else {
+                            return false;
+                        };
+                        let eco_pass_seq = state
+                            .turn
+                            .task_last_passing_verify_pos_by_eco
+                            .get(&eco)
+                            .map_or(0, |p| p.0);
+                        let pass_seq = eco_pass_seq.max(all_pass_seq);
+                        pass_seq == 0 || pass_seq <= snapshot.task_last_non_verify_exec_seq
+                    });
                     let had_external_mutation =
                         !discovered_files.is_empty() || !refreshed_files.is_empty();
-                    let unverified_exec_window = snapshot.task_last_passing_verify_exec_seq == 0
-                        || snapshot.task_last_non_verify_exec_seq
-                            > snapshot.task_last_passing_verify_exec_seq;
-                    if had_external_mutation
+                    let had_any_disk_mutation =
+                        had_external_mutation || !diff_refreshed_files.is_empty();
+                    if had_any_disk_mutation
                         && ((unverified_exec_window && !snapshot.last_exec_satisfied_verify)
-                            || (external_test_edit && !snapshot.task_had_passing_test_run))
+                            || (external_test_edit && !snapshot.task_had_passing_test_run)
+                            || eco_uncovered)
                     {
                         let edit_pos = (snapshot.trigger_seq, usize::MAX);
                         state.turn.task_last_edit_pos =
                             state.turn.task_last_edit_pos.max(edit_pos);
-                        for path in discovered_files.iter().chain(refreshed_files.iter()) {
+                        for path in &all_touched {
                             if let Some(eco) = file_verify_ecosystem(path) {
-                                let slot = state
+                                let eco_pass_seq = state
                                     .turn
-                                    .task_last_edit_pos_by_eco
-                                    .entry(eco)
-                                    .or_insert((0, 0));
-                                *slot = (*slot).max(edit_pos);
+                                    .task_last_passing_verify_pos_by_eco
+                                    .get(&eco)
+                                    .map_or(0, |p| p.0)
+                                    .max(all_pass_seq);
+                                if unverified_exec_window
+                                    || eco_pass_seq == 0
+                                    || eco_pass_seq <= snapshot.task_last_non_verify_exec_seq
+                                {
+                                    let slot = state
+                                        .turn
+                                        .task_last_edit_pos_by_eco
+                                        .entry(eco)
+                                        .or_insert((0, 0));
+                                    *slot = (*slot).max(edit_pos);
+                                }
                             }
                         }
                         snapshot.needs_post_edit_verification = true;
                     }
-                    if had_external_mutation && last_critic_seq > 0 {
+                    if had_any_disk_mutation && last_critic_seq > 0 {
                         snapshot.post_critic_edit = true;
                     }
                 }
@@ -4482,9 +4633,12 @@ fn is_executable_code_path(path: &str) -> bool {
             | "vue"
             | "svelte"
             | "py"
+            | "pyw"
             | "go"
             | "java"
             | "kt"
+            | "kts"
+            | "scala"
             | "swift"
             | "c"
             | "cc"
@@ -4493,8 +4647,13 @@ fn is_executable_code_path(path: &str) -> bool {
             | "h"
             | "hpp"
             | "cs"
+            | "fs"
+            | "vb"
             | "rb"
             | "php"
+            | "zig"
+            | "ex"
+            | "exs"
             | "sh"
             | "bash"
             | "zsh"
@@ -5013,12 +5172,22 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         {
             return true;
         }
-        // pytest all-skipped / deselected / xfailed summary (`=== 3 skipped in 0.05s ===`)
-        if (trimmed.contains(" skipped in ")
-            || trimmed.contains(" deselected in ")
-            || trimmed.contains(" xfailed in "))
+        // pytest all-skipped / deselected / xfailed summary (including when
+        // followed by `, N warning(s)` or another status token before ` in `).
+        if trimmed.contains(" in ")
             && !trimmed.contains(" passed")
+            && [" skipped", " deselected", " xfailed"].iter().any(|needle| {
+                trimmed
+                    .match_indices(needle)
+                    .any(|(idx, _)| {
+                        let after = &trimmed[idx + needle.len()..];
+                        after.starts_with(" in ") || after.starts_with(',')
+                    })
+            })
         {
+            return true;
+        }
+        if trimmed.contains("/ 0 selected") && !trimmed.contains(" passed") {
             return true;
         }
         false
@@ -5781,9 +5950,12 @@ pub(crate) fn is_code_or_config_path(path: &str) -> bool {
             | "vue"
             | "svelte"
             | "py"
+            | "pyw"
             | "go"
             | "java"
             | "kt"
+            | "kts"
+            | "scala"
             | "swift"
             | "c"
             | "cc"
@@ -5792,8 +5964,13 @@ pub(crate) fn is_code_or_config_path(path: &str) -> bool {
             | "h"
             | "hpp"
             | "cs"
+            | "fs"
+            | "vb"
             | "rb"
             | "php"
+            | "zig"
+            | "ex"
+            | "exs"
             | "sh"
             | "bash"
             | "zsh"
@@ -6011,11 +6188,82 @@ fn segment_is_single_file_syntax_checker(normalized_lower: &str) -> bool {
     }
 }
 
-fn collect_verify_segment_ecosystems(
+#[derive(Default, Clone)]
+pub(crate) struct VerifyEcoCoverage {
+    has_full: bool,
+    single_file_segments: Vec<String>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct VerifyCommandCoverage {
+    by_eco: BTreeMap<VerifyEcosystem, VerifyEcoCoverage>,
+}
+
+impl VerifyCommandCoverage {
+    pub(crate) fn ecosystems(&self) -> BTreeSet<VerifyEcosystem> {
+        let mut out: BTreeSet<VerifyEcosystem> = self.by_eco.keys().copied().collect();
+        if out.is_empty() {
+            out.insert(VerifyEcosystem::All);
+        }
+        out
+    }
+
+    pub(crate) fn fully_covered_ecosystems(
+        &self,
+        edited_files: &BTreeSet<String>,
+    ) -> BTreeSet<VerifyEcosystem> {
+        if self.by_eco.is_empty() {
+            return BTreeSet::from([VerifyEcosystem::All]);
+        }
+        let mut covered = BTreeSet::new();
+        for (&eco, cov) in &self.by_eco {
+            if cov.has_full {
+                covered.insert(eco);
+                continue;
+            }
+            let partial = edited_files.iter().any(|path| {
+                is_executable_code_path(path)
+                    && file_verify_ecosystem(path) == Some(eco)
+                    && !cov
+                        .single_file_segments
+                        .iter()
+                        .any(|seg| command_mentions_file(seg, path))
+            });
+            if !partial {
+                covered.insert(eco);
+            }
+        }
+        covered
+    }
+
+    pub(crate) fn clears_diagnostic(&self, diag_path: &str) -> bool {
+        if self.by_eco.is_empty() {
+            return true;
+        }
+        if let Some(all_cov) = self.by_eco.get(&VerifyEcosystem::All)
+            && all_cov.has_full
+        {
+            return true;
+        }
+        let Some(eco) = file_verify_ecosystem(diag_path) else {
+            return true;
+        };
+        let Some(cov) = self.by_eco.get(&eco) else {
+            return false;
+        };
+        if cov.has_full {
+            return true;
+        }
+        cov.single_file_segments
+            .iter()
+            .any(|seg| command_mentions_file(seg, diag_path))
+    }
+}
+
+fn collect_verify_segment_coverage(
     command: &str,
     edited_files: &BTreeSet<String>,
-    out: &mut BTreeSet<VerifyEcosystem>,
-    single_file_flags: &mut Vec<bool>,
+    out: &mut BTreeMap<VerifyEcosystem, VerifyEcoCoverage>,
     depth: usize,
 ) {
     let cleaned = strip_shell_comments(&strip_heredoc_bodies(command));
@@ -6035,13 +6283,7 @@ fn collect_verify_segment_ecosystems(
         if depth < 2
             && let Some((inner, _, _)) = unwrap_subshell_c(seg)
         {
-            collect_verify_segment_ecosystems(
-                &inner,
-                edited_files,
-                out,
-                single_file_flags,
-                depth + 1,
-            );
+            collect_verify_segment_coverage(&inner, edited_files, out, depth + 1);
             continue;
         }
         if classify_verification_command_inner(seg, edited_files, depth).is_none() {
@@ -6062,7 +6304,7 @@ fn collect_verify_segment_ecosystems(
         } else {
             first_base.to_owned()
         };
-        single_file_flags.push(segment_is_single_file_syntax_checker(&normalized_lower));
+        let is_single_file = segment_is_single_file_syntax_checker(&normalized_lower);
         let eco = match first_base {
             "cargo" => VerifyEcosystem::Rust,
             "npm" | "pnpm" | "yarn" | "bun" | "deno" | "tsc" | "vue-tsc" | "vitest" | "jest"
@@ -6080,33 +6322,35 @@ fn collect_verify_segment_ecosystems(
             "bash" | "sh" | "zsh" => VerifyEcosystem::Shell,
             _ => VerifyEcosystem::All,
         };
-        out.insert(eco);
+        let entry = out.entry(eco).or_default();
+        if is_single_file {
+            entry.single_file_segments.push(seg.to_owned());
+        } else {
+            entry.has_full = true;
+        }
     }
+}
+
+pub(crate) fn command_verify_coverage(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+) -> VerifyCommandCoverage {
+    let mut by_eco = BTreeMap::new();
+    collect_verify_segment_coverage(command, edited_files, &mut by_eco, 0);
+    VerifyCommandCoverage { by_eco }
 }
 
 pub(crate) fn command_verify_ecosystems(
     command: &str,
     edited_files: &BTreeSet<String>,
 ) -> BTreeSet<VerifyEcosystem> {
-    let mut out = BTreeSet::new();
-    let mut flags = Vec::new();
-    collect_verify_segment_ecosystems(command, edited_files, &mut out, &mut flags, 0);
-    if out.is_empty() {
-        out.insert(VerifyEcosystem::All);
-    }
-    out
-}
-
-fn is_single_file_syntax_checker_command(command: &str, edited_files: &BTreeSet<String>) -> bool {
-    let mut out = BTreeSet::new();
-    let mut flags = Vec::new();
-    collect_verify_segment_ecosystems(command, edited_files, &mut out, &mut flags, 0);
-    !flags.is_empty() && flags.into_iter().all(|flag| flag)
+    command_verify_coverage(command, edited_files).ecosystems()
 }
 
 fn command_mentions_file(command: &str, path: &str) -> bool {
-    let lower_cmd = command.to_ascii_lowercase();
+    let lower_cmd = command.to_ascii_lowercase().replace('\\', "/");
     let lower_path = path.to_ascii_lowercase().replace('\\', "/");
+    let has_dir = lower_path.contains('/');
     if !lower_path.is_empty() && lower_cmd.contains(&lower_path) {
         return true;
     }
@@ -6119,55 +6363,40 @@ fn command_mentions_file(command: &str, path: &str) -> bool {
     while let Some(pos) = lower_cmd[start..].find(basename) {
         let abs = start + pos;
         let end = abs + basename.len();
-        let left_ok = abs == 0
-            || matches!(
-                bytes[abs - 1],
-                b' ' | b'\t' | b'/' | b'\\' | b'\'' | b'"' | b'='
-            );
         let right_ok = end == bytes.len()
             || matches!(
                 bytes[end],
                 b' ' | b'\t' | b'\'' | b'"' | b';' | b'&' | b'|' | b')'
             );
-        if left_ok && right_ok {
-            return true;
+        if right_ok {
+            let preceded_by_slash = abs > 0 && bytes[abs - 1] == b'/';
+            let left_ok = if has_dir && preceded_by_slash {
+                // Avoid cross-directory basename collisions (`a/utils.py` must
+                // not match `b/utils.py`). Require the full suffix `/<lower_path>`.
+                abs >= lower_path.len() - basename.len()
+                    && lower_cmd[..end].ends_with(&lower_path)
+                    && {
+                        let path_start = end - lower_path.len();
+                        path_start == 0
+                            || matches!(
+                                bytes[path_start - 1],
+                                b' ' | b'\t' | b'/' | b'\'' | b'"' | b'='
+                            )
+                    }
+            } else {
+                abs == 0
+                    || matches!(
+                        bytes[abs - 1],
+                        b' ' | b'\t' | b'/' | b'\'' | b'"' | b'='
+                    )
+            };
+            if left_ok {
+                return true;
+            }
         }
         start = abs + lower_cmd[abs..].chars().next().map_or(1, char::len_utf8);
     }
     false
-}
-
-pub(crate) fn is_partial_single_file_verify(
-    command: &str,
-    edited_files: &BTreeSet<String>,
-    ecosystems: &BTreeSet<VerifyEcosystem>,
-) -> bool {
-    if !is_single_file_syntax_checker_command(command, edited_files) {
-        return false;
-    }
-    edited_files.iter().any(|path| {
-        is_executable_code_path(path)
-            && file_verify_ecosystem(path).is_some_and(|eco| ecosystems.contains(&eco))
-            && !command_mentions_file(command, path)
-    })
-}
-
-pub(crate) fn diagnostic_cleared_by_command(
-    diag_path: &str,
-    command: &str,
-    edited_files: &BTreeSet<String>,
-    ecosystems: &BTreeSet<VerifyEcosystem>,
-) -> bool {
-    if is_single_file_syntax_checker_command(command, edited_files) {
-        return command_mentions_file(command, diag_path);
-    }
-    if ecosystems.contains(&VerifyEcosystem::All) {
-        return true;
-    }
-    match file_verify_ecosystem(diag_path) {
-        Some(eco) => ecosystems.contains(&eco),
-        None => true,
-    }
 }
 
 pub(crate) fn normalize_task_path(raw: &str, cwd: &str) -> String {
@@ -6827,9 +7056,16 @@ async fn discover_and_backfill_git_edits(
     cwd: &Path,
     baseline_dirty: Option<&BTreeMap<String, [u8; 32]>>,
     observed_fingerprints: &BTreeMap<String, [u8; 32]>,
+    diff_fingerprints: &BTreeMap<String, [u8; 32]>,
     snapshot: &mut TurnAuditSnapshot,
     cancel: &CancellationToken,
-) -> (Vec<String>, Vec<String>, BTreeMap<String, [u8; 32]>, Vec<String>) {
+) -> (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    BTreeMap<String, [u8; 32]>,
+    Vec<String>,
+) {
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let current_status = resolve_git_dirty_fingerprints(cwd, cancel).await;
     let current_dirty = current_status.as_ref().map(|(fp, _)| fp);
@@ -6907,8 +7143,9 @@ async fn discover_and_backfill_git_edits(
         || snapshot.task_last_non_verify_exec_seq > snapshot.task_last_passing_verify_exec_seq;
     let mut next_fingerprints = BTreeMap::new();
     let mut changed_existing_paths = Vec::new();
+    let mut diff_refreshed_paths = Vec::new();
     let mut cleared_fingerprints = Vec::new();
-    let mut cleared_to_verify: Vec<(String, [u8; 32])> = Vec::new();
+    let mut cleared_to_verify: Vec<(String, Option<[u8; 32]>, Option<[u8; 32]>)> = Vec::new();
     if let Some(current_dirty) = current_dirty {
         for path in &snapshot.task_code_files {
             if let Some(fp) = current_dirty.get(path) {
@@ -6921,30 +7158,49 @@ async fn discover_and_backfill_git_edits(
                 {
                     changed_existing_paths.push(path.clone());
                 }
-            } else if let Some(prev_fp) = observed_fingerprints.get(path) {
-                cleared_fingerprints.push(path.clone());
-                if snapshot.task_had_exec_or_external_mutation && unverified_exec_window {
-                    cleared_to_verify.push((path.clone(), *prev_fp));
+                if snapshot.task_had_exec_or_external_mutation
+                    && diff_fingerprints.get(path).is_some_and(|prev| prev != fp)
+                {
+                    diff_refreshed_paths.push(path.clone());
+                }
+            } else {
+                let obs_fp = observed_fingerprints.get(path).copied();
+                let diff_fp = diff_fingerprints.get(path).copied();
+                if obs_fp.is_some() || diff_fp.is_some() {
+                    cleared_fingerprints.push(path.clone());
+                    if snapshot.task_had_exec_or_external_mutation {
+                        cleared_to_verify.push((path.clone(), obs_fp, diff_fp));
+                    }
                 }
             }
         }
     }
     if !cleared_to_verify.is_empty() {
         // Distinguish `git commit` (disk bytes unchanged, only left dirty set)
-        // from `git checkout` / deletion (disk bytes actually changed).
+        // from `git checkout` / deletion (disk bytes actually changed), comparing
+        // `observed_fingerprints` and `diff_fingerprints` independently.
         let cwd_owned = cwd.to_path_buf();
         if let Ok(mutated) = tokio::task::spawn_blocking(move || {
             cleared_to_verify
                 .into_iter()
-                .filter_map(|(path, prev_fp)| {
+                .filter_map(|(path, obs_fp, diff_fp)| {
                     let disk_fp = fingerprint_worktree_file(&cwd_owned.join(&path));
-                    (disk_fp != prev_fp).then_some(path)
+                    let obs_changed = obs_fp.is_some_and(|prev| disk_fp != prev);
+                    let diff_changed = diff_fp.is_some_and(|prev| disk_fp != prev);
+                    (obs_changed || diff_changed).then_some((path, obs_changed))
                 })
                 .collect::<Vec<_>>()
         })
         .await
         {
-            changed_existing_paths.extend(mutated);
+            for (path, obs_changed) in mutated {
+                if obs_changed && unverified_exec_window && !changed_existing_paths.contains(&path) {
+                    changed_existing_paths.push(path.clone());
+                }
+                if !diff_refreshed_paths.contains(&path) {
+                    diff_refreshed_paths.push(path);
+                }
+            }
         }
     }
     if (!newly_discovered.is_empty() || !changed_existing_paths.is_empty())
@@ -6955,10 +7211,9 @@ async fn discover_and_backfill_git_edits(
     }
 
     // Backfill missing diffs AND refresh stale diffs for files mutated or
-    // reverted via `exec` (including on turn 1 when `observed_fingerprints` is
-    // empty and a non-verify `exec` ran after an earlier `edit`/`write`) so
-    // Critic always audits the true current workspace state and Stage A catches
-    // post-verify `exec` mutations.
+    // reverted via `exec` (including when a passing verify updated
+    // `observed_fingerprints` before TurnEnd) so Critic always audits the true
+    // current workspace state and Stage A catches post-verify `exec` mutations.
     let first_turn_post_verify_exec = observed_fingerprints.is_empty()
         && snapshot.task_had_exec_or_external_mutation
         && snapshot.task_last_non_verify_exec_seq > snapshot.task_last_passing_verify_exec_seq;
@@ -6971,12 +7226,12 @@ async fn discover_and_backfill_git_edits(
         .take(MAX_TASK_FILE_DIFFS.saturating_sub(existing_diffs.len()))
         .cloned()
         .collect();
-    for path in &changed_existing_paths {
+    for path in changed_existing_paths.iter().chain(diff_refreshed_paths.iter()) {
         if !paths_to_diff.contains(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
             paths_to_diff.push(path.clone());
         }
     }
-    if snapshot.task_had_exec_or_external_mutation && observed_fingerprints.is_empty() {
+    if snapshot.task_had_exec_or_external_mutation && diff_fingerprints.is_empty() {
         for path in snapshot.task_code_files.iter().take(MAX_TASK_FILE_DIFFS) {
             if !paths_to_diff.contains(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
                 paths_to_diff.push(path.clone());
@@ -6987,6 +7242,7 @@ async fn discover_and_backfill_git_edits(
         return (
             newly_discovered,
             changed_existing_paths,
+            diff_refreshed_paths,
             next_fingerprints,
             cleared_fingerprints,
         );
@@ -7109,6 +7365,7 @@ async fn discover_and_backfill_git_edits(
     (
         newly_discovered,
         changed_existing_paths,
+        diff_refreshed_paths,
         next_fingerprints,
         cleared_fingerprints,
     )

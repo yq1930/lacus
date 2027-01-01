@@ -239,10 +239,19 @@ async function applyFileHunk(modeAction: "stage" | "unstage" | "discard", hunk: 
   }
 }
 
+function diffFenceFor(text: string): string {
+  let maxRun = 0
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  return "`".repeat(Math.max(3, maxRun + 1))
+}
+
 function askAiHunk(hunk: { header: string; patch: string }): void {
   const patch = hunkFilePatch(hunk)
   const clipped = patch.length <= 12_000 ? patch : `${patch.slice(0, 12_000)}\n${t("diff.promptTruncated")}`
-  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipped}\n\`\`\``)
+  const fence = diffFenceFor(clipped)
+  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askHunkPrompt")}\n\n${fence}diff\n${clipped}\n${fence}`)
 }
 
 function askAiReviewFileDiff(): void {
@@ -252,7 +261,8 @@ function askAiReviewFileDiff(): void {
     return
   }
   const clipped = textDiff.length <= 12_000 ? textDiff : `${textDiff.slice(0, 12_000)}\n${t("diff.promptTruncated")}`
-  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipped}\n\`\`\``)
+  const fence = diffFenceFor(clipped)
+  ui.requestComposerInsert(props.sessionId, `${fileLink(`@${label.value}`, props.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fence}diff\n${clipped}\n${fence}`)
 }
 
 function showCode(): void {

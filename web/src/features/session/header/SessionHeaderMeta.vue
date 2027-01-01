@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, CircleAlert, Copy, FileDiff, Folder, GitBranch, SquareTerminal } from "lucide-vue-next"
+import { Check, CircleAlert, Copy, FileDiff, Folder, Gauge, GitBranch, SquareTerminal } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
 import { sessionChanges } from "../../panes/changes/session-changes"
+import { formatTokens } from "../composer/usage-format"
+import { sessionContextPressure } from "../../sidebar/session-metrics"
 import { useChatStore } from "../../../stores/chat"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
@@ -18,7 +20,7 @@ import { useToastStore } from "../../../stores/toast"
  * the git, panes or terminal stores.
  */
 const props = withDefaults(defineProps<{ sessionId: string; part?: "heading" | "tools" }>(), { part: "heading" })
-const emit = defineEmits<{ jumpError: [] }>()
+const emit = defineEmits<{ jumpError: []; openContext: [] }>()
 const { t } = useI18n()
 const chat = useChatStore()
 const git = useGitStore()
@@ -50,6 +52,16 @@ const changes = computed(() => sessionChanges(structuralRows.value, cwd.value ==
 const added = computed(() => changes.value.reduce((sum, file) => sum + file.added, 0))
 const removed = computed(() => changes.value.reduce((sum, file) => sum + file.removed, 0))
 const errorCount = computed(() => structuralRows.value.reduce((count, row) => count + (row.kind === "error" || (row.kind === "tool" && row.result?.isError === true) ? 1 : 0), 0))
+const contextPressure = computed(() => sessionContextPressure(view.value))
+const contextPressureTooltip = computed(() => {
+  const pressure = contextPressure.value
+  if (pressure === undefined) return ""
+  return t("session.contextPressure", {
+    percent: pressure.percent,
+    used: formatTokens(pressure.used),
+    limit: formatTokens(pressure.limit),
+  })
+})
 const branchCopied = ref(false)
 let branchCopyTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -100,6 +112,18 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
     </button>
   </span>
   <span v-else class="session-tools-meta">
+    <button
+      v-if="contextPressure"
+      type="button"
+      class="session-meta-pill session-context-pill"
+      :data-tone="contextPressure.tone"
+      :aria-label="contextPressureTooltip"
+      v-tooltip="contextPressureTooltip"
+      @click="emit('openContext')"
+    >
+      <Gauge :size="12" aria-hidden="true" />
+      <span class="session-context-percent">{{ contextPressure.percent }}%</span>
+    </button>
     <button v-if="errorCount > 0" type="button" class="session-meta-pill session-error-pill" :aria-label="t('session.jumpError', { count: errorCount }, errorCount)" v-tooltip="withKeys(t('session.jumpError', { count: errorCount }, errorCount), 'jumpNextError')" @click="emit('jumpError')">
       <CircleAlert :size="12" aria-hidden="true" />
       <span class="session-error-count">{{ errorCount }}</span>
@@ -142,6 +166,11 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-error-pill:hover { border-color: color-mix(in oklab, var(--danger) 48%, var(--border)); background: color-mix(in oklab, var(--danger) 14%, var(--card)); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
 .session-error-pill > svg { color: currentcolor; }
 .session-error-count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-context-pill[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 36%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 80%, var(--foreground)); }
+.session-context-pill[data-tone="danger"] { border-color: color-mix(in oklab, var(--danger) 36%, var(--border)); background: var(--danger-soft); color: color-mix(in oklab, var(--danger) 80%, var(--foreground)); }
+.session-context-pill:hover { border-color: currentcolor; }
+.session-context-pill > svg { color: currentcolor; }
+.session-context-percent { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-counts { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-add { color: var(--success); }
 .session-change-remove { color: var(--danger); }

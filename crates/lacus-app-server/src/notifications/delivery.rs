@@ -64,25 +64,17 @@ const WECOM_BYTES: usize = 2000;
 const REPLY_BYTES: usize = 64 * 1024;
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn is_benchmark_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            a == 198 && (b == 18 || b == 19)
-        }
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .is_some_and(|v4| is_benchmark_ip(IpAddr::V4(v4))),
-    }
-}
-
 fn is_blocked_hostname(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     lower.is_empty()
-        || lower == "localhost"
+        || matches!(
+            lower.as_str(),
+            "localhost" | "metadata" | "metadata.google.internal" | "metadata.goog" | "instance-data"
+        )
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
 }
 
 /// Validates that a webhook URL targets a public endpoint (blocking userinfo,
@@ -136,11 +128,9 @@ async fn validated_client(
             if addrs.is_empty() {
                 return Err(Failure::new(true, "webhook host resolved to no addresses"));
             }
-            let all_fake_ip = addrs.iter().all(|addr| is_benchmark_ip(addr.ip()));
-            if !all_fake_ip
-                && addrs
-                    .iter()
-                    .any(|addr| !crate::web::network::is_public_ip(addr.ip()))
+            if addrs
+                .iter()
+                .any(|addr| !crate::web::network::is_public_ip(addr.ip()))
             {
                 return Err(Failure::new(
                     false,
@@ -148,6 +138,7 @@ async fn validated_client(
                 ));
             }
             reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .resolve_to_addrs(host, &addrs)

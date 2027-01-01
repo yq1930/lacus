@@ -665,8 +665,10 @@ impl ShellSession {
             }
         };
         let shell_extra = match (dialect, exe_name.as_str()) {
-            (ShellDialect::Posix, "zsh") => "; setopt NO_BANGHIST; unsetopt zle; stty -icanon",
-            (ShellDialect::Posix, _) => "; set +H",
+            (ShellDialect::Posix, "zsh") => {
+                "; setopt NO_BANGHIST; unsetopt zle; stty -icanon -ixon 2>/dev/null || true"
+            }
+            (ShellDialect::Posix, _) => "; set +H; stty -ixon 2>/dev/null || true",
             (ShellDialect::Pwsh, _) => "",
         };
         self.send_initial(&format!("{init}{shell_extra}"))
@@ -1233,7 +1235,16 @@ impl ShellSession {
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
         let output_path = self.config.output_dir.join(format!("{task_id}.log"));
         if let Err(error) = self.register_output(&output_path).await {
-            self.inner.lock().await.foreground = None;
+            let pty = {
+                let mut inner = self.inner.lock().await;
+                inner.foreground = None;
+                inner.pty_writer = None;
+                inner.had_reset = true;
+                inner.pty.take()
+            };
+            if let Some(mut pty) = pty {
+                let _ = pty.terminate().await;
+            }
             return Err(error);
         }
         let description = describe(command);
@@ -1241,6 +1252,13 @@ impl ShellSession {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
                 inner.foreground = None;
+                inner.pty_writer = None;
+                inner.had_reset = true;
+                let pty = inner.pty.take();
+                drop(inner);
+                if let Some(mut pty) = pty {
+                    let _ = pty.terminate().await;
+                }
                 return Err("shell session closed".into());
             }
             let (started, pending) = match inner.foreground.take() {
@@ -1261,19 +1279,26 @@ impl ShellSession {
                 stopping: false,
                 stop_result: Arc::new(std::sync::Mutex::new(None)),
             };
-            self.timeline
-                .append(
-                    EventKind::ExecStarted(ExecStartedData {
-                        turn_id: context.turn_id.clone(),
-                        request_id: context.request_id.clone(),
-                        call_id: context.call_id.clone(),
-                        task_id: task_id.clone(),
-                        description: description.clone(),
-                        output_path: output_path.to_string_lossy().into_owned(),
-                    })
-                    .into(),
-                )
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = self.timeline.append(
+                EventKind::ExecStarted(ExecStartedData {
+                    turn_id: context.turn_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    task_id: task_id.clone(),
+                    description: description.clone(),
+                    output_path: output_path.to_string_lossy().into_owned(),
+                })
+                .into(),
+            ) {
+                inner.pty_writer = None;
+                inner.had_reset = true;
+                let pty = inner.pty.take();
+                drop(inner);
+                if let Some(mut pty) = pty {
+                    let _ = pty.terminate().await;
+                }
+                return Err(error.to_string());
+            }
             inner.occupy_tail = None;
             inner.occupy_exit = None;
             inner.occupying = Some(task);
@@ -2295,6 +2320,7 @@ fn marker_pair() -> (MarkerPair, MarkerPair) {
 }
 
 fn posix_escape(command: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::new();
     for ch in command.chars() {
         match ch {
@@ -2303,6 +2329,9 @@ fn posix_escape(command: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\{:03o}", c as u8);
+            }
             other => out.push(other),
         }
     }

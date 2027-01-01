@@ -514,6 +514,11 @@ pub(crate) fn configured_request(
     ))
 }
 
+fn with_publishing(mut query: TimelineQuery, include_publishing: bool) -> TimelineQuery {
+    query.include_publishing = include_publishing;
+    query
+}
+
 impl ContextPolicy {
     /// The policy exists when both hosts are bound; one without the other
     /// is an assembly defect.
@@ -665,6 +670,8 @@ impl ContextPolicy {
         model: &dyn ContextModel,
     ) -> Result<CutOrder, HostError> {
         let through = view.through;
+        let include_tail = through > self.timeline.sequence();
+        let own_branch = self.timeline.branch_id();
         let branches: Vec<String> = self
             .timeline
             .segments(through)
@@ -679,19 +686,27 @@ impl ContextPolicy {
         loop {
             let page = self
                 .timeline
-                .query(rising_chain(
-                    cursor.as_deref(),
-                    vec!["turn/start".into()],
-                    0,
-                    CUT_PAGE + 1,
+                .query(with_publishing(
+                    rising_chain(
+                        cursor.as_deref(),
+                        vec!["turn/start".into()],
+                        0,
+                        CUT_PAGE + 1,
+                    ),
+                    include_tail,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
             let short = (page.events.len() as u64) <= CUT_PAGE;
             let mut last_id = None;
+            let mut passed = false;
             for (event, position) in page.events.into_iter().zip(page.positions) {
                 if boundary.as_deref() == Some(event.id.as_str()) {
                     continue;
+                }
+                if position.branch_id == own_branch && position.sequence > through {
+                    passed = true;
+                    break;
                 }
                 last_id = Some(event.id.clone());
                 events.push(OrderEvent {
@@ -701,7 +716,7 @@ impl ContextPolicy {
                     boundary: false,
                 });
             }
-            if short {
+            if short || passed {
                 break;
             }
             let Some(id) = last_id else {
@@ -712,11 +727,14 @@ impl ContextPolicy {
         }
         let page = self
             .timeline
-            .query(newest_chain(None, Some(through), None, 1))
+            .query(with_publishing(
+                newest_chain(None, Some(through), None, 1),
+                include_tail,
+            ))
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         if let Some((event, position)) = page.events.into_iter().zip(page.positions).next()
-            && position.branch_id == self.timeline.branch_id()
+            && position.branch_id == own_branch
         {
             events.push(OrderEvent {
                 id: event.id.clone(),
@@ -734,13 +752,17 @@ impl ContextPolicy {
     /// since the branch's latest compaction attempt, of any trigger and any
     /// outcome (ContextCompaction §5.6).
     async fn regrown(&self, view: &View, model: &dyn ContextModel) -> Result<bool, HostError> {
+        let include_tail = view.through > self.timeline.sequence();
         let page = self
             .timeline
-            .query(newest_chain(
-                Some("context/compaction-start"),
-                Some(view.through),
-                None,
-                1,
+            .query(with_publishing(
+                newest_chain(
+                    Some("context/compaction-start"),
+                    Some(view.through),
+                    None,
+                    1,
+                ),
+                include_tail,
             ))
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
@@ -796,14 +818,17 @@ impl ContextPolicy {
         } else {
             let reply = self
                 .timeline
-                .query(newest_chain(
-                    Some("turn/start"),
-                    Some(view.through),
-                    Some(TimelineQueryPredicate {
-                        path: "turn_id".into(),
-                        value: json!(turn_id),
-                    }),
-                    1,
+                .query(with_publishing(
+                    newest_chain(
+                        Some("turn/start"),
+                        Some(view.through),
+                        Some(TimelineQueryPredicate {
+                            path: "turn_id".into(),
+                            value: json!(turn_id),
+                        }),
+                        1,
+                    ),
+                    include_tail,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -821,11 +846,14 @@ impl ContextPolicy {
             loop {
                 let page = self
                     .timeline
-                    .query(rising_chain(
-                        cursor.as_deref(),
-                        window.clone(),
-                        0,
-                        WINDOW_PAGE + 1,
+                    .query(with_publishing(
+                        rising_chain(
+                            cursor.as_deref(),
+                            window.clone(),
+                            0,
+                            WINDOW_PAGE + 1,
+                        ),
+                        include_tail,
                     ))
                     .await
                     .map_err(|error| HostError::failed(error.to_string()))?;
@@ -861,11 +889,14 @@ impl ContextPolicy {
         loop {
             let page = self
                 .timeline
-                .query(rising_chain(
-                    cursor.as_deref(),
-                    vec!["step/tool-result".to_owned()],
-                    0,
-                    WINDOW_PAGE + 1,
+                .query(with_publishing(
+                    rising_chain(
+                        cursor.as_deref(),
+                        vec!["step/tool-result".to_owned()],
+                        0,
+                        WINDOW_PAGE + 1,
+                    ),
+                    include_tail,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
@@ -915,6 +946,8 @@ impl ContextPolicy {
     /// consumed inputs supplied, in chain order.
     async fn pin_window(&self, view: &View, turn_id: &str) -> Result<PinWindow, HostError> {
         let branches = view.context.branches.clone();
+        let include_tail = view.through > self.timeline.sequence();
+        let own_branch = self.timeline.branch_id();
         let empty = || PinWindow {
             branches: branches.clone(),
             positions: Vec::new(),
@@ -925,14 +958,17 @@ impl ContextPolicy {
         }
         let reply = self
             .timeline
-            .query(newest_chain(
-                Some("turn/start"),
-                Some(view.through),
-                Some(TimelineQueryPredicate {
-                    path: "turn_id".into(),
-                    value: json!(turn_id),
-                }),
-                1,
+            .query(with_publishing(
+                newest_chain(
+                    Some("turn/start"),
+                    Some(view.through),
+                    Some(TimelineQueryPredicate {
+                        path: "turn_id".into(),
+                        value: json!(turn_id),
+                    }),
+                    1,
+                ),
+                include_tail,
             ))
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
@@ -945,28 +981,36 @@ impl ContextPolicy {
         loop {
             let page = self
                 .timeline
-                .query(rising_chain(
-                    cursor.as_deref(),
-                    vec![
-                        "turn/start".to_owned(),
-                        "input/message".to_owned(),
-                        "input/consumed".to_owned(),
-                    ],
-                    0,
-                    WINDOW_PAGE + 1,
+                .query(with_publishing(
+                    rising_chain(
+                        cursor.as_deref(),
+                        vec![
+                            "turn/start".to_owned(),
+                            "input/message".to_owned(),
+                            "input/consumed".to_owned(),
+                        ],
+                        0,
+                        WINDOW_PAGE + 1,
+                    ),
+                    include_tail,
                 ))
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
             let short = (page.events.len() as u64) <= WINDOW_PAGE;
             let mut last_id = None;
+            let mut passed = false;
             for (event, position) in page.events.into_iter().zip(page.positions) {
                 if boundary.as_deref() == Some(event.id.as_str()) {
                     continue;
                 }
+                if position.branch_id == own_branch && position.sequence > view.through {
+                    passed = true;
+                    break;
+                }
                 last_id = Some(event.id.clone());
                 events.push((position, event));
             }
-            if short {
+            if short || passed {
                 break;
             }
             let Some(id) = last_id else {

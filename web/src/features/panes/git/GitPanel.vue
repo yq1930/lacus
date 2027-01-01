@@ -1145,8 +1145,9 @@ function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | 
 }
 
 function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
-  const patch = hunkFilePatch(row, hunk)
-  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(patch)}\n\`\`\``)
+  const patch = clipPromptDiff(hunkFilePatch(row, hunk))
+  const fence = diffFenceFor(patch)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path)}\n${t("diff.askHunkPrompt")}\n\n${fence}diff\n${patch}\n${fence}`)
 }
 
 function diffFenceFor(text: string): string {
@@ -1246,7 +1247,9 @@ async function askAiReviewFile(row: TreeRow, staged: boolean): Promise<void> {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
   }
-  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(text)}\n\`\`\``)
+  const clipped = clipPromptDiff(text)
+  const fence = diffFenceFor(clipped)
+  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fence}diff\n${clipped}\n${fence}`)
 }
 
 async function applyHunk(row: TreeRow, mode: "stage" | "unstage", hunk: { header: string; patch: string }): Promise<void> {

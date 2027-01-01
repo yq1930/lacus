@@ -629,9 +629,11 @@ pub fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) ->
     {
         return true;
     }
-    if let Some(server) = pattern
-        .strip_prefix("mcp:")
-        .and_then(|rest| rest.strip_suffix("/*").or_else(|| rest.strip_suffix('*')))
+    if let Some(rest) = pattern.strip_prefix("mcp:")
+        && let Some((server, exact_server)) = rest
+            .strip_suffix("/*")
+            .map(|server| (server, true))
+            .or_else(|| rest.strip_suffix('*').map(|server| (server, false)))
     {
         let server = server.trim();
         let metadata_server = tool
@@ -641,19 +643,29 @@ pub fn allowlist_matches(pattern: &str, set_key: &str, tool: &ToolDefinition) ->
         if server.is_empty() {
             return set_key.starts_with("mcp:") || metadata_server.is_some();
         }
-        if metadata_server == Some(server) {
-            return true;
+        if let Some(actual) = metadata_server {
+            return if exact_server {
+                actual == server
+            } else {
+                actual.starts_with(server)
+            };
         }
         let key = format!("mcp:{server}");
-        if set_key == key || set_key.starts_with(&format!("{key}:")) {
-            return true;
-        }
-        let label: String = format!("{server}_")
-            .chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-            .take(15)
-            .collect();
-        if tool.name.starts_with(&format!("mcp_{label}")) {
+        if exact_server {
+            if set_key == key || set_key.starts_with(&format!("{key}:")) {
+                return true;
+            }
+            if set_key.starts_with("mcp:") {
+                return false;
+            }
+            let sanitized: String = server
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                .collect();
+            if sanitized.len() <= 14 && tool.name.starts_with(&format!("mcp_{sanitized}_")) {
+                return true;
+            }
+        } else if set_key.starts_with(&key) {
             return true;
         }
     }

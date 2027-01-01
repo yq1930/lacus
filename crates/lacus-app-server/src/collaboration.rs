@@ -3683,6 +3683,9 @@ async fn outcome(
         crate::intelligence_boost::VerifyEcosystem,
         (u64, usize),
     > = BTreeMap::new();
+    let mut test_required_ecos: BTreeSet<crate::intelligence_boost::VerifyEcosystem> =
+        BTreeSet::new();
+    let mut failed_ecos: BTreeSet<crate::intelligence_boost::VerifyEcosystem> = BTreeSet::new();
     let mut last_verify_failed = false;
     let mut needs_test_run = false;
     let mut last = None;
@@ -3749,6 +3752,12 @@ async fn outcome(
                                     }
                                     if crate::intelligence_boost::is_test_file_path(&norm) {
                                         needs_test_run = true;
+                                        test_required_ecos.insert(
+                                            crate::intelligence_boost::file_verify_ecosystem(&norm)
+                                                .unwrap_or(
+                                                    crate::intelligence_boost::VerifyEcosystem::All,
+                                                ),
+                                        );
                                     }
                                 }
                                 let diags = extract_post_edit_diagnostic_lines(&item.result);
@@ -3826,6 +3835,14 @@ async fn outcome(
                                         }
                                         if crate::intelligence_boost::is_test_file_path(&norm) {
                                             needs_test_run = true;
+                                            test_required_ecos.insert(
+                                                crate::intelligence_boost::file_verify_ecosystem(
+                                                    &norm,
+                                                )
+                                                .unwrap_or(
+                                                    crate::intelligence_boost::VerifyEcosystem::All,
+                                                ),
+                                            );
                                         }
                                     }
                                     edited_files.insert(norm);
@@ -3839,6 +3856,14 @@ async fn outcome(
                                     "DETACHED".to_owned()
                                 } else if is_error || exit.is_some_and(|code| code != 0) {
                                     if tier.is_some() {
+                                        let failed_cmd_ecos =
+                                            crate::intelligence_boost::command_verify_ecosystems(
+                                                full_cmd,
+                                                &edited_files,
+                                            );
+                                        for eco in &failed_cmd_ecos {
+                                            failed_ecos.insert(*eco);
+                                        }
                                         last_verify_failed = true;
                                         last_pass_exec_pos = (0, 0);
                                         last_test_pass_exec_pos = (0, 0);
@@ -3848,6 +3873,9 @@ async fn outcome(
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
                                         ) {
                                             needs_test_run = true;
+                                            for eco in &failed_cmd_ecos {
+                                                test_required_ecos.insert(*eco);
+                                            }
                                         }
                                     }
                                     match exit {
@@ -3870,51 +3898,77 @@ async fn outcome(
                                         && !zero_test
                                         && !hides_failure
                                         && !modified_code_on_disk;
-                                    let satisfies_tier = !needs_test_run
-                                        || matches!(
-                                            tier,
-                                            Some(crate::intelligence_boost::VerifyTier::TestRun)
-                                        );
-                                    let ecosystems =
-                                        crate::intelligence_boost::command_verify_ecosystems(
+                                    let is_test_run = matches!(
+                                        tier,
+                                        Some(crate::intelligence_boost::VerifyTier::TestRun)
+                                    );
+                                    let coverage =
+                                        crate::intelligence_boost::command_verify_coverage(
                                             full_cmd,
                                             &edited_files,
                                         );
-                                    let partial_single_file =
-                                        crate::intelligence_boost::is_partial_single_file_verify(
-                                            full_cmd,
-                                            &edited_files,
-                                            &ecosystems,
-                                        );
-                                    if is_real_verify && !partial_single_file && item_pos > last_edit_pos {
-                                        for &eco in &ecosystems {
-                                            let slot = last_pass_exec_pos_by_eco
-                                                .entry(eco)
-                                                .or_insert((0, 0));
-                                            *slot = (*slot).max(item_pos);
-                                        }
-                                    }
-                                    if is_real_verify && satisfies_tier && !partial_single_file {
-                                        last_verify_failed = false;
-                                        last_pass_exec_pos = last_pass_exec_pos.max(item_pos);
-                                        if matches!(
-                                            tier,
-                                            Some(crate::intelligence_boost::VerifyTier::TestRun)
-                                        ) && item_pos > last_edit_pos
-                                        {
-                                            needs_test_run = false;
-                                            last_test_pass_exec_pos =
-                                                last_test_pass_exec_pos.max(item_pos);
-                                        }
-                                    }
+                                    let covered_ecos =
+                                        coverage.fully_covered_ecosystems(&edited_files);
+                                    let covers_relevant = last_edit_pos_by_eco.is_empty()
+                                        || covered_ecos.contains(
+                                            &crate::intelligence_boost::VerifyEcosystem::All,
+                                        )
+                                        || covered_ecos.iter().any(|eco| {
+                                            last_edit_pos_by_eco.contains_key(eco)
+                                                || failed_ecos.contains(eco)
+                                                || test_required_ecos.contains(eco)
+                                        });
                                     if is_real_verify && item_pos > last_edit_pos {
+                                        let all_needs_test = test_required_ecos.contains(
+                                            &crate::intelligence_boost::VerifyEcosystem::All,
+                                        );
+                                        for &eco in &covered_ecos {
+                                            let eco_needs_test = if eco
+                                                == crate::intelligence_boost::VerifyEcosystem::All
+                                            {
+                                                !test_required_ecos.is_empty()
+                                            } else {
+                                                all_needs_test
+                                                    || test_required_ecos.contains(&eco)
+                                            };
+                                            if is_test_run || !eco_needs_test {
+                                                let slot = last_pass_exec_pos_by_eco
+                                                    .entry(eco)
+                                                    .or_insert((0, 0));
+                                                *slot = (*slot).max(item_pos);
+                                                if eco
+                                                    == crate::intelligence_boost::VerifyEcosystem::All
+                                                {
+                                                    failed_ecos.clear();
+                                                    if is_test_run {
+                                                        test_required_ecos.clear();
+                                                    }
+                                                } else {
+                                                    failed_ecos.remove(&eco);
+                                                    if is_test_run {
+                                                        test_required_ecos.remove(&eco);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if test_required_ecos.is_empty() {
+                                            needs_test_run = false;
+                                        }
+                                        if failed_ecos.is_empty() && test_required_ecos.is_empty()
+                                            && covers_relevant
+                                        {
+                                            last_verify_failed = false;
+                                        }
+                                        let satisfies_tier = !needs_test_run || is_test_run;
+                                        if satisfies_tier && !covered_ecos.is_empty() && covers_relevant {
+                                            last_pass_exec_pos = last_pass_exec_pos.max(item_pos);
+                                            if is_test_run && test_required_ecos.is_empty() {
+                                                last_test_pass_exec_pos =
+                                                    last_test_pass_exec_pos.max(item_pos);
+                                            }
+                                        }
                                         file_diagnostics.retain(|path, _| {
-                                            !crate::intelligence_boost::diagnostic_cleared_by_command(
-                                                path,
-                                                full_cmd,
-                                                &edited_files,
-                                                &ecosystems,
-                                            )
+                                            !coverage.clears_diagnostic(path)
                                         });
                                     }
                                     if zero_test {
@@ -3974,6 +4028,11 @@ async fn outcome(
                         }
                         if crate::intelligence_boost::is_test_file_path(&norm) {
                             needs_test_run = true;
+                            test_required_ecos.insert(
+                                crate::intelligence_boost::file_verify_ecosystem(&norm).unwrap_or(
+                                    crate::intelligence_boost::VerifyEcosystem::All,
+                                ),
+                            );
                         }
                     }
                     edited_files.insert(norm);
@@ -3984,6 +4043,14 @@ async fn outcome(
                 );
                 let status = if failed {
                     if tier.is_some() {
+                        let failed_cmd_ecos =
+                            crate::intelligence_boost::command_verify_ecosystems(
+                                &full_cmd,
+                                &edited_files,
+                            );
+                        for eco in &failed_cmd_ecos {
+                            failed_ecos.insert(*eco);
+                        }
                         last_verify_failed = true;
                         last_pass_exec_pos = (0, 0);
                         last_test_pass_exec_pos = (0, 0);
@@ -3993,6 +4060,9 @@ async fn outcome(
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
                         ) {
                             needs_test_run = true;
+                            for eco in &failed_cmd_ecos {
+                                test_required_ecos.insert(*eco);
+                            }
                         }
                     }
                     match exit {
@@ -4014,60 +4084,71 @@ async fn outcome(
                         && !zero_test
                         && !hides_failure
                         && !modified_code_on_disk;
-                    let satisfies_tier = !needs_test_run
-                        || matches!(
-                            tier,
-                            Some(crate::intelligence_boost::VerifyTier::TestRun)
-                        );
-                    let ecosystems =
-                        crate::intelligence_boost::command_verify_ecosystems(
-                            &full_cmd,
-                            &edited_files,
-                        );
-                    let partial_single_file =
-                        crate::intelligence_boost::is_partial_single_file_verify(
-                            &full_cmd,
-                            &edited_files,
-                            &ecosystems,
-                        );
+                    let is_test_run = matches!(
+                        tier,
+                        Some(crate::intelligence_boost::VerifyTier::TestRun)
+                    );
+                    let coverage = crate::intelligence_boost::command_verify_coverage(
+                        &full_cmd,
+                        &edited_files,
+                    );
+                    let covered_ecos = coverage.fully_covered_ecosystems(&edited_files);
+                    let covers_relevant = last_edit_pos_by_eco.is_empty()
+                        || covered_ecos
+                            .contains(&crate::intelligence_boost::VerifyEcosystem::All)
+                        || covered_ecos.iter().any(|eco| {
+                            last_edit_pos_by_eco.contains_key(eco)
+                                || failed_ecos.contains(eco)
+                                || test_required_ecos.contains(eco)
+                        });
                     // Use `started_seq` (not `ExecEnded` seq) so a background test
                     // launched before a later edit cannot falsely satisfy post-edit verification.
                     let started_pos = (started_seq, 0usize);
-                    if is_real_verify
-                        && !partial_single_file
-                        && started_seq > 0
-                        && started_pos > last_edit_pos
-                    {
-                        for &eco in &ecosystems {
-                            let slot = last_pass_exec_pos_by_eco.entry(eco).or_insert((0, 0));
-                            *slot = (*slot).max(started_pos);
+                    if is_real_verify && started_seq > 0 && started_pos > last_edit_pos {
+                        let all_needs_test = test_required_ecos
+                            .contains(&crate::intelligence_boost::VerifyEcosystem::All);
+                        for &eco in &covered_ecos {
+                            let eco_needs_test =
+                                if eco == crate::intelligence_boost::VerifyEcosystem::All {
+                                    !test_required_ecos.is_empty()
+                                } else {
+                                    all_needs_test || test_required_ecos.contains(&eco)
+                                };
+                            if is_test_run || !eco_needs_test {
+                                let slot =
+                                    last_pass_exec_pos_by_eco.entry(eco).or_insert((0, 0));
+                                *slot = (*slot).max(started_pos);
+                                if eco == crate::intelligence_boost::VerifyEcosystem::All {
+                                    failed_ecos.clear();
+                                    if is_test_run {
+                                        test_required_ecos.clear();
+                                    }
+                                } else {
+                                    failed_ecos.remove(&eco);
+                                    if is_test_run {
+                                        test_required_ecos.remove(&eco);
+                                    }
+                                }
+                            }
                         }
-                    }
-                    if is_real_verify
-                        && satisfies_tier
-                        && !partial_single_file
-                        && started_seq > 0
-                    {
-                        last_verify_failed = false;
-                        last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
-                        if matches!(
-                            tier,
-                            Some(crate::intelligence_boost::VerifyTier::TestRun)
-                        ) && started_pos > last_edit_pos
-                        {
+                        if test_required_ecos.is_empty() {
                             needs_test_run = false;
-                            last_test_pass_exec_pos = last_test_pass_exec_pos.max(started_pos);
                         }
-                    }
-                    if is_real_verify && started_pos > last_edit_pos {
-                        file_diagnostics.retain(|path, _| {
-                            !crate::intelligence_boost::diagnostic_cleared_by_command(
-                                path,
-                                &full_cmd,
-                                &edited_files,
-                                &ecosystems,
-                            )
-                        });
+                        if failed_ecos.is_empty()
+                            && test_required_ecos.is_empty()
+                            && covers_relevant
+                        {
+                            last_verify_failed = false;
+                        }
+                        let satisfies_tier = !needs_test_run || is_test_run;
+                        if satisfies_tier && !covered_ecos.is_empty() && covers_relevant {
+                            last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
+                            if is_test_run && test_required_ecos.is_empty() {
+                                last_test_pass_exec_pos =
+                                    last_test_pass_exec_pos.max(started_pos);
+                            }
+                        }
+                        file_diagnostics.retain(|path, _| !coverage.clears_diagnostic(path));
                     }
                     if zero_test {
                         "PASS - 0 TESTS bg".to_owned()
@@ -4126,10 +4207,14 @@ async fn outcome(
                 let completed = matches!(outcome, CollaborationOutcome::Completed);
                 let verified_after_last_edit = completed
                     && !last_verify_failed
+                    && failed_ecos.is_empty()
+                    && test_required_ecos.is_empty()
                     && (last_edit_pos == (0, 0)
                         || (last_pass_exec_pos > last_edit_pos && all_ecos_verified));
                 let tested_after_last_edit = completed
                     && !last_verify_failed
+                    && failed_ecos.is_empty()
+                    && test_required_ecos.is_empty()
                     && (last_edit_pos == (0, 0) || last_test_pass_exec_pos > last_edit_pos);
                 let summary = ActivitySummary {
                     edited_files: edited_files.iter().cloned().collect(),

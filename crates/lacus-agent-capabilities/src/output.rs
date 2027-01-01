@@ -410,7 +410,9 @@ impl Output {
         Ok(())
     }
     fn thinking_delta(&mut self, thinking: String) -> Result<(), HostError> {
-        self.flush_text()?;
+        if !(self.committed_nothing() && self.text.trim().is_empty()) {
+            self.flush_text()?;
+        }
         self.text_part_id = None;
         self.text_part_committed = false;
         if self.thinking_part_id.is_none() {
@@ -426,15 +428,20 @@ impl Output {
         Ok(())
     }
     fn thinking(&mut self, thinking: String) -> Result<(), HostError> {
-        self.flush_text()?;
-        self.text_part_id = None;
-        self.text_part_committed = false;
         if thinking.is_empty() {
+            if !(self.committed_nothing() && self.text.trim().is_empty()) {
+                self.flush_text()?;
+            }
+            self.text_part_id = None;
+            self.text_part_committed = false;
             self.thinking_part_id = None;
             self.thinking_part_committed = false;
             self.replace_tail(true, "");
             return Ok(());
         }
+        self.flush_text()?;
+        self.text_part_id = None;
+        self.text_part_committed = false;
         if self.thinking_part_id.is_none() {
             self.thinking_part_id = Some(uuid::Uuid::new_v4().to_string());
             self.thinking_part_committed = false;

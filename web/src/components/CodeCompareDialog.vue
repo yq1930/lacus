@@ -203,6 +203,7 @@ function close(): void {
 async function copyPatch(): Promise<void> {
   try {
     await copyText(patch.value)
+    if (finished) return
     copied.value = true
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => {
@@ -210,7 +211,7 @@ async function copyPatch(): Promise<void> {
       copied.value = false
     }, 1500)
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!finished) toast.push({ tone: "danger", title: t("chat.copyFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
 
@@ -218,14 +219,16 @@ async function openFile(): Promise<void> {
   if (opening.value) return
   opening.value = true
   try {
-    if (await files.open(props.sessionId, props.path)) {
+    const opened = await files.open(props.sessionId, props.path)
+    if (finished) return
+    if (opened) {
       panes.show(props.sessionId, "files")
       close()
     } else {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: props.path })
     }
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!finished) toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
     opening.value = false
   }
@@ -247,7 +250,12 @@ function askAiToApply(): void {
 
 onMounted(() => {
   const element = dialog.value
-  if (element !== undefined && !element.open) element.showModal()
+  if (element === undefined) return
+  if (!element.isConnected) {
+    close()
+    return
+  }
+  if (!element.open) element.showModal()
 })
 onDeactivated(() => {
   if (dialog.value?.open === true) close()

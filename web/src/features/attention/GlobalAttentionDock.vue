@@ -292,6 +292,20 @@ function approvePlan(item: Extract<AttentionItem, { kind: "plan" }>): void {
   }, t("attention.planApproved"))
 }
 
+function inlineQuestion(item: Extract<AttentionItem, { kind: "question" }>) {
+  const questions = item.question.questions
+  if (questions.length !== 1) return undefined
+  const only = questions[0]
+  if (only === undefined || only.multiSelect || only.options.length === 0) return undefined
+  return only
+}
+
+function answerQuickOption(item: Extract<AttentionItem, { kind: "question" }>, questionId: string, label: string): void {
+  void runItemAction(item.id, async () => {
+    await chat.answerQuestion(item.sessionId, item.question, [{ questionId, selected: [label] }])
+  }, t("attention.questionAnswered"))
+}
+
 function declineQuestion(item: Extract<AttentionItem, { kind: "question" }>): void {
   void runItemAction(item.id, async () => {
     await chat.answerQuestion(item.sessionId, item.question, undefined)
@@ -614,8 +628,25 @@ function onDialogKeydown(event: KeyboardEvent): void {
 
           <template v-else>
             <p v-if="item.prompt" class="attention-preview">{{ shown(item.prompt) }}</p>
+            <template v-for="(single, qIdx) in [inlineQuestion(item)]" :key="qIdx">
+              <div v-if="single" class="attention-quick-options" role="group" :aria-label="t('attention.quickAnswerHint')">
+                <button
+                  v-for="(option, optIdx) in single.options"
+                  :key="optIdx"
+                  type="button"
+                  class="ui-button attention-quick-option"
+                  data-variant="secondary"
+                  data-size="sm"
+                  :disabled="isBusy(item.id)"
+                  v-tooltip="option.description ? shown(option.description) : undefined"
+                  @click="answerQuickOption(item, single.id, option.label)"
+                >
+                  <span class="attention-quick-option-label">{{ shown(option.label) }}</span>
+                </button>
+              </div>
+            </template>
             <div class="attention-actions">
-              <button type="button" class="ui-button" data-variant="primary" data-size="sm" @click="jumpTo(item)">
+              <button type="button" class="ui-button" :data-variant="inlineQuestion(item) ? 'secondary' : 'primary'" data-size="sm" @click="jumpTo(item)">
                 {{ t("attention.answerInSession") }}
               </button>
               <button type="button" class="ui-button" data-variant="ghost" data-size="sm" :disabled="isBusy(item.id)" @click="declineQuestion(item)">
@@ -683,6 +714,9 @@ function onDialogKeydown(event: KeyboardEvent): void {
 .attention-action-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--foreground); }
 .attention-code { margin: 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--muted); color: var(--foreground); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.45; white-space: pre-wrap; word-break: break-word; max-height: 96px; overflow-y: auto; }
 .attention-reason, .attention-preview { margin: 0; font-size: var(--text-sm); color: var(--muted-foreground); line-height: 1.45; }
+.attention-quick-options { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
+.attention-quick-option { max-width: 100%; }
+.attention-quick-option-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .attention-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-top: 2px; }
 .attention-btn-kbd { margin-left: 4px; opacity: 0.8; }
 .attention-actions .ui-button[data-variant="primary"] .attention-btn-kbd { border-color: color-mix(in oklab, currentColor 35%, transparent); background: color-mix(in oklab, currentColor 14%, transparent); color: inherit; }

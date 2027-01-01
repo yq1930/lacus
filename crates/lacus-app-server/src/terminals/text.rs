@@ -12,11 +12,16 @@
 
 use super::complete;
 use lacus_agent_capabilities::host_platform::PtySize;
+use std::collections::VecDeque;
 use unicode_width::UnicodeWidthChar;
 
 /// The most columns or rows a terminal has (`size` takes 2 to 1,000 columns
 /// and 1 to 1,000 rows), so no sequence moves the cursor further.
 const MAX_SIZE: usize = 1000;
+/// Cap retained screen rows during ANSI replay so pathological wide-column +
+/// line-feed output cannot amplify memory beyond a few megabytes while still
+/// keeping more than `MAX_LINES` + one full screen of history.
+const MAX_SCREEN_LINES: usize = 2048;
 
 /// The rendered lines, oldest first, without trailing blanks.
 pub(super) struct Text {
@@ -97,7 +102,7 @@ impl Line {
 }
 
 struct Screen {
-    lines: Vec<Line>,
+    lines: VecDeque<Line>,
     row: usize,
     col: usize,
     /// The cursor is past the last column: the next character wraps first.
@@ -112,8 +117,10 @@ struct Screen {
 
 impl Screen {
     fn new(size: PtySize) -> Self {
+        let mut lines = VecDeque::with_capacity(64);
+        lines.push_back(Line::new());
         Self {
-            lines: vec![Line::new()],
+            lines,
             row: 0,
             col: 0,
             pending: false,
@@ -175,7 +182,11 @@ impl Screen {
 
     fn line(&mut self) -> &mut Line {
         while self.lines.len() <= self.row {
-            self.lines.push(Line::new());
+            self.lines.push_back(Line::new());
+            if self.lines.len() > MAX_SCREEN_LINES {
+                self.lines.pop_front();
+                self.row = self.row.saturating_sub(1);
+            }
         }
         &mut self.lines[self.row]
     }
@@ -267,7 +278,8 @@ impl Screen {
     }
 
     fn clear(&mut self) {
-        self.lines = vec![Line::new()];
+        self.lines.clear();
+        self.lines.push_back(Line::new());
         self.row = 0;
         self.pending = false;
     }
@@ -302,8 +314,9 @@ impl Screen {
     fn insert_rows(&mut self, count: usize) {
         self.line();
         let (end, row, count) = (self.top() + self.rows, self.row, count.min(self.rows));
-        self.lines
-            .splice(row..row, std::iter::repeat_with(Line::new).take(count));
+        for _ in 0..count {
+            self.lines.insert(row, Line::new());
+        }
         self.lines.truncate(end.max(row + 1));
         if let Some(next) = self.lines.get_mut(row + count) {
             next.wrapped = None;
@@ -407,12 +420,12 @@ impl Screen {
                         if col == 0 {
                             line.wrapped = None;
                         }
-                        for line in &mut self.lines[row + 1..] {
+                        for line in self.lines.range_mut(row + 1..) {
                             *line = Line::new();
                         }
                     }
                     1 => {
-                        for line in &mut self.lines[top.min(row)..row] {
+                        for line in self.lines.range_mut(top.min(row)..row) {
                             *line = Line::new();
                         }
                         let line = self.line();

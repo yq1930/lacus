@@ -191,6 +191,7 @@ async function send(open: boolean): Promise<void> {
       planning: chosen === "plan",
       text,
     })
+    if (!mounted) return
     if (dir !== "") sessions.rememberWorkspace(dir)
     draft.value = ""
     modelOverride = false
@@ -206,14 +207,16 @@ async function send(open: boolean): Promise<void> {
     clearTimeout(doneTimer)
     doneTimer = window.setTimeout(() => {
       doneTimer = undefined
-      if (phase.value !== "done") return
+      if (!mounted || phase.value !== "done") return
       phase.value = "idle"
       closeQuickEntry()
     }, 900)
   } catch (cause) {
+    if (!mounted) return
     phase.value = "idle"
     failure.value = t("quick.failed", { reason: cause instanceof Error ? cause.message : String(cause) })
     await nextTick()
+    if (!mounted) return
     field.value?.focus()
   }
 }

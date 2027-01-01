@@ -133,8 +133,23 @@ fn output_with_timeout(command: &mut Command) -> Option<(std::process::ExitStatu
     let mut child = command.spawn().ok()?;
     let stderr = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
+            const MAX_STDERR_BYTES: usize = 64 * 1024;
             let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(read) => read,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                let room = MAX_STDERR_BYTES.saturating_sub(bytes.len());
+                if room > 0 {
+                    bytes.extend_from_slice(&chunk[..read.min(room)]);
+                }
+            }
             bytes
         })
     });

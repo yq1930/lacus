@@ -110,6 +110,37 @@ export function rememberRecentCommand(name: string): string[] {
   return next
 }
 
+/** An inline argument completion option shown after typing `/<command> `. */
+export type CommandArgOption = {
+  value: string
+  label: string
+  description?: string
+  active?: boolean
+  /** When true, Enter immediately submits `/<command> <value>`; otherwise inserts with a trailing space. */
+  immediate?: boolean
+}
+
+const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["effort", "tier", "goal", "loop", "output-style"])
+
+/** Parses `/<command> <partialArg>` when the command supports inline argument completion (single argument token only). */
+export function parseCommandArgument(text: string): { command: string; query: string } | undefined {
+  const match = /^\/([a-z-]+)\s+([^\s]*)$/i.exec(text)
+  if (match === null) return undefined
+  const command = match[1]!.toLowerCase()
+  if (!ARG_MENU_COMMANDS.has(command)) return undefined
+  return { command, query: (match[2] ?? "").toLowerCase() }
+}
+
+/** Wraps `body` in a Markdown fenced code block whose backtick run never collides with `body`. */
+export function fencedBlock(body: string, language: string): string {
+  let maxRun = 0
+  for (const match of body.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1))
+  return `${fence}${language}\n${body}\n${fence}`
+}
+
 /** `/name words` when `message` is that command, else undefined. */
 export function commandWords(message: string, name: string): string | undefined {
   const match = new RegExp(`^/${name}(?:\\s+([\\s\\S]*))?$`, "i").exec(message)

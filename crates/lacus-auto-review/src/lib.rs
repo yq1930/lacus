@@ -1005,43 +1005,9 @@ fn verdict(text: &str) -> Option<(bool, String)> {
         decision: String,
         reason: String,
     }
-    let mut candidates = Vec::new();
-    let mut depth = 0usize;
-    let mut start = None;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (idx, ch) in text.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' if depth > 0 => in_string = true,
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0
-                    && let Some(begin) = start.take()
-                {
-                    candidates.push(&text[begin..=idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    for json in candidates.into_iter().rev() {
-        let Ok(verdict) = serde_json::from_str::<Verdict>(json) else {
+    for (idx, _) in text.match_indices('{').rev() {
+        let mut stream = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Verdict>();
+        let Some(Ok(verdict)) = stream.next() else {
             continue;
         };
         let reason = verdict

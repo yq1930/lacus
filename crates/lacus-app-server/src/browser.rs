@@ -633,9 +633,16 @@ impl Page {
                 .ok()
                 .and_then(Result::ok)
                 .ok_or("The browser did not open its DevTools endpoint in time.")?;
+            let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+            ws_config.max_message_size = Some(16 * 1024 * 1024);
+            ws_config.max_frame_size = Some(16 * 1024 * 1024);
             let (socket, _) = tokio::time::timeout_at(
                 deadline,
-                tokio_tungstenite::connect_async(endpoint.as_str()),
+                tokio_tungstenite::connect_async_with_config(
+                    endpoint.as_str(),
+                    Some(ws_config),
+                    false,
+                ),
             )
             .await
             .map_err(|_| "The browser did not open its DevTools endpoint in time.".to_owned())?
@@ -1642,10 +1649,19 @@ impl Console {
             }
             _ => return,
         };
-        let line = format!(
+        let mut line = format!(
             "{level}: {}",
             text.lines().take(6).collect::<Vec<_>>().join("\n  ")
         );
+        const MAX_CONSOLE_ENTRY_BYTES: usize = 2_048;
+        if line.len() > MAX_CONSOLE_ENTRY_BYTES {
+            let mut end = MAX_CONSOLE_ENTRY_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push('…');
+        }
         if level == "error" {
             self.unreported += 1;
             if self.errors.len() < REPORTED_ERRORS {
@@ -1667,14 +1683,37 @@ impl Console {
     }
 
     fn report(&mut self) -> String {
+        const MAX_CONSOLE_REPORT_BYTES: usize = 32_768;
         self.errors.clear();
         self.unreported = 0;
         if self.entries.is_empty() {
             return "The console is empty.".into();
         }
-        let mut text = format!("Console ({} messages, oldest first):", self.entries.len());
-        for entry in &self.entries {
-            text.push_str(&format!("\n- {entry}"));
+        let mut kept: Vec<&str> = Vec::new();
+        let mut budget = MAX_CONSOLE_REPORT_BYTES;
+        for entry in self.entries.iter().rev() {
+            let needed = entry.len() + 3;
+            if !kept.is_empty() && needed > budget {
+                break;
+            }
+            budget = budget.saturating_sub(needed);
+            kept.push(entry.as_str());
+        }
+        kept.reverse();
+        let omitted = self.entries.len().saturating_sub(kept.len());
+        let mut text = if omitted > 0 {
+            format!(
+                "Console ({} messages, showing latest {}, oldest first; {} older omitted):",
+                self.entries.len(),
+                kept.len(),
+                omitted
+            )
+        } else {
+            format!("Console ({} messages, oldest first):", self.entries.len())
+        };
+        for entry in kept {
+            text.push_str("\n- ");
+            text.push_str(entry);
         }
         text
     }

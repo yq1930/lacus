@@ -224,13 +224,14 @@ export function useSessionCommands(options: {
       toast.push({ tone: "info", title: t("command.effortUsage") })
       return false
     }
-    if (!choices.includes(value)) {
+    if (value !== "default" && !choices.includes(value)) {
       toast.push({ tone: "danger", title: t("command.effortUnknown") })
       return false
     }
+    const target = value === "default" && !choices.includes("default") ? undefined : value
     try {
-      const outcome = await chat.setEffort(sessionId(), value)
-      toast.push({ tone: "success", title: t("command.effortSet", { outcome, value }) })
+      const outcome = await chat.setEffort(sessionId(), target)
+      toast.push({ tone: "success", title: t("command.effortSet", { outcome, value: target ?? t("status.defaultEffort") }) })
       return true
     } catch (cause) {
       failure(cause)

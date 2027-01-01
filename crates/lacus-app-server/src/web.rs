@@ -449,11 +449,14 @@ struct Page {
     bytes: usize,
 }
 
+const MAX_CACHE_ALIASES: usize = 1_024;
+
 #[derive(Default)]
 struct PageCache {
     entries: HashMap<String, Page>,
     order: VecDeque<String>,
     aliases: HashMap<String, String>,
+    alias_order: VecDeque<String>,
     bytes: usize,
 }
 
@@ -462,6 +465,7 @@ impl PageCache {
         self.entries.clear();
         self.order.clear();
         self.aliases.clear();
+        self.alias_order.clear();
         self.bytes = 0;
     }
 
@@ -471,6 +475,7 @@ impl PageCache {
         }
         self.order.retain(|key| key != url);
         self.aliases.retain(|_, final_url| final_url != url);
+        self.alias_order.retain(|alias| self.aliases.contains_key(alias));
     }
 
     fn get(&mut self, url: &str, now: u64) -> Option<Page> {
@@ -488,12 +493,25 @@ impl PageCache {
         }
         if lookup != url {
             self.aliases.remove(url);
+            self.alias_order.retain(|alias| alias != url);
         }
         None
     }
 
     fn add_alias(&mut self, initial_url: &str, final_url: &str) {
         if initial_url != final_url && self.entries.contains_key(final_url) {
+            if self.aliases.contains_key(initial_url) {
+                self.aliases
+                    .insert(initial_url.to_owned(), final_url.to_owned());
+                return;
+            }
+            while self.aliases.len() >= MAX_CACHE_ALIASES {
+                let Some(oldest) = self.alias_order.pop_front() else {
+                    break;
+                };
+                self.aliases.remove(&oldest);
+            }
+            self.alias_order.push_back(initial_url.to_owned());
             self.aliases
                 .insert(initial_url.to_owned(), final_url.to_owned());
         }

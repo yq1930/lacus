@@ -583,6 +583,7 @@ impl DynPlugin for NotificationsPlugin {
             let parts = ctx.require_at(&self.parts)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

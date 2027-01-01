@@ -162,6 +162,29 @@ pub async fn open_in_app(
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| error.to_string())?;
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                const MAX_STDERR_BYTES: usize = 64 * 1024;
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = match pipe.read(&mut chunk) {
+                        Ok(read) => read,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    let room = MAX_STDERR_BYTES.saturating_sub(bytes.len());
+                    if room > 0 {
+                        bytes.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                }
+                bytes
+            })
+        });
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             match child.try_wait() {
@@ -182,11 +205,9 @@ pub async fn open_in_app(
         if status.success() {
             Ok(())
         } else {
-            let mut stderr = Vec::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                use std::io::Read as _;
-                let _ = pipe.read_to_end(&mut stderr);
-            }
+            let stderr = stderr_reader
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
             Err(String::from_utf8_lossy(&stderr).trim().to_owned())
         }
     })

@@ -1556,6 +1556,27 @@ fn answering(
     port: u16,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let stderr_handle = forward.stderr.take().map(|mut pipe| {
+        let errors = errors.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = match pipe.read(&mut chunk) {
+                    Ok(read) => read,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if read == 0 {
+                    break;
+                }
+                let mut buf = errors.lock().unwrap();
+                buf.extend_from_slice(&chunk[..read]);
+                let excess = buf.len().saturating_sub(STDERR_TAIL * 4);
+                buf.drain(..excess);
+            }
+        })
+    });
     let deadline = Instant::now() + FORWARD_TIMEOUT;
     while Instant::now() < deadline {
         if quitting.load(Ordering::Acquire) {
@@ -1563,18 +1584,12 @@ fn answering(
         }
         if let Ok(Some(_)) = forward.try_wait() {
             forward_guard.disarm();
-            let mut stderr = Vec::new();
-            if let Some(mut pipe) = forward.stderr.take() {
-                let _ = pipe.read_to_end(&mut stderr);
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
             }
-            return Err(tail(&stderr));
+            return Err(tail(&errors.lock().unwrap()));
         }
         if http_answers(port) {
-            if let Some(stderr) = forward.stderr.take() {
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
-                });
-            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(150));

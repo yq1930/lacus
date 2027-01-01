@@ -1,4 +1,4 @@
-import { computed, defineComponent, h, inject, nextTick, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch, withDirectives, type Component, type PropType } from "vue"
+import { computed, defineComponent, h, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch, withDirectives, type Component, type PropType } from "vue"
 import { useI18n } from "vue-i18n"
 import { AppWindow, ChevronDown, ChevronUp, Copy, Download, FileText, GitCompareArrows, ImageDown, LoaderCircle, Maximize2, MessageSquarePlus, Minus, Plus, RotateCcw, Search, SquareTerminal, WrapText, X } from "lucide-vue-next"
 import type { CodeBlockNodeProps } from "markstream-vue"
@@ -220,7 +220,7 @@ function codeLineCount(code: string): number {
   return (normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized).split("\n").length
 }
 
-function fencedCode(code: string, language: string): string {
+export function fencedCode(code: string, language: string): string {
   const lines = code.replace(/\r\n?/g, "\n").split("\n")
   while (lines.length > 0 && lines[0]!.trim() === "") lines.shift()
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop()
@@ -252,6 +252,8 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
       const comparing = ref(false)
       const compare = ref<{ snippet: string; localText: string; path: string; language?: string; sessionId: string }>()
       let alive = true
+      let active = true
+      let compareSeq = 0
       const info = computed(() => String(props.node.language ?? "").trim())
       const language = computed(() => info.value.toLowerCase().split(/\s+/)[0] ?? "")
       const languageLabel = computed(() => language.value || (props.node.diff === true ? "diff" : "text"))
@@ -364,31 +366,48 @@ export function createMarkdownCodeBlock(nodeComponent: Component): Component {
         if (context === undefined || context.filePane !== true || path === undefined) return
         try {
           const opened = await files.open(context.sessionId, path)
+          if (!alive || !active || link?.value?.sessionId !== context.sessionId) return
           if (!opened) toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
         } catch (cause) {
-          toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+          if (alive && active && link?.value?.sessionId === context.sessionId) {
+            toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+          }
         }
       }
       async function compareWithLocal(): Promise<void> {
         const context = link?.value
         const path = filePath.value
         if (!canCompare.value || context === undefined || path === undefined || comparing.value) return
+        const seq = ++compareSeq
         comparing.value = true
         try {
           const view = await chat.readFile(context.sessionId, path)
-          if (!alive || link?.value?.sessionId !== context.sessionId || filePath.value !== path) return
+          if (!alive || !active || seq !== compareSeq || link?.value?.sessionId !== context.sessionId || filePath.value !== path) return
           if (view.kind !== "text") {
             toast.push({ tone: "danger", title: t("chat.openFailed"), description: path })
             return
           }
           compare.value = { snippet: String(props.node.code ?? ""), localText: view.text, path, language: language.value || "text", sessionId: context.sessionId }
         } catch (cause) {
-          if (alive) toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+          if (alive && active && seq === compareSeq && link?.value?.sessionId === context.sessionId) {
+            toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+          }
         } finally {
-          comparing.value = false
+          if (seq === compareSeq) comparing.value = false
         }
       }
-      onBeforeUnmount(() => { alive = false })
+      onActivated(() => { active = true })
+      onDeactivated(() => {
+        active = false
+        ++compareSeq
+        comparing.value = false
+        compare.value = undefined
+      })
+      onBeforeUnmount(() => {
+        alive = false
+        active = false
+        ++compareSeq
+      })
 
       return () => {
         const actions = [

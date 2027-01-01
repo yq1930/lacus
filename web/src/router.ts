@@ -3,6 +3,7 @@ import ChatPage from "./features/session/ChatPage.vue"
 import NewSessionPage from "./features/session/NewSessionPage.vue"
 import RootRedirect from "./views/RootRedirect.vue"
 import NotFoundView from "./views/NotFoundView.vue"
+import { hideTooltip } from "./components/tooltip"
 import { useUiStore } from "./stores/ui"
 
 export const router = createRouter({
@@ -51,6 +52,7 @@ export const router = createRouter({
 })
 
 router.afterEach((to) => {
+  hideTooltip()
   const ui = useUiStore()
   const sessionId = to.name === "chat-session" && typeof to.params.sessionId === "string" ? to.params.sessionId : undefined
   ui.viewSession(sessionId)

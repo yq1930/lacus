@@ -295,8 +295,13 @@ impl Permission {
                     Some(Ok(ToolAdviceReply::Allow)) => allow = true,
                 }
             }
-            if self.state.get().version != version_before && attempt < 3 {
-                continue;
+            if self.state.get().version != version_before {
+                if attempt < 3 {
+                    continue;
+                }
+                return Ok(Decision::Deny {
+                    reason: "Permission policy changed repeatedly during evaluation".into(),
+                });
             }
             let final_decision = match (deny, ask) {
                 (Some(reason), _) => Decision::Deny { reason },
@@ -309,14 +314,21 @@ impl Permission {
                     decision => decision,
                 },
             };
-            if self.state.get().version != version_before && attempt < 3 {
-                // Permission policy changed while an async advisor or reviewer was
-                // running; re-run full admission against the latest policy.
-                continue;
+            if self.state.get().version != version_before {
+                if attempt < 3 {
+                    // Permission policy changed while an async advisor or reviewer was
+                    // running; re-run full admission against the latest policy.
+                    continue;
+                }
+                return Ok(Decision::Deny {
+                    reason: "Permission policy changed repeatedly during evaluation".into(),
+                });
             }
             return Ok(final_decision);
         }
-        self.decide(call, risk, cancel).await
+        Ok(Decision::Deny {
+            reason: "Permission policy changed repeatedly during evaluation".into(),
+        })
     }
 
     /// Puts Permission's own ask, which no advisor answered, to the reviewers

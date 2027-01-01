@@ -456,7 +456,11 @@ pub(super) fn read(
         let (rendered_lines, full_screen) = match maybe_render {
             Ok(cached) => cached,
             Err((bytes, sizes)) => {
-                let rendered = text::render(&bytes, &sizes);
+                let mut rendered = text::render(&bytes, &sizes);
+                if rendered.lines.len() > MAX_LINES {
+                    let drop_count = rendered.lines.len() - MAX_LINES;
+                    rendered.lines.drain(..drop_count);
+                }
                 let lines = Arc::new(rendered.lines);
                 let full_screen = rendered.full_screen;
                 let current_version = terminal.output.lock().unwrap().resize_version;

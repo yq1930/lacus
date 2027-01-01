@@ -3,6 +3,7 @@ import { ref as vueRef } from "vue"
 
 type DiffMode = "unified" | "split"
 const MODE_STORAGE_KEY = "lacus.diff.mode"
+const WRAP_STORAGE_KEY = "lacus.diff.wrap"
 
 function readStoredMode(): DiffMode | undefined {
   try {
@@ -14,12 +15,27 @@ function readStoredMode(): DiffMode | undefined {
   }
 }
 
+function readStoredWrap(): boolean {
+  try {
+    if (typeof localStorage === "undefined") return true
+    const stored = localStorage.getItem(WRAP_STORAGE_KEY)
+    return stored === null ? true : stored !== "0" && stored !== "false"
+  } catch {
+    return true
+  }
+}
+
 /** The unified / split choice, shared by every diff in the window and kept across reloads. */
 const sharedMode = vueRef<DiffMode>(readStoredMode() ?? "unified")
+/** Whether diff lines soft-wrap, shared across diff viewers and kept across reloads. */
+const sharedWrap = vueRef<boolean>(readStoredWrap())
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
-    if (event.key !== MODE_STORAGE_KEY) return
-    if (event.newValue === "unified" || event.newValue === "split") sharedMode.value = event.newValue
+    if (event.key === MODE_STORAGE_KEY) {
+      if (event.newValue === "unified" || event.newValue === "split") sharedMode.value = event.newValue
+    } else if (event.key === WRAP_STORAGE_KEY) {
+      sharedWrap.value = event.newValue === null ? true : event.newValue !== "0" && event.newValue !== "false"
+    }
   })
 }
 </script>
@@ -27,7 +43,7 @@ if (typeof window !== "undefined") {
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { ArrowDown, ArrowUp, Check, Copy, Minus, Plus, Sparkles, Trash2 } from "lucide-vue-next"
+import { ArrowDown, ArrowUp, Check, Copy, FoldVertical, Minus, Plus, Sparkles, Trash2, WrapText } from "lucide-vue-next"
 import { copyText } from "../clipboard"
 import type { DiffLine } from "../features/session/transcript/tool-display"
 import { codeToTokens } from "../vendor/shiki-web"
@@ -534,11 +550,75 @@ function buildModel(source: readonly DiffLine[]): { inlines: Map<number, InlineS
 
 const model = computed(() => buildModel(props.lines))
 const splitRows = computed(() => model.value.splitRows)
+const changesOnly = ref(false)
+const contextLineCount = computed(() => props.lines.reduce((count, line) => count + (line.omitted === undefined && line.header === undefined && line.sign === " " ? 1 : 0), 0))
+const canFilterContext = computed(() => props.viewSwitch === true && hasChanges.value && contextLineCount.value >= 4)
+function toggleWrap(): void {
+  const next = !sharedWrap.value
+  sharedWrap.value = next
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(WRAP_STORAGE_KEY, next ? "1" : "0")
+  } catch {
+    // Keeps choice for this page load.
+  }
+}
+type UnifiedEntry =
+  | { kind: "line"; line: DiffLine; index: number; key: string }
+  | { kind: "collapsed-context"; count: number; key: string }
+type DisplaySplitRow = SplitRow | { kind: "collapsed-context"; count: number; key: string }
+const unifiedEntries = computed<UnifiedEntry[]>(() => {
+  if (!changesOnly.value || !canFilterContext.value) {
+    return props.lines.map((line, index) => ({ kind: "line", line, index, key: `l-${index}` }))
+  }
+  const entries: UnifiedEntry[] = []
+  let hidden = 0
+  let hiddenStart = 0
+  const flushHidden = () => {
+    if (hidden > 0) {
+      entries.push({ kind: "collapsed-context", count: hidden, key: `ctx-${hiddenStart}-${hidden}` })
+      hidden = 0
+    }
+  }
+  props.lines.forEach((line, index) => {
+    if (line.header === undefined && line.omitted === undefined && line.sign === " " && props.marked?.has(index) !== true) {
+      if (hidden === 0) hiddenStart = index
+      hidden++
+      return
+    }
+    flushHidden()
+    entries.push({ kind: "line", line, index, key: `l-${index}` })
+  })
+  flushHidden()
+  return entries
+})
+const displaySplitRows = computed<DisplaySplitRow[]>(() => {
+  if (!changesOnly.value || !canFilterContext.value) return splitRows.value
+  const rows: DisplaySplitRow[] = []
+  let hidden = 0
+  let hiddenStart = 0
+  const flushHidden = () => {
+    if (hidden > 0) {
+      rows.push({ kind: "collapsed-context", count: hidden, key: `sctx-${hiddenStart}-${hidden}` })
+      hidden = 0
+    }
+  }
+  splitRows.value.forEach((row, idx) => {
+    if (row.kind === "context" && props.marked?.has(row.index) !== true) {
+      if (hidden === 0) hiddenStart = idx
+      hidden++
+      return
+    }
+    flushHidden()
+    rows.push(row)
+  })
+  flushHidden()
+  return rows
+})
 const INITIAL_RENDER_LINES = 300
 const RENDER_LINE_STEP = 400
 const renderLimit = ref(INITIAL_RENDER_LINES)
-const visibleLines = computed(() => props.lines.length <= renderLimit.value ? props.lines : props.lines.slice(0, renderLimit.value))
-const visibleSplitRows = computed(() => splitRows.value.length <= renderLimit.value ? splitRows.value : splitRows.value.slice(0, renderLimit.value))
+const visibleLines = computed(() => unifiedEntries.value.length <= renderLimit.value ? unifiedEntries.value : unifiedEntries.value.slice(0, renderLimit.value))
+const visibleSplitRows = computed(() => displaySplitRows.value.length <= renderLimit.value ? displaySplitRows.value : displaySplitRows.value.slice(0, renderLimit.value))
 
 type HighlightRun = { text: string; style?: Record<string, string> }
 type RenderPart = { text: string; changed: boolean; style?: Record<string, string> }
@@ -821,8 +901,11 @@ function goToHunk(step: 1 | -1, options?: { wrap?: boolean }): boolean {
   if (targetHunk !== undefined) {
     let needed = targetHunk.lineIndex + 1
     if (layout.value === "split") {
-      const rowAt = splitRows.value.findIndex((row) => row.kind === "hunk" && row.index === targetHunk.lineIndex)
+      const rowAt = displaySplitRows.value.findIndex((row) => row.kind === "hunk" && row.index === targetHunk.lineIndex)
       if (rowAt !== -1) needed = rowAt + 1
+    } else {
+      const entryAt = unifiedEntries.value.findIndex((entry) => entry.kind === "line" && entry.index === targetHunk.lineIndex)
+      if (entryAt !== -1) needed = entryAt + 1
     }
     if (needed > renderLimit.value) {
       renderLimit.value = Math.max(needed + 60, renderLimit.value + RENDER_LINE_STEP)
@@ -1005,7 +1088,8 @@ const hasChanges = computed(() => props.lines.some((line) => line.omitted === un
 const layout = computed<DiffMode>(() => (
   selectedMode.value === "split" && !narrow.value && (props.viewSwitch !== true || hasChanges.value) ? "split" : "unified"
 ))
-const totalVisibleUnits = computed(() => layout.value === "split" ? splitRows.value.length : props.lines.length)
+const totalVisibleUnits = computed(() => layout.value === "split" ? displaySplitRows.value.length : unifiedEntries.value.length)
+const showToolbar = computed(() => (props.viewSwitch === true && hasChanges.value) || hunks.value.length >= 2)
 const hiddenLinesCount = computed(() => Math.max(0, totalVisibleUnits.value - renderLimit.value))
 function showMoreLines(): void {
   renderLimit.value += RENDER_LINE_STEP
@@ -1013,48 +1097,84 @@ function showMoreLines(): void {
 function showAllLines(): void {
   renderLimit.value = totalVisibleUnits.value
 }
-watch([() => props.lines, layout, renderLimit], observeHunks, { flush: "post" })
+watch([() => props.lines, layout, renderLimit, changesOnly], observeHunks, { flush: "post" })
 defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload })
 </script>
 
 <template>
   <div ref="root" class="diff-shell" :data-layout="layout">
-    <div v-if="(viewSwitch && hasChanges && !narrow) || hunks.length >= 2" class="diff-toolbar">
+    <div v-if="showToolbar" class="diff-toolbar">
       <div v-if="hunks.length >= 2" class="diff-hunk-nav" role="group" :aria-label="t('diff.hunks')">
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.previousHunk')" v-tooltip="t('diff.previousHunk')" @click="goToHunk(-1)"><ArrowUp aria-hidden="true" /></button>
         <span class="ui-badge diff-hunk-count" data-size="sm" data-tone="primary" data-mono>{{ Math.max(0, hunkPosition) + 1 }}/{{ hunks.length }}</span>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('diff.nextHunk')" v-tooltip="t('diff.nextHunk')" @click="goToHunk(1)"><ArrowDown aria-hidden="true" /></button>
       </div>
-      <div v-if="viewSwitch && hasChanges && !narrow" class="ui-segmented diff-view-switch" role="group" :aria-label="t('diff.view')">
-        <button type="button" :aria-pressed="selectedMode === 'unified'" @click="setMode('unified')">{{ t("diff.unified") }}</button>
-        <button type="button" :aria-pressed="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
+      <div v-if="viewSwitch && hasChanges" class="diff-toolbar-end">
+        <button
+          v-if="canFilterContext"
+          type="button"
+          class="ui-icon-button"
+          data-variant="ghost"
+          data-size="xs"
+          :aria-pressed="changesOnly"
+          :aria-label="t(changesOnly ? 'diff.showContext' : 'diff.changesOnly')"
+          v-tooltip="t(changesOnly ? 'diff.showContext' : 'diff.changesOnly')"
+          @click="changesOnly = !changesOnly"
+        >
+          <FoldVertical aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="ui-icon-button"
+          data-variant="ghost"
+          data-size="xs"
+          :aria-pressed="sharedWrap"
+          :aria-label="t(sharedWrap ? 'diff.unwrapLines' : 'diff.wrapLines')"
+          v-tooltip="t(sharedWrap ? 'diff.unwrapLines' : 'diff.wrapLines')"
+          @click="toggleWrap"
+        >
+          <WrapText aria-hidden="true" />
+        </button>
+        <div v-if="!narrow" class="ui-segmented diff-view-switch" role="group" :aria-label="t('diff.view')">
+          <button type="button" :aria-pressed="selectedMode === 'unified'" @click="setMode('unified')">{{ t("diff.unified") }}</button>
+          <button type="button" :aria-pressed="selectedMode === 'split'" @click="setMode('split')">{{ t("diff.split") }}</button>
+        </div>
       </div>
     </div>
-    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined" :data-long="visibleLines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
-      <template v-for="(line, index) in visibleLines" :key="index">
-        <div
-          v-if="line.header !== undefined"
-          class="diff-hunk"
-          :data-hunk-index="lineHunks[index]"
-          :data-hunk-active="activeHunk === lineHunks[index] ? '' : undefined"
+    <div v-if="layout === 'unified'" class="diff-lines" :data-numbered="numbered ? '' : undefined" :data-nowrap="!sharedWrap ? '' : undefined" :data-long="visibleLines.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
+      <template v-for="entry in visibleLines" :key="entry.key">
+        <button
+          v-if="entry.kind === 'collapsed-context'"
+          type="button"
+          class="diff-line diff-context-collapsed"
+          data-omitted
+          @click="changesOnly = false"
         >
-          <code class="diff-hunk-range">{{ hunkRange(line.header) }}</code>
-          <span v-if="line.context" class="ui-badge diff-hunk-context" data-size="sm" data-tone="primary" :title="line.context">{{ line.context }}</span>
+          <span class="diff-omitted">{{ t("diff.omitted", { count: entry.count }, entry.count) }} · {{ t("diff.showContext") }}</span>
+        </button>
+        <div
+          v-else-if="entry.line.header !== undefined"
+          class="diff-hunk"
+          :data-hunk-index="lineHunks[entry.index]"
+          :data-hunk-active="activeHunk === lineHunks[entry.index] ? '' : undefined"
+        >
+          <code class="diff-hunk-range">{{ hunkRange(entry.line.header) }}</code>
+          <span v-if="entry.line.context" class="ui-badge diff-hunk-context" data-size="sm" data-tone="primary" :title="entry.line.context">{{ entry.line.context }}</span>
           <div class="diff-hunk-actions">
-            <button v-if="hunkActions?.includes('stage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.stageHunk')" v-tooltip="t('diff.stageHunk')" @click="emitHunk('stage', hunkAtLine(index))">
+            <button v-if="hunkActions?.includes('stage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.stageHunk')" v-tooltip="t('diff.stageHunk')" @click="emitHunk('stage', hunkAtLine(entry.index))">
               <Plus aria-hidden="true" /><span>{{ t("diff.stageHunk") }}</span>
             </button>
-            <button v-if="hunkActions?.includes('unstage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.unstageHunk')" v-tooltip="t('diff.unstageHunk')" @click="emitHunk('unstage', hunkAtLine(index))">
+            <button v-if="hunkActions?.includes('unstage')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.unstageHunk')" v-tooltip="t('diff.unstageHunk')" @click="emitHunk('unstage', hunkAtLine(entry.index))">
               <Minus aria-hidden="true" /><span>{{ t("diff.unstageHunk") }}</span>
             </button>
-            <button v-if="hunkActions?.includes('discard')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.discardHunk')" v-tooltip="t('diff.discardHunk')" @click="emitHunk('discard', hunkAtLine(index))">
+            <button v-if="hunkActions?.includes('discard')" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :disabled="hunkBusy" :aria-label="t('diff.discardHunk')" v-tooltip="t('diff.discardHunk')" @click="emitHunk('discard', hunkAtLine(entry.index))">
               <Trash2 aria-hidden="true" /><span>{{ t("diff.discardHunk") }}</span>
             </button>
-            <button v-if="askable" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :aria-label="t('diff.askHunk')" v-tooltip="t('diff.askHunk')" @click="emitHunk('ask', hunkAtLine(index))">
+            <button v-if="askable" type="button" class="ui-button diff-hunk-action" data-variant="ghost" data-size="xs" :aria-label="t('diff.askHunk')" v-tooltip="t('diff.askHunk')" @click="emitHunk('ask', hunkAtLine(entry.index))">
               <Sparkles aria-hidden="true" /><span>{{ t("diff.askHunk") }}</span>
             </button>
-            <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(index)">
-              <Check v-if="copiedHunk === lineHunks[index]" aria-hidden="true" />
+            <button type="button" class="ui-icon-button diff-hunk-copy" data-variant="ghost" data-size="xs" :aria-label="t('diff.copyHunk')" v-tooltip="t('diff.copyHunk')" @click="copyLineHunk(entry.index)">
+              <Check v-if="copiedHunk === lineHunks[entry.index]" aria-hidden="true" />
               <Copy v-else aria-hidden="true" />
             </button>
           </div>
@@ -1062,58 +1182,67 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
         <template v-else>
           <div
             class="diff-line"
-            :data-sign="line.sign"
-            :data-omitted="line.omitted !== undefined ? '' : undefined"
-            :data-marked="marked?.has(index) ? '' : undefined"
-            :data-hunk-active="activeHunk !== undefined && lineHunks[index] === activeHunk ? '' : undefined"
+            :data-sign="entry.line.sign"
+            :data-omitted="entry.line.omitted !== undefined ? '' : undefined"
+            :data-marked="marked?.has(entry.index) ? '' : undefined"
+            :data-hunk-active="activeHunk !== undefined && lineHunks[entry.index] === activeHunk ? '' : undefined"
           >
-            <template v-if="line.omitted !== undefined">
-              <span class="diff-omitted">{{ t("diff.omitted", { count: line.omitted }, line.omitted) }}</span>
+            <template v-if="entry.line.omitted !== undefined">
+              <span class="diff-omitted">{{ t("diff.omitted", { count: entry.line.omitted }, entry.line.omitted) }}</span>
             </template>
             <template v-else>
               <span
                 v-if="numbered"
                 class="diff-number"
-                :data-jumpable="canJump(line) ? '' : undefined"
-                :role="canJump(line) ? 'button' : undefined"
-                :tabindex="canJump(line) ? 0 : undefined"
-                :title="jumpLabel(line)"
-                :aria-label="jumpLabel(line)"
-                :aria-hidden="canJump(line) ? undefined : true"
-                @click="clickNumber($event, line, index)"
-                @keydown.enter.stop.prevent="jump(line)"
-                @keydown.space.stop.prevent="jump(line)"
-              >{{ line.line ?? "" }}</span>
+                :data-jumpable="canJump(entry.line) ? '' : undefined"
+                :role="canJump(entry.line) ? 'button' : undefined"
+                :tabindex="canJump(entry.line) ? 0 : undefined"
+                :title="jumpLabel(entry.line)"
+                :aria-label="jumpLabel(entry.line)"
+                :aria-hidden="canJump(entry.line) ? undefined : true"
+                @click="clickNumber($event, entry.line, entry.index)"
+                @keydown.enter.stop.prevent="jump(entry.line)"
+                @keydown.space.stop.prevent="jump(entry.line)"
+              >{{ entry.line.line ?? "" }}</span>
               <span
                 class="diff-line-body"
                 :role="pickable ? 'button' : undefined"
                 :tabindex="pickable ? 0 : undefined"
-                @click="pickable && emit('pick', index)"
-                @keydown.enter="pickByKey($event, line, index)"
-                @keydown.space="pickByKey($event, line, index)"
+                @click="pickable && emit('pick', entry.index)"
+                @keydown.enter="pickByKey($event, entry.line, entry.index)"
+                @keydown.space="pickByKey($event, entry.line, entry.index)"
               >
-                <span class="diff-sign" aria-hidden="true">{{ line.sign }}</span>
+                <span class="diff-sign" aria-hidden="true">{{ entry.line.sign }}</span>
                 <span class="diff-text">
-                  <template v-if="rendered[index]">
-                    <template v-for="(part, partIndex) in rendered[index] ?? []" :key="partIndex">
+                  <template v-if="rendered[entry.index]">
+                    <template v-for="(part, partIndex) in rendered[entry.index] ?? []" :key="partIndex">
                       <mark v-if="part.changed" class="diff-inline">{{ part.text }}</mark>
                       <span v-else-if="part.style" class="diff-token" :style="part.style">{{ part.text }}</span>
                       <template v-else>{{ part.text }}</template>
                     </template>
                   </template>
-                  <template v-else>{{ line.text }}</template>
+                  <template v-else>{{ entry.line.text }}</template>
                 </span>
               </span>
             </template>
           </div>
-          <slot name="after" :index="index" />
+          <slot name="after" :index="entry.index" />
         </template>
       </template>
     </div>
-    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined" :data-long="visibleSplitRows.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
+    <div v-else class="diff-lines diff-split" :data-numbered="numbered ? '' : undefined" :data-nowrap="!sharedWrap ? '' : undefined" :data-long="visibleSplitRows.length > LONG_DIFF_LINE_THRESHOLD ? '' : undefined">
       <template v-for="row in visibleSplitRows" :key="row.key">
+        <button
+          v-if="row.kind === 'collapsed-context'"
+          type="button"
+          class="diff-line diff-split-omitted diff-context-collapsed"
+          data-omitted
+          @click="changesOnly = false"
+        >
+          <span class="diff-omitted">{{ t("diff.omitted", { count: row.count }, row.count) }} · {{ t("diff.showContext") }}</span>
+        </button>
         <div
-          v-if="row.kind === 'hunk'"
+          v-else-if="row.kind === 'hunk'"
           class="diff-hunk"
           :data-hunk-index="lineHunks[row.index]"
           :data-hunk-active="activeHunk === lineHunks[row.index] ? '' : undefined"
@@ -1221,7 +1350,9 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
 .diff-toolbar { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-1) var(--space-2) 0; }
 .diff-hunk-nav { display: inline-flex; min-width: 0; align-items: center; gap: 2px; padding: 1px; border: 1px solid color-mix(in oklab, var(--primary) 26%, var(--border)); border-radius: var(--radius-pill); background: var(--primary-soft); }
 .diff-hunk-count { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
-.diff-view-switch { margin-left: auto; }
+.diff-toolbar-end { display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto; }
+.diff-toolbar-end > .ui-icon-button[aria-pressed="true"] { background: var(--primary-soft); color: var(--primary-ink); }
+.diff-view-switch { margin-left: 2px; }
 .diff-hunk { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 2px var(--space-2); padding: 3px var(--space-3); border-block: 1px solid var(--border); background: color-mix(in oklab, var(--muted) 72%, transparent); color: var(--muted-foreground); font: var(--text-xs)/var(--leading-normal) var(--font-mono); }
 .diff-hunk-range { min-width: 0; flex: none; color: var(--primary-ink); font: inherit; white-space: nowrap; }
 .diff-hunk-context { min-width: 0; max-width: 48%; overflow: hidden; text-overflow: ellipsis; }
@@ -1238,6 +1369,14 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
 .diff-toolbar .ui-segmented > button { height: 22px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
 .diff-toolbar .ui-segmented > button[aria-pressed="true"] { color: var(--primary-ink); }
 .diff-lines { padding: var(--space-2) 0; font: var(--text-sm)/var(--leading-mono) var(--font-mono); }
+.diff-lines[data-nowrap] { overflow-x: auto; }
+.diff-lines[data-nowrap]:not(.diff-split) { display: grid; grid-template-columns: minmax(100%, max-content); }
+.diff-lines[data-long][data-nowrap]:not(.diff-split) > .diff-line,
+.diff-lines[data-long][data-nowrap]:not(.diff-split) > .diff-hunk { content-visibility: visible; }
+.diff-lines[data-nowrap] .diff-line,
+.diff-lines[data-nowrap] .diff-line-body,
+.diff-lines[data-nowrap] .diff-text { white-space: pre; overflow-wrap: normal; }
+.diff-lines.diff-split[data-nowrap] .diff-split-cell { overflow-x: auto; }
 .diff-lines[data-long] > .diff-line,
 .diff-lines[data-long] > .diff-hunk,
 .diff-lines[data-long] > .diff-split-row { content-visibility: auto; contain-intrinsic-size: auto none auto 20px; }
@@ -1262,6 +1401,9 @@ defineExpose({ goToHunk, resetHunk, scrollToSelf, toggleMode, activeHunkPayload 
 .diff-line[data-sign="+"] .diff-inline { background: color-mix(in oklab, var(--success) 26%, transparent); color: color-mix(in oklab, var(--success) 78%, var(--foreground)); }
 .diff-line[data-sign=" "] { color: var(--muted-foreground); }
 .diff-line[data-omitted] { padding-block: 2px; background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font-size: var(--text-xs); }
+.diff-line[data-omitted].diff-context-collapsed { width: 100%; border: 0; font-family: inherit; text-align: left; cursor: pointer; transition: background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.diff-line[data-omitted].diff-context-collapsed:hover { background: var(--primary-soft); color: var(--primary-ink); }
+.diff-line[data-omitted].diff-context-collapsed:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--primary); }
 .diff-omitted { grid-column: 1 / -1; }
 .diff-split .diff-line { padding: 0 var(--space-2); }
 .diff-lines.diff-split[data-numbered] .diff-line { grid-template-columns: minmax(3.4ch, max-content) minmax(0, 1fr); }

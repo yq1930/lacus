@@ -130,6 +130,10 @@ function place(target: HTMLElement, node: HTMLElement): void {
   node.style.top = `${Math.round(top)}px`
 }
 
+export function hideTooltip(): void {
+  hide()
+}
+
 function hide(): void {
   clearTimeout(timer)
   timer = undefined
@@ -186,7 +190,9 @@ function onWindowBlur(): void {
 
 function onKey(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
-  if (event.key === "Escape") hide()
+  if (event.key === "Escape" || event.metaKey || event.ctrlKey || event.altKey || (active !== undefined && !active.isConnected)) {
+    hide()
+  }
 }
 
 const listeners: [string, EventListener][] = [
@@ -207,7 +213,12 @@ function bindGlobal(): void {
   window.addEventListener("keydown", onKey as EventListener)
   window.addEventListener("blur", onWindowBlur)
   document.addEventListener("pointermove", onPointerMove, { passive: true })
-  document.addEventListener("pointerdown", (event) => { touchInput = event.pointerType === "touch" }, { capture: true, passive: true })
+  document.addEventListener("pointerdown", (event) => {
+    touchInput = event.pointerType === "touch"
+    if (pendingTarget !== undefined || (active !== undefined && !(event.target instanceof Node && active.contains(event.target)))) {
+      hide()
+    }
+  }, { capture: true, passive: true })
 }
 
 export const vTooltip: Directive<Target, TooltipValue> = {

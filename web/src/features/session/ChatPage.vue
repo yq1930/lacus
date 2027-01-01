@@ -1081,7 +1081,7 @@ async function pullLastQueued(): Promise<boolean> {
         </div>
         <span v-if="view.sessionRunning" class="ui-badge session-running" data-tone="primary"><span class="status-dot" data-state="running" aria-hidden="true" />{{ t(view.stopping || stoppingLocal ? "status.stopping" : "status.running") }}<button v-if="prompted && view.running" type="button" class="session-stop" :aria-label="t('composer.stopResponse')" v-tooltip="t('composer.stopResponse')" :disabled="view.stopping || stoppingLocal" @click="stopRun"><Square fill="currentColor" aria-hidden="true" /></button></span>
         <div class="session-tools">
-          <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" @jump-error="jumpNextError" />
+          <SessionHeaderMeta v-if="!split && summary" part="tools" :session-id="sessionId" @jump-error="jumpNextError" @open-context="composer?.openContext()" />
           <RowActionMenu v-if="!split && summary" :label="t('session.menu')">
             <button type="button" class="ui-menu-item" @click="findFromMenu"><TextSearch aria-hidden="true" /><span>{{ t("find.inSession") }}</span><kbd v-if="findKeys" class="ui-menu-meta">{{ findKeys }}</kbd></button>
             <button type="button" class="ui-menu-item" @click="exportFromMenu"><Download aria-hidden="true" /><span>{{ t("export.menu") }}</span></button>

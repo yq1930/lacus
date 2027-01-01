@@ -280,7 +280,9 @@ const draftField = ref<HTMLTextAreaElement[]>()
 const fileMenu = ref<InstanceType<typeof FileContextMenu>>()
 const body = ref<HTMLElement>()
 const panel = ref<HTMLElement>()
+const shortcutsWrap = ref<HTMLElement>()
 watch(() => props.sessionId, () => {
+  shortcutsOpen.value = false
   folded.value = {}
   reviewed.value = {}
   hideReviewed.value = false
@@ -809,6 +811,26 @@ function openSelectedChange(): void {
 }
 
 const shortcutsOpen = ref(false)
+watch(shortcutsOpen, (open, _prev, onCleanup) => {
+  if (!open || typeof document === "undefined") return
+  const onPointerDown = (event: PointerEvent) => {
+    const target = event.target
+    if (target instanceof Node && shortcutsWrap.value?.contains(target)) return
+    shortcutsOpen.value = false
+  }
+  const onKeydown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || recentlyComposing()) return
+    event.preventDefault()
+    event.stopPropagation()
+    shortcutsOpen.value = false
+  }
+  document.addEventListener("pointerdown", onPointerDown, true)
+  document.addEventListener("keydown", onKeydown, true)
+  onCleanup(() => {
+    document.removeEventListener("pointerdown", onPointerDown, true)
+    document.removeEventListener("keydown", onKeydown, true)
+  })
+})
 const activeTurnEditIndex = ref(-1)
 watch(activeChangeKey, () => { activeTurnEditIndex.value = -1 })
 const diffRefs = new Map<string, InstanceType<typeof DiffLines>>()
@@ -1026,6 +1048,7 @@ watch(running, (now, before) => {
 
 onDeactivated(() => {
   panelActive = false
+  shortcutsOpen.value = false
   ++diffGeneration
   ++copyAllSeq
   copyingAllPatch.value = false
@@ -1287,7 +1310,7 @@ function toggleShortcutLegend(): void {
         <button type="button" class="ui-icon-button changes-copy-all" data-variant="ghost" data-size="sm" :disabled="!canCopyAllPatch || copyingAllPatch" :aria-busy="copyingAllPatch" :aria-label="t('sessionChanges.copyAllPatch')" v-tooltip="t('sessionChanges.copyAllPatch')" @click="copyAllPatch">
           <Copy aria-hidden="true" />
         </button>
-        <div class="changes-shortcuts-wrap">
+        <div ref="shortcutsWrap" class="changes-shortcuts-wrap">
           <button type="button" class="ui-icon-button changes-shortcuts" data-variant="ghost" data-size="xs" :aria-expanded="shortcutsOpen" :aria-label="t('diff.legendTitle')" v-tooltip="t('diff.legendTitle')" @click="toggleShortcutLegend">
             <Keyboard aria-hidden="true" />
           </button>

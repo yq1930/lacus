@@ -67,14 +67,30 @@ const detachResize = () => {
   resizeAttached = false
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
 }
+let epoch = 0
+let alive = true
 onMounted(attachResize)
-onActivated(attachResize)
+onActivated(() => {
+  alive = true
+  attachResize()
+})
 onDeactivated(() => {
+  ++epoch
   detachResize()
   shiftX.value = 0
+  loading.value = false
+  compacting.value = false
+  saving.value = false
+  capping.value = false
+  switchingTier.value = false
+  error.value = ""
   if (details.value) details.value.open = false
 })
-onBeforeUnmount(detachResize)
+onBeforeUnmount(() => {
+  alive = false
+  ++epoch
+  detachResize()
+})
 
 /** Windows offered below the model's, largest first; each still leaves `MIN_ROOM` to fill once a reply's allowance is set aside. */
 const WINDOWS = [800_000, 512_000, 400_000, 256_000, 200_000, 160_000, 128_000, 100_000, 64_000]
@@ -188,25 +204,29 @@ function close(): void {
 async function refresh(): Promise<void> {
   const actions = props.actions
   if (actions === undefined || loading.value) return
+  const req = epoch
   loading.value = true
   try {
     await actions.refresh()
+    if (!alive || req !== epoch) return
     error.value = ""
   } catch (cause) {
+    if (!alive || req !== epoch) return
     error.value = message(cause)
   } finally {
-    loading.value = false
+    if (alive && req === epoch) loading.value = false
   }
 }
 
 async function compact(): Promise<void> {
   const run = props.actions?.compact
   if (run === undefined || compacting.value || props.running) return
+  const req = epoch
   compacting.value = true
   try {
     await run()
   } finally {
-    compacting.value = false
+    if (alive && req === epoch) compacting.value = false
   }
 }
 
@@ -214,14 +234,16 @@ async function compact(): Promise<void> {
 async function chooseWindow(value: string): Promise<void> {
   const run = props.actions?.setWindow
   if (run !== undefined && !saving.value && value !== windowValue.value) {
+    const req = epoch
     saving.value = true
     error.value = ""
     try {
       await run(value === "auto" ? "auto" : Number(value))
     } catch (cause) {
+      if (!alive || req !== epoch) return
       error.value = t("context.windowFailed", { message: message(cause) })
     } finally {
-      saving.value = false
+      if (alive && req === epoch) saving.value = false
     }
   }
 }
@@ -231,14 +253,16 @@ async function capBelowCliff(): Promise<void> {
   const threshold = longContextTick.value
   const run = props.actions?.setWindow
   if (threshold === undefined || run === undefined || capping.value || saving.value) return
+  const req = epoch
   capping.value = true
   error.value = ""
   try {
     await run(threshold)
   } catch (cause) {
+    if (!alive || req !== epoch) return
     error.value = t("context.windowFailed", { message: message(cause) })
   } finally {
-    capping.value = false
+    if (alive && req === epoch) capping.value = false
   }
 }
 
@@ -246,14 +270,16 @@ async function capBelowCliff(): Promise<void> {
 async function switchToFlex(): Promise<void> {
   const run = props.onSwitchTier
   if (!canSwitchToFlex.value || run === undefined || switchingTier.value) return
+  const req = epoch
   switchingTier.value = true
   error.value = ""
   try {
     await run("flex")
   } catch (cause) {
+    if (!alive || req !== epoch) return
     error.value = t("context.tierFailed", { message: message(cause) })
   } finally {
-    switchingTier.value = false
+    if (alive && req === epoch) switchingTier.value = false
   }
 }
 

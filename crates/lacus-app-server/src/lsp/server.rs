@@ -1529,16 +1529,28 @@ async fn read(server: Weak<Server>, stdout: ChildStdout) {
 }
 
 async fn next_message(reader: &mut BufReader<ChildStdout>) -> Result<Value, String> {
+    const MAX_HEADER_LINES: usize = 64;
     let mut length = None;
+    let mut total_header_bytes: u64 = 0;
+    let mut header_lines: usize = 0;
     loop {
         let mut line = String::new();
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            return Err("sent oversized message headers".into());
+        }
         let read = (&mut *reader)
-            .take(MAX_HEADER_BYTES)
+            .take(remaining)
             .read_line(&mut line)
             .await
             .map_err(|error| format!("sent unreadable output ({error})"))?;
         if read == 0 {
             return Err("closed its output".into());
+        }
+        total_header_bytes = total_header_bytes.saturating_add(read as u64);
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err("sent too many message headers".into());
         }
         if !line.ends_with('\n') {
             return Err("sent a malformed message header".into());
@@ -1550,7 +1562,14 @@ async fn next_message(reader: &mut BufReader<ChildStdout>) -> Result<Value, Stri
         if let Some((name, value)) = header.split_once(':')
             && name.eq_ignore_ascii_case("content-length")
         {
-            length = value.trim().parse::<usize>().ok();
+            if length.is_some() {
+                return Err("sent duplicate Content-Length headers".into());
+            }
+            let parsed = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "sent a malformed Content-Length header".to_owned())?;
+            length = Some(parsed);
         }
     }
     let length = length.ok_or("sent a message without Content-Length")?;

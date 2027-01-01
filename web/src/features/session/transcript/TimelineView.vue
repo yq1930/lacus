@@ -384,6 +384,14 @@ function clipErrorTail(raw: string, maxLines = 12, maxChars = 700): string {
   return tail.length <= maxChars ? tail : `…${tail.slice(-maxChars)}`
 }
 
+function textFenceFor(text: string): string {
+  let maxRun = 0
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  return "`".repeat(Math.max(3, maxRun + 1))
+}
+
 /** Bundles visible error entries (masked & tail-trimmed) into one actionable diagnostic quote for the Agent. */
 function sendVisibleErrorsToAgent(): void {
   const snippets: string[] = []
@@ -391,16 +399,22 @@ function sendVisibleErrorsToAgent(): void {
   for (const entry of entries) {
     if (entry.kind === "row") {
       if (entry.row.kind === "error") {
-        snippets.push(`### Error\n\`\`\`text\n${clipErrorTail(entry.row.text)}\n\`\`\``)
+        const body = clipErrorTail(entry.row.text)
+        const fence = textFenceFor(body)
+        snippets.push(`### Error\n${fence}text\n${body}\n${fence}`)
       } else if (entry.row.kind === "shell" && (entry.row.status === "failed" || (entry.row.exit !== undefined && entry.row.exit !== "0"))) {
         const exitText = entry.row.exit === undefined ? "" : ` (exit ${entry.row.exit})`
-        snippets.push(`### Shell \`${shown(entry.row.command)}\`${exitText}\n\`\`\`text\n${clipErrorTail(entry.row.output)}\n\`\`\``)
+        const body = clipErrorTail(entry.row.output)
+        const fence = textFenceFor(body)
+        snippets.push(`### Shell \`${shown(entry.row.command)}\`${exitText}\n${fence}text\n${body}\n${fence}`)
       }
     } else if (entry.kind === "work") {
       for (const item of entry.items) {
         if (item.kind !== "tool" || (item.status !== "error" && item.result?.isError !== true)) continue
         const target = item.primary ? ` (${shown(item.primary)})` : ""
-        snippets.push(`### Tool \`${item.name}\`${target}\n\`\`\`text\n${clipErrorTail(item.result?.text ?? "")}\n\`\`\``)
+        const body = clipErrorTail(item.result?.text ?? "")
+        const fence = textFenceFor(body)
+        snippets.push(`### Tool \`${item.name}\`${target}\n${fence}text\n${body}\n${fence}`)
       }
     }
   }
