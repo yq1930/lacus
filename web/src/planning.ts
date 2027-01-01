@@ -11,7 +11,15 @@ const APPROVED_PLAN_KEY = "plan:approved"
 const MARKS: Record<string, TodoItem["status"]> = { "[x]": "completed", "[>]": "in_progress", "[ ]": "pending" }
 
 function unescape(text: string): string {
-  return text.replaceAll("&quot;", "\"").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
+  return text
+    .replaceAll("&#125;", "}")
+    .replaceAll("&#123;", "{")
+    .replaceAll("&#93;", "]")
+    .replaceAll("&#91;", "[")
+    .replaceAll("&quot;", "\"")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&")
 }
 
 function parseTodoLine(line: string): TodoItem | undefined {

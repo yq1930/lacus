@@ -94,7 +94,7 @@ function select(value: Tab): void {
 }
 /** Arrow keys move between the tabs, as a tab list's do. */
 function onTabKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
   const index = tabs.value.indexOf(tab.value)
   if (index < 0) return
   let next: Tab | undefined

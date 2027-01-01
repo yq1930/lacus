@@ -110,19 +110,25 @@ impl Request {
         let prompt = count(usage.prompt_tokens);
         let completion = count(usage.completion_tokens);
         let total = count(usage.total_tokens);
-        self.tokens += if total > 0 {
+        self.tokens = self.tokens.saturating_add(if total > 0 {
             total
         } else {
-            prompt + completion
-        };
-        self.prompt += prompt;
-        self.completion += completion;
-        self.cache_write += usage.cache_write_tokens.map_or(0, count);
-        self.cache_write_1h += usage.cache_write_1h_tokens.map_or(0, count);
-        self.reasoning += usage.reasoning_tokens.map_or(0, count);
+            prompt.saturating_add(completion)
+        });
+        self.prompt = self.prompt.saturating_add(prompt);
+        self.completion = self.completion.saturating_add(completion);
+        self.cache_write = self
+            .cache_write
+            .saturating_add(usage.cache_write_tokens.map_or(0, count));
+        self.cache_write_1h = self
+            .cache_write_1h
+            .saturating_add(usage.cache_write_1h_tokens.map_or(0, count));
+        self.reasoning = self
+            .reasoning
+            .saturating_add(usage.reasoning_tokens.map_or(0, count));
         if let Some(read) = usage.cache_read_tokens {
-            self.cache_read += count(read);
-            self.cache_prompt += prompt;
+            self.cache_read = self.cache_read.saturating_add(count(read));
+            self.cache_prompt = self.cache_prompt.saturating_add(prompt);
         }
     }
 
@@ -137,26 +143,30 @@ impl Request {
 
     fn add_to(&self, bucket: &mut RequestUsage) {
         let end = self.end.as_ref().map(|(at, status)| (*at, status.as_str()));
-        bucket.requests += 1;
+        bucket.requests = bucket.requests.saturating_add(1);
         match end {
-            Some((_, "completed")) => bucket.completed += 1,
-            Some((_, "failed")) => bucket.failed += 1,
+            Some((_, "completed")) => bucket.completed = bucket.completed.saturating_add(1),
+            Some((_, "failed")) => bucket.failed = bucket.failed.saturating_add(1),
             _ => {}
         }
-        bucket.tokens += self.tokens;
-        bucket.prompt_tokens += self.prompt;
-        bucket.completion_tokens += self.completion;
-        bucket.cache_read_tokens += self.cache_read;
-        bucket.cache_write_tokens += self.cache_write;
-        bucket.cache_write_1h_tokens += self.cache_write_1h;
-        bucket.reasoning_tokens += self.reasoning;
-        bucket.cache_prompt_tokens += self.cache_prompt;
+        bucket.tokens = bucket.tokens.saturating_add(self.tokens);
+        bucket.prompt_tokens = bucket.prompt_tokens.saturating_add(self.prompt);
+        bucket.completion_tokens = bucket.completion_tokens.saturating_add(self.completion);
+        bucket.cache_read_tokens = bucket.cache_read_tokens.saturating_add(self.cache_read);
+        bucket.cache_write_tokens = bucket.cache_write_tokens.saturating_add(self.cache_write);
+        bucket.cache_write_1h_tokens = bucket
+            .cache_write_1h_tokens
+            .saturating_add(self.cache_write_1h);
+        bucket.reasoning_tokens = bucket.reasoning_tokens.saturating_add(self.reasoning);
+        bucket.cache_prompt_tokens = bucket.cache_prompt_tokens.saturating_add(self.cache_prompt);
         if let (Some(call), Some((end, "completed"))) = (&self.call, end)
             && self.completion > 0
             && end > call.written.at
         {
-            bucket.output_tokens += self.completion;
-            bucket.output_ms += (end - call.written.at) as u64;
+            bucket.output_tokens = bucket.output_tokens.saturating_add(self.completion);
+            bucket.output_ms = bucket
+                .output_ms
+                .saturating_add((end - call.written.at) as u64);
         }
     }
 }
@@ -308,7 +318,8 @@ impl SessionStore {
                         continue;
                     };
                     let date = written.date.as_str();
-                    *days.entry(date).or_default() += request.tokens;
+                    let day = days.entry(date).or_default();
+                    *day = day.saturating_add(request.tokens);
                     request.add_to(
                         daily
                             .entry((date, provider_id, model_id))

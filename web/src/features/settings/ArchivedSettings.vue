@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Folder, ListChecks, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../components/dialog-ime"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { readSavedSessions, type SavedSessions } from "../../rpc/general-settings"
@@ -208,7 +209,7 @@ function isSearchField(element: unknown): boolean {
 
 /** While selecting, Escape stops and ⌘A/Ctrl+A picks every loaded chat that can be deleted. */
 function onKey(event: KeyboardEvent): void {
-  if (!selecting.value || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+  if (!selecting.value || event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (document.querySelector?.("dialog[open]") != null) return
   if (event.key === "Escape") {
     const search = searchInput.value

@@ -1460,27 +1460,70 @@ fn started(
     {
         let errors = errors.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = Vec::new();
-            while reader
-                .read_until(b'\n', &mut line)
-                .is_ok_and(|read| read > 0)
-            {
+            use std::io::Read as _;
+            let mut stderr = stderr;
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = match stderr.read(&mut chunk) {
+                    Ok(read) => read,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                if read == 0 {
+                    break;
+                }
                 let mut errors = errors.lock().unwrap();
-                errors.extend_from_slice(&line);
+                errors.extend_from_slice(&chunk[..read]);
                 let excess = errors.len().saturating_sub(STDERR_TAIL * 4);
                 errors.drain(..excess);
-                line.clear();
             }
         });
     }
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        use std::io::Read as _;
+        const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024;
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
         let mut sent = false;
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if !sent && let Some(url) = service::workspace_url(&line) {
-                sent = sender.send(url).is_ok();
+        loop {
+            line.clear();
+            let Ok(read) = (&mut reader)
+                .take((MAX_STDOUT_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut line)
+            else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            let truncated = line.len() > MAX_STDOUT_LINE_BYTES && line.last() != Some(&b'\n');
+            if truncated {
+                line.truncate(MAX_STDOUT_LINE_BYTES);
+            }
+            if !sent {
+                let text = String::from_utf8_lossy(&line);
+                if let Some(url) = service::workspace_url(text.trim_end_matches(['\r', '\n'])) {
+                    sent = sender.send(url).is_ok();
+                }
+            }
+            if truncated {
+                loop {
+                    let buf = match reader.fill_buf() {
+                        Ok(buf) => buf,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    };
+                    if buf.is_empty() {
+                        return;
+                    }
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = buf.len();
+                    reader.consume(len);
+                }
             }
         }
     });

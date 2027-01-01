@@ -2075,10 +2075,10 @@ fn collect_symbols(symbols: &[Symbol], depth: usize, lines: &mut Vec<String>, om
             "  ".repeat(depth),
             symbol_kind(symbol.kind),
             symbol.name,
-            symbol.selection_line + 1,
-            symbol.selection_character + 1,
-            symbol.start_line + 1,
-            symbol.end_line + 1
+            symbol.selection_line.saturating_add(1),
+            symbol.selection_character.saturating_add(1),
+            symbol.start_line.saturating_add(1),
+            symbol.end_line.saturating_add(1)
         ));
         collect_symbols(&symbol.children, depth + 1, lines, omitted);
     }
@@ -2146,7 +2146,7 @@ fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String 
                 symbol.name,
                 container,
                 path,
-                symbol.line + 1
+                symbol.line.saturating_add(1)
             )
         })
         .collect();
@@ -2196,8 +2196,8 @@ fn format_diagnostic_line(diagnostic: &Diagnostic, root: &Path) -> String {
     };
     let mut line = format!(
         "L{}:{} [{tag}] {message}",
-        diagnostic.line + 1,
-        diagnostic.character + 1
+        diagnostic.line.saturating_add(1),
+        diagnostic.character.saturating_add(1)
     );
     if !diagnostic.related.is_empty() {
         let notes: Vec<String> = diagnostic
@@ -2214,7 +2214,7 @@ fn format_diagnostic_line(diagnostic: &Diagnostic, root: &Path) -> String {
                     .chars()
                     .take(100)
                     .collect();
-                format!("{rel_path}:L{} {brief}", rel_line + 1)
+                format!("{rel_path}:L{} {brief}", rel_line.saturating_add(1))
             })
             .collect();
         line.push_str(&format!(" (related: {})", notes.join("; ")));
@@ -2265,7 +2265,9 @@ fn listing(locations: &[Location], root: &Path) -> String {
                         let text = std::fs::read_to_string(&file_path).ok()?;
                         Some(text.lines().map(str::to_owned).collect())
                     });
-                    let line_text = lines_opt.as_ref()?.get(location.line as usize)?;
+                    let line_text = usize::try_from(location.line)
+                        .ok()
+                        .and_then(|line| lines_opt.as_ref()?.get(line))?;
                     let trimmed = line_text.trim();
                     if trimmed.is_empty() {
                         return None;
@@ -2279,10 +2281,14 @@ fn listing(locations: &[Location], root: &Path) -> String {
         let entry = match preview {
             Some(code) => format!(
                 "{path}:{}:{}  {code}",
-                location.line + 1,
-                location.character + 1
+                location.line.saturating_add(1),
+                location.character.saturating_add(1)
             ),
-            None => format!("{path}:{}:{}", location.line + 1, location.character + 1),
+            None => format!(
+                "{path}:{}:{}",
+                location.line.saturating_add(1),
+                location.character.saturating_add(1)
+            ),
         };
         match files.iter_mut().find(|(file, _)| *file == path) {
             Some((_, entries)) => entries.push(entry),

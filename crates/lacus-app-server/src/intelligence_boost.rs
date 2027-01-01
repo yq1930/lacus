@@ -1271,7 +1271,9 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     model_changed.then(|| state.active_model.clone());
                                 let need_head = was_fresh_task
                                     || (matches!(&event.kind, EventKind::TurnStart(_))
-                                        && !state.task_baseline_captured);
+                                        && !state.task_baseline_captured
+                                        && state.turn.task_code_files.is_empty()
+                                        && !state.turn.task_had_exec_or_external_mutation);
                                 let capture_base_head =
                                     need_head.then_some(state.turn_start_seq);
                                 let verified_code_files = (state.turn.task_last_passing_verify_pos
@@ -1330,12 +1332,22 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     if state.turn_start_seq != captured_turn_start_seq {
                                         return;
                                     }
-                                    state.task_baseline_captured = true;
+                                    if dirty.is_some() || sha.is_none() {
+                                        state.task_baseline_captured = true;
+                                    }
                                     if state.task_base_head.is_none() {
                                         state.task_base_head = sha;
                                     }
-                                    if state.task_baseline_dirty.is_none() {
-                                        state.task_baseline_dirty = dirty.map(|(fp, _)| fp);
+                                    if state.task_baseline_dirty.is_none()
+                                        && !state.turn.task_had_exec_or_external_mutation
+                                        && let Some((mut fp, _)) = dirty
+                                    {
+                                        if state.turn.task_last_edit_pos != (0, 0) {
+                                            for edited in &state.turn.task_code_files {
+                                                fp.remove(edited);
+                                            }
+                                        }
+                                        state.task_baseline_dirty = Some(fp);
                                     }
                                 });
                             }
@@ -1578,12 +1590,22 @@ impl BranchFold {
     ) {
         let seq = event_pos.0;
         let compact_cmd: String = command.trim().chars().take(160).collect();
+        let mut modified_code_on_disk = false;
         for ext_path in extract_externally_modified_paths(text) {
             let norm = normalize_task_path(&ext_path, &self.cwd);
             if is_code_or_config_path(&norm) {
+                modified_code_on_disk = true;
                 self.turn.code_files_edited.insert(norm.clone());
                 self.turn.task_code_files.insert(norm.clone());
                 self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(event_pos);
+                if let Some(eco) = file_verify_ecosystem(&norm) {
+                    let slot = self
+                        .turn
+                        .task_last_edit_pos_by_eco
+                        .entry(eco)
+                        .or_insert((0, 0));
+                    *slot = (*slot).max(event_pos);
+                }
                 if is_test_file_path(&norm) {
                     self.turn.task_edited_test_file = true;
                 }
@@ -1653,20 +1675,27 @@ impl BranchFold {
         let zero_test = is_zero_test_false_pass(command, text);
         let hides_failure =
             shell_hides_failure_with_files(command, &self.turn.task_code_files, false);
+        let ecosystems = command_verify_ecosystems(command, &self.turn.task_code_files);
+        let partial_single_file =
+            is_partial_single_file_verify(command, &self.turn.task_code_files, &ecosystems);
         let requires_test_run =
             self.turn.task_last_failed_was_test || self.turn.task_edited_test_file;
         let satisfies_gate = !zero_test
             && !hides_failure
+            && !modified_code_on_disk
+            && !partial_single_file
             && match tier {
                 Some(VerifyTier::TestRun) => true,
                 Some(VerifyTier::BehavioralProbe | VerifyTier::BuildOrLint) => !requires_test_run,
                 None => false,
             };
-        let after_last_edit = verify_pos.0 > 0 && verify_pos >= self.turn.task_last_edit_pos;
+        let after_last_edit = !modified_code_on_disk
+            && verify_pos.0 > 0
+            && verify_pos > self.turn.task_last_edit_pos;
         let exploratory_only = tier.is_none() && is_exploratory_read_command(command);
         if !exploratory_only {
             self.turn.last_exec_satisfied_verify = satisfies_gate;
-            if tier.is_none() {
+            if tier.is_none() || modified_code_on_disk {
                 self.turn.task_last_non_verify_exec_seq =
                     self.turn.task_last_non_verify_exec_seq.max(seq);
             }
@@ -1674,6 +1703,14 @@ impl BranchFold {
         if satisfies_gate && after_last_edit {
             self.turn.task_last_passing_verify_pos =
                 self.turn.task_last_passing_verify_pos.max(verify_pos);
+            for &eco in &ecosystems {
+                let slot = self
+                    .turn
+                    .task_last_passing_verify_pos_by_eco
+                    .entry(eco)
+                    .or_insert((0, 0));
+                *slot = (*slot).max(verify_pos);
+            }
             self.turn.task_last_exec_failed = None;
             self.turn.consecutive_build_failures = 0;
             if matches!(tier, Some(VerifyTier::TestRun)) {
@@ -1687,9 +1724,18 @@ impl BranchFold {
                 .turn
                 .consecutive_build_failures
                 .max(self.turn.consecutive_test_failures);
-            // A passing build/test clears stale single-file diagnostics and any
+            // A passing build/test clears matching-ecosystem diagnostics and any
             // in-flight mid-turn escalation launched during the earlier streak.
-            self.turn.task_unresolved_diagnostics.clear();
+            self.turn
+                .task_unresolved_diagnostics
+                .retain(|path, _| {
+                    !diagnostic_cleared_by_command(
+                        path,
+                        command,
+                        &self.turn.task_code_files,
+                        &ecosystems,
+                    )
+                });
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
@@ -1698,14 +1744,33 @@ impl BranchFold {
             && after_last_edit
             && matches!(tier, Some(VerifyTier::BuildOrLint | VerifyTier::BehavioralProbe))
         {
-            // A passing build/lint clears build failures and syntax diagnostics
+            // A passing build/lint clears build failures and matching diagnostics
             // without masking persistent test failures in a patch spiral.
             self.turn.consecutive_build_failures = 0;
             self.turn.consecutive_exec_failures = self
                 .turn
                 .consecutive_build_failures
                 .max(self.turn.consecutive_test_failures);
-            self.turn.task_unresolved_diagnostics.clear();
+            if !partial_single_file {
+                for &eco in &ecosystems {
+                    let slot = self
+                        .turn
+                        .task_last_passing_verify_pos_by_eco
+                        .entry(eco)
+                        .or_insert((0, 0));
+                    *slot = (*slot).max(verify_pos);
+                }
+            }
+            self.turn
+                .task_unresolved_diagnostics
+                .retain(|path, _| {
+                    !diagnostic_cleared_by_command(
+                        path,
+                        command,
+                        &self.turn.task_code_files,
+                        &ecosystems,
+                    )
+                });
             if self.turn.consecutive_exec_failures == 0 {
                 self.cancel_mid_turn_audit();
             }
@@ -1797,6 +1862,8 @@ struct TurnTelemetry {
     task_unresolved_diagnostics: HashMap<String, String>,
     task_last_edit_pos: (u64, usize),
     task_last_passing_verify_pos: (u64, usize),
+    task_last_edit_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
+    task_last_passing_verify_pos_by_eco: BTreeMap<VerifyEcosystem, (u64, usize)>,
     task_last_non_verify_exec_seq: u64,
     task_last_exec_failed: Option<String>,
     task_last_failed_was_test: bool,
@@ -2134,8 +2201,12 @@ impl BranchFold {
                     let task_unresolved_diagnostics =
                         std::mem::take(&mut self.turn.task_unresolved_diagnostics);
                     let task_last_edit_pos = self.turn.task_last_edit_pos;
+                    let task_last_edit_pos_by_eco =
+                        std::mem::take(&mut self.turn.task_last_edit_pos_by_eco);
                     let task_last_passing_verify_pos =
                         self.turn.task_last_passing_verify_pos;
+                    let task_last_passing_verify_pos_by_eco =
+                        std::mem::take(&mut self.turn.task_last_passing_verify_pos_by_eco);
                     let task_last_non_verify_exec_seq = self.turn.task_last_non_verify_exec_seq;
                     let task_last_exec_failed = self.turn.task_last_exec_failed.take();
                     let task_last_failed_was_test = self.turn.task_last_failed_was_test;
@@ -2158,7 +2229,9 @@ impl BranchFold {
                         task_exec_history,
                         task_unresolved_diagnostics,
                         task_last_edit_pos,
+                        task_last_edit_pos_by_eco,
                         task_last_passing_verify_pos,
+                        task_last_passing_verify_pos_by_eco,
                         task_last_non_verify_exec_seq,
                         task_last_exec_failed,
                         task_last_failed_was_test,
@@ -2230,6 +2303,14 @@ impl BranchFold {
                                 self.turn.task_code_files.insert(path.clone());
                                 self.turn.task_last_edit_pos =
                                     self.turn.task_last_edit_pos.max(item_pos);
+                                if let Some(eco) = file_verify_ecosystem(&path) {
+                                    let slot = self
+                                        .turn
+                                        .task_last_edit_pos_by_eco
+                                        .entry(eco)
+                                        .or_insert((0, 0));
+                                    *slot = (*slot).max(item_pos);
+                                }
                                 self.turn.last_exec_satisfied_verify = false;
                                 if is_executable_code_path(&path) {
                                     self.turn.task_had_passing_test_run = false;
@@ -2422,7 +2503,17 @@ impl BranchFold {
                 if let Some(activity) = &data.activity {
                     if activity.shared_cwd {
                         self.turn.task_had_exec_or_external_mutation = true;
-                        let invalidate_verify = !activity.verified_after_last_edit;
+                        let member_completed = matches!(
+                            data.outcome,
+                            lacus_agent_types::CollaborationOutcome::Completed
+                        );
+                        let leader_needs_tests = self.turn.task_edited_test_file
+                            || self.turn.task_last_failed_was_test;
+                        let had_prior_edits = !self.turn.task_code_files.is_empty();
+                        let invalidate_verify = !member_completed
+                            || !activity.verified_after_last_edit
+                            || (leader_needs_tests && !activity.tested_after_last_edit)
+                            || (had_prior_edits && !activity.edited_files.is_empty());
                         if invalidate_verify
                             || (activity.edited_files.is_empty() && !activity.exec_runs.is_empty())
                         {
@@ -2434,6 +2525,12 @@ impl BranchFold {
                                 (event.sequence, usize::MAX),
                                 invalidate_verify,
                             );
+                            if !activity.tested_after_last_edit {
+                                let norm = normalize_task_path(raw_path, &self.cwd);
+                                if is_executable_code_path(&norm) {
+                                    self.turn.task_had_passing_test_run = false;
+                                }
+                            }
                         }
                         if !activity.unresolved_diagnostics.is_empty() {
                             self.turn.task_unresolved_diagnostics.insert(
@@ -2547,6 +2644,14 @@ impl BranchFold {
             self.turn.task_code_files.insert(norm.clone());
             if invalidate_verify {
                 self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(pos);
+                if let Some(eco) = file_verify_ecosystem(&norm) {
+                    let slot = self
+                        .turn
+                        .task_last_edit_pos_by_eco
+                        .entry(eco)
+                        .or_insert((0, 0));
+                    *slot = (*slot).max(pos);
+                }
                 self.turn.last_exec_satisfied_verify = false;
                 if is_executable_code_path(&norm) {
                     self.turn.task_had_passing_test_run = false;
@@ -2623,8 +2728,28 @@ impl BranchFold {
         {
             return None;
         }
+        let eco_unverified = self
+            .turn
+            .task_last_edit_pos_by_eco
+            .iter()
+            .any(|(eco, &edit_pos)| {
+                let eco_pass = self
+                    .turn
+                    .task_last_passing_verify_pos_by_eco
+                    .get(eco)
+                    .copied()
+                    .unwrap_or((0, 0));
+                let all_pass = self
+                    .turn
+                    .task_last_passing_verify_pos_by_eco
+                    .get(&VerifyEcosystem::All)
+                    .copied()
+                    .unwrap_or((0, 0));
+                eco_pass.max(all_pass) < edit_pos
+            });
         let needs_post_edit_verification = !self.turn.task_code_files.is_empty()
-            && self.turn.task_last_passing_verify_pos < self.turn.task_last_edit_pos;
+            && (self.turn.task_last_passing_verify_pos < self.turn.task_last_edit_pos
+                || eco_unverified);
         let running_verify_bg_cmds: Vec<String> = self
             .pending_bg_execs
             .values()
@@ -3096,10 +3221,19 @@ impl BranchOwner {
                         && ((unverified_exec_window && !snapshot.last_exec_satisfied_verify)
                             || (external_test_edit && !snapshot.task_had_passing_test_run))
                     {
-                        state.turn.task_last_edit_pos = state
-                            .turn
-                            .task_last_edit_pos
-                            .max((snapshot.trigger_seq, usize::MAX));
+                        let edit_pos = (snapshot.trigger_seq, usize::MAX);
+                        state.turn.task_last_edit_pos =
+                            state.turn.task_last_edit_pos.max(edit_pos);
+                        for path in discovered_files.iter().chain(refreshed_files.iter()) {
+                            if let Some(eco) = file_verify_ecosystem(path) {
+                                let slot = state
+                                    .turn
+                                    .task_last_edit_pos_by_eco
+                                    .entry(eco)
+                                    .or_insert((0, 0));
+                                *slot = (*slot).max(edit_pos);
+                            }
+                        }
                         snapshot.needs_post_edit_verification = true;
                     }
                     if had_external_mutation && last_critic_seq > 0 {
@@ -4174,20 +4308,64 @@ fn claims_verification_passed(reply: &str) -> bool {
     ZH_CLAIMS.iter().any(|needle| reply.contains(needle))
 }
 
-fn repo_has_test_harness(cwd: &Path) -> bool {
-    if cwd.join("Cargo.toml").is_file()
-        || cwd.join("go.mod").is_file()
-        || cwd.join("pytest.ini").is_file()
-        || cwd.join("pyproject.toml").is_file()
-    {
+fn dir_has_test_harness(dir: &Path) -> bool {
+    const MARKER_FILES: &[&str] = &[
+        "Cargo.toml",
+        "go.mod",
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "tox.ini",
+        "conftest.py",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "Gemfile",
+        "phpunit.xml",
+        "phpunit.xml.dist",
+        "Package.swift",
+        "mix.exs",
+        "vitest.config.ts",
+        "vitest.config.js",
+        "vitest.config.mts",
+        "jest.config.ts",
+        "jest.config.js",
+        "jest.config.cjs",
+        "jest.config.mjs",
+    ];
+    if MARKER_FILES.iter().any(|name| dir.join(name).is_file()) {
         return true;
     }
-    for candidate in [cwd.join("package.json"), cwd.join("web/package.json")] {
+    if dir.join("tests").is_dir() || dir.join("spec").is_dir() {
+        return true;
+    }
+    for candidate in [dir.join("package.json"), dir.join("web/package.json")] {
         if let Ok(content) = std::fs::read_to_string(&candidate)
             && content.contains("\"test\"")
         {
             return true;
         }
+    }
+    false
+}
+
+fn repo_has_test_harness(cwd: &Path) -> bool {
+    let mut current = Some(cwd);
+    for depth in 0..=2 {
+        let Some(dir) = current else {
+            break;
+        };
+        if dir_has_test_harness(dir) {
+            return true;
+        }
+        if depth > 0 && dir.join(".git").exists() {
+            break;
+        }
+        if depth == 0 && dir.join(".git").exists() {
+            break;
+        }
+        current = dir.parent();
     }
     false
 }
@@ -4546,18 +4724,62 @@ fn strip_quoted_literals(s: &str) -> String {
     out
 }
 
+fn is_stub_comment_text(lower: &str) -> bool {
+    lower.contains("todo: implement")
+        || lower.contains("fixme: implement")
+        || lower.contains("todo: placeholder")
+        || lower.contains("fixme: stub")
+        || lower.contains("todo: stub")
+        || lower.contains("... existing code")
+        || lower.contains("... rest of")
+        || lower.contains("omitted for brevity")
+        || lower.contains("existing implementation unchanged")
+}
+
 fn detect_stub_marker(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("///") || trimmed.starts_with("//!") {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let is_comment = trimmed.starts_with("//") || trimmed.starts_with('#');
-    let is_code_stub = if is_comment {
+    let (is_full_comment, mut is_explicit_stub_comment, code_candidate) =
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            (true, is_stub_comment_text(&lower), "")
+        } else if trimmed.starts_with("/*") {
+            match trimmed[2..].find("*/") {
+                Some(rel_end) => {
+                    let close_end = 2 + rel_end + 2;
+                    let comment_part = &trimmed[..close_end];
+                    let rest = trimmed[close_end..].trim();
+                    let comment_stub = is_stub_comment_text(&comment_part.to_ascii_lowercase());
+                    if rest.is_empty() {
+                        (true, comment_stub, "")
+                    } else {
+                        (false, comment_stub, rest)
+                    }
+                }
+                None => (true, is_stub_comment_text(&lower), ""),
+            }
+        } else {
+            (false, false, trimmed)
+        };
+    let is_code_stub = if is_full_comment {
         false
     } else {
-        let code_no_comment = strip_trailing_line_comment(trimmed);
+        let code_no_comment = strip_trailing_line_comment(code_candidate);
+        let trailing_comment = &code_candidate[code_no_comment.len()..];
+        if !trailing_comment.is_empty()
+            && is_stub_comment_text(&trailing_comment.to_ascii_lowercase())
+        {
+            is_explicit_stub_comment = true;
+        }
         let code_no_strings = strip_quoted_literals(code_no_comment);
+        if !is_explicit_stub_comment
+            && let Some(block_start) = code_no_strings.find("/*")
+            && is_stub_comment_text(&code_no_strings[block_start..].to_ascii_lowercase())
+        {
+            is_explicit_stub_comment = true;
+        }
         let code_lower = code_no_comment.to_ascii_lowercase();
         let skeleton_lower = code_no_strings.to_ascii_lowercase();
         code_no_strings.contains("todo!(")
@@ -4570,6 +4792,12 @@ fn detect_stub_marker(line: &str) -> Option<String> {
                 && (code_lower.contains("throw new error(\"not implemented")
                     || code_lower.contains("throw new error('not implemented")
                     || code_lower.contains("throw new error(`not implemented")
+                    || code_lower.contains("throw new error(\"not yet implemented")
+                    || code_lower.contains("throw new error('not yet implemented")
+                    || code_lower.contains("throw new error(`not yet implemented")
+                    || code_lower.contains("throw new error(\"unimplemented")
+                    || code_lower.contains("throw new error('unimplemented")
+                    || code_lower.contains("throw new error(`unimplemented")
                     || code_lower.contains("throw new error(\"todo")
                     || code_lower.contains("throw new error('todo")
                     || code_lower.contains("throw new error(`todo")))
@@ -4582,16 +4810,6 @@ fn detect_stub_marker(line: &str) -> Option<String> {
                     || code_lower.contains("panic(\"unimplemented")
                     || code_lower.contains("panic(\"todo")))
     };
-    let is_explicit_stub_comment = is_comment
-        && (lower.contains("todo: implement")
-            || lower.contains("fixme: implement")
-            || lower.contains("todo: placeholder")
-            || lower.contains("fixme: stub")
-            || lower.contains("todo: stub")
-            || lower.contains("... existing code")
-            || lower.contains("... rest of")
-            || lower.contains("omitted for brevity")
-            || lower.contains("existing implementation unchanged"));
     if is_code_stub || is_explicit_stub_comment {
         Some(clip_chars(trimmed, 120))
     } else {
@@ -4781,10 +4999,38 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     if runner_has_positive_pass {
         return false;
     }
-    lower.contains("collected 0 items")
+    let runner_zero_or_all_skipped = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        // bun test (`0 pass`)
+        if trimmed == "0 pass" {
+            return true;
+        }
+        // jest / vitest all-skipped summary (`Tests: 5 skipped, 5 total` / `Tests  5 skipped (5)`)
+        if trimmed.starts_with("tests")
+            && (trimmed.contains(" skipped") || trimmed.contains(" todo"))
+            && !trimmed.contains(" passed")
+        {
+            return true;
+        }
+        // pytest all-skipped / deselected / xfailed summary (`=== 3 skipped in 0.05s ===`)
+        if (trimmed.contains(" skipped in ")
+            || trimmed.contains(" deselected in ")
+            || trimmed.contains(" xfailed in "))
+            && !trimmed.contains(" passed")
+        {
+            return true;
+        }
+        false
+    });
+    runner_zero_or_all_skipped
+        || lower.contains("collected 0 items")
         || lower.contains("no tests ran")
         || lower.contains("no test files found")
         || lower.contains("no tests found")
+        || lower.contains("no test matches the given testcase filter")
+        || contains_zero_phrase(&lower, "total tests: 0")
+        || contains_zero_phrase(&lower, "tests run: 0")
         || contains_zero_phrase(&lower, "0 tests run")
         || lower.contains("ran 0 tests")
         || contains_zero_phrase(&lower, "0 examples, 0 failures")
@@ -5156,10 +5402,21 @@ pub(crate) fn shell_hides_failure_with_files(
     edited_files: &BTreeSet<String>,
     assume_verify: bool,
 ) -> bool {
+    shell_hides_failure_inner(command, edited_files, assume_verify, false, false, 0)
+}
+
+fn shell_hides_failure_inner(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    assume_verify: bool,
+    init_errexit: bool,
+    init_pipefail: bool,
+    depth: usize,
+) -> bool {
     let cleaned = strip_shell_comments(&strip_heredoc_bodies(command));
     let segments = split_shell_segments_with_connectors(&cleaned);
-    let mut has_errexit = false;
-    let mut has_pipefail = false;
+    let mut has_errexit = init_errexit;
+    let mut has_pipefail = init_pipefail;
     // Propagate verification presence across `&&` chains because in POSIX shell
     // `&&` and `||` have equal precedence left-to-right:
     //   `cargo test && echo ok || true` executes `|| true` when `cargo test` fails.
@@ -5179,6 +5436,25 @@ pub(crate) fn shell_hides_failure_with_files(
             let trimmed_stage = stage.trim();
             if trimmed_stage.is_empty() {
                 continue;
+            }
+            if depth < 2 {
+                let ungrouped = trimmed_stage
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .trim();
+                let stripped = strip_leading_command_wrappers(ungrouped);
+                if let Some((inner, inner_e, inner_p)) = unwrap_subshell_c(stripped)
+                    && shell_hides_failure_inner(
+                        &inner,
+                        edited_files,
+                        assume_verify,
+                        inner_e,
+                        inner_p,
+                        depth + 1,
+                    )
+                {
+                    return true;
+                }
             }
             let is_non_cleanup = !is_shell_setup_or_cleanup_command(trimmed_stage);
             seg_has_non_cleanup |= is_non_cleanup;
@@ -5537,6 +5813,361 @@ pub(crate) enum VerifyTier {
     BuildOrLint,
     BehavioralProbe,
     TestRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum VerifyEcosystem {
+    Rust,
+    JsTs,
+    Python,
+    Go,
+    Jvm,
+    DotNet,
+    Swift,
+    Ruby,
+    Php,
+    Zig,
+    Elixir,
+    Shell,
+    All,
+}
+
+pub(crate) fn file_verify_ecosystem(path: &str) -> Option<VerifyEcosystem> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "rs" => Some(VerifyEcosystem::Rust),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" => {
+            Some(VerifyEcosystem::JsTs)
+        }
+        "py" | "pyw" => Some(VerifyEcosystem::Python),
+        "go" => Some(VerifyEcosystem::Go),
+        "java" | "kt" | "kts" | "scala" => Some(VerifyEcosystem::Jvm),
+        "cs" | "fs" | "vb" => Some(VerifyEcosystem::DotNet),
+        "swift" => Some(VerifyEcosystem::Swift),
+        "rb" => Some(VerifyEcosystem::Ruby),
+        "php" => Some(VerifyEcosystem::Php),
+        "zig" => Some(VerifyEcosystem::Zig),
+        "ex" | "exs" => Some(VerifyEcosystem::Elixir),
+        "sh" | "bash" | "zsh" => Some(VerifyEcosystem::Shell),
+        _ => None,
+    }
+}
+
+fn unwrap_subshell_c(segment: &str) -> Option<(String, bool, bool)> {
+    let trimmed = segment.trim();
+    let bytes = trimmed.as_bytes();
+    let first_end = bytes
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let first_tok = &trimmed[..first_end];
+    let base = first_tok.rsplit('/').next().unwrap_or(first_tok);
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return None;
+    }
+    let mut pos = first_end;
+    let mut errexit = false;
+    let mut pipefail = false;
+    let mut want_opt_arg = false;
+    let mut saw_c = false;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None;
+        }
+        let tok_start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let tok = &trimmed[tok_start..pos];
+        if want_opt_arg {
+            want_opt_arg = false;
+            if tok.eq_ignore_ascii_case("pipefail") {
+                pipefail = true;
+            } else if tok.eq_ignore_ascii_case("errexit") {
+                errexit = true;
+            }
+            continue;
+        }
+        if tok == "--" {
+            if saw_c {
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                break;
+            }
+            return None;
+        }
+        if tok == "-o" {
+            want_opt_arg = true;
+            continue;
+        }
+        if let Some(opt) = tok.strip_prefix("-o")
+            && !opt.is_empty()
+        {
+            let opt_name = opt.trim_start_matches('=');
+            if opt_name.eq_ignore_ascii_case("pipefail") {
+                pipefail = true;
+            } else if opt_name.eq_ignore_ascii_case("errexit") {
+                errexit = true;
+            }
+            continue;
+        }
+        if tok.starts_with("--") {
+            continue;
+        }
+        if let Some(flags) = tok.strip_prefix('-')
+            && !flags.is_empty()
+        {
+            for ch in flags.chars() {
+                match ch {
+                    'e' => errexit = true,
+                    'o' => want_opt_arg = true,
+                    'c' => saw_c = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if saw_c {
+            pos = tok_start;
+            break;
+        }
+        return None;
+    }
+    if !saw_c || want_opt_arg || pos >= bytes.len() {
+        return None;
+    }
+    let script = if bytes[pos] == b'\'' {
+        pos += 1;
+        let mut out = String::new();
+        while pos < bytes.len() {
+            if bytes[pos] == b'\'' {
+                if bytes.get(pos + 1..pos + 4) == Some(b"\\''") {
+                    out.push('\'');
+                    pos += 4;
+                    continue;
+                }
+                break;
+            }
+            let ch = trimmed[pos..].chars().next()?;
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+        out
+    } else if bytes[pos] == b'"' {
+        pos += 1;
+        let mut out = String::new();
+        while pos < bytes.len() {
+            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                let next = bytes[pos + 1];
+                if matches!(next, b'"' | b'\\' | b'$' | b'`') {
+                    out.push(next as char);
+                    pos += 2;
+                    continue;
+                }
+            }
+            if bytes[pos] == b'"' {
+                break;
+            }
+            let ch = trimmed[pos..].chars().next()?;
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+        out
+    } else {
+        let mut out = String::new();
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                pos += 1;
+            }
+            let ch = trimmed[pos..].chars().next()?;
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+        out
+    };
+    let script = script.trim().to_owned();
+    (!script.is_empty()).then_some((script, errexit, pipefail))
+}
+
+fn segment_is_single_file_syntax_checker(normalized_lower: &str) -> bool {
+    let tokens: Vec<&str> = normalized_lower.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return false;
+    };
+    match first {
+        "python" | "python3" => tokens.windows(2).any(|w| w == ["-m", "py_compile"]),
+        "node" => tokens.iter().any(|&t| t == "--check" || t == "-c"),
+        "bash" | "sh" | "zsh" => tokens.iter().any(|&t| t == "-n"),
+        "ruby" => tokens.iter().any(|&t| t == "-c"),
+        "php" => tokens.iter().any(|&t| t == "-l"),
+        _ => false,
+    }
+}
+
+fn collect_verify_segment_ecosystems(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    out: &mut BTreeSet<VerifyEcosystem>,
+    single_file_flags: &mut Vec<bool>,
+    depth: usize,
+) {
+    let cleaned = strip_shell_comments(&strip_heredoc_bodies(command));
+    let mut prev_conn = ShellConn::None;
+    for (raw_seg, conn) in split_shell_segments_with_connectors(&cleaned) {
+        let preceded_by_or = prev_conn == ShellConn::Or;
+        prev_conn = conn;
+        if preceded_by_or {
+            continue;
+        }
+        let ungrouped = raw_seg
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .trim();
+        let seg = strip_leading_command_wrappers(ungrouped);
+        if depth < 2
+            && let Some((inner, _, _)) = unwrap_subshell_c(seg)
+        {
+            collect_verify_segment_ecosystems(
+                &inner,
+                edited_files,
+                out,
+                single_file_flags,
+                depth + 1,
+            );
+            continue;
+        }
+        if classify_verification_command_inner(seg, edited_files, depth).is_none() {
+            continue;
+        }
+        let raw_lower = seg.to_ascii_lowercase();
+        let first_raw = raw_lower.split_whitespace().next().unwrap_or("");
+        let first_base = if first_raw.contains('/') && !first_raw.starts_with("./") {
+            let base = first_raw.rsplit('/').next().unwrap_or(first_raw);
+            if is_python_bin(base) { "python3" } else { base }
+        } else if is_python_bin(first_raw) {
+            "python3"
+        } else {
+            first_raw
+        };
+        let normalized_lower = if let Some((_, rest)) = raw_lower.split_once(char::is_whitespace) {
+            format!("{first_base} {rest}")
+        } else {
+            first_base.to_owned()
+        };
+        single_file_flags.push(segment_is_single_file_syntax_checker(&normalized_lower));
+        let eco = match first_base {
+            "cargo" => VerifyEcosystem::Rust,
+            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "tsc" | "vue-tsc" | "vitest" | "jest"
+            | "eslint" | "biome" | "node" | "tsx" | "ts-node" => VerifyEcosystem::JsTs,
+            "pytest" | "python" | "python3" | "mypy" | "pyright" | "basedpyright" | "ruff"
+            | "flake8" | "pylint" | "tox" | "nox" | "uv" | "compileall" => VerifyEcosystem::Python,
+            "go" | "golangci-lint" => VerifyEcosystem::Go,
+            "mvn" | "mvnw" | "./mvnw" | "gradle" | "gradlew" | "./gradlew" => VerifyEcosystem::Jvm,
+            "dotnet" => VerifyEcosystem::DotNet,
+            "swift" => VerifyEcosystem::Swift,
+            "rspec" | "ruby" => VerifyEcosystem::Ruby,
+            "phpunit" | "php" => VerifyEcosystem::Php,
+            "zig" => VerifyEcosystem::Zig,
+            "mix" => VerifyEcosystem::Elixir,
+            "bash" | "sh" | "zsh" => VerifyEcosystem::Shell,
+            _ => VerifyEcosystem::All,
+        };
+        out.insert(eco);
+    }
+}
+
+pub(crate) fn command_verify_ecosystems(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+) -> BTreeSet<VerifyEcosystem> {
+    let mut out = BTreeSet::new();
+    let mut flags = Vec::new();
+    collect_verify_segment_ecosystems(command, edited_files, &mut out, &mut flags, 0);
+    if out.is_empty() {
+        out.insert(VerifyEcosystem::All);
+    }
+    out
+}
+
+fn is_single_file_syntax_checker_command(command: &str, edited_files: &BTreeSet<String>) -> bool {
+    let mut out = BTreeSet::new();
+    let mut flags = Vec::new();
+    collect_verify_segment_ecosystems(command, edited_files, &mut out, &mut flags, 0);
+    !flags.is_empty() && flags.into_iter().all(|flag| flag)
+}
+
+fn command_mentions_file(command: &str, path: &str) -> bool {
+    let lower_cmd = command.to_ascii_lowercase();
+    let lower_path = path.to_ascii_lowercase().replace('\\', "/");
+    if !lower_path.is_empty() && lower_cmd.contains(&lower_path) {
+        return true;
+    }
+    let basename = lower_path.rsplit('/').next().unwrap_or(&lower_path);
+    if basename.is_empty() {
+        return false;
+    }
+    let bytes = lower_cmd.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = lower_cmd[start..].find(basename) {
+        let abs = start + pos;
+        let end = abs + basename.len();
+        let left_ok = abs == 0
+            || matches!(
+                bytes[abs - 1],
+                b' ' | b'\t' | b'/' | b'\\' | b'\'' | b'"' | b'='
+            );
+        let right_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b' ' | b'\t' | b'\'' | b'"' | b';' | b'&' | b'|' | b')'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + lower_cmd[abs..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+pub(crate) fn is_partial_single_file_verify(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    ecosystems: &BTreeSet<VerifyEcosystem>,
+) -> bool {
+    if !is_single_file_syntax_checker_command(command, edited_files) {
+        return false;
+    }
+    edited_files.iter().any(|path| {
+        is_executable_code_path(path)
+            && file_verify_ecosystem(path).is_some_and(|eco| ecosystems.contains(&eco))
+            && !command_mentions_file(command, path)
+    })
+}
+
+pub(crate) fn diagnostic_cleared_by_command(
+    diag_path: &str,
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    ecosystems: &BTreeSet<VerifyEcosystem>,
+) -> bool {
+    if is_single_file_syntax_checker_command(command, edited_files) {
+        return command_mentions_file(command, diag_path);
+    }
+    if ecosystems.contains(&VerifyEcosystem::All) {
+        return true;
+    }
+    match file_verify_ecosystem(diag_path) {
+        Some(eco) => ecosystems.contains(&eco),
+        None => true,
+    }
 }
 
 pub(crate) fn normalize_task_path(raw: &str, cwd: &str) -> String {
@@ -5912,7 +6543,7 @@ fn extract_approved_plan_body(text: &str) -> Option<String> {
 async fn resolve_git_head(cwd: &Path, cancel: &CancellationToken) -> Option<String> {
     let mut cmd = crate::git_workspace::git(cwd);
     cmd.args(["rev-parse", "HEAD"]);
-    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
+    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(5), cancel)
         .await
         .ok()?;
     let sha = out.trim();
@@ -5922,7 +6553,7 @@ async fn resolve_git_head(cwd: &Path, cancel: &CancellationToken) -> Option<Stri
 async fn resolve_git_prefix(cwd: &Path, cancel: &CancellationToken) -> Option<String> {
     let mut cmd = crate::git_workspace::git(cwd);
     cmd.args(["rev-parse", "--show-prefix"]);
-    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
+    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(5), cancel)
         .await
         .ok()?;
     let trimmed = out.trim().replace('\\', "/");
@@ -6033,7 +6664,7 @@ async fn resolve_git_dirty_fingerprints(
     let prefix = resolve_git_prefix(cwd, cancel).await?;
     let mut cmd = crate::git_workspace::git(cwd);
     cmd.args(["status", "--porcelain", "-z", "--untracked-files=all", "--", "."]);
-    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel)
+    let out = crate::git_workspace::run_cancelled(cmd, Duration::from_secs(5), cancel)
         .await
         .ok()?;
     let mut entries = Vec::new();
@@ -6206,15 +6837,17 @@ async fn discover_and_backfill_git_edits(
     // Only discover *new* dirty worktree files when we have a pre-task dirty
     // baseline AND the task actually executed commands/external mutations;
     // otherwise a read-only turn in a dirty repo would misattribute user WIP.
-    if let (Some(base), Some(current_dirty)) = (baseline_dirty, current_dirty)
-        && snapshot.task_had_exec_or_external_mutation
-    {
-        for (path, hash) in current_dirty {
-            if base.get(path) == Some(hash) {
-                continue;
-            }
-            if is_code_or_config_path(path) && !critic_tools::is_sensitive_path(Path::new(path)) {
-                discovered.insert(path.clone());
+    if snapshot.task_had_exec_or_external_mutation {
+        if let (Some(base), Some(current_dirty)) = (baseline_dirty, current_dirty) {
+            for (path, hash) in current_dirty {
+                if base.get(path) == Some(hash) {
+                    continue;
+                }
+                if is_code_or_config_path(path)
+                    && !critic_tools::is_sensitive_path(Path::new(path))
+                {
+                    discovered.insert(path.clone());
+                }
             }
         }
         if let Some(base_head) = snapshot
@@ -6224,17 +6857,26 @@ async fn discover_and_backfill_git_edits(
             && let Some(prefix) = resolve_git_prefix(cwd, cancel).await
         {
             let mut cmd = crate::git_workspace::git(cwd);
-            cmd.args(["diff", "--name-only", "-z", base_head, "--", "."]);
+            if baseline_dirty.is_some() {
+                cmd.args(["diff", "--name-only", "-z", base_head, "--", "."]);
+            } else {
+                // Without a pre-task dirty baseline, compare only committed
+                // history (`base_head..HEAD`) so pre-existing user WIP is not
+                // misattributed to this task.
+                cmd.args(["diff", "--name-only", "-z", base_head, "HEAD", "--", "."]);
+            }
             if let Ok(out) =
-                crate::git_workspace::run_cancelled(cmd, Duration::from_secs(2), cancel).await
+                crate::git_workspace::run_cancelled(cmd, Duration::from_secs(3), cancel).await
             {
                 for raw in out.split('\0') {
                     if let Some(path) = repo_rel_to_cwd_rel(raw, &prefix) {
-                        let unchanged = base.get(&path).is_some_and(|old| {
-                            current_dirty
-                                .get(&path)
-                                .is_some_and(|cur| cur == old)
-                        });
+                        let unchanged = baseline_dirty
+                            .and_then(|base| base.get(&path))
+                            .is_some_and(|old| {
+                                current_dirty
+                                    .and_then(|cur| cur.get(&path))
+                                    .is_some_and(|cur| cur == old)
+                            });
                         if !unchanged
                             && is_code_or_config_path(&path)
                             && !critic_tools::is_sensitive_path(Path::new(&path))
@@ -6434,22 +7076,29 @@ async fn discover_and_backfill_git_edits(
             continue;
         }
         let full = cwd.join(&rel);
-        if let Ok(meta) = std::fs::symlink_metadata(&full)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && meta.len() <= 256 * 1024
-            && let Ok(bytes) = std::fs::read(&full)
-            && !bytes[..bytes.len().min(2_048)].contains(&0)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-        {
-            let mut excerpt = format!("=== UNTRACKED NEW FILE: {rel} ===\n");
-            for (idx, line) in text.lines().take(100).enumerate() {
+        let rel_for_excerpt = rel.clone();
+        if let Ok(Some(clipped)) = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::symlink_metadata(&full).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 * 1024 {
+                return None;
+            }
+            let bytes = std::fs::read(&full).ok()?;
+            if bytes[..bytes.len().min(2_048)].contains(&0) {
+                return None;
+            }
+            let text = std::str::from_utf8(&bytes).ok()?;
+            let masked = crate::secret_mask::mask_secrets(text);
+            let mut excerpt = format!("=== UNTRACKED NEW FILE: {rel_for_excerpt} ===\n");
+            for (idx, line) in masked.lines().take(100).enumerate() {
                 excerpt.push_str(&format!("{:>4} | {}\n", idx + 1, clip_chars(line, 180)));
             }
-            if text.lines().count() > 100 {
+            if masked.lines().count() > 100 {
                 excerpt.push_str("... (use critic_read_file for remaining lines)\n");
             }
-            let clipped = clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS);
+            Some(clip_chars(excerpt.trim(), MAX_PER_FILE_DIFF_CHARS))
+        })
+        .await
+        {
             if let Some((_, existing)) = snapshot.file_diffs.iter_mut().find(|(p, _)| p == &rel) {
                 *existing = clipped;
             } else {
@@ -6800,6 +7449,14 @@ pub(crate) fn classify_verification_command(
     command: &str,
     edited_files: &BTreeSet<String>,
 ) -> Option<VerifyTier> {
+    classify_verification_command_inner(command, edited_files, 0)
+}
+
+fn classify_verification_command_inner(
+    command: &str,
+    edited_files: &BTreeSet<String>,
+    depth: usize,
+) -> Option<VerifyTier> {
     const TEST_RUNNERS: &[&str] = &[
         "cargo test",
         "cargo nextest",
@@ -6948,6 +7605,16 @@ pub(crate) fn classify_verification_command(
             .trim_end_matches(')')
             .trim();
         let seg = strip_leading_command_wrappers(ungrouped);
+        if depth < 2
+            && let Some((inner, _, _)) = unwrap_subshell_c(seg)
+        {
+            let inner_tier = classify_verification_command_inner(&inner, edited_files, depth + 1);
+            if inner_tier == Some(VerifyTier::TestRun) {
+                return Some(VerifyTier::TestRun);
+            }
+            best = best.max(inner_tier);
+            continue;
+        }
         let raw_lower = seg.to_ascii_lowercase();
         // Normalize leading absolute/relative binary paths (e.g. `/opt/homebrew/bin/cargo test`
         // or `/usr/bin/python3.11 -m pytest`) to their basename for consistent matching.
@@ -7335,10 +8002,19 @@ pub(crate) fn classify_verification_command(
             }
             return Some(VerifyTier::TestRun);
         }
-        let is_mutating_formatter = matches!(tokens.first().copied(), Some("ruff" | "biome"))
-            && tokens.get(1).copied() == Some("format")
-            && !tokens.iter().any(|t| *t == "--check");
-        if !is_mutating_formatter
+        let is_mutating_formatter_or_fixer =
+            (matches!(tokens.first().copied(), Some("ruff" | "biome"))
+                && tokens.get(1).copied() == Some("format")
+                && !tokens.iter().any(|t| *t == "--check"))
+                || (tokens.first().copied() == Some("ruff")
+                    && tokens.iter().any(|t| matches!(*t, "--fix" | "--fix-only")))
+                || (tokens.first().copied() == Some("eslint")
+                    && tokens.iter().any(|t| *t == "--fix"))
+                || (tokens.first().copied() == Some("biome")
+                    && tokens
+                        .iter()
+                        .any(|t| matches!(*t, "--write" | "--apply" | "--apply-unsafe")));
+        if !is_mutating_formatter_or_fixer
             && BUILD_OR_LINT.iter().any(|tool| {
                 lower == *tool
                     || lower
@@ -7353,9 +8029,15 @@ pub(crate) fn classify_verification_command(
             best = best.max(Some(VerifyTier::BehavioralProbe));
             continue;
         }
-        if SCRIPT_PREFIXES
+        let is_inline_or_mutating_script = tokens
             .iter()
-            .any(|prefix| lower.starts_with(prefix))
+            .skip(1)
+            .any(|t| matches!(*t, "-c" | "-e" | "--eval" | "-p" | "-r" | "-i" | "--in-place"))
+            || has_mutating_redirection(seg);
+        if !is_inline_or_mutating_script
+            && SCRIPT_PREFIXES
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
             && edited_files.iter().any(|path| {
                 let lower_path = path.to_ascii_lowercase();
                 let basename = lower_path

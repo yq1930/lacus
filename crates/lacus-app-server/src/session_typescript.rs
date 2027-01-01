@@ -394,19 +394,57 @@ impl ForeignRuntime {
     }
 }
 
-/// A process output that `tracing` receives line by line.
+/// A process output that `tracing` receives line by line (bounded per line to prevent OOM).
 fn log_lines(runtime: &'static str) -> Stdio {
+    const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
     Stdio::Pipe(Arc::new(move || {
         let (reader, writer) = std::io::pipe()?;
         std::thread::Builder::new()
             .name(format!("{runtime} stderr"))
             .spawn(move || {
+                use std::io::Read as _;
                 let mut reader = std::io::BufReader::new(reader);
                 let mut line = Vec::new();
-                while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
-                    let text = String::from_utf8_lossy(&line);
-                    tracing::info!(runtime, "{}", text.trim_end());
+                loop {
                     line.clear();
+                    let Ok(read) = (&mut reader)
+                        .take((MAX_LOG_LINE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut line)
+                    else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    let truncated = line.len() > MAX_LOG_LINE_BYTES && line.last() != Some(&b'\n');
+                    if truncated {
+                        line.truncate(MAX_LOG_LINE_BYTES);
+                    }
+                    let text = String::from_utf8_lossy(&line);
+                    if truncated {
+                        tracing::info!(runtime, "{}… [truncated]", text.trim_end());
+                        // Drain remaining bytes of this overlong line without growing memory.
+                        loop {
+                            let buf = match reader.fill_buf() {
+                                Ok(buf) => buf,
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(_) => return,
+                            };
+                            if buf.is_empty() {
+                                return;
+                            }
+                            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                                reader.consume(pos + 1);
+                                break;
+                            }
+                            let len = buf.len();
+                            reader.consume(len);
+                        }
+                    } else {
+                        tracing::info!(runtime, "{}", text.trim_end());
+                    }
                 }
             })?;
         Ok(writer.into())

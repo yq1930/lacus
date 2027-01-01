@@ -105,12 +105,16 @@ function newLine(): void {
 }
 
 function onKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
-  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return
   if (typeof Element !== "undefined" && event.target instanceof Element && event.target.closest(".lines-tab-close") !== null) return
   const order = [undefined, ...tabs.value]
   const index = order.findIndex((id) => id === active.value)
-  const next = order[(index + (event.key === "ArrowRight" ? 1 : -1) + order.length) % order.length]
+  const next = event.key === "Home"
+    ? order[0]
+    : event.key === "End"
+      ? order[order.length - 1]
+      : order[(index + (event.key === "ArrowRight" ? 1 : -1) + order.length) % order.length]
   event.preventDefault?.()
   if (next === undefined) openLines()
   else activate(next)

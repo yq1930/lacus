@@ -555,7 +555,7 @@ impl ShellScan {
     }
 
     fn enter(&mut self) -> bool {
-        if self.depth == SHELL_SCAN_DEPTH {
+        if self.depth >= SHELL_SCAN_DEPTH {
             self.unclosed = true;
             self.skip(self.chars.len());
             return false;
@@ -1063,6 +1063,7 @@ impl ShellScan {
             }
             if heredoc.expand {
                 let mut inner = ShellScan::new(&body, self.reading);
+                inner.depth = self.depth;
                 inner.expansions();
                 if let Some(marker) = inner.marker {
                     let at = origin.get(marker.index).copied().unwrap_or(marker.index);
@@ -1092,6 +1093,9 @@ impl ShellScan {
     /// A heredoc body under an unquoted delimiter: only expansions run, and
     /// every other character, `&` and quotes included, is text.
     fn expansions(&mut self) {
+        if !self.enter() {
+            return;
+        }
         self.join = true;
         while let Some(ch) = self.peek(0) {
             match ch {
@@ -1104,6 +1108,7 @@ impl ShellScan {
                 _ => self.skip(1),
             }
         }
+        self.depth -= 1;
     }
 }
 

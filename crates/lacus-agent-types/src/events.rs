@@ -952,6 +952,8 @@ pub struct CollaborationActivityData {
     #[serde(default)]
     pub verified_after_last_edit: bool,
     #[serde(default)]
+    pub tested_after_last_edit: bool,
+    #[serde(default)]
     pub shared_cwd: bool,
     #[serde(
         default,

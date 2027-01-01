@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useId } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, useId } from "vue"
 import { useI18n } from "vue-i18n"
 import { GitBranch } from "lucide-vue-next"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
@@ -15,12 +15,21 @@ const dialog = ref<HTMLDialogElement>()
 const error = ref("")
 const ending = ref(false)
 const request = computed(() => ui.endingLine)
+let unmounted = false
 
 onMounted(() => dialog.value?.showModal())
+onBeforeUnmount(() => {
+  unmounted = true
+  if (dialog.value?.open) dialog.value.close()
+})
 
 function close(): void {
   if (ending.value) return
   dialog.value?.close()
+}
+
+function onDialogClose(): void {
+  if (!unmounted) ui.closeEndLine()
 }
 
 async function end(): Promise<void> {
@@ -30,18 +39,20 @@ async function end(): Promise<void> {
   error.value = ""
   try {
     await chat.endLine(current.sessionId, current.branchId)
+    if (unmounted) return
     ending.value = false
     close()
   } catch (cause) {
+    if (unmounted) return
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    ending.value = false
+    if (!unmounted) ending.value = false
   }
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.closeEndLine()">
+  <dialog ref="dialog" class="ui-dialog" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="onDialogClose">
     <div v-if="request">
       <header class="ui-dialog-header">
         <span class="ui-dialog-icon" data-tone="danger"><GitBranch :size="16" aria-hidden="true" /></span>

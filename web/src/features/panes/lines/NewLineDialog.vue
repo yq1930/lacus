@@ -45,16 +45,26 @@ function reset(): void {
 
 watch(request, reset, { immediate: true })
 onMounted(() => dialog.value?.showModal())
-onBeforeUnmount(() => { unmounted = true })
+onBeforeUnmount(() => {
+  unmounted = true
+  if (dialog.value?.open) dialog.value.close()
+})
 
 function close(): void {
   if (creating.value) return
   dialog.value?.close()
 }
 
+function onDialogClose(): void {
+  if (!unmounted) ui.closeNewLine()
+}
+
 function onPromptKeydown(event: KeyboardEvent): void {
-  if (!(event.isComposing || event.keyCode === 229 || ime.composing.value)) return
-  if (event.key === "Escape") event.preventDefault()
+  if (!ime.active(event)) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+  }
 }
 
 async function create(): Promise<void> {
@@ -83,7 +93,7 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="ui.closeNewLine()">
+  <dialog ref="dialog" class="ui-dialog" data-size="md" :aria-labelledby="`${id}-title`" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @close="onDialogClose">
     <form v-if="request" @submit.prevent="create">
       <header class="ui-dialog-header">
         <span class="ui-dialog-icon" data-tone="primary"><GitBranch :size="16" aria-hidden="true" /></span>
@@ -109,6 +119,7 @@ async function create(): Promise<void> {
         autofocus
         @compositionstart="ime.onCompositionStart"
         @compositionend="ime.onCompositionEnd"
+        @blur="ime.composing.value = false"
         @keydown="onPromptKeydown"
       />
 

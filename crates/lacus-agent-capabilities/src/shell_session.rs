@@ -45,6 +45,9 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 const PID_WAIT: Duration = Duration::from_secs(2);
 const PWSH_FILE_POLL: Duration = Duration::from_millis(200);
 const SHELL_EXIT_POLL: Duration = Duration::from_millis(100);
+const SHELL_EXIT_STDIO_GRACE: Duration = Duration::from_millis(100);
+const INTERRUPT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_PENDING_ESCAPE_BYTES: usize = 1024;
 
 /// Configuration for the shell session.
 #[derive(Clone)]
@@ -199,6 +202,9 @@ fn append_failure_highlights(text: &mut String, raw_output: &str) {
 
 struct Inner {
     pty: Option<PtyProcessTree>,
+    /// Writer half detached from `pty` so blocking PTY master writes run
+    /// outside `self.inner` on a blocking thread and never deadlock `handle_output`.
+    pty_writer: Option<Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>>,
     /// Counts spawned shells; a consumer loop serves only its own shell.
     generation: u64,
     dialect: ShellDialect,
@@ -265,6 +271,7 @@ impl ShellSession {
             facts: None,
             inner: tokio::sync::Mutex::new(Inner {
                 pty: None,
+                pty_writer: None,
                 generation: 0,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
@@ -524,6 +531,7 @@ impl ShellSession {
             .map_err(|e| HostError::failed(e.to_string()))?;
         pty.hold(temporary);
         let reader = pty.take_reader();
+        let writer = Arc::new(std::sync::Mutex::new(pty.take_writer()));
         let generation = {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
@@ -538,6 +546,7 @@ impl ShellSession {
             inner.occupy_tail = None;
             inner.occupy_exit = None;
             inner.pty = Some(pty);
+            inner.pty_writer = Some(writer);
             inner.generation
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<Vec<u8>>>(256);
@@ -590,11 +599,40 @@ impl ShellSession {
                             Liveness::Alive => {}
                             Liveness::Replaced => break,
                             Liveness::Dead(status) => {
-                                while let Ok(Some(bytes)) = rx.try_recv() {
-                                    let text = decode_pty_chunk(&mut decoder, &mut pending_escape, &bytes);
-                                    if !text.is_empty() {
-                                        this.handle_output(&text).await;
+                                let mut cancelled = false;
+                                if reading {
+                                    let drain_deadline =
+                                        tokio::time::Instant::now() + SHELL_EXIT_STDIO_GRACE;
+                                    loop {
+                                        let Some(remaining) = drain_deadline
+                                            .checked_duration_since(tokio::time::Instant::now())
+                                        else {
+                                            break;
+                                        };
+                                        tokio::select! {
+                                            biased;
+                                            _ = lifecycle.cancelled() => {
+                                                cancelled = true;
+                                                break;
+                                            }
+                                            res = tokio::time::timeout(remaining, rx.recv()) => match res {
+                                                Ok(Some(Some(bytes))) => {
+                                                    let text = decode_pty_chunk(
+                                                        &mut decoder,
+                                                        &mut pending_escape,
+                                                        &bytes,
+                                                    );
+                                                    if !text.is_empty() {
+                                                        this.handle_output(&text).await;
+                                                    }
+                                                }
+                                                Ok(Some(None)) | Ok(None) | Err(_) => break,
+                                            }
+                                        }
                                     }
+                                }
+                                if cancelled {
+                                    break;
                                 }
                                 let tail = flush_pty_decoder(&mut decoder, &mut pending_escape);
                                 if !tail.is_empty() {
@@ -676,6 +714,7 @@ impl ShellSession {
             }
             let mut inner = self.inner.lock().await;
             let pty = inner.pty.take();
+            inner.pty_writer = None;
             let captured = inner.retained.clone();
             inner.had_reset = true;
             drop(inner);
@@ -828,6 +867,7 @@ impl ShellSession {
                 return;
             }
             if inner.pty.take().is_some() {
+                inner.pty_writer = None;
                 let note = match status {
                     Some(status) => match status.signal() {
                         Some(signal) => format!("[shell killed by signal: {signal}]"),
@@ -1083,12 +1123,11 @@ impl ShellSession {
         start_marker: &str,
         end_marker: &str,
     ) -> Result<ToolResult, String> {
-        {
-            let mut inner = self.inner.lock().await;
-            if let Some(pty) = inner.pty.as_mut() {
-                let _ = pty.write(b"\x03");
-            }
-        }
+        let _ = tokio::time::timeout(
+            INTERRUPT_WRITE_TIMEOUT,
+            self.write_pty_bytes(b"\x03".to_vec()),
+        )
+        .await;
         let deadline = tokio::time::Instant::now() + STOP_WAIT;
         loop {
             let notified = self.output_notify.notified();
@@ -1140,6 +1179,7 @@ impl ShellSession {
                     let mut inner = self.inner.lock().await;
                     inner.foreground = None;
                     let pty = inner.pty.take();
+                    inner.pty_writer = None;
                     inner.shell_exit = Some("[shell was terminated]".into());
                     inner.had_reset = true;
                     pty
@@ -1441,9 +1481,13 @@ impl ShellSession {
                         .map(|code| (code, description));
                     if let Some((code, task_description)) = finished {
                         let task_id = watched.clone();
-                        let mut inner = this.inner.lock().await;
-                        inner.background.remove(&task_id);
-                        drop(inner);
+                        let removed = {
+                            let mut inner = this.inner.lock().await;
+                            inner.background.remove(&task_id)
+                        };
+                        let Some(_) = removed else {
+                            return;
+                        };
                         let tail_path = output_path.clone();
                         let preview = file_tail_blocking(tail_path, OUTPUT_LIMIT).await;
                         let mut result = ended_result(&task_id, &output_path, &preview, &code);
@@ -1586,12 +1630,11 @@ impl ShellSession {
                 if !text.is_empty() {
                     session.append_output(output_path.clone(), text).await;
                 }
-                {
-                    let mut inner = session.inner.lock().await;
-                    if let Some(pty) = inner.pty.as_mut() {
-                        let _ = pty.write(b"\x03");
-                    }
-                }
+                let _ = tokio::time::timeout(
+                    INTERRUPT_WRITE_TIMEOUT,
+                    session.write_pty_bytes(b"\x03".to_vec()),
+                )
+                .await;
                 let deadline = tokio::time::Instant::now() + STOP_WAIT;
                 let mut found = false;
                 loop {
@@ -1619,6 +1662,7 @@ impl ShellSession {
                     let pty = {
                         let mut inner = session.inner.lock().await;
                         let pty = inner.pty.take();
+                        inner.pty_writer = None;
                         inner.shell_exit = Some("[shell was terminated]".into());
                         inner.had_reset = true;
                         pty
@@ -1724,13 +1768,27 @@ impl ShellSession {
         Err(TaskError::Unknown)
     }
 
-    async fn write_line(&self, line: &str) -> Result<(), HostError> {
-        let mut inner = self.inner.lock().await;
-        let Some(pty) = inner.pty.as_mut() else {
+    async fn write_pty_bytes(&self, bytes: Vec<u8>) -> Result<(), HostError> {
+        let writer = {
+            let inner = self.inner.lock().await;
+            inner.pty_writer.clone()
+        };
+        let Some(writer) = writer else {
             return Err(HostError::failed("Shell is not running"));
         };
-        pty.write(format!("{line}\n").as_bytes())
-            .map_err(|e| HostError::failed(format!("Shell write failed: {e}")))
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| std::io::Error::other("shell writer poisoned"))?;
+            guard.write_all(&bytes)
+        })
+        .await
+        .map_err(|e| HostError::failed(format!("Shell write task failed: {e}")))?
+        .map_err(|e| HostError::failed(format!("Shell write failed: {e}")))
+    }
+
+    async fn write_line(&self, line: &str) -> Result<(), HostError> {
+        self.write_pty_bytes(format!("{line}\n").into_bytes()).await
     }
 
     async fn append_output(&self, path: PathBuf, text: String) {
@@ -1920,6 +1978,7 @@ impl DynPlugin for ShellSessionPlugin {
                 let pty = {
                     let mut inner = service.inner.lock().await;
                     let pty = inner.pty.take();
+                    inner.pty_writer = None;
                     for queued in inner.queue.drain(..) {
                         let _ = queued.done.send(Err("shell session closed".into()));
                     }
@@ -2168,6 +2227,9 @@ fn decode_pty_chunk(
     let mut combined = std::mem::take(pending_escape);
     combined.push_str(&decoded);
     let (ready, tail) = crate::workspace_tools::exec::split_incomplete_escape(&combined);
+    if tail.len() > MAX_PENDING_ESCAPE_BYTES {
+        return regularize_text(&combined);
+    }
     if !tail.is_empty() {
         pending_escape.push_str(tail);
     }

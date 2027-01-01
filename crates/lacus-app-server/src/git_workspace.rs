@@ -941,21 +941,39 @@ async fn read_status_records(
         let Some(stdout) = stdout else {
             return Ok::<_, Failure>((Vec::new(), false));
         };
+        const MAX_STATUS_RECORD_BYTES: usize = 64 * 1024;
+        async fn read_nul_record<R: tokio::io::AsyncBufRead + Unpin>(
+            reader: &mut R,
+            out: &mut Vec<u8>,
+        ) -> Result<usize, Failure> {
+            use tokio::io::AsyncReadExt as _;
+            out.clear();
+            let read = reader
+                .take((MAX_STATUS_RECORD_BYTES + 1) as u64)
+                .read_until(b'\0', out)
+                .await
+                .map_err(|error| Failure::Failed(error.to_string()))?;
+            if read == 0 {
+                return Ok(0);
+            }
+            if out.len() > MAX_STATUS_RECORD_BYTES && out.last() != Some(&b'\0') {
+                return Err(Failure::Failed(
+                    "git status output record exceeded 64 KiB limit".into(),
+                ));
+            }
+            if out.last() == Some(&b'\0') {
+                out.pop();
+            }
+            Ok(read)
+        }
         let mut reader = BufReader::new(stdout);
         let mut records = Vec::new();
         let mut truncated = false;
         let mut record = Vec::new();
         loop {
-            record.clear();
-            let read = reader
-                .read_until(b'\0', &mut record)
-                .await
-                .map_err(|error| Failure::Failed(error.to_string()))?;
+            let read = read_nul_record(&mut reader, &mut record).await?;
             if read == 0 {
                 break;
-            }
-            if record.last() == Some(&b'\0') {
-                record.pop();
             }
             if record.is_empty() {
                 continue;
@@ -970,13 +988,7 @@ async fn read_status_records(
             let path = String::from_utf8_lossy(&raw[3..]).into_owned();
             let old_path = if renamed {
                 let mut old = Vec::new();
-                reader
-                    .read_until(b'\0', &mut old)
-                    .await
-                    .map_err(|error| Failure::Failed(error.to_string()))?;
-                if old.last() == Some(&b'\0') {
-                    old.pop();
-                }
+                read_nul_record(&mut reader, &mut old).await?;
                 (!old.is_empty()).then(|| String::from_utf8_lossy(&old).into_owned())
             } else {
                 None
@@ -1281,6 +1293,7 @@ impl GitWorkspace {
         let pipe_cancel = CancellationToken::new();
         let read_status = async {
             let parse_stdout = async {
+                const MAX_STATUS_RECORD_BYTES: usize = 64 * 1024;
                 let mut reader = tokio::io::BufReader::new(stdout);
                 let mut buf = Vec::new();
                 let mut branch_name = None;
@@ -1290,12 +1303,22 @@ impl GitWorkspace {
                 let mut changed = 0u64;
                 let mut skip_next = false;
                 loop {
+                    use tokio::io::AsyncReadExt as _;
                     buf.clear();
-                    let read = tokio::io::AsyncBufReadExt::read_until(&mut reader, 0, &mut buf)
-                        .await
-                        .map_err(|error| Failure::Failed(error.to_string()))?;
+                    let read = tokio::io::AsyncBufReadExt::read_until(
+                        &mut (&mut reader).take((MAX_STATUS_RECORD_BYTES + 1) as u64),
+                        0,
+                        &mut buf,
+                    )
+                    .await
+                    .map_err(|error| Failure::Failed(error.to_string()))?;
                     if read == 0 {
                         break;
+                    }
+                    if buf.len() > MAX_STATUS_RECORD_BYTES && buf.last() != Some(&0) {
+                        return Err(Failure::Failed(
+                            "git status output record exceeded 64 KiB limit".into(),
+                        ));
                     }
                     if buf.last() == Some(&0) {
                         buf.pop();

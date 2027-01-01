@@ -2,7 +2,8 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Check, ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, LoaderCircle, MessageSquare, MessageSquarePlus, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
+import { Check, ChevronRight, CircleCheck, CircleDashed, CircleMinus, CircleX, Copy, ExternalLink, FileCode, FileDiff, GitCommit, GitFork, GitPullRequest, History, Keyboard, LoaderCircle, MessageSquare, MessageSquarePlus, Minus, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Wrench, X } from "lucide-vue-next"
+import { shortcutContext } from "../../../app/shortcuts"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import DiffLines from "../../../components/DiffLines.vue"
@@ -79,7 +80,31 @@ const commitMessage = computed<string>({
 })
 const commitInput = ref<HTMLTextAreaElement>()
 const gitTreeSection = ref<HTMLElement>()
+const shortcutsWrap = ref<HTMLElement>()
 const activeGitRowKey = ref<string>()
+const shortcutsOpen = ref(false)
+const reviewingTree = ref(false)
+watch(shortcutsOpen, (open, _prev, onCleanup) => {
+  if (!open || typeof document === "undefined") return
+  const onPointerDown = (event: PointerEvent) => {
+    const target = event.target
+    if (target instanceof Node && shortcutsWrap.value?.contains(target)) return
+    shortcutsOpen.value = false
+  }
+  const onKeydown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || recentlyComposing()) return
+    event.preventDefault()
+    event.stopPropagation()
+    shortcutsOpen.value = false
+  }
+  document.addEventListener("pointerdown", onPointerDown, true)
+  document.addEventListener("keydown", onKeydown, true)
+  onCleanup(() => {
+    document.removeEventListener("pointerdown", onPointerDown, true)
+    document.removeEventListener("keydown", onKeydown, true)
+  })
+})
+const commitKeys = shortcutContext().mac ? "⌘↵" : "Ctrl+↵"
 const gitDiffRefs = new Map<string, InstanceType<typeof DiffLines>>()
 function trackGitDiffRef(key: string, instance: unknown): void {
   if (instance === null || instance === undefined) gitDiffRefs.delete(key)
@@ -105,6 +130,8 @@ function moveActiveGitRow(step: 1 | -1): void {
 const onGitTreeKeydown = useDiffListKeyboard({
   root: gitTreeSection,
   disabled: () => drafting.value !== undefined,
+  helpOpen: shortcutsOpen,
+  onToggleHelp: () => { shortcutsOpen.value = !shortcutsOpen.value },
   onMoveFile: moveActiveGitRow,
   onMoveHunk: (step) => {
     const picked = selectedGitRow()
@@ -1006,6 +1033,8 @@ watch(cwd, () => {
   pending.value = undefined
   committing.value = false
   generatingCommit.value = false
+  reviewingTree.value = false
+  shortcutsOpen.value = false
   submitting.value = false
   removing.value = false
   syncing.value = undefined
@@ -1023,6 +1052,8 @@ watch(() => props.sessionId, () => {
   pending.value = undefined
   committing.value = false
   generatingCommit.value = false
+  reviewingTree.value = false
+  shortcutsOpen.value = false
   submitting.value = false
   removing.value = false
   syncing.value = undefined
@@ -1118,6 +1149,83 @@ function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void 
   ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path)}\n${t("diff.askHunkPrompt")}\n\n\`\`\`diff\n${clipPromptDiff(patch)}\n\`\`\``)
 }
 
+function diffFenceFor(text: string): string {
+  let maxRun = 0
+  for (const match of text.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  return "`".repeat(Math.max(3, maxRun + 1))
+}
+
+async function reviewWorkingTree(): Promise<void> {
+  const sessionId = props.sessionId
+  const directory = cwd.value
+  const token = sessionGeneration
+  const tree = workingTree.value
+  if (directory === undefined || tree === undefined || reviewingTree.value || connection.phase !== "connected") return
+  const stagedScope = tree.staged.length > 0
+  const candidates = (stagedScope ? tree.staged : tree.unstaged).filter((file) => !file.binary).slice(0, 6)
+  if (candidates.length === 0) {
+    toast.push({ tone: "info", title: t("git.noDiff") })
+    return
+  }
+  reviewingTree.value = true
+  try {
+    const settled = await Promise.allSettled(
+      candidates.map(async (file) => {
+        const key = diffKey(stagedScope, file.path)
+        const cached = diffs.value[key]
+        const text = cached?.status === "loaded" ? cached.diff?.diff ?? "" : (await git.diff(directory, file.path, stagedScope)).diff
+        return { path: file.path, text: text.trim() }
+      }),
+    )
+    if (!stillCurrent(sessionId, directory, token)) return
+    const parts: string[] = []
+    let included = 0
+    let remaining = PROMPT_DIFF_LIMIT
+    const truncatedNotice = `\n${t("diff.promptTruncated")}`
+    for (const outcome of settled) {
+      if (outcome.status !== "fulfilled" || outcome.value.text === "") continue
+      const sep = parts.length > 0 ? 2 : 0
+      const header = `### ${outcome.value.path}\n`
+      const fence = diffFenceFor(outcome.value.text)
+      const wrapperLen = sep + header.length + fence.length + 5 + fence.length + 1
+      if (remaining <= wrapperLen) break
+      const bodyBudget = remaining - wrapperLen
+      let body = outcome.value.text
+      let truncated = false
+      if (body.length > bodyBudget) {
+        if (bodyBudget <= truncatedNotice.length) break
+        body = `${body.slice(0, bodyBudget - truncatedNotice.length)}${truncatedNotice}`
+        truncated = true
+      }
+      const chunk = `${header}${fence}diff\n${body}\n${fence}`
+      parts.push(chunk)
+      included++
+      remaining -= sep + chunk.length
+      if (truncated || remaining <= 0) break
+    }
+    if (parts.length === 0) {
+      const firstRejected = settled.find((o): o is PromiseRejectedResult => o.status === "rejected")
+      if (firstRejected !== undefined && settled.every((o) => o.status === "rejected")) {
+        toast.push({ tone: "danger", title: message(firstRejected.reason) })
+      } else {
+        toast.push({ tone: "info", title: t("git.noDiff") })
+      }
+      return
+    }
+    const combined = parts.join("\n\n")
+    ui.requestComposerInsert(
+      sessionId,
+      t(stagedScope ? "git.reviewStagedPrompt" : "git.reviewUnstagedPrompt", { count: included, diff: combined }, included),
+    )
+  } catch (cause) {
+    if (stillCurrent(sessionId, directory, token)) toast.push({ tone: "danger", title: message(cause) })
+  } finally {
+    if (stillCurrent(sessionId, directory, token)) reviewingTree.value = false
+  }
+}
+
 async function askAiReviewFile(row: TreeRow, staged: boolean): Promise<void> {
   const sessionId = props.sessionId
   const directory = cwd.value
@@ -1192,12 +1300,14 @@ onActivated(() => {
 })
 onDeactivated(() => {
   panelActive = false
+  shortcutsOpen.value = false
   stopTimer()
   clearTimeout(copiedCommitTimer)
   copiedCommitTimer = undefined
   copiedCommit.value = undefined
 })
 onBeforeUnmount(() => {
+  shortcutsOpen.value = false
   stopTimer()
   clearTimeout(copiedCommitTimer)
   copiedCommitTimer = undefined
@@ -1344,7 +1454,33 @@ async function removeWorktree(): Promise<void> {
         <FileDiff :size="14" aria-hidden="true" />
         <strong>{{ t("git.workingTree") }}</strong>
         <span v-if="treeCount > 0" class="ui-badge" data-size="sm">{{ treeCount }}</span>
-        <button v-if="treeRows.length > 0" type="button" class="ui-button git-tree-toggle-all" data-variant="ghost" data-size="xs" @click="toggleAllTreeDiffs">{{ t(allTreeExpanded ? "git.collapseAll" : "git.expandAll") }}</button>
+        <div class="git-tree-head-actions">
+          <button v-if="workingTree && (workingTree.staged.length > 0 || workingTree.unstaged.length > 0)" type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="reviewingTree || connection.phase !== 'connected'" :aria-busy="reviewingTree || undefined" @click="reviewWorkingTree">
+            <LoaderCircle v-if="reviewingTree" class="is-spinning" aria-hidden="true" />
+            <Sparkles v-else aria-hidden="true" />
+            {{ t(workingTree.staged.length > 0 ? "git.reviewStaged" : "git.reviewChanges") }}
+          </button>
+          <button v-if="treeRows.length > 0" type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="toggleAllTreeDiffs">{{ t(allTreeExpanded ? "git.collapseAll" : "git.expandAll") }}</button>
+          <div ref="shortcutsWrap" class="git-shortcuts-wrap">
+            <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-expanded="shortcutsOpen" :aria-label="t('diff.legendTitle')" v-tooltip="t('diff.legendTitle')" @click="shortcutsOpen = !shortcutsOpen">
+              <Keyboard aria-hidden="true" />
+            </button>
+            <div v-if="shortcutsOpen" class="ui-popover git-shortcuts-popover" role="dialog" :aria-label="t('diff.legendTitle')">
+              <div class="git-legend-head">
+                <strong>{{ t("diff.legendTitle") }}</strong>
+                <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="shortcutsOpen = false"><X aria-hidden="true" /></button>
+              </div>
+              <dl class="git-legend-list">
+                <div><dt><kbd class="ui-kbd">j</kbd><kbd class="ui-kbd">k</kbd></dt><dd>{{ t("diff.legendFiles") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">]</kbd><kbd class="ui-kbd">[</kbd></dt><dd>{{ t("diff.legendHunks") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">s</kbd><kbd class="ui-kbd">u</kbd></dt><dd>{{ t("diff.legendStage") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">d</kbd></dt><dd>{{ t("diff.legendMode") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">o</kbd></dt><dd>{{ t("diff.legendOpen") }}</dd></div>
+                <div><dt><kbd class="ui-kbd">↵</kbd></dt><dd>{{ t("diff.legendToggle") }}</dd></div>
+              </dl>
+            </div>
+          </div>
+        </div>
       </header>
       <p v-if="workingTreeError" class="ui-banner" data-tone="danger" role="alert">{{ workingTreeError }}</p>
       <div v-if="!workingTree && loading && !workingTreeError" class="ui-skeleton-stack" role="status" :aria-label="t('common.loading')">
@@ -1371,11 +1507,11 @@ async function removeWorktree(): Promise<void> {
             @keydown="onCommitKeydown"
           />
           <div class="git-commit-actions">
-            <button type="submit" class="ui-button" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0 || connection.phase !== 'connected'">
-              <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template>
+            <button type="submit" class="ui-button git-commit-primary" data-variant="primary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || workingTree.staged.length === 0 || connection.phase !== 'connected'">
+              <GitCommit aria-hidden="true" />{{ t("git.commit") }}<template v-if="workingTree.staged.length > 0"> ({{ workingTree.staged.length }})</template><kbd v-if="!needsStageAll" class="ui-kbd git-commit-kbd" aria-hidden="true">{{ commitKeys }}</kbd>
             </button>
-            <button v-if="needsStageAll" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || connection.phase !== 'connected'" @click="stageAllAndCommit">
-              {{ t("git.stageAllAndCommit") }}
+            <button v-if="needsStageAll" type="button" class="ui-button git-commit-secondary" data-variant="secondary" data-size="sm" :disabled="busy || commitMessage.trim() === '' || connection.phase !== 'connected'" @click="stageAllAndCommit">
+              {{ t("git.stageAllAndCommit") }}<kbd class="ui-kbd" aria-hidden="true">{{ commitKeys }}</kbd>
             </button>
             <button type="button" class="ui-button git-ai-commit" data-variant="ghost" data-size="sm" :disabled="busy || generatingCommit || connection.phase !== 'connected'" :aria-busy="generatingCommit || undefined" v-tooltip="t('git.aiCommit')" @click="askAiToCommit">
               <LoaderCircle v-if="generatingCommit" class="is-spinning" aria-hidden="true" />
@@ -1634,7 +1770,18 @@ async function removeWorktree(): Promise<void> {
 .git-card-header > svg { flex: none; color: var(--muted-foreground); }
 .git-branch { min-width: 0; overflow: hidden; font-family: var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .git-copy-branch { flex: none; margin-left: calc(-1 * var(--space-1)); }
-.git-tree-toggle-all { margin-left: auto; }
+.git-tree > .git-card-header { flex-wrap: wrap; }
+.git-tree > .git-card-header > strong { white-space: nowrap; }
+.git-tree-head-actions { display: inline-flex; min-width: 0; max-width: 100%; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px; margin-left: auto; }
+.git-shortcuts-wrap { position: relative; display: inline-flex; }
+.git-shortcuts-popover { position: absolute; top: calc(100% + var(--space-1)); right: 0; z-index: var(--z-popover); width: 224px; padding: var(--space-2) var(--space-3); }
+.git-legend-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-2); font-size: var(--text-xs); }
+.git-legend-list { display: grid; gap: 4px; margin: 0; font-size: var(--text-xs); }
+.git-legend-list > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.git-legend-list dt { display: inline-flex; align-items: center; gap: 3px; }
+.git-legend-list dd { margin: 0; color: var(--muted-foreground); }
+.git-commit-primary, .git-commit-secondary { gap: 6px; }
+.git-commit-kbd { height: 16px; min-width: 16px; padding: 0 4px; border-color: color-mix(in oklab, var(--primary-foreground) 35%, transparent); background: color-mix(in oklab, var(--primary-foreground) 16%, transparent); color: var(--primary-foreground); }
 .git-pr-head { display: flex; min-width: 0; align-items: center; gap: var(--space-1); }
 .git-pr-head > .git-pr-title { flex: 1; }
 .git-facts { display: grid; gap: var(--space-1); margin: 0; }

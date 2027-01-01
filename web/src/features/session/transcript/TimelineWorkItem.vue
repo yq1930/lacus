@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
-import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, LoaderCircle, Maximize2, Minimize2, Search, SquareTerminal, WrapText, Wrench, X } from "lucide-vue-next"
+import { ArrowDown, Check, ChevronRight, Copy, ExternalLink, LoaderCircle, Maximize2, MessageSquarePlus, Minimize2, Search, SquareTerminal, WrapText, Wrench, X } from "lucide-vue-next"
 import { useI18n } from "vue-i18n"
 import { copyText } from "../../../clipboard"
 import { LINK_CONTEXT } from "../../../components/link-context"
@@ -547,6 +547,50 @@ function lineSpans(line: string): AnsiSpan[] | undefined {
   return line.includes("\x1b") ? parseAnsi(line) : undefined
 }
 
+function quoteFenceFor(text: string): string {
+  let maxRun = 0
+  let run = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 96) {
+      run++
+      if (run > maxRun) maxRun = run
+    } else {
+      run = 0
+    }
+  }
+  return "`".repeat(Math.max(3, maxRun + 1))
+}
+
+function sectionQuoteText(section: PanelSection): string {
+  if (isFilterOpen(section) && (sectionFilters.value[section.id] ?? "").trim() !== "") {
+    const filtered = filteredSections.value[section.id]
+    if (filtered !== undefined) {
+      return section.body === "pre"
+        ? (filtered.preText ?? "")
+        : filtered.rows.map((entry) => entry.text).join("\n")
+    }
+  }
+  const value = section.rawCopy ?? section.copy
+  return section.id === "output" || section.id === "live" ? stripAnsi(value) : value
+}
+
+function canQuoteSection(section: PanelSection): boolean {
+  return fileSession.value !== undefined && section.body !== "qa" && sectionQuoteText(section).trim() !== ""
+}
+
+function quoteSection(section: PanelSection): void {
+  const sessionId = fileSession.value
+  if (sessionId === undefined) return
+  const raw = shown.value(sectionQuoteText(section)).trim()
+  if (raw === "") return
+  const MAX_QUOTE_CHARS = 6_000
+  const body = raw.length <= MAX_QUOTE_CHARS ? raw : `${raw.slice(0, MAX_QUOTE_CHARS)}\n${t("work.quoteOutputTruncated")}`
+  const fence = quoteFenceFor(body)
+  const lang = section.body === "diff" ? "diff" : section.body === "command" ? "sh" : ""
+  const heading = [label.value, shown.value(section.label)].filter(Boolean).join(" · ")
+  ui.requestComposerInsert(sessionId, `${heading}:\n${fence}${lang}\n${body}\n${fence}`)
+}
+
 async function copy(section: PanelSection): Promise<void> {
   const value = section.rawCopy ?? section.copy
   const text = section.id === "output" || section.id === "live" ? stripAnsi(value) : value
@@ -649,6 +693,9 @@ async function copy(section: PanelSection): Promise<void> {
                 <button v-if="index === 0" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" v-tooltip="t(panelFullHeight ? 'work.toolCompactHeight' : 'work.toolFullHeight')" @click="toggleFullHeight">
                   <Minimize2 v-if="panelFullHeight" aria-hidden="true" />
                   <Maximize2 v-else aria-hidden="true" />
+                </button>
+                <button v-if="canQuoteSection(section)" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.quoteOutput')" v-tooltip="t('work.quoteOutput')" @click="quoteSection(section)">
+                  <MessageSquarePlus :size="12" aria-hidden="true" />
                 </button>
                 <button type="button" class="ui-button" data-variant="ghost" data-size="xs" @click="copy(section)">
                   <Check v-if="copiedId === section.id" aria-hidden="true" /><Copy v-else aria-hidden="true" />{{ t(copiedId === section.id ? "timeline.copied" : "timeline.copy") }}

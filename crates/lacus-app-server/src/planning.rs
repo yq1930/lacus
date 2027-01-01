@@ -101,13 +101,17 @@ struct TodoInput {
     mode: TodoWriteMode,
 }
 
-/// `&`, `<`, `>` and `"` as entities, so a block's text cannot close or
-/// forge its element.
+/// `&`, `<`, `>`, `"`, `[`, `]`, `{`, `}` as entities, so a block's text
+/// cannot close its element or collide with inline todo metadata delimiters.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('[', "&#91;")
+        .replace(']', "&#93;")
+        .replace('{', "&#123;")
+        .replace('}', "&#125;")
 }
 
 fn block_input(text: String, key: &str, retire: bool) -> InputMessageData {
@@ -124,7 +128,11 @@ fn block_input(text: String, key: &str, retire: bool) -> InputMessageData {
 }
 
 fn unescape(text: &str) -> String {
-    text.replace("&quot;", "\"")
+    text.replace("&#125;", "}")
+        .replace("&#123;", "{")
+        .replace("&#93;", "]")
+        .replace("&#91;", "[")
+        .replace("&quot;", "\"")
         .replace("&gt;", ">")
         .replace("&lt;", "<")
         .replace("&amp;", "&")

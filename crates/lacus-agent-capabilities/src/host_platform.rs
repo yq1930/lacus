@@ -1186,7 +1186,7 @@ mod unix {
         (!bytes.is_empty()).then(|| OsString::from_vec(bytes))
     }
 
-    fn executable(path: &Path) -> bool {
+    pub(super) fn executable(path: &Path) -> bool {
         let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
@@ -1377,7 +1377,7 @@ mod windows {
 
     type Edition = ShellEdition;
 
-    fn executable(path: &Path) -> bool {
+    pub(super) fn executable(path: &Path) -> bool {
         path.is_file()
     }
 
@@ -2282,7 +2282,7 @@ impl HostPlatform {
     fn fallback_persistent_shell(&self) -> ShellStatus {
         if cfg!(windows) {
             for name in ["pwsh.exe", "powershell.exe"] {
-                if let Some(path) = find_executable(name) {
+                if let Some(path) = find_executable(&self.env, name) {
                     let edition = if name == "pwsh.exe" {
                         ShellEdition::Pwsh
                     } else {
@@ -2304,7 +2304,7 @@ impl HostPlatform {
                 reason: "No supported persistent shell found.".into(),
             }
         } else {
-            if let Some(path) = find_executable("bash") {
+            if let Some(path) = find_executable(&self.env, "bash") {
                 return ShellStatus::Available(ExecShellRuntime {
                     executable_path: path,
                     edition: ShellEdition::Bash,
@@ -2458,13 +2458,17 @@ impl HostPlatform {
     }
 }
 
-fn find_executable(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for entry in std::env::split_paths(&path_var) {
+fn find_executable(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    for entry in path_entries(env) {
         let candidate = entry.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if !candidate.is_file() {
+            continue;
         }
+        #[cfg(unix)]
+        if !native::executable(&candidate) {
+            continue;
+        }
+        return Some(candidate);
     }
     None
 }

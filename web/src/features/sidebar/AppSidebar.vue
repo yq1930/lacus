@@ -66,11 +66,67 @@ function escapeFilter(): void {
   filterOpen.value = false
 }
 
-function onFilterKeydown(event: KeyboardEvent): void {
-  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+function visibleSessionLinks(): HTMLAnchorElement[] {
+  const container = workspaceScroll.value
+  if (container === undefined) return []
+  return [...container.querySelectorAll<HTMLAnchorElement>("a.session-open")].filter((el) => el.offsetParent !== null)
+}
+
+function onSidebarKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) return
+  const target = event.target
+  if (typeof Element !== "undefined" && target instanceof Element && target.closest("input, textarea, select, [contenteditable]") !== null) return
   event.preventDefault()
-  event.stopPropagation()
-  escapeFilter()
+  if (!filterOpen.value) filterOpen.value = true
+  void nextTick(() => {
+    filterInput.value?.focus()
+    filterInput.value?.select?.()
+  })
+}
+
+function onFilterKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    escapeFilter()
+    return
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (event.key === "ArrowDown") {
+    const first = visibleSessionLinks()[0]
+    if (first === undefined) return
+    event.preventDefault()
+    first.focus()
+    return
+  }
+  if (event.key === "Enter") {
+    const first = visibleSessionLinks()[0]
+    if (first === undefined) return
+    event.preventDefault()
+    first.click()
+  }
+}
+
+function onListKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+  const target = event.target
+  if (typeof Element !== "undefined" && target instanceof Element && target.closest("input, textarea, select, [contenteditable]") !== null) return
+  const links = visibleSessionLinks()
+  if (links.length === 0) return
+  const current = links.indexOf(document.activeElement as HTMLAnchorElement)
+  if (current === -1) return
+  event.preventDefault()
+  if (event.key === "ArrowUp" && current === 0 && filterOpen.value) {
+    filterInput.value?.focus()
+    return
+  }
+  const next = (current + (event.key === "ArrowDown" ? 1 : -1) + links.length) % links.length
+  links[next]?.focus()
 }
 
 function openSearch(): void {
@@ -416,7 +472,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside class="app-sidebar" :aria-label="t('a11y.workspaceSessionIndex')">
+  <aside class="app-sidebar" :aria-label="t('a11y.workspaceSessionIndex')" @keydown="onSidebarKeydown">
     <header class="sidebar-titlebar" data-tauri-drag-region="deep">
       <button class="ui-icon-button sidebar-collapse" data-variant="ghost" data-size="sm" type="button" :aria-label="t('sidebar.closeMenu')" v-tooltip="withKeys(t('sidebar.closeMenu'), 'toggleSidebar')" @click="ui.sidebarCollapsed = true">
         <PanelLeftClose aria-hidden="true" />
@@ -476,7 +532,7 @@ onBeforeUnmount(() => {
 
     <div v-if="filterOpen" class="ui-field-wrap sidebar-search">
       <Search aria-hidden="true" />
-      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.searchPlaceholder')" :aria-label="t('sidebar.searchPlaceholder')" @keydown="onFilterKeydown">
+      <input ref="filterInput" v-model="search" class="ui-field" data-size="md" type="search" :placeholder="t('sidebar.filterShortcutHint')" :aria-label="t('sidebar.searchPlaceholder')" @keydown="onFilterKeydown">
       <span v-if="query !== ''" class="ui-badge sidebar-search-count" data-size="sm" data-tone="primary" :title="t('sidebar.matchCount', { count: filterMatchCount }, filterMatchCount)" :aria-label="t('sidebar.matchCount', { count: filterMatchCount }, filterMatchCount)">{{ filterMatchCount }}</span>
       <button v-if="search !== ''" type="button" class="ui-icon-button sidebar-search-clear" data-variant="ghost" data-size="xs" :aria-label="t('sidebar.clearFilter')" v-tooltip="t('sidebar.clearFilter')" @mousedown.prevent @click="clearFilterSearch">
         <X aria-hidden="true" />
@@ -495,7 +551,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div ref="workspaceScroll" class="workspace-scroll app-scroll-viewport" :data-reordering="dragging === undefined ? undefined : ''">
+    <div ref="workspaceScroll" class="workspace-scroll app-scroll-viewport" :data-reordering="dragging === undefined ? undefined : ''" @keydown="onListKeydown">
       <template v-if="pinned.length">
         <p class="section-label">{{ t("sidebar.pinned") }}</p>
         <ul class="session-list pinned-sessions">

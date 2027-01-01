@@ -22,7 +22,7 @@ const content = ref<HTMLFieldSetElement>()
 const hasOpenDialog = ref(false)
 let dialogObserver: MutationObserver | undefined
 function syncOpenDialogs(): void {
-  hasOpenDialog.value = content.value?.querySelector("dialog[open]") !== null
+  hasOpenDialog.value = content.value?.querySelector("dialog[open]") != null
 }
 function observeDialogs(): void {
   dialogObserver?.disconnect()

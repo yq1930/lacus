@@ -742,9 +742,19 @@ impl Server {
                     mtime: Option<std::time::SystemTime>,
                 },
             }
+            let root = self.launch.root.clone();
             let handle = tokio::task::spawn_blocking(move || {
                 use std::io::{ErrorKind, Read as _};
-                let meta = match std::fs::metadata(&other_path) {
+                let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+                let canon_path = match std::fs::canonicalize(&other_path) {
+                    Ok(path) => path,
+                    Err(err) if err.kind() == ErrorKind::NotFound => return ReconcileDisk::Close,
+                    Err(_) => return ReconcileDisk::Skip,
+                };
+                if !canon_path.starts_with(&canon_root) {
+                    return ReconcileDisk::Close;
+                }
+                let meta = match std::fs::metadata(&canon_path) {
                     Ok(meta) => meta,
                     Err(err) if err.kind() == ErrorKind::NotFound => return ReconcileDisk::Close,
                     Err(_) => return ReconcileDisk::Skip,
@@ -760,7 +770,7 @@ impl Server {
                         mtime: cur_mtime,
                     };
                 }
-                let file = match std::fs::File::open(&other_path) {
+                let file = match std::fs::File::open(&canon_path) {
                     Ok(file) => file,
                     Err(err) if err.kind() == ErrorKind::NotFound => return ReconcileDisk::Close,
                     Err(_) => return ReconcileDisk::Skip,

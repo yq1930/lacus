@@ -915,7 +915,7 @@ async fn tool_read_file_at_ref(
             }
         }
     }
-    (out, false)
+    (crate::secret_mask::mask_secrets(&out), false)
 }
 
 fn append_clipped_line(
@@ -1055,7 +1055,7 @@ pub(super) fn filter_sensitive_diff_hunks(diff: &str) -> String {
             "[{redacted_count} sensitive file diff(s) redacted]\n"
         ));
     }
-    output
+    crate::secret_mask::mask_secrets(&output)
 }
 
 fn diff_header_is_sensitive(header_rest: &str) -> bool {
@@ -1166,7 +1166,7 @@ fn tool_read_file(cwd: &Path, input: &lacus_agent_types::JsonObject) -> Result<S
             break;
         }
     }
-    Ok(out)
+    Ok(crate::secret_mask::mask_secrets(&out))
 }
 
 struct CollectedFiles {
@@ -1601,7 +1601,7 @@ fn tool_search_code(
             out.push('\n');
             out.push_str(&note);
         }
-        Ok(out)
+        Ok(crate::secret_mask::mask_secrets(&out))
     }
 }
 
@@ -1926,11 +1926,12 @@ async fn tool_git_diff(
     if combined.trim().is_empty() {
         return ("No diff or untracked changes found.".into(), false);
     }
-    let total = combined.chars().count();
+    let masked = crate::secret_mask::mask_secrets(&combined);
+    let total = masked.chars().count();
     if total <= MAX_DIFF_CHARS {
-        (combined, false)
+        (masked, false)
     } else {
-        let clipped: String = combined.chars().take(MAX_DIFF_CHARS).collect();
+        let clipped: String = masked.chars().take(MAX_DIFF_CHARS).collect();
         (
             format!("{clipped}\n... (diff truncated at {MAX_DIFF_CHARS} chars; pass a narrower `path` to inspect a specific file)"),
             false,

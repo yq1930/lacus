@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ArrowUp, ChevronRight, Copy, CornerDownLeft, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { shortcutContext } from "../../../app/shortcuts"
-import type { PendingPlan } from "../../../rpc/protocol"
+import { MAIN_BRANCH, type PendingPlan } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
@@ -12,8 +12,11 @@ import { useToastStore } from "../../../stores/toast"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import { extractSymbols, type FileSymbol } from "../../panes/files/file-symbols"
+import { diffLines } from "../transcript/tool-display"
 import { useComposerDrafts } from "./composer-drafts"
 import { takeFocus } from "./prompt-focus"
+
+const DiffLines = defineAsyncComponent(() => import("../../../components/DiffLines.vue"))
 
 /**
  * The `exit_plan_mode` review: it takes the composer's place and shows the
@@ -48,6 +51,47 @@ const sent = computed(() => kept.value.sent)
 const busy = ref(false)
 const error = ref("")
 const planExpanded = ref(false)
+const viewMode = ref<"plan" | "diff">("plan")
+const branchRows = computed(() => {
+  const view = chat.views[props.sessionId]
+  if (view === undefined) return []
+  if (props.review.branchId === MAIN_BRANCH) return view.structuralRows ?? view.rows
+  return view.branches[props.review.branchId]?.rows ?? []
+})
+const planHistory = computed<Array<{ callId: string; plan: string }>>(() => {
+  const found: Array<{ callId: string; plan: string }> = []
+  for (const row of branchRows.value) {
+    if (row?.kind !== "tool" || row.name !== "exit_plan_mode" || typeof row.input.plan !== "string") continue
+    found.push({ callId: row.callId, plan: row.input.plan })
+  }
+  return found
+})
+const currentPlanIndex = computed(() => {
+  const idx = planHistory.value.findIndex((entry) => entry.callId === props.review.callId)
+  return idx >= 0 ? idx : planHistory.value.length
+})
+const previousPlan = computed<string | undefined>(() => {
+  const idx = currentPlanIndex.value
+  if (idx > 0) return planHistory.value[idx - 1]?.plan
+  const baseline = props.review.branchId === MAIN_BRANCH ? chat.views[props.sessionId]?.approvedPlan : undefined
+  return baseline !== undefined && baseline !== props.review.plan ? baseline : undefined
+})
+const planVersion = computed(() => currentPlanIndex.value > 0 ? currentPlanIndex.value + 1 : previousPlan.value !== undefined ? 2 : 1)
+watch(previousPlan, (prev) => { if (prev === undefined) viewMode.value = "plan" })
+const planDiffLines = computed(() => {
+  const prev = previousPlan.value
+  if (prev === undefined || prev === props.review.plan) return []
+  return diffLines({ oldText: prev, newText: props.review.plan }, undefined)
+})
+const planDiffStats = computed(() => {
+  let added = 0
+  let removed = 0
+  for (const line of planDiffLines.value) {
+    if (line.sign === "+") added++
+    else if (line.sign === "-") removed++
+  }
+  return { added, removed }
+})
 const planHeadings = computed(() => extractSymbols(props.review.plan, "plan.md"))
 let listening = false
 let unmounted = false
@@ -155,7 +199,7 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.metaKey || event.ctrlKey || event.altKey || textFocus()) return
   if (event.key === "Escape" && !event.shiftKey && !event.repeat) {
     if (typeof document !== "undefined" && document.querySelector("details.session-menu[open], details.composer-popover[open]") !== null) return
-    if (card.value?.closest(".main-region, .split-region")?.querySelector(".timeline-find") !== null) return
+    if (card.value?.closest(".main-region, .split-region, .detail-panel")?.querySelector(".timeline-find") != null) return
     event.preventDefault()
     void decide(false)
     return
@@ -247,6 +291,7 @@ watch(draftKey, () => {
   error.value = ""
   activeIndex.value = 0
   planExpanded.value = false
+  viewMode.value = "plan"
 })
 
 async function decide(approved: boolean): Promise<void> {
@@ -281,8 +326,21 @@ async function decide(approved: boolean): Promise<void> {
 <template>
   <article ref="card" class="prompt-card" tabindex="-1" :aria-labelledby="titleId" data-inline-interaction-prompt>
     <header class="prompt-header">
-      <h2 :id="titleId" class="prompt-title"><span class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ t("plan.title") }}</h2>
+      <div class="plan-title-group">
+        <h2 :id="titleId" class="prompt-title"><span class="wordmark prompt-brand" role="img" aria-label="Lacus"></span>{{ t("plan.title") }}</h2>
+        <span v-if="planVersion >= 2" class="ui-badge" data-size="sm" data-mono>{{ t("plan.versionBadge", { version: planVersion }) }}</span>
+      </div>
       <div class="plan-header-actions">
+        <template v-if="previousPlan">
+          <span v-if="planDiffLines.length > 0" class="plan-diff-stats" aria-hidden="true">
+            <span v-if="planDiffStats.added > 0" class="is-added">+{{ planDiffStats.added }}</span>
+            <span v-if="planDiffStats.removed > 0" class="is-removed">−{{ planDiffStats.removed }}</span>
+          </span>
+          <div class="ui-segmented plan-view-switch" role="group" :aria-label="t('plan.viewMode')">
+            <button type="button" :aria-pressed="viewMode === 'plan'" @click="viewMode = 'plan'">{{ t("plan.viewPlan") }}</button>
+            <button type="button" :aria-pressed="viewMode === 'diff'" @click="viewMode = 'diff'">{{ t("plan.diffWithPrev", { version: planVersion - 1 }) }}</button>
+          </div>
+        </template>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t(planExpanded ? 'plan.collapse' : 'plan.expand')" :aria-expanded="planExpanded" v-tooltip="t(planExpanded ? 'plan.collapse' : 'plan.expand')" @click="planExpanded = !planExpanded">
           <Minimize2 v-if="planExpanded" aria-hidden="true" />
           <Maximize2 v-else aria-hidden="true" />
@@ -296,13 +354,17 @@ async function decide(approved: boolean): Promise<void> {
         <span class="ui-badge" data-tone="warning">{{ sent ? t("plan.sent") : t("plan.awaiting") }}</span>
       </div>
     </header>
-    <nav v-if="planHeadings.length >= 2" class="plan-toc" :aria-label="t('plan.sections')">
+    <nav v-if="viewMode === 'plan' && planHeadings.length >= 2" class="plan-toc" :aria-label="t('plan.sections')">
       <button v-for="(heading, index) in planHeadings" :key="`${heading.line}:${index}`" type="button" class="plan-toc-pill" :data-depth="heading.depth" :title="heading.name" @click="jumpToHeading(heading, index)">
         <span class="plan-toc-label">{{ heading.name }}</span>
       </button>
     </nav>
     <div ref="planBody" class="plan-body" :class="{ 'is-expanded': planExpanded }">
-      <ChatMarkdown :content="review.plan" :final="true" :message-id="`plan-${review.requestId}-${review.callId}`" />
+      <template v-if="viewMode === 'diff' && previousPlan">
+        <DiffLines v-if="planDiffLines.length > 0" :lines="planDiffLines" lang="markdown" numbered view-switch />
+        <p v-else class="plan-diff-empty">{{ t("plan.noDiff") }}</p>
+      </template>
+      <ChatMarkdown v-else :content="review.plan" :final="true" :message-id="`plan-${review.requestId}-${review.callId}`" />
     </div>
     <p v-if="error" class="prompt-error" role="alert">{{ error }}</p>
     <div class="cc-choice-card plan-choice-card">
@@ -383,7 +445,16 @@ async function decide(approved: boolean): Promise<void> {
 </template>
 
 <style scoped>
-.plan-header-actions { display: inline-flex; flex: none; align-items: center; gap: var(--space-1); }
+.prompt-header { flex-wrap: wrap; justify-content: space-between; }
+.plan-title-group { display: inline-flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: var(--space-2); }
+.plan-title-group > .prompt-title { flex: 0 1 auto; }
+.plan-header-actions { display: inline-flex; min-width: 0; max-width: 100%; flex: 0 1 auto; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-1); margin-left: auto; }
+.plan-diff-stats { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.plan-diff-stats .is-added { color: var(--success); }
+.plan-diff-stats .is-removed { color: var(--danger); }
+.plan-view-switch { height: var(--control-xs); padding: 2px; border-radius: var(--control-sm-radius); }
+.plan-view-switch > button { height: 20px; padding: 0 var(--space-2); border-radius: var(--control-xs-radius); font-size: var(--text-xs); }
+.plan-diff-empty { margin: var(--space-3) 0; color: var(--muted-foreground); font-size: var(--text-sm); text-align: center; }
 .plan-toc { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-1); margin-top: var(--space-3); overflow-x: auto; overscroll-behavior: contain; padding-bottom: 2px; scrollbar-width: none; white-space: nowrap; }
 .plan-toc::-webkit-scrollbar { display: none; }
 .plan-toc-pill { display: inline-flex; min-width: 0; height: 24px; flex: none; align-items: center; justify-content: center; padding: 0 var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--background); color: var(--muted-foreground); font: inherit; font-size: var(--text-xs); line-height: 1.2; cursor: pointer; transition: background-color var(--duration-hover) ease, border-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }

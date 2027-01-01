@@ -8,6 +8,7 @@ import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type R
 import { copyText } from "../../../clipboard"
 import { soloWindow } from "../../../desktop"
 import { LINK_CONTEXT } from "../../../components/link-context"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { replyWords } from "../../../reply-words"
 import ImagePreviewDialog from "../../../components/ImagePreviewDialog.vue"
 import MessageContextMenu from "./MessageContextMenu.vue"
@@ -219,7 +220,15 @@ function onQuotePointerDown(event: PointerEvent): void {
 }
 
 function onQuoteKeydown(event: KeyboardEvent): void {
-  if (quotePill.value === undefined || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return
+  if (quotePill.value === undefined || event.key !== "Escape" || event.isComposing || event.keyCode === 229 || recentlyComposing()) return
+  if (typeof document !== "undefined" && document.querySelector("dialog[open], details.session-menu[open], details.composer-popover[open]") !== null) return
+  const target = event.target
+  if (typeof Element !== "undefined" && target instanceof Element) {
+    if (target.closest(".timeline-find") !== null) return
+    const targetRegion = target.closest(".main-region, .split-region, .detail-panel")
+    const ownRegion = shell.value?.closest(".main-region, .split-region, .detail-panel")
+    if (targetRegion !== null && ownRegion != null && targetRegion !== ownRegion) return
+  }
   event.preventDefault()
   event.stopPropagation()
   hideQuotePill()

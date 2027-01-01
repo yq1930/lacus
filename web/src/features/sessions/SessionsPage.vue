@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Archive, ArchiveRestore, Folder, FolderInput, ListChecks, LoaderCircle, Menu, MessagesSquare, Pin, Plus, Search, Trash2 } from "lucide-vue-next"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../components/dialog-ime"
 import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { readSavedSessions, type SavedSessions } from "../../rpc/general-settings"
 import type { SessionSummary } from "../../rpc/protocol"
@@ -288,7 +289,7 @@ function walk(event: KeyboardEvent): void {
 
 /** While selecting, Esc stops and ⌘A picks every row, outside the fields and any dialog. */
 function onKey(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (!selecting.value || event.defaultPrevented || document.querySelector("dialog[open]") !== null) return
   const target = event.target as HTMLElement | null
   const typing = target !== null && (target.isContentEditable || (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) && !(target instanceof HTMLInputElement && target.type === "checkbox")))

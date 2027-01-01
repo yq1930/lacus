@@ -972,6 +972,7 @@ struct ActivitySummary {
     unresolved_diagnostics: Vec<String>,
     exec_runs: Vec<String>,
     verified_after_last_edit: bool,
+    tested_after_last_edit: bool,
     shared_cwd: bool,
 }
 
@@ -2761,6 +2762,7 @@ impl CollaborationSession {
                 exec_runs: summary.exec_runs.clone(),
                 unresolved_diagnostics: summary.unresolved_diagnostics.clone(),
                 verified_after_last_edit: summary.verified_after_last_edit,
+                tested_after_last_edit: summary.tested_after_last_edit,
                 shared_cwd: summary.shared_cwd,
                 worktree_branch: worktree_summary.as_ref().map(|(b, _, _)| b.clone()),
                 worktree_commits: worktree_summary.as_ref().map(|(_, c, _)| *c),
@@ -2842,6 +2844,7 @@ impl CollaborationSession {
                         unresolved_diagnostics: activity.unresolved_diagnostics.clone(),
                         exec_runs: activity.exec_runs.clone(),
                         verified_after_last_edit: activity.verified_after_last_edit,
+                        tested_after_last_edit: activity.tested_after_last_edit,
                         shared_cwd: activity.shared_cwd,
                     })
                 });
@@ -3671,6 +3674,15 @@ async fn outcome(
     let mut exec_runs: Vec<String> = Vec::new();
     let mut last_edit_pos: (u64, usize) = (0, 0);
     let mut last_pass_exec_pos: (u64, usize) = (0, 0);
+    let mut last_test_pass_exec_pos: (u64, usize) = (0, 0);
+    let mut last_edit_pos_by_eco: BTreeMap<
+        crate::intelligence_boost::VerifyEcosystem,
+        (u64, usize),
+    > = BTreeMap::new();
+    let mut last_pass_exec_pos_by_eco: BTreeMap<
+        crate::intelligence_boost::VerifyEcosystem,
+        (u64, usize),
+    > = BTreeMap::new();
     let mut last_verify_failed = false;
     let mut needs_test_run = false;
     let mut last = None;
@@ -3728,6 +3740,13 @@ async fn outcome(
                                 edited_files.insert(norm.clone());
                                 if crate::intelligence_boost::is_code_or_config_path(&norm) {
                                     last_edit_pos = last_edit_pos.max(item_pos);
+                                    if let Some(eco) =
+                                        crate::intelligence_boost::file_verify_ecosystem(&norm)
+                                    {
+                                        let slot =
+                                            last_edit_pos_by_eco.entry(eco).or_insert((0, 0));
+                                        *slot = (*slot).max(item_pos);
+                                    }
                                     if crate::intelligence_boost::is_test_file_path(&norm) {
                                         needs_test_run = true;
                                     }
@@ -3784,6 +3803,7 @@ async fn outcome(
                                     .and_then(|map| map.get("exitCode"))
                                     .and_then(serde_json::Value::as_i64);
                                 let out_text = tool_content_plain_text(&item.result.content);
+                                let mut modified_code_on_disk = false;
                                 for ext_path in
                                     crate::intelligence_boost::extract_externally_modified_paths(
                                         &out_text,
@@ -3794,7 +3814,16 @@ async fn outcome(
                                         &member_cwd,
                                     );
                                     if crate::intelligence_boost::is_code_or_config_path(&norm) {
+                                        modified_code_on_disk = true;
                                         last_edit_pos = last_edit_pos.max(item_pos);
+                                        if let Some(eco) =
+                                            crate::intelligence_boost::file_verify_ecosystem(&norm)
+                                        {
+                                            let slot = last_edit_pos_by_eco
+                                                .entry(eco)
+                                                .or_insert((0, 0));
+                                            *slot = (*slot).max(item_pos);
+                                        }
                                         if crate::intelligence_boost::is_test_file_path(&norm) {
                                             needs_test_run = true;
                                         }
@@ -3812,6 +3841,8 @@ async fn outcome(
                                     if tier.is_some() {
                                         last_verify_failed = true;
                                         last_pass_exec_pos = (0, 0);
+                                        last_test_pass_exec_pos = (0, 0);
+                                        last_pass_exec_pos_by_eco.clear();
                                         if matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -3835,14 +3866,35 @@ async fn outcome(
                                             &edited_files,
                                             false,
                                         );
-                                    let is_real_verify =
-                                        tier.is_some() && !zero_test && !hides_failure;
+                                    let is_real_verify = tier.is_some()
+                                        && !zero_test
+                                        && !hides_failure
+                                        && !modified_code_on_disk;
                                     let satisfies_tier = !needs_test_run
                                         || matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
                                         );
-                                    if is_real_verify && satisfies_tier {
+                                    let ecosystems =
+                                        crate::intelligence_boost::command_verify_ecosystems(
+                                            full_cmd,
+                                            &edited_files,
+                                        );
+                                    let partial_single_file =
+                                        crate::intelligence_boost::is_partial_single_file_verify(
+                                            full_cmd,
+                                            &edited_files,
+                                            &ecosystems,
+                                        );
+                                    if is_real_verify && !partial_single_file && item_pos > last_edit_pos {
+                                        for &eco in &ecosystems {
+                                            let slot = last_pass_exec_pos_by_eco
+                                                .entry(eco)
+                                                .or_insert((0, 0));
+                                            *slot = (*slot).max(item_pos);
+                                        }
+                                    }
+                                    if is_real_verify && satisfies_tier && !partial_single_file {
                                         last_verify_failed = false;
                                         last_pass_exec_pos = last_pass_exec_pos.max(item_pos);
                                         if matches!(
@@ -3851,10 +3903,19 @@ async fn outcome(
                                         ) && item_pos > last_edit_pos
                                         {
                                             needs_test_run = false;
+                                            last_test_pass_exec_pos =
+                                                last_test_pass_exec_pos.max(item_pos);
                                         }
-                                        if item_pos > last_edit_pos {
-                                            file_diagnostics.clear();
-                                        }
+                                    }
+                                    if is_real_verify && item_pos > last_edit_pos {
+                                        file_diagnostics.retain(|path, _| {
+                                            !crate::intelligence_boost::diagnostic_cleared_by_command(
+                                                path,
+                                                full_cmd,
+                                                &edited_files,
+                                                &ecosystems,
+                                            )
+                                        });
                                     }
                                     if zero_test {
                                         "PASS - 0 TESTS".to_owned()
@@ -3895,13 +3956,22 @@ async fn outcome(
                     || !matches!(data.status, ExecStatus::Completed)
                     || exit.is_some_and(|code| code != 0);
                 let out_text = tool_content_plain_text(&data.result.content);
+                let mut modified_code_on_disk = false;
                 for ext_path in
                     crate::intelligence_boost::extract_externally_modified_paths(&out_text)
                 {
                     let norm =
                         crate::intelligence_boost::normalize_task_path(&ext_path, &member_cwd);
                     if crate::intelligence_boost::is_code_or_config_path(&norm) {
-                        last_edit_pos = last_edit_pos.max((event.sequence, usize::MAX));
+                        modified_code_on_disk = true;
+                        let bg_pos = (event.sequence, usize::MAX);
+                        last_edit_pos = last_edit_pos.max(bg_pos);
+                        if let Some(eco) =
+                            crate::intelligence_boost::file_verify_ecosystem(&norm)
+                        {
+                            let slot = last_edit_pos_by_eco.entry(eco).or_insert((0, 0));
+                            *slot = (*slot).max(bg_pos);
+                        }
                         if crate::intelligence_boost::is_test_file_path(&norm) {
                             needs_test_run = true;
                         }
@@ -3916,6 +3986,8 @@ async fn outcome(
                     if tier.is_some() {
                         last_verify_failed = true;
                         last_pass_exec_pos = (0, 0);
+                        last_test_pass_exec_pos = (0, 0);
+                        last_pass_exec_pos_by_eco.clear();
                         if matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -3938,16 +4010,44 @@ async fn outcome(
                             &edited_files,
                             false,
                         );
-                    let is_real_verify = tier.is_some() && !zero_test && !hides_failure;
+                    let is_real_verify = tier.is_some()
+                        && !zero_test
+                        && !hides_failure
+                        && !modified_code_on_disk;
                     let satisfies_tier = !needs_test_run
                         || matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
                         );
+                    let ecosystems =
+                        crate::intelligence_boost::command_verify_ecosystems(
+                            &full_cmd,
+                            &edited_files,
+                        );
+                    let partial_single_file =
+                        crate::intelligence_boost::is_partial_single_file_verify(
+                            &full_cmd,
+                            &edited_files,
+                            &ecosystems,
+                        );
                     // Use `started_seq` (not `ExecEnded` seq) so a background test
                     // launched before a later edit cannot falsely satisfy post-edit verification.
                     let started_pos = (started_seq, 0usize);
-                    if is_real_verify && satisfies_tier && started_seq > 0 {
+                    if is_real_verify
+                        && !partial_single_file
+                        && started_seq > 0
+                        && started_pos > last_edit_pos
+                    {
+                        for &eco in &ecosystems {
+                            let slot = last_pass_exec_pos_by_eco.entry(eco).or_insert((0, 0));
+                            *slot = (*slot).max(started_pos);
+                        }
+                    }
+                    if is_real_verify
+                        && satisfies_tier
+                        && !partial_single_file
+                        && started_seq > 0
+                    {
                         last_verify_failed = false;
                         last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
                         if matches!(
@@ -3956,10 +4056,18 @@ async fn outcome(
                         ) && started_pos > last_edit_pos
                         {
                             needs_test_run = false;
+                            last_test_pass_exec_pos = last_test_pass_exec_pos.max(started_pos);
                         }
-                        if started_pos > last_edit_pos {
-                            file_diagnostics.clear();
-                        }
+                    }
+                    if is_real_verify && started_pos > last_edit_pos {
+                        file_diagnostics.retain(|path, _| {
+                            !crate::intelligence_boost::diagnostic_cleared_by_command(
+                                path,
+                                &full_cmd,
+                                &edited_files,
+                                &ecosystems,
+                            )
+                        });
                     }
                     if zero_test {
                         "PASS - 0 TESTS bg".to_owned()
@@ -4003,12 +4111,32 @@ async fn outcome(
                     })
                     .take(4)
                     .collect();
+                let all_ecos_verified =
+                    last_edit_pos_by_eco.iter().all(|(eco, &edit_pos)| {
+                        let eco_pass = last_pass_exec_pos_by_eco
+                            .get(eco)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        let all_pass = last_pass_exec_pos_by_eco
+                            .get(&crate::intelligence_boost::VerifyEcosystem::All)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        eco_pass.max(all_pass) > edit_pos
+                    });
+                let completed = matches!(outcome, CollaborationOutcome::Completed);
+                let verified_after_last_edit = completed
+                    && !last_verify_failed
+                    && (last_edit_pos == (0, 0)
+                        || (last_pass_exec_pos > last_edit_pos && all_ecos_verified));
+                let tested_after_last_edit = completed
+                    && !last_verify_failed
+                    && (last_edit_pos == (0, 0) || last_test_pass_exec_pos > last_edit_pos);
                 let summary = ActivitySummary {
                     edited_files: edited_files.iter().cloned().collect(),
                     unresolved_diagnostics,
                     exec_runs: exec_runs.clone(),
-                    verified_after_last_edit: !last_verify_failed
-                        && (last_edit_pos == (0, 0) || last_pass_exec_pos > last_edit_pos),
+                    verified_after_last_edit,
+                    tested_after_last_edit,
                     shared_cwd: false,
                 };
                 last = Some((Some(data.turn_id.clone()), turn_text, outcome, summary));
