@@ -287,6 +287,7 @@ onMounted(load)
 onBeforeUnmount(() => {
   unmounted = true
   ++loadSeq
+  ++marketsSeq
   installDialog.value?.close()
 })
 </script>

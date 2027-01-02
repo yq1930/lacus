@@ -543,7 +543,9 @@ fn git(hooks: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {

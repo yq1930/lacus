@@ -69,18 +69,18 @@ const sourceFilters = computed<Array<{ value: SourceFilter; label: string; count
 async function copyInvocation(name: string): Promise<void> {
   try {
     await copyText(`@${name}`)
-    toast.push({ tone: "success", title: s(`Copied @${name}`, `已复制 @${name}`) })
+    if (mounted) toast.push({ tone: "success", title: s(`Copied @${name}`, `已复制 @${name}`) })
   } catch {
-    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+    if (mounted) toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
   }
 }
 
 async function copyPrompt(name: string, prompt: string): Promise<void> {
   try {
     await copyText(prompt)
-    toast.push({ tone: "success", title: s(`Copied prompt for ${name}`, `已复制 ${name} 的提示词`) })
+    if (mounted) toast.push({ tone: "success", title: s(`Copied prompt for ${name}`, `已复制 ${name} 的提示词`) })
   } catch {
-    toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
+    if (mounted) toast.push({ tone: "danger", title: s("Clipboard access failed.", "复制失败。") })
   }
 }
 
@@ -202,8 +202,9 @@ function onDialogClose(): void {
 }
 
 async function closeEditor(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   if (dirty.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
+  if (!mounted || busy.value) return
   finishEditing()
 }
 

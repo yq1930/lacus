@@ -96,7 +96,7 @@ async function writeStyles(styles: OwnOutputStyle[]): Promise<void> {
 /** Reads both sources again after a write failed, so the next write starts from what is stored, then says why it failed unless the read failed too. */
 async function reloadAfter(message: string): Promise<void> {
   await load()
-  if (!error.value) error.value = message
+  if (mounted && !error.value) error.value = message
 }
 
 async function choose(): Promise<void> {
@@ -137,8 +137,9 @@ function onDialogClose(): void {
 }
 
 async function closeEditor(): Promise<void> {
-  if (busy.value) return
+  if (!mounted || busy.value) return
   if (dirty.value && await confirm.value?.open(s("Discard unsaved changes?", "放弃未保存的更改？"), { confirmLabel: s("Discard", "放弃") }) !== true) return
+  if (!mounted || busy.value) return
   finishEditing()
 }
 
