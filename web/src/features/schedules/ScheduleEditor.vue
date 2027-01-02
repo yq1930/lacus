@@ -194,7 +194,7 @@ const CRON_PRESETS = [
 const valid = computed(() => name.value.trim() !== "" && prompt.value.trim() !== "" && cwd.value.trim() !== "" && spec.value !== undefined && maxRunMinutes.value >= 1 && !policyOverCap.value)
 
 async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void> {
-  ++generation
+  const req = ++generation
   editing.value = clone ? undefined : job
   conflictLatest.value = undefined
   name.value = job === undefined ? "" : clone ? t("schedules.copyName", { name: job.name }) : job.name
@@ -214,6 +214,7 @@ async function open(job?: ScheduleJob, folder = "", clone = false): Promise<void
   error.value = ""
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   await nextTick()
+  if (req !== generation || dialog.value?.open !== true) return
   nameField.value?.focus()
   if (models.available) void models.load().catch(() => undefined)
 }
@@ -291,7 +292,7 @@ defineExpose({ open })
 </script>
 
 <template>
-  <dialog ref="dialog" class="ui-dialog schedule-editor" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd">
+  <dialog ref="dialog" class="ui-dialog schedule-editor" data-size="lg" :aria-labelledby="id" @cancel="ime.cancel($event, close)" @compositionstart="ime.onCompositionStart" @compositionend="ime.onCompositionEnd" @focusout="ime.composing.value = false">
     <form @keydown="ime.onFormKeydown" @submit.prevent="save">
       <header class="ui-dialog-header"><h2 :id="id" class="ui-dialog-title">{{ editing ? t("schedules.editTitle") : t("schedules.new") }}</h2></header>
       <div class="schedule-fields">

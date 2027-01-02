@@ -46,6 +46,7 @@ const filterOpen = ref(false)
 const filterInput = ref<HTMLInputElement>()
 const locatedSessionId = ref<string>()
 let locateTimer: ReturnType<typeof setTimeout> | undefined
+let unmounted = false
 
 function toggleSidebarFilter(): void {
   filterOpen.value = !filterOpen.value
@@ -193,11 +194,13 @@ function copyPath(path: string): Promise<void> {
   return actions.copy(path, "chat.pathCopied")
 }
 async function action(kind: SessionAction, session: SessionSummary): Promise<void> {
+  if (unmounted) return
   if (kind === "group") { await groupDialog.value?.openMove(session.sessionId); return }
   if (kind === "window") { await actions.openWindow(session.sessionId); return }
   if (busy.value) return
   if (kind === "rename") { await renameDialog.value?.open(session); return }
   if (kind === "delete" && !await confirm.value?.open(t("sidebar.deleteConfirm", { name: sessionName(session) }), { confirmLabel: t("sidebar.delete") })) return
+  if (unmounted || busy.value) return
   await actions.dispose(kind, session)
 }
 // Day groups re-render each minute without a reload.
@@ -260,10 +263,11 @@ async function locateActive(): Promise<void> {
   locatedSessionId.value = sessionId
   clearTimeout(locateTimer)
   locateTimer = setTimeout(() => {
-    if (locatedSessionId.value === sessionId) locatedSessionId.value = undefined
+    if (!unmounted && locatedSessionId.value === sessionId) locatedSessionId.value = undefined
   }, 900)
   await nextTick()
   await nextTick()
+  if (unmounted || activeSessionId.value !== sessionId) return
   const row = workspaceScroll.value?.querySelector<HTMLElement>(`[data-session-id="${escapeSelector(sessionId)}"]`)
   if (row !== null && row !== undefined && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" })
 }
@@ -470,11 +474,15 @@ function cancelDrag(event: KeyboardEvent): void {
 }
 
 async function removeGroup(group: SessionGroupEntry): Promise<void> {
-  if (await confirm.value?.open(t("group.deleteConfirm", { name: group.name }), { confirmLabel: t("group.delete") })) ui.deleteSessionGroup(group.id)
+  if (unmounted) return
+  if (await confirm.value?.open(t("group.deleteConfirm", { name: group.name }), { confirmLabel: t("group.delete") })) {
+    if (!unmounted) ui.deleteSessionGroup(group.id)
+  }
 }
 
 watch(reorderable, (allowed) => { if (!allowed) clearDrag() })
 onBeforeUnmount(() => {
+  unmounted = true
   clearDrag()
   clearTimeout(locateTimer)
 })

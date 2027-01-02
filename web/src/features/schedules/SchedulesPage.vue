@@ -204,7 +204,7 @@ async function runNow(job: ScheduleJob): Promise<void> {
       else toast.push({ tone: "success", title: t("schedules.started"), description: job.name })
     })
   } finally {
-    if (runningNow.value === job.id) runningNow.value = undefined
+    if (!unmounted && runningNow.value === job.id) runningNow.value = undefined
   }
 }
 
