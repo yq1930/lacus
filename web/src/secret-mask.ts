@@ -1,4 +1,6 @@
 import { computed, inject, type ComputedRef, type InjectionKey, type Ref } from "vue"
+import { getActivePinia } from "pinia"
+import { usePreferencesStore } from "./stores/preferences"
 
 /** Characters a masked secret keeps when it has at least twice as many. */
 const SHOWN = 8
@@ -83,8 +85,13 @@ function mask(secret: string, fill: string): string {
 /** Whether the transcript masks secrets; TimelineView provides it from the reader's preference. */
 export const SECRET_MASK: InjectionKey<Readonly<Ref<boolean>>> = Symbol("secret-mask")
 
-/** Text as the transcript shows it: masked while the preference is on. */
+/** Text as the transcript or detail panes show it: respects any ancestor `SECRET_MASK` override, falling back to the user's `preferences.maskSecrets` setting. */
 export function useSecretMask(): ComputedRef<(text: string, fill?: string) => string> {
   const on = inject(SECRET_MASK, undefined)
-  return computed(() => on?.value ? maskSecrets : (text: string) => text)
+  const pinia = on === undefined ? getActivePinia() : undefined
+  const preferences = pinia ? usePreferencesStore(pinia) : undefined
+  return computed(() => {
+    const enabled = on !== undefined ? on.value : preferences?.maskSecrets === true
+    return enabled ? maskSecrets : (text: string) => text
+  })
 }

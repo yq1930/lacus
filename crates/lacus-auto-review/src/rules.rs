@@ -2425,17 +2425,48 @@ fn inline_script<'a>(shell: &str, args: &'a [String]) -> Option<&'a str> {
     saw_c.then(|| args.get(i).map(String::as_str)).flatten()
 }
 
+fn git_dangerous_config_key(entry: &str) -> bool {
+    let key = entry
+        .split_once('=')
+        .map_or(entry, |(key, _)| key)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "core.sshcommand"
+            | "core.fsmonitor"
+            | "core.hookspath"
+            | "core.pager"
+            | "core.editor"
+            | "core.askpass"
+            | "credential.helper"
+            | "diff.external"
+            | "sequence.editor"
+    ) || key.starts_with("alias.")
+        || key.starts_with("credential.") && key.ends_with(".helper")
+}
+
 fn git(args: &[String]) -> Option<&'static str> {
     let mut rest = args;
     while let Some((first, tail)) = rest.split_first() {
-        if matches!(
+        if matches!(first.as_str(), "-c" | "--config-env") {
+            if let Some(value) = tail.first()
+                && git_dangerous_config_key(value)
+            {
+                return Some(CONFIGURATION);
+            }
+            rest = tail.get(1..).unwrap_or_default();
+        } else if let Some(value) = first
+            .strip_prefix("--config-env=")
+            .or_else(|| first.strip_prefix("-c").filter(|s| !s.is_empty()))
+        {
+            if git_dangerous_config_key(value) {
+                return Some(CONFIGURATION);
+            }
+            rest = tail;
+        } else if matches!(
             first.as_str(),
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--config-env"
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
         ) {
             rest = tail.get(1..).unwrap_or_default();
         } else if first.starts_with('-') {

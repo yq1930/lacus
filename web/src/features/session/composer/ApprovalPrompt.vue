@@ -14,6 +14,7 @@ import type { ApprovalDecision, ApprovalRequest, MemberApprovalDescriptor } from
 import { RpcError } from "../../../rpc/client"
 import { getActivePinia } from "pinia"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
@@ -59,6 +60,7 @@ const chat = useChatStore()
 const pinia = getActivePinia()
 const panes = pinia ? usePanesStore(pinia) : undefined
 const toast = pinia ? useToastStore(pinia) : undefined
+const shown = useSecretMask()
 const drafts = useComposerDrafts()
 const pending = ref(false)
 const error = ref("")
@@ -391,7 +393,7 @@ function onFeedbackKeydown(event: KeyboardEvent): void {
 async function copyAction(value: string | undefined): Promise<void> {
   if (value === undefined || value === "") return
   try {
-    await copyText(value)
+    await copyText(shown.value(value))
     toast?.push({ tone: "success", title: t("prompt.copied") })
   } catch {
     toast?.push({ tone: "danger", title: t("chat.copyFailed") })

@@ -382,7 +382,7 @@ const PRESETS = computed<Array<{ key: string; label: string; hint: string; draft
     key: "format",
     label: s("Format after edit", "编辑后格式化"),
     hint: s("PostToolUse · Edit|Write", "PostToolUse · Edit|Write"),
-    draft: { event: "PostToolUse", matcher: "Edit|Write", command: "npx prettier --write \"$(jq -r '.tool_input.file_path // empty')\"", timeout: "", onFailure: "continue", async: false },
+    draft: { event: "PostToolUse", matcher: "Edit|Write", command: "f=\"$(jq -r '.tool_input.path // .tool_input.file_path // empty')\" && [ -n \"$f\" ] && npx prettier --write \"$f\"", timeout: "", onFailure: "continue", async: false },
   },
   {
     key: "tests",

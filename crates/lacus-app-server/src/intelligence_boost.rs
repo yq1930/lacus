@@ -5021,32 +5021,124 @@ fn extract_spec_bullets(prompt: &str) -> Vec<String> {
 }
 
 fn claims_verification_passed(reply: &str) -> bool {
-    let lower = reply.to_ascii_lowercase();
     const EN_CLAIMS: &[&str] = &[
         "all tests pass",
         "tests passed",
         "tests pass",
+        "pytest passed",
+        "vitest passed",
+        "jest passed",
+        "npm test passed",
+        "pnpm test passed",
+        "go test passed",
+        "cargo test passed",
         "build succeeded",
         "build passed",
         "typecheck passed",
-        "cargo test passed",
+        "all checks pass",
+        "checks passed",
         "verified that all tests",
+        "verified with 0 errors",
         "0 failed",
     ];
-    if EN_CLAIMS.iter().any(|needle| lower.contains(needle)) {
-        return true;
-    }
+    const EN_NEGATIONS: &[&str] = &[
+        "not ",
+        "n't ",
+        "no ",
+        "never ",
+        "without ",
+        "unable to ",
+        "cannot ",
+        "failed to ",
+        "fail to ",
+        "failing ",
+    ];
     const ZH_CLAIMS: &[&str] = &[
         "测试全部通过",
+        "所有测试均通过",
         "测试已通过",
         "测试通过",
         "单测通过",
         "构建通过",
         "编译通过",
+        "检查通过",
+        "校验通过",
         "验证通过",
         "全部通过",
     ];
-    ZH_CLAIMS.iter().any(|needle| reply.contains(needle))
+    const ZH_NEGATIONS: &[&str] = &[
+        "未", "没有", "没能", "无法", "不能", "尚未", "并未", "并未通过", "不",
+    ];
+    let has_en_negation = |nearby: &str| -> bool {
+        EN_NEGATIONS.iter().any(|neg| {
+            let mut offset = 0;
+            while let Some(rel) = nearby[offset..].find(neg) {
+                let abs = offset + rel;
+                let boundary_ok = neg.starts_with('\'')
+                    || neg.starts_with("n't")
+                    || abs == 0
+                    || !nearby[..abs]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if boundary_ok {
+                    return true;
+                }
+                offset = abs + neg.len();
+            }
+            false
+        })
+    };
+    for clause in reply.split(['\n', '.', ';', '!', '?', '。', '；', '！', '？']) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for needle in EN_CLAIMS {
+            let mut offset = 0;
+            while let Some(rel) = lower[offset..].find(needle) {
+                let pos = offset + rel;
+                offset = pos + needle.len();
+                let left_ok = pos == 0
+                    || !lower[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if !left_ok {
+                    continue;
+                }
+                let prefix = &lower[..pos];
+                let window_start = prefix
+                    .char_indices()
+                    .rev()
+                    .nth(32)
+                    .map_or(0, |(idx, _)| idx);
+                let nearby = &prefix[window_start..];
+                if !has_en_negation(nearby) {
+                    return true;
+                }
+            }
+        }
+        for needle in ZH_CLAIMS {
+            let mut offset = 0;
+            while let Some(rel) = trimmed[offset..].find(needle) {
+                let pos = offset + rel;
+                offset = pos + needle.len();
+                let prefix = &trimmed[..pos];
+                let window_start = prefix
+                    .char_indices()
+                    .rev()
+                    .nth(12)
+                    .map_or(0, |(idx, _)| idx);
+                let nearby = &prefix[window_start..];
+                if !ZH_NEGATIONS.iter().any(|neg| nearby.contains(neg)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn dir_has_test_harness(dir: &Path) -> bool {
@@ -6443,26 +6535,13 @@ fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
         if !inline.is_empty() {
             body_parts.push(inline);
         }
-        for trailing in &lines[idx + 1..] {
-            let t = trailing.trim();
-            if t.starts_with("```") {
-                continue;
-            }
-            body_parts.push(trailing);
-        }
+        body_parts.extend_from_slice(&lines[idx + 1..]);
         let body = body_parts.join("\n").trim().to_owned();
         if !body.is_empty() {
             return Some(clip_chars(&body, 2_400));
         }
         // Some models write findings first and place `VERDICT: REVISE` on the final line.
-        let prior: String = lines[..idx]
-            .iter()
-            .filter(|l| !l.trim().starts_with("```"))
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_owned();
+        let prior: String = lines[..idx].join("\n").trim().to_owned();
         (!prior.is_empty()).then(|| clip_chars(&prior, 2_400))
     };
 

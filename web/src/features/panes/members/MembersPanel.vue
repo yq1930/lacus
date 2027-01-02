@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useI18n } from "vue-i18n"
 import { AlertTriangle, Ban, CircleCheck, CircleX, Copy, FileCode2, GitBranch, LoaderCircle, MessageSquarePlus, Search, ShieldAlert, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { canChooseWorkspace, openWorkspacePath } from "../../../desktop"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -33,6 +34,7 @@ const panes = usePanesStore()
 const sessions = useSessionsStore()
 const toast = useToastStore()
 const ui = useUiStore()
+const shown = useSecretMask()
 
 const members = computed(() => chat.views[props.sessionId]?.members ?? [])
 type MemberFilter = "all" | "running" | "failed"
@@ -174,7 +176,7 @@ function summarizeAll(): void {
   if (completed.length < 2) return
   const blocks = completed.map((member, index) => {
     const task = memberTask(member) || t("members.member")
-    return `### ${index + 1}. ${task}\n\n${summaryOf(member).trim()}`
+    return `### ${index + 1}. ${task}\n\n${shown.value(summaryOf(member).trim())}`
   })
   ui.requestComposerInsert(props.sessionId, `## ${t("members.summarizeHeading", { count: completed.length })}\n\n${blocks.join("\n\n")}`)
 }
@@ -182,7 +184,7 @@ async function copySummary(member: SessionMember): Promise<void> {
   const summary = summaryOf(member)
   if (summary === "") return
   try {
-    await copyText(summary)
+    await copyText(shown.value(summary))
     toast.push({ tone: "success", title: t("members.summaryCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
@@ -190,7 +192,7 @@ async function copySummary(member: SessionMember): Promise<void> {
 }
 function insertSummary(member: SessionMember): void {
   const summary = summaryOf(member)
-  if (summary !== "") ui.requestComposerInsert(props.sessionId, summary)
+  if (summary !== "") ui.requestComposerInsert(props.sessionId, shown.value(summary))
 }
 
 function stopMember(member: SessionMember): void {

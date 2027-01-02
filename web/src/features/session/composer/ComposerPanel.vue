@@ -40,6 +40,8 @@ import { FILE_ACCEPT, useComposerAttachments } from "./composer-attachments"
 import { carriesFiles } from "./file-drop"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, fencedBlock, highlightParts, parseCommandArgument, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandArgOption, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { builtInStyles } from "../../settings/output-styles"
+import type { BoostLevelSetting } from "../../../rpc/general-settings"
+import { currentIntelligenceBoost, editIntelligenceBoost, hydrateIntelligenceBoost, supportsIntelligenceBoost } from "../../settings/intelligence-boost"
 import { useSettingsText } from "../../../i18n/settings-general"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft, type StashedDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
@@ -1239,6 +1241,7 @@ const argParsed = computed(() => (menuOpen.value || composing.value || dismissed
 watch(() => argParsed.value?.command, (cmd) => {
   if (argDismissed.value !== undefined && cmd !== argDismissed.value) argDismissed.value = undefined
   if ((cmd === "retry" || cmd === "model") && models.providers === undefined && models.available) void models.load()
+  if (cmd === "boost" && currentIntelligenceBoost.value === undefined && supportsIntelligenceBoost()) void hydrateIntelligenceBoost()
 }, { flush: "sync" })
 const argOptions = computed<CommandArgOption[]>(() => {
   const parsed = argParsed.value
@@ -1349,6 +1352,22 @@ const argOptions = computed<CommandArgOption[]>(() => {
       { value: "light", label: "light", description: t("composer.commandArg.themeLight"), active: appearance.theme === "light", immediate: true },
       { value: "dark", label: "dark", description: t("composer.commandArg.themeDark"), active: appearance.theme === "dark", immediate: true },
     ]
+  } else if (parsed.command === "boost" && supportsIntelligenceBoost()) {
+    const level = currentIntelligenceBoost.value?.level
+    options = [
+      { value: "off", label: "off", description: t("composer.commandArg.boostOff"), active: level === "off", immediate: true },
+      { value: "balanced", label: "balanced", description: t("composer.commandArg.boostBalanced"), active: level === "balanced", immediate: true },
+      { value: "max", label: "max", description: t("composer.commandArg.boostMax"), active: level === "max", immediate: true },
+    ]
+  } else if (parsed.command === "permissions" && props.permission !== undefined && props.variant !== "panel") {
+    const modeArgValue = (mode: WorkMode): string => (mode === "workspace-write" ? "accept-edits" : mode)
+    options = workModes.value.map((mode) => ({
+      value: modeArgValue(mode),
+      label: modeArgValue(mode),
+      description: t(`composer.mode.${mode}`),
+      active: workMode.value === mode,
+      immediate: true,
+    }))
   }
   const query = parsed.query
   if (query === "") return options
@@ -1912,6 +1931,81 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
         toast.push({ tone: "info", title: t("command.themeUnknown") })
         restoreCommand(target, message)
       }
+    }
+    return
+  }
+  // `/boost <off|balanced|max>` switches Intelligence Boost inline; bare `/boost` opens Agent defaults.
+  const boostWords = dismissed.value ? undefined : commandWords(message, "boost")
+  if (boostWords !== undefined) {
+    noteRecentCommand("boost")
+    text.value = ""
+    await nextTick()
+    resize()
+    if (boostWords === "") {
+      await openSettings("boost", () => restoreCommand(target, "/boost"))
+    } else if (!supportsIntelligenceBoost()) {
+      toast.push({ tone: "info", title: t("command.boostUnavailable") })
+      restoreCommand(target, message)
+    } else {
+      const normalized = boostWords.toLowerCase() as BoostLevelSetting
+      if (normalized === "off" || normalized === "balanced" || normalized === "max") {
+        try {
+          await editIntelligenceBoost({ level: normalized })
+          if (!composerActive) return
+          const label = normalized === "off" ? t("composer.boostOff") : normalized === "max" ? t("composer.boostMax") : t("composer.boostBalanced")
+          toast.push({ tone: "success", title: t("switcher.optionSet", { setting: t("switcher.intelligenceBoost"), option: label }) })
+        } catch (cause) {
+          if (!composerActive) return
+          toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+          restoreCommand(target, message)
+        }
+      } else {
+        toast.push({ tone: "info", title: t("command.boostUnknown") })
+        restoreCommand(target, message)
+      }
+    }
+    return
+  }
+  // `/permissions <auto|accept-edits|plan|full-access>` switches mode inline (full-access still confirms via menu).
+  const permWords = dismissed.value || props.permission === undefined || props.variant === "panel"
+    ? undefined
+    : commandWords(message, "permissions")
+  if (permWords !== undefined) {
+    noteRecentCommand("permissions")
+    text.value = ""
+    await nextTick()
+    resize()
+    if (permWords === "") {
+      modeMenu.value?.open()
+      return
+    }
+    const normalized = permWords.toLowerCase()
+    const resolved: WorkMode | undefined = normalized === "auto"
+      ? "auto"
+      : normalized === "accept-edits" || normalized === "workspace-write" || normalized === "edits"
+        ? "workspace-write"
+        : normalized === "plan"
+          ? (props.planMode !== undefined ? "plan" : undefined)
+          : normalized === "full-access" || normalized === "bypass"
+            ? "full-access"
+            : undefined
+    if (resolved === undefined || !workModes.value.includes(resolved)) {
+      toast.push({ tone: "info", title: t("command.permissionsUnknown") })
+      restoreCommand(target, message)
+      return
+    }
+    if (resolved === "full-access" && workMode.value !== "full-access") {
+      // Preserve explicit confirmation gate before entering full-access mode.
+      modeMenu.value?.open()
+      return
+    }
+    const keyAtStart = props.draftKey
+    await onMode(resolved)
+    if (composerActive && props.draftKey === keyAtStart && error.value === "" && workMode.value === resolved) {
+      const label = t("composer.mode.switched", { mode: t(`composer.mode.${resolved}`) })
+      announcement.value = label
+      dismissModeToast()
+      modeToastId = toast.push({ tone: "info", title: label, durationMs: 1800 })
     }
     return
   }

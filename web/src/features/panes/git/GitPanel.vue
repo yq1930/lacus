@@ -9,6 +9,7 @@ import { recentlyComposing } from "../../../components/dialog-ime"
 import DiffLines from "../../../components/DiffLines.vue"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { fileLink } from "../../../mentions"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { parseGitDiff, parseMultiFileGitDiff, type GitChangedFile, type GitChanges, type GitCheckState, type GitCommitEntry, type GitCommitFileDiff, type GitCommitShow, type GitDiff, type GitPullRequestView, type GitStatus } from "../../../rpc/git"
@@ -47,6 +48,7 @@ const ui = useUiStore()
 const panes = usePanesStore()
 const drafts = useComposerDrafts()
 const terminals = useTerminalsStore()
+const shown = useSecretMask()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
 const status = ref<GitStatus>()
 const pullRequest = ref<GitPullRequestView>()
@@ -409,7 +411,7 @@ async function copyCommitPatch(entry: GitCommitEntry): Promise<void> {
   try {
     const found = await git.show(directory, entry.hash)
     if (!stillCurrent(sessionId, directory, token)) return
-    await copyText(found.diff)
+    await copyText(shown.value(found.diff))
     if (!stillCurrent(sessionId, directory, token)) return
     copiedCommit.value = entry.hash
     clearTimeout(copiedCommitTimer)
@@ -933,7 +935,7 @@ async function copyTreeFileDiff(row: TreeRow, staged: boolean): Promise<void> {
     return
   }
   try {
-    await copyText(diff.diff)
+    await copyText(shown.value(diff.diff))
     if (stillCurrent(sessionId, directory, token)) {
       toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
     }

@@ -308,7 +308,7 @@ async function copyCode(): Promise<void> {
   const artifact = preview.value.artifact
   if (artifact === undefined) return
   try {
-    await copyText(artifact.code)
+    await copyText(mask.value(artifact.code))
     toast.push({ tone: "success", title: t("preview.codeCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

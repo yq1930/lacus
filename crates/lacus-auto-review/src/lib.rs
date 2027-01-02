@@ -488,12 +488,6 @@ impl ReviewAsk for Reviewer {
             if self.state.get().policy.preset != PermissionPreset::Auto {
                 return Ok(AskReview::None);
             }
-            // Member approval requests carry only an opaque `approvalId` hash;
-            // the reviewer cannot see or run reserved rules on the member's
-            // actual tool call, so pass directly to the operator UI.
-            if request.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
-                return Ok(AskReview::None);
-            }
             if let Some(reason) = reserved {
                 let ask = format!("Auto mode: {reason}");
                 return Ok(self.block(call_id, &request.call.name, reason, &ask, None));
@@ -586,12 +580,6 @@ impl ReviewAsk for Reviewer {
                 None
             };
             if self.state.get().policy.preset != PermissionPreset::Auto {
-                return Ok(AskReview::None);
-            }
-            // Member approval requests carry only an opaque `approvalId` hash;
-            // the reviewer cannot see or run reserved rules on the member's
-            // actual tool call, so pass directly to the operator UI.
-            if request.call.name == lacus_agent_types::MEMBER_APPROVAL_ALLOW {
                 return Ok(AskReview::None);
             }
             match resolved {

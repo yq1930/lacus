@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Copy, RefreshCw, X } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
+import { useSecretMask } from "../../secret-mask"
 import { readScheduleRuns, type ScheduleJob, type ScheduleRun, type ScheduleRunState } from "../../rpc/schedule"
 import { useConnectionStore } from "../../stores/connection"
 import { useToastStore } from "../../stores/toast"
@@ -15,6 +16,7 @@ import { RUN_TONE, catchUpStart, runDetail } from "./run-state"
 const { t, locale } = useI18n()
 const connection = useConnectionStore()
 const toast = useToastStore()
+const shown = useSecretMask()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
 const job = ref<ScheduleJob>()
@@ -146,12 +148,12 @@ function onDialogClick(event: MouseEvent): void {
 }
 
 async function copyError(run: ScheduleRun): Promise<void> {
-  const text = runDetail(run, t) || t(`schedules.states.${run.state}`)
+  const text = shown.value(runDetail(run, t) || t(`schedules.states.${run.state}`))
   try {
     await copyText(text)
-    toast.push({ tone: "success", title: t("schedules.errorCopied") })
+    if (!unmounted) toast.push({ tone: "success", title: t("schedules.errorCopied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
@@ -210,7 +212,7 @@ defineExpose({ open })
         <span v-if="duration(run)" class="history-meta">{{ duration(run) }}</span>
         <button v-if="FAILED_STATES.has(run.state)" type="button" class="ui-icon-button history-copy-error" data-variant="ghost" data-size="xs" :aria-label="t('schedules.copyError')" v-tooltip="t('schedules.copyError')" @click="copyError(run)"><Copy aria-hidden="true" /></button>
         <RouterLink v-if="run.sessionId" class="history-session" :to="{ name: 'chat-session', params: { sessionId: run.sessionId } }" @click="close">{{ t("schedules.openSession") }}</RouterLink>
-        <p v-if="runDetail(run, t)" class="history-detail">{{ runDetail(run, t) }}</p>
+        <p v-if="runDetail(run, t)" class="history-detail">{{ shown(runDetail(run, t) ?? "") }}</p>
       </li>
     </ol>
   </dialog>
