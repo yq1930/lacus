@@ -1068,8 +1068,7 @@ fn probe(
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = std::thread::spawn(move || read_tail(stdout, OUTPUT_LIMIT));
     let stderr = std::thread::spawn(move || read_tail(stderr, OUTPUT_LIMIT));
-    let status = wait_timeout(&mut child, PROBE_TIMEOUT, quitting);
-    child_guard.disarm();
+    let status = wait_timeout(&mut child, &mut child_guard, PROBE_TIMEOUT, quitting);
     let status = status.map_err(|error| format!("无法连接 {}：{error}", host.name))?;
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
@@ -1125,9 +1124,7 @@ fn install(
     {
         Ok(ssh) => ssh,
         Err(error) => {
-            let _ = source.kill();
-            let _ = source.wait();
-            source_guard.disarm();
+            source_guard.kill_and_wait(&mut source);
             let _ = source_stderr.join();
             return Err(format!("无法运行 ssh：{error}"));
         }
@@ -1136,18 +1133,11 @@ fn install(
     let ssh_stderr = ssh.stderr.take().expect("piped stderr");
     let ssh_stderr = std::thread::spawn(move || read_tail(ssh_stderr, OUTPUT_LIMIT));
     let deadline = Instant::now() + INSTALL_TIMEOUT;
-    let ssh_status = match wait_until(&mut ssh, deadline, quitting) {
-        Ok(Some(status)) => {
-            ssh_guard.disarm();
-            status
-        }
+    let ssh_status = match wait_until(&mut ssh, &mut ssh_guard, deadline, quitting) {
+        Ok(Some(status)) => status,
         Ok(None) => {
-            let _ = ssh.kill();
-            let _ = ssh.wait();
-            ssh_guard.disarm();
-            let _ = source.kill();
-            let _ = source.wait();
-            source_guard.disarm();
+            ssh_guard.kill_and_wait(&mut ssh);
+            source_guard.kill_and_wait(&mut source);
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             if quitting.load(Ordering::Acquire) {
@@ -1160,22 +1150,19 @@ fn install(
             ));
         }
         Err(error) => {
-            let _ = ssh.kill();
-            let _ = ssh.wait();
-            ssh_guard.disarm();
-            let _ = source.kill();
-            let _ = source.wait();
-            source_guard.disarm();
+            ssh_guard.kill_and_wait(&mut ssh);
+            source_guard.kill_and_wait(&mut source);
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             return Err(format!("无法运行 ssh：{error}"));
         }
     };
     if !ssh_status.success() {
-        let source_failed = matches!(source.try_wait(), Ok(Some(status)) if !status.success());
-        let _ = source.kill();
-        let _ = source.wait();
-        source_guard.disarm();
+        let source_exited = source_guard.try_wait(&mut source);
+        let source_failed = matches!(source_exited, Ok(Some(status)) if !status.success());
+        if !matches!(source_exited, Ok(Some(_))) {
+            source_guard.kill_and_wait(&mut source);
+        }
         let source_stderr = source_stderr.join().unwrap_or_default();
         let ssh_stderr = ssh_stderr.join().unwrap_or_default();
         if source_failed {
@@ -1190,15 +1177,10 @@ fn install(
             tail(&ssh_stderr)
         ));
     }
-    let source_status = match wait_until(&mut source, deadline, quitting) {
-        Ok(Some(status)) => {
-            source_guard.disarm();
-            status
-        }
+    let source_status = match wait_until(&mut source, &mut source_guard, deadline, quitting) {
+        Ok(Some(status)) => status,
         Ok(None) => {
-            let _ = source.kill();
-            let _ = source.wait();
-            source_guard.disarm();
+            source_guard.kill_and_wait(&mut source);
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             if quitting.load(Ordering::Acquire) {
@@ -1210,9 +1192,7 @@ fn install(
             ));
         }
         Err(error) => {
-            let _ = source.kill();
-            let _ = source.wait();
-            source_guard.disarm();
+            source_guard.kill_and_wait(&mut source);
             let _ = source_stderr.join();
             let _ = ssh_stderr.join();
             return Err(format!("无法打包要复制的后端：{error}"));
@@ -1231,6 +1211,7 @@ fn install(
 
 fn wait_until(
     child: &mut Child,
+    guard: &mut InFlightPidGuard<'_>,
     deadline: Instant,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -1238,7 +1219,7 @@ fn wait_until(
         if quitting.load(Ordering::Acquire) {
             return Ok(None);
         }
-        match child.try_wait()? {
+        match guard.try_wait(child)? {
             Some(status) => return Ok(Some(status)),
             None if Instant::now() >= deadline => return Ok(None),
             None => std::thread::sleep(Duration::from_millis(25)),
@@ -1248,14 +1229,14 @@ fn wait_until(
 
 fn wait_timeout(
     child: &mut Child,
+    guard: &mut InFlightPidGuard<'_>,
     timeout: Duration,
     quitting: &std::sync::atomic::AtomicBool,
 ) -> std::result::Result<std::process::ExitStatus, String> {
-    match wait_until(child, Instant::now() + timeout, quitting) {
+    match wait_until(child, guard, Instant::now() + timeout, quitting) {
         Ok(Some(status)) => Ok(status),
         Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.kill_and_wait(child);
             if quitting.load(Ordering::Acquire) {
                 Err("应用正在退出".into())
             } else {
@@ -1263,8 +1244,7 @@ fn wait_timeout(
             }
         }
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            guard.kill_and_wait(child);
             Err(error.to_string())
         }
     }
@@ -1549,8 +1529,7 @@ fn started(
         if let Ok(url) = receiver.recv_timeout(Duration::from_millis(200)) {
             return Ok(url);
         }
-        if let Ok(Some(_)) = holder.try_wait() {
-            holder_guard.disarm();
+        if let Ok(Some(_)) = holder_guard.try_wait(holder) {
             std::thread::sleep(Duration::from_millis(200));
             if let Ok(url) = receiver.try_recv() {
                 return Ok(url);
@@ -1596,8 +1575,7 @@ fn answering(
         if quitting.load(Ordering::Acquire) {
             return Err("应用正在退出".into());
         }
-        if let Ok(Some(_)) = forward.try_wait() {
-            forward_guard.disarm();
+        if let Ok(Some(_)) = forward_guard.try_wait(forward) {
             if let Some(handle) = stderr_handle {
                 let _ = handle.join();
             }
@@ -1640,6 +1618,28 @@ impl<'a> InFlightPidGuard<'a> {
         self.pid.take().expect("tracked pid")
     }
 
+    /// Polls `child.try_wait()` while holding the in-flight registry lock and
+    /// unregisters the PID before releasing the lock if reaped, eliminating the
+    /// PID-reuse window against `kill_in_flight_children`.
+    fn try_wait(&mut self, child: &mut Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut registry = self.registry.lock().unwrap();
+        let status = child.try_wait()?;
+        if status.is_some()
+            && let Some(pid) = self.pid.take()
+        {
+            registry.remove(&pid);
+        }
+        Ok(status)
+    }
+
+    /// Unregisters the PID before killing and reaping `child`, so a concurrent
+    /// quit cannot signal a reused PID after `wait()` completes.
+    fn kill_and_wait(&mut self, child: &mut Child) {
+        self.disarm();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     fn disarm(&mut self) {
         if let Some(pid) = self.pid.take() {
             self.registry.lock().unwrap().remove(&pid);
@@ -1654,9 +1654,9 @@ impl Drop for InFlightPidGuard<'_> {
 }
 
 fn kill_in_flight_children(registry: &Mutex<HashSet<u32>>) {
-    let pids: Vec<u32> = registry.lock().unwrap().iter().copied().collect();
+    let registry = registry.lock().unwrap();
     #[cfg(unix)]
-    for pid in pids {
+    for &pid in registry.iter() {
         if let Ok(raw) = libc::pid_t::try_from(pid)
             && raw > 0
         {
@@ -1666,7 +1666,7 @@ fn kill_in_flight_children(registry: &Mutex<HashSet<u32>>) {
         }
     }
     #[cfg(not(unix))]
-    let _ = pids;
+    let _ = &*registry;
 }
 
 fn http_answers(port: u16) -> bool {

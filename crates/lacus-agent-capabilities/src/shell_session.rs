@@ -1092,8 +1092,7 @@ impl ShellSession {
                 }
                 return self
                     .occupy_current(command, context, start_marker, end_marker)
-                    .await
-                    .map(|result| ran(result, command, None));
+                    .await;
             }
             let prompt_check_at = tokio::time::Instant::now() + Duration::from_secs(3);
             let next_wake = if timeout_ms >= 20_000 {
@@ -1261,6 +1260,70 @@ impl ShellSession {
                 }
                 return Err("shell session closed".into());
             }
+            if inner.pty.is_none() {
+                let note = inner
+                    .shell_exit
+                    .clone()
+                    .unwrap_or_else(|| "[shell exited]".into());
+                let (raw_output, prior_omitted) = match inner.foreground.take() {
+                    Some(fg) if fg.started => (fg.output, fg.omitted_bytes),
+                    _ => (capture_since(&inner.retained, &start_marker), 0),
+                };
+                let (output, omitted) = bound_foreground_output(&raw_output, prior_omitted);
+                let mut text = String::new();
+                if !output.is_empty() {
+                    text.push_str(&output);
+                    if !output.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                text.push_str(&note);
+                if let Some(omitted) = omitted {
+                    text.push_str(&format!("\n[Output truncated: {omitted} bytes omitted]"));
+                }
+                let mut result = ToolResult::text(text);
+                result.is_error = Some(true);
+                return Ok(ran(result, command, None));
+            }
+            if let Some(code) = marker_code(&inner.retained, &end_marker) {
+                let (raw_output, prior_omitted) = match inner.foreground.take() {
+                    Some(fg) if fg.started => {
+                        let body = match fg.output.rfind(&end_marker) {
+                            Some(pos) => fg.output[..pos].to_owned(),
+                            None => fg.output,
+                        };
+                        (body, fg.omitted_bytes)
+                    }
+                    _ => {
+                        let pos = inner.retained.rfind(&end_marker).expect("marker present");
+                        let body = match inner.retained.rfind(&start_marker) {
+                            Some(start_pos) if start_pos + start_marker.len() <= pos => {
+                                inner.retained[start_pos + start_marker.len()..pos].to_owned()
+                            }
+                            _ => inner.retained[..pos].to_owned(),
+                        };
+                        (body, 0)
+                    }
+                };
+                let (output, omitted) = bound_foreground_output(&raw_output, prior_omitted);
+                let mut text = String::new();
+                if !output.is_empty() {
+                    text.push_str(&output);
+                    if !output.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                text.push_str(&exit_line(&code));
+                if code != "0" && (omitted.is_some() || raw_output.len() > 2_000) {
+                    append_failure_highlights(&mut text, &raw_output);
+                }
+                if let Some(omitted) = omitted {
+                    text.push_str(&format!("\n[Output truncated: {omitted} bytes omitted]"));
+                }
+                let mut result = ToolResult::text(text);
+                result.is_error = (code != "0").then_some(true);
+                return Ok(ran(result, command, code.parse().ok()));
+            }
             let (started, pending) = match inner.foreground.take() {
                 Some(fg) if fg.started => (true, fg.output),
                 _ => (false, String::new()),
@@ -1341,7 +1404,7 @@ impl ShellSession {
             "taskId": task_id,
             "outputPath": output_path.to_string_lossy(),
         })));
-        Ok(result)
+        Ok(ran(result, command, None))
     }
 
     /// Starts an explicit background job and returns its task id at once.
@@ -2410,11 +2473,10 @@ fn pwsh_background(
     out.push_str(&pwsh_single_quote(&shell.to_string_lossy()));
     out.push_str("' -WorkingDirectory (Get-Location -PSProvider FileSystem).Path -ArgumentList '-NoProfile','-Command','");
     out.push_str(
-        "$__lacus_before = $LASTEXITCODE; Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(\"",
+        "$__lacus_before = $LASTEXITCODE; Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''",
     );
     out.push_str(&encoded);
-    out.push_str("\"))); $__lacus_ok = $?; $__lacus_code = $LASTEXITCODE; $__lacus_exit = $(if ($__lacus_code -ne $__lacus_before) { $__lacus_code } elseif (-not $__lacus_ok) { 'failed' } else { 0 }); Add-Content ''",
-    );
+    out.push_str("''))); $__lacus_ok = $?; $__lacus_code = $LASTEXITCODE; $__lacus_exit = $(if ($__lacus_code -ne $__lacus_before) { $__lacus_code } elseif (-not $__lacus_ok) { ''failed'' } else { 0 }); Add-Content ''");
     out.push_str(&pwsh_single_quote(&pwsh_single_quote(
         &result_path.to_string_lossy(),
     )));

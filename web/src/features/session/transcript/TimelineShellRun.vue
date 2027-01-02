@@ -110,10 +110,10 @@ async function copyValue(kind: "command" | "output", value: string, title: strin
   }
 }
 function copyCommand(): void {
-  void copyValue("command", props.command, "shell.commandCopied")
+  void copyValue("command", shown.value(props.command), "shell.commandCopied")
 }
 function copyOutput(): void {
-  void copyValue("output", stripAnsi(props.output), "shell.outputCopied")
+  void copyValue("output", shown.value(stripAnsi(props.output)), "shell.outputCopied")
 }
 async function rerunInTerminal(): Promise<void> {
   const target = sessionId.value
@@ -129,7 +129,7 @@ function askAiToFix(): void {
   const target = sessionId.value
   if (target === undefined || !failed.value) return
   const detail = failureDetail.value
-  const output = stripAnsi(shown.value(props.output)).replace(/\r\n?/g, "\n").split("\n").slice(-ASK_AI_OUTPUT_LINES).join("\n") || t("shell.noOutput")
+  const output = shown.value(stripAnsi(props.output)).replace(/\r\n?/g, "\n").split("\n").slice(-ASK_AI_OUTPUT_LINES).join("\n") || t("shell.noOutput")
   const exitPart = detail === "" ? "" : ` (${detail})`
   ui.requestComposerInsert(target, t("shell.askAiFixPrompt", { command: shown.value(props.command), detail: exitPart, output }))
 }

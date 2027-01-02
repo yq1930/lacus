@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 const EDIT_DOMAIN: &str = "input-queue";
 const EDIT_NAME: &str = "edit";
 const EDIT_KEY: &str = "input-queue/edit";
+const WITHDRAW_STEER_NAME: &str = "withdraw-steer";
+const WITHDRAW_STEER_KEY: &str = "input-queue/withdraw-steer";
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
@@ -27,18 +29,30 @@ struct Edit {
     replacement_id: String,
     replacement: InputMessageData,
 }
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawSteer {
+    input_id: String,
+    replacement_id: String,
+    steer: InputMessageData,
+}
 
 /// What InputQueue writes for an input it decided on.
 enum Decision {
     Apply(String, InputMode),
     Delete(String),
     Replace(Edit, u64),
+    EmitSteer {
+        replacement_id: String,
+        steer: InputMessageData,
+    },
 }
 impl Decision {
     fn input_id(&self) -> &str {
         match self {
             Self::Apply(id, _) | Self::Delete(id) => id,
             Self::Replace(edit, _) => &edit.input_id,
+            Self::EmitSteer { replacement_id, .. } => replacement_id,
         }
     }
 }
@@ -75,10 +89,14 @@ struct QueueState {
     /// `stop/interrupt` ends the wait, since inputs applied before it no
     /// longer start a turn.
     starting: bool,
+    /// Blocks removed by the immediately preceding `input/withdraw`, carried
+    /// only into an adjacent `input-queue/withdraw-steer` in the same batch.
+    last_withdrawn: Option<(String, Vec<InputBlock>)>,
 }
 impl QueueState {
     /// Folds one event; returns the decisions to write now, in order.
     fn step(&mut self, event: &AgentEvent) -> Result<Vec<Decision>> {
+        let prev_withdrawn = self.last_withdrawn.take();
         Ok(match &event.kind {
             EventKind::InputMessage(data) => {
                 if self.entries.iter().any(|entry| entry.id == event.id) {
@@ -141,7 +159,8 @@ impl QueueState {
                     .position(|entry| entry.id == data.input_id && !entry.released)
                 {
                     Some(index) => {
-                        self.entries.remove(index);
+                        let entry = self.entries.remove(index);
+                        self.last_withdrawn = Some((entry.id, entry.blocks));
                         vec![Decision::Delete(data.input_id.clone())]
                     }
                     None => Vec::new(),
@@ -165,6 +184,20 @@ impl QueueState {
                     }
                     None => Vec::new(),
                 }
+            }
+            EventKind::Extension(data) if data.key() == WITHDRAW_STEER_KEY => {
+                let mut req: WithdrawSteer = serde_json::from_value(data.data().clone())
+                    .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
+                if req.steer.blocks.is_empty()
+                    && let Some((withdrawn_id, blocks)) = prev_withdrawn
+                    && withdrawn_id == req.input_id
+                {
+                    req.steer.blocks = blocks;
+                }
+                vec![Decision::EmitSteer {
+                    replacement_id: req.replacement_id,
+                    steer: req.steer,
+                }]
             }
             _ => Vec::new(),
         })
@@ -195,7 +228,7 @@ pub struct InputQueue {
     timeline: Arc<Timeline>,
     /// Answers to input commands, by the command event's sequence, until the
     /// caller collects them.
-    waiters: Mutex<HashMap<u64, oneshot::Sender<Withdrawal>>>,
+    waiters: Mutex<HashMap<u64, oneshot::Sender<(Withdrawal, Option<Arc<AgentEvent>>)>>>,
     /// Ends waits when this generation unloads.
     lifecycle: CancellationToken,
 }
@@ -205,9 +238,11 @@ impl InputQueue {
             queued: state.entries.len(),
         });
     }
-    /// Writes the decisions; returns the sequence of the last `input/deleted`.
-    fn write(&self, decisions: Vec<Decision>) -> Result<Option<u64>> {
+    /// Writes the decisions; returns the sequence of the last `input/deleted`
+    /// and any replacement `input/message` written by a serialized withdraw-steer.
+    fn write(&self, decisions: Vec<Decision>) -> Result<(Option<u64>, Option<Arc<AgentEvent>>)> {
         let mut deleted = None;
+        let mut replacement_event = None;
         for decision in decisions {
             match decision {
                 Decision::Apply(input_id, mode) => {
@@ -238,9 +273,18 @@ impl InputQueue {
                         .append_batch_registered(vec![replacement, result.into()], |_| Ok(()))?;
                     deleted = Some(events[1].sequence);
                 }
+                Decision::EmitSteer {
+                    replacement_id,
+                    steer,
+                } => {
+                    let steer_draft =
+                        EventDraft::new(EventKind::InputMessage(steer)).with_id(replacement_id);
+                    let event = self.timeline.append(steer_draft)?;
+                    replacement_event = Some(event);
+                }
             }
         }
-        Ok(deleted)
+        Ok((deleted, replacement_event))
     }
     /// Replays the same decisions; those the previous generation made but
     /// did not write before it stopped are written now.
@@ -249,6 +293,7 @@ impl InputQueue {
             let mut state = self.state.lock().unwrap();
             let mut decided = Vec::new();
             let mut written = HashSet::new();
+            let mut written_messages = HashSet::new();
             for event in events {
                 match &event.kind {
                     EventKind::InputApplied(data) => {
@@ -257,6 +302,9 @@ impl InputQueue {
                     EventKind::InputDeleted(data) => {
                         written.insert(data.input_id.clone());
                     }
+                    EventKind::InputMessage(_) => {
+                        written_messages.insert(event.id.clone());
+                    }
                     _ => {}
                 }
                 decided.extend(state.step(event)?);
@@ -264,10 +312,17 @@ impl InputQueue {
             self.publish(&state);
             decided
                 .into_iter()
-                .filter(|decision| !written.contains(decision.input_id()))
+                .filter(|decision| match decision {
+                    Decision::EmitSteer { replacement_id, .. } => {
+                        !written_messages.contains(replacement_id)
+                    }
+                    _ => !written.contains(decision.input_id()),
+                })
                 .filter(|decision| match decision {
                     Decision::Apply(id, _) => state.entries.iter().any(|entry| entry.id == *id),
-                    Decision::Delete(_) | Decision::Replace(..) => true,
+                    Decision::Delete(_)
+                    | Decision::Replace(..)
+                    | Decision::EmitSteer { .. } => true,
                 })
                 .collect::<Vec<_>>()
         };
@@ -287,8 +342,8 @@ impl InputQueue {
             }
             _ => None,
         });
-        let deleted = match self.write(decisions) {
-            Ok(deleted) => deleted,
+        let (deleted, replacement_event) = match self.write(decisions) {
+            Ok(outcome) => outcome,
             Err(error) => {
                 if let Some((replacement_id, original_id)) = edit_rollback {
                     let mut state = self.state.lock().unwrap();
@@ -304,21 +359,25 @@ impl InputQueue {
                 return Err(error);
             }
         };
-        if matches!(event.kind, EventKind::InputWithdraw(_)) || event.kind.key() == EDIT_KEY {
+        if matches!(event.kind, EventKind::InputWithdraw(_))
+            || event.kind.key() == EDIT_KEY
+            || event.kind.key() == WITHDRAW_STEER_KEY
+        {
             let answer = match deleted {
                 Some(sequence) => Withdrawal::Deleted { sequence },
                 None => Withdrawal::NotHeld,
             };
             if let Some(waiter) = self.waiters.lock().unwrap().remove(&event.sequence) {
-                let _ = waiter.send(answer);
+                let _ = waiter.send((answer, replacement_event));
             }
         }
         Ok(())
     }
     /// Withdraws an input by its `input_id` and replies with this queue's
-    /// decision for the command. With `steer`, the command and the new Steer
-    /// input are one batch: the withdrawal takes effect only if the old
-    /// input is still held, the new input is written either way.
+    /// decision for the command. With `steer`, the `input/withdraw` and the
+    /// serialized `withdraw-steer` extension are one atomic batch so held-block
+    /// inheritance happens in `QueueState::step` only when the withdrawal
+    /// actually succeeded.
     pub async fn withdraw(
         &self,
         command: InputWithdrawData,
@@ -327,50 +386,62 @@ impl InputQueue {
         command
             .validate_external()
             .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-        let held_blocks = steer.is_some().then(|| {
-            self.state
-                .lock()
-                .unwrap()
-                .entries
-                .iter()
-                .find(|entry| entry.id == command.input_id && !entry.released)
-                .map(|entry| entry.blocks.clone())
-                .unwrap_or_default()
-        });
+        let input_id = command.input_id.clone();
         let mut drafts = vec![EventKind::InputWithdraw(command).into()];
-        if let Some(mut input) = steer {
+        if let Some(input) = steer {
             if input.mode != Some(InputMode::Steer) {
                 return Err(AgentError::InvalidInput(
                     "a replacement input must be Steer".into(),
                 ));
             }
-            // The words go on as Steer with the blocks the held input had.
-            if input.blocks.is_empty() {
-                input.blocks = held_blocks.unwrap_or_default();
-            }
             input
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            drafts.push(EventKind::InputMessage(input).into());
+            let replacement_id = uuid::Uuid::new_v4().to_string();
+            let data = serde_json::to_value(WithdrawSteer {
+                input_id,
+                replacement_id,
+                steer: input,
+            })
+            .map_err(|error| AgentError::fault("InputQueue", error.to_string()))?;
+            let ext = ExtensionEvent::new(EDIT_DOMAIN, WITHDRAW_STEER_NAME, data)
+                .map_err(|error| AgentError::fault("InputQueue", error))?;
+            drafts.push(EventKind::Extension(ext).into());
         }
-        let (sender, receiver) = oneshot::channel();
-        let mut registered = None;
-        let mut events = match self.timeline.append_batch_registered(drafts, |events| {
-            let sequence = events[0].sequence;
-            self.waiters.lock().unwrap().insert(sequence, sender);
-            registered = Some(sequence);
+        let has_steer = drafts.len() > 1;
+        let (w_tx, w_rx) = oneshot::channel();
+        let (s_tx, s_rx) = if has_steer {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let mut registered: Vec<u64> = Vec::new();
+        let events = match self.timeline.append_batch_registered(drafts, |events| {
+            let mut waiters = self.waiters.lock().unwrap();
+            waiters.insert(events[0].sequence, w_tx);
+            registered.push(events[0].sequence);
+            if let Some(tx) = s_tx {
+                waiters.insert(events[1].sequence, tx);
+                registered.push(events[1].sequence);
+            }
             Ok(())
         }) {
             Ok(events) => events,
             Err(error) => {
-                if let Some(sequence) = registered {
-                    self.waiters.lock().unwrap().remove(&sequence);
+                let mut waiters = self.waiters.lock().unwrap();
+                for seq in registered {
+                    waiters.remove(&seq);
                 }
                 return Err(error);
             }
         };
-        let replacement = (events.len() > 1).then(|| events.remove(1));
-        let answer = self.wait_for_answer(events[0].sequence, receiver).await?;
+        let (answer, _) = self.wait_for_answer(events[0].sequence, w_rx).await?;
+        let replacement = if let Some(rx) = s_rx {
+            self.wait_for_answer(events[1].sequence, rx).await?.1
+        } else {
+            None
+        };
         Ok((answer, replacement))
     }
 
@@ -409,15 +480,15 @@ impl InputQueue {
                     return Err(error);
                 }
             };
-        let outcome = self.wait_for_answer(event.sequence, receiver).await?;
+        let (outcome, _) = self.wait_for_answer(event.sequence, receiver).await?;
         Ok((outcome, replacement_id))
     }
 
     async fn wait_for_answer(
         &self,
         sequence: u64,
-        receiver: oneshot::Receiver<Withdrawal>,
-    ) -> Result<Withdrawal> {
+        receiver: oneshot::Receiver<(Withdrawal, Option<Arc<AgentEvent>>)>,
+    ) -> Result<(Withdrawal, Option<Arc<AgentEvent>>)> {
         struct Cleanup<'a> {
             queue: &'a InputQueue,
             sequence: u64,
@@ -486,6 +557,7 @@ impl DynPlugin for InputQueuePlugin {
                         "input/consumed",
                         "input/withdraw",
                         EDIT_KEY,
+                        WITHDRAW_STEER_KEY,
                         "turn/start",
                         "turn/end",
                         "stop/interrupt",
@@ -503,6 +575,7 @@ impl DynPlugin for InputQueuePlugin {
                                     "input/consumed",
                                     "input/withdraw",
                                     EDIT_KEY,
+                                    WITHDRAW_STEER_KEY,
                                     "input/applied",
                                     "input/deleted",
                                     "turn/start",

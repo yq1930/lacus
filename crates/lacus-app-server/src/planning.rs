@@ -444,6 +444,8 @@ struct Planning {
     waiters: Mutex<Waiters>,
     /// Serializes entering and leaving plan mode, which read before they write.
     transitions: tokio::sync::Mutex<()>,
+    /// Serializes `todo_write` read-modify-write patches so parallel calls cannot lose updates.
+    todo_lock: tokio::sync::Mutex<()>,
 }
 
 /// Removes this call's waiter when `exit()` is dropped before a decision.
@@ -722,6 +724,7 @@ impl Planning {
             Ok(parsed) => parsed,
             Err(reason) => return ToolResult::error(reason),
         };
+        let _todo_guard = self.todo_lock.lock().await;
         let todos = match mode {
             TodoWriteMode::Replace => incoming
                 .into_iter()
@@ -743,18 +746,29 @@ impl Planning {
                     }
                 };
                 for patch in incoming {
-                    let matched = if let Some(ref patch_id) = patch.id {
+                    let matched_idx = if let Some(ref patch_id) = patch.id {
                         existing
-                            .iter_mut()
-                            .find(|item| item.id.as_deref() == Some(patch_id.as_str()))
+                            .iter()
+                            .position(|item| item.id.as_deref() == Some(patch_id.as_str()))
+                            .or_else(|| {
+                                patch.content.as_deref().and_then(|patch_content| {
+                                    existing.iter().position(|item| {
+                                        item.id.is_none() && item.content == patch_content
+                                    })
+                                })
+                            })
                     } else if let Some(ref patch_content) = patch.content {
                         existing
-                            .iter_mut()
-                            .find(|item| item.content == *patch_content)
+                            .iter()
+                            .position(|item| item.content == *patch_content)
                     } else {
                         None
                     };
-                    if let Some(target) = matched {
+                    if let Some(idx) = matched_idx {
+                        let target = &mut existing[idx];
+                        if target.id.is_none() && patch.id.is_some() {
+                            target.id = patch.id;
+                        }
                         if let Some(content) = patch.content {
                             target.content = content;
                         }
@@ -1155,6 +1169,7 @@ impl DynPlugin for PlanningPlugin {
                 tree: ctx.require_at(&self.tree)?,
                 waiters: Mutex::default(),
                 transitions: tokio::sync::Mutex::new(()),
+                todo_lock: tokio::sync::Mutex::new(()),
             });
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;

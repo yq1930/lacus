@@ -24,9 +24,37 @@ const SAFE_VARIABLES: [&str; 12] = [
 
 /// Programs that run the rest of their words as a command, as a deny rule
 /// reads them.
-const WRAPPERS: [&str; 18] = [
-    "bash", "builtin", "command", "dash", "doas", "env", "eval", "exec", "ksh", "nice", "nohup",
-    "sh", "stdbuf", "sudo", "time", "timeout", "xargs", "zsh",
+const WRAPPERS: [&str; 30] = [
+    "arch",
+    "bash",
+    "builtin",
+    "caffeinate",
+    "chrt",
+    "command",
+    "dash",
+    "doas",
+    "env",
+    "eval",
+    "exec",
+    "flock",
+    "ionice",
+    "ksh",
+    "nice",
+    "nohup",
+    "runuser",
+    "script",
+    "setsid",
+    "sh",
+    "stdbuf",
+    "su",
+    "sudo",
+    "taskset",
+    "time",
+    "timeout",
+    "unbuffer",
+    "watch",
+    "xargs",
+    "zsh",
 ];
 
 /// `words` with the wrappers an allow rule sees through taken off its front,
@@ -55,7 +83,7 @@ pub fn deny_candidates(words: &[&str]) -> Vec<Vec<String>> {
     candidates.push(words.iter().map(|word| (*word).to_owned()).collect());
     let unquoted: Vec<String> = words
         .iter()
-        .map(|word| word.replace(['\'', '"', '\\'], ""))
+        .map(|word| unquote_deny_word(word))
         .filter(|word| !word.is_empty())
         .collect();
     candidates.push(unquoted.clone());
@@ -225,6 +253,145 @@ fn named(words: &[String]) -> Vec<String> {
         named.extend(rest.iter().cloned());
     }
     named
+}
+
+/// Unquotes one shell word for deny-rule matching, decoding ANSI-C `$'...'`
+/// escapes (including `\xHH`, `\uHHHH`, `\UHHHHHHHH`, and octal sequences) in
+/// addition to stripping `'`, `"`, and `\`.
+fn unquote_deny_word(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'\\' => {
+                            out.push('\\');
+                            i += 1;
+                        }
+                        b'\'' => {
+                            out.push('\'');
+                            i += 1;
+                        }
+                        b'"' => {
+                            out.push('"');
+                            i += 1;
+                        }
+                        b'n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            out.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            out.push('\t');
+                            i += 1;
+                        }
+                        b'a' => {
+                            out.push('\x07');
+                            i += 1;
+                        }
+                        b'b' => {
+                            out.push('\x08');
+                            i += 1;
+                        }
+                        b'e' | b'E' => {
+                            out.push('\x1b');
+                            i += 1;
+                        }
+                        b'f' => {
+                            out.push('\x0c');
+                            i += 1;
+                        }
+                        b'v' => {
+                            out.push('\x0b');
+                            i += 1;
+                        }
+                        b'x' => {
+                            i += 1;
+                            let start = i;
+                            let mut val = 0u32;
+                            while i < bytes.len() && i - start < 2 {
+                                let Some(d) = (bytes[i] as char).to_digit(16) else {
+                                    break;
+                                };
+                                val = val * 16 + d;
+                                i += 1;
+                            }
+                            if i > start
+                                && let Some(ch) = char::from_u32(val)
+                            {
+                                out.push(ch);
+                            }
+                        }
+                        b'u' | b'U' => {
+                            let max_digits = if bytes[i] == b'u' { 4 } else { 8 };
+                            i += 1;
+                            let start = i;
+                            let mut val = 0u32;
+                            while i < bytes.len() && i - start < max_digits {
+                                let Some(d) = (bytes[i] as char).to_digit(16) else {
+                                    break;
+                                };
+                                val = val * 16 + d;
+                                i += 1;
+                            }
+                            if i > start
+                                && let Some(ch) = char::from_u32(val)
+                            {
+                                out.push(ch);
+                            }
+                        }
+                        b'0'..=b'7' => {
+                            let start = i;
+                            let mut val = 0u32;
+                            while i < bytes.len()
+                                && i - start < 3
+                                && (b'0'..=b'7').contains(&bytes[i])
+                            {
+                                val = val * 8 + u32::from(bytes[i] - b'0');
+                                i += 1;
+                            }
+                            if let Some(ch) = char::from_u32(val & 0xff) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => {
+                            if let Some(ch) = word[i..].chars().next() {
+                                out.push(ch);
+                                i += ch.len_utf8();
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                } else if let Some(ch) = word[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'\'' {
+                i += 1;
+            }
+            continue;
+        }
+        let Some(ch) = word[i..].chars().next() else {
+            break;
+        };
+        if !matches!(ch, '\'' | '"' | '\\') {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Whether `word` is a shell variable assignment: `NAME=value` with a valid

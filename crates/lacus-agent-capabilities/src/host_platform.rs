@@ -1187,6 +1187,9 @@ mod unix {
     }
 
     pub(super) fn executable(path: &Path) -> bool {
+        if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
         let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;
         };
@@ -2021,7 +2024,7 @@ impl PtyProcessTree {
                     probe == -1
                         && matches!(
                             io::Error::last_os_error().raw_os_error(),
-                            Some(libc::ESRCH | libc::EPERM)
+                            Some(libc::ESRCH)
                         )
                 };
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);

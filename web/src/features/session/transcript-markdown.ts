@@ -6,7 +6,36 @@ import { chapterOf } from "./transcript/work"
 /** The words the export writes around the transcript, in the reader's language. */
 export type ExportLabels = { user: string; assistant: string; tool: string; error: string; findings: FindingLabels; thinking?: string; auditGate?: string; auditCritic?: string }
 export type TranscriptFormat = "markdown" | "dialogue" | "json"
-export type TranscriptMarkdownOptions = { includeTools?: boolean; includeThinking?: boolean; includeTimestamps?: boolean; format?: TranscriptFormat }
+export type TranscriptMarkdownOptions = { includeTools?: boolean; includeThinking?: boolean; includeTimestamps?: boolean; format?: TranscriptFormat; mask?: (text: string) => string }
+
+function maskStringWithKey(key: string | undefined, value: string, clean: (text: string) => string): string {
+  const direct = clean(value)
+  if (direct !== value || key === undefined || value === "" || /[\r\n"]/.test(value)) return direct
+  const prefix = `${key}="`
+  const probe = `${prefix}${value}"`
+  const masked = clean(probe)
+  if (masked !== probe && masked.startsWith(prefix) && masked.endsWith('"')) {
+    return masked.slice(prefix.length, -1)
+  }
+  return direct
+}
+
+function maskValue(value: unknown, clean: (text: string) => string, seen = new WeakSet<object>(), key?: string): unknown {
+  if (typeof value === "string") return maskStringWithKey(key, value, clean)
+  if (value === null || typeof value !== "object") return value
+  if (seen.has(value)) return "[Circular]"
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) return value.map((item) => maskValue(item, clean, seen))
+    const out: Record<string, unknown> = {}
+    for (const [entryKey, item] of Object.entries(value as Record<string, unknown>)) {
+      out[entryKey] = maskValue(item, clean, seen, entryKey)
+    }
+    return out
+  } finally {
+    seen.delete(value)
+  }
+}
 
 type ExportEntry =
   | { role: "user"; text: string; at?: number }
@@ -21,23 +50,25 @@ function collectEntries(rows: readonly TimelineRow[], labels: ExportLabels, opti
   const includeTools = !dialogueOnly && options.includeTools !== false
   const includeThinking = !dialogueOnly && options.includeThinking === true
   const includeTimestamps = options.includeTimestamps === true
+  const clean = options.mask ?? ((s: string) => s)
   const entries: ExportEntry[] = []
   let clock: number | undefined
   for (const row of rows) {
     if (row.kind === "user") {
       clock = row.at
-      entries.push({ role: "user", text: row.text.trim(), ...(includeTimestamps ? { at: row.at } : {}) })
+      entries.push({ role: "user", text: clean(row.text.trim()), ...(includeTimestamps ? { at: row.at } : {}) })
     } else if (row.kind === "assistant" && withoutChoices(row.text).trim() !== "") {
-      entries.push({ role: "assistant", text: withFindingsListed(withoutChoices(row.text), labels.findings).trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+      entries.push({ role: "assistant", text: clean(withFindingsListed(withoutChoices(row.text), labels.findings).trim()), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
     } else if (includeThinking && row.kind === "thinking" && row.text.trim() !== "") {
       if (row.startedAt !== undefined) clock = row.startedAt
-      entries.push({ role: "thinking", text: row.text.trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+      entries.push({ role: "thinking", text: clean(row.text.trim()), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
     } else if (includeTools && row.kind === "tool" && chapterOf(row) !== undefined) {
       const chapter = chapterOf(row)!
-      entries.push({ role: "chapter", text: chapter.title, ...(chapter.summary === undefined ? {} : { summary: chapter.summary }) })
+      entries.push({ role: "chapter", text: clean(chapter.title), ...(chapter.summary === undefined ? {} : { summary: clean(chapter.summary) }) })
     } else if (includeTools && row.kind === "tool") {
       if (row.startedAt !== undefined) clock = row.startedAt
-      entries.push({ role: "tool", name: row.name, input: row.input, text: brief(row.input), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+      const maskedInput = options.mask === undefined ? row.input : maskValue(row.input, clean) as Record<string, unknown>
+      entries.push({ role: "tool", name: row.name, input: maskedInput, text: clean(brief(maskedInput)), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
     } else if (includeTools && row.kind === "intelligence-audit") {
       const title = row.stage === "verification-gate"
         ? (labels.auditGate ?? "Pre-completion verification gate")
@@ -48,12 +79,12 @@ function collectEntries(rows: readonly TimelineRow[], labels: ExportLabels, opti
         role: "audit",
         stage: row.stage,
         title,
-        items: row.items,
-        text: row.body.trim(),
+        items: row.items.map((item) => clean(item)),
+        text: clean(row.body.trim()),
         ...(includeTimestamps && clock !== undefined ? { at: clock } : {}),
       })
     } else if (includeTools && row.kind === "error") {
-      entries.push({ role: "error", text: row.text.trim(), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
+      entries.push({ role: "error", text: clean(row.text.trim()), ...(includeTimestamps && clock !== undefined ? { at: clock } : {}) })
     }
   }
   return entries
@@ -139,10 +170,11 @@ function jsonText(rows: readonly TimelineRow[], labels: ExportLabels, options: T
  * thinking and timestamps are independent options.
  */
 export function transcriptMarkdown(title: string, rows: readonly TimelineRow[], labels: ExportLabels, options: TranscriptMarkdownOptions = {}): string {
+  const safeTitle = options.mask ? options.mask(title) : title
   const format = options.format ?? "markdown"
-  if (format === "dialogue") return dialogueText(title, rows, labels, options)
+  if (format === "dialogue") return dialogueText(safeTitle, rows, labels, options)
   if (format === "json") return jsonText(rows, labels, options)
-  return markdownText(title, rows, labels, options)
+  return markdownText(safeTitle, rows, labels, options)
 }
 
 /** How many entries the export writes, for the telemetry bar. */

@@ -459,11 +459,16 @@ impl Paths {
             "tee" | "touch" | "mkdir" | "truncate" => self
                 .writes_protected(dir, operands)
                 .then_some(CONFIGURATION),
-            "sed" | "perl"
+            "sed" if sed_has_in_place(args) => {
+                let targets = inplace_script_targets(program, args);
+                self.writes_protected(dir, &targets)
+                    .then_some(CONFIGURATION)
+            }
+            "perl"
                 if args
                     .iter()
                     .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
-                    || (program == "perl" && short_flag(args, 'i')) =>
+                    || short_flag(args, 'i') =>
             {
                 let targets = inplace_script_targets(program, args);
                 self.writes_protected(dir, &targets)
@@ -2083,27 +2088,26 @@ fn command(words: &[String]) -> (&[String], bool) {
         if assignment(first)
             || matches!(
                 name,
-                "{" | "}"
-                    | "!"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "elif"
-                    | "do"
-                    | "while"
-                    | "until"
-                    | "time"
-                    | "nohup"
-                    | "command"
-                    | "builtin"
-                    | "exec"
-                    | "caffeinate"
+                "{" | "}" | "!" | "if" | "then" | "else" | "elif" | "do" | "while" | "until"
             )
         {
             rest = tail;
             continue;
         }
-        if !matches!(name, "env" | "nice" | "timeout" | "xargs" | "stdbuf") {
+        if !matches!(
+            name,
+            "env"
+                | "nice"
+                | "timeout"
+                | "xargs"
+                | "stdbuf"
+                | "time"
+                | "nohup"
+                | "command"
+                | "builtin"
+                | "exec"
+                | "caffeinate"
+        ) {
             break;
         }
         // Leave `env` with `-C`/`--chdir` or `-S`/`--split-string` intact so
@@ -2111,25 +2115,45 @@ fn command(words: &[String]) -> (&[String], bool) {
         if name == "env" && env_has_chdir_or_split(tail) {
             break;
         }
+        // `command -v` / `command -V` (including `-pv`/`-pV`) only query PATH
+        // without executing their operands.
+        if name == "command"
+            && tail
+                .iter()
+                .take_while(|opt| *opt != "--" && opt.starts_with('-'))
+                .any(|opt| !opt.starts_with("--") && opt[1..].contains(['v', 'V']))
+        {
+            break;
+        }
         xargs |= name == "xargs";
         rest = tail;
         while let Some((option, tail)) = rest.split_first() {
-            if !option.starts_with('-') && !assignment(option) {
+            if option == "--" {
+                rest = tail;
+                break;
+            }
+            let allow_assignment = name == "env";
+            if !option.starts_with('-') && (!allow_assignment || !assignment(option)) {
                 break;
             }
             rest = tail;
             let takes_value = matches!(
-                option.as_str(),
-                "-n" | "-I" | "-P" | "-L" | "-s" | "-d" | "-u" | "-k" | "-E" | "-a"
-            ) || matches!(
                 (name, option.as_str()),
                 (
                     "env",
                     "-C" | "-S" | "-u" | "--chdir" | "--unset" | "--split-string"
-                ) | (
-                    "stdbuf",
-                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
-                ) | ("timeout", "-k" | "-s" | "--kill-after" | "--signal")
+                ) | ("nice", "-n" | "--adjustment")
+                    | (
+                        "stdbuf",
+                        "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                    )
+                    | ("timeout", "-k" | "-s" | "--kill-after" | "--signal")
+                    | (
+                        "xargs",
+                        "-n" | "-I" | "-P" | "-L" | "-s" | "-d" | "-E" | "-a" | "-J" | "-R" | "-S"
+                    )
+                    | ("exec", "-a")
+                    | ("caffeinate", "-t" | "-w")
             );
             if takes_value {
                 rest = rest.get(1..).unwrap_or_default();
@@ -2140,6 +2164,49 @@ fn command(words: &[String]) -> (&[String], bool) {
         }
     }
     (rest, xargs)
+}
+
+/// Whether `sed` args enable in-place editing (`-i`, `--in-place`, or a short
+/// option cluster containing `i` before `-e`/`-f` argument consumption).
+fn sed_has_in_place(args: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--in-place" || arg.starts_with("--in-place=") {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if matches!(arg.as_str(), "--expression" | "--file") {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if let Some(cluster) = arg.strip_prefix('-')
+            && !cluster.is_empty()
+        {
+            let mut chars = cluster.chars();
+            let mut skip_next = false;
+            while let Some(ch) = chars.next() {
+                if ch == 'i' {
+                    return true;
+                }
+                if ch == 'e' || ch == 'f' {
+                    if chars.as_str().is_empty() {
+                        skip_next = true;
+                    }
+                    break;
+                }
+            }
+            index += if skip_next { 2 } else { 1 };
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn env_has_chdir_or_split(args: &[String]) -> bool {
@@ -2334,23 +2401,23 @@ fn inline_script<'a>(shell: &str, args: &'a [String]) -> Option<&'a str> {
             continue;
         }
         if let Some(cluster) = arg.strip_prefix('-') {
-            let mut takes_optarg = false;
+            let mut optargs = 0usize;
             for ch in cluster.chars() {
                 if ch == 'c' {
                     saw_c = true;
                 } else if ch == 'o' || ch == 'O' {
-                    takes_optarg = true;
+                    optargs += 1;
                 }
             }
-            i += if takes_optarg { 2 } else { 1 };
+            i += 1 + optargs;
             continue;
         }
         if let Some(cluster) = arg.strip_prefix('+') {
             if cluster.is_empty() {
                 break;
             }
-            let takes_optarg = cluster.contains('o') || cluster.contains('O');
-            i += if takes_optarg { 2 } else { 1 };
+            let optargs = cluster.chars().filter(|&ch| ch == 'o' || ch == 'O').count();
+            i += 1 + optargs;
             continue;
         }
         break;
@@ -2391,12 +2458,16 @@ fn git(args: &[String]) -> Option<&'static str> {
                     || arg.starts_with(':')
             })
             .then_some(FORCE_PUSH),
-        "config" => (args
+        "config" => (args.iter().any(|arg| {
+            arg == "--global"
+                || arg == "--system"
+                || arg == "-f"
+                || arg == "--file"
+                || arg.starts_with("--file=")
+                || (arg.starts_with("-f") && arg.len() > 2 && !arg.starts_with("--"))
+        }) && !args
             .iter()
-            .any(|arg| arg == "--global" || arg == "--system")
-            && !args
-                .iter()
-                .any(|arg| arg.starts_with("--get") || arg == "--list" || arg == "-l"))
+            .any(|arg| arg.starts_with("--get") || arg == "--list" || arg == "-l"))
         .then_some(CONFIGURATION),
         _ => None,
     }

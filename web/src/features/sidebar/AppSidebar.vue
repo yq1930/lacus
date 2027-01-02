@@ -270,10 +270,6 @@ async function locateActive(): Promise<void> {
 
 const query = computed(() => search.value.trim())
 const fuzzyHit = (value: string | undefined): boolean => query.value === "" || (value !== undefined && fuzzyMatch(query.value, value) !== null)
-const filterMatchCount = computed(() => {
-  if (query.value === "") return 0
-  return sessions.listed.filter((session) => focusMatches(session) && sessionMatchesQuery(session, query.value)).length
-})
 /** Pinned Sessions head the sidebar instead of sitting in their workspace. */
 const pinned = computed(() => ui.pinnedSessions
   .map((sessionId) => sessions.byId.get(sessionId))
@@ -316,6 +312,19 @@ const flat = computed(() => {
   if (ui.sidebarGroupBy === "date") return groupByDate(all, ui.sidebarSortBy, new Date(nowMs.value)).map((group) => ({ key: group.key, label: t(group.label), sessions: group.sessions }))
   if (ui.sidebarGroupBy === "state") return groupByState(all, ui.sidebarSortBy, stateOf).map((group) => ({ key: group.key, label: t(group.label), sessions: group.sessions }))
   return [{ key: "all", label: undefined, sessions: sortSessions(all, ui.sidebarSortBy) }]
+})
+const filterMatchCount = computed(() => {
+  if (query.value === "") return 0
+  const ids = new Set<string>()
+  for (const session of pinned.value) ids.add(session.sessionId)
+  for (const group of custom.value) {
+    for (const session of group.sessions) ids.add(session.sessionId)
+  }
+  const rest = ui.sidebarGroupBy === "project" ? visible.value : flat.value
+  for (const group of rest) {
+    for (const session of group.sessions) ids.add(session.sessionId)
+  }
+  return ids.size
 })
 
 type Drop = { cwd: string; side: "before" | "after" }

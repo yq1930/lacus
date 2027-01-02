@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Maximize2, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -482,6 +482,110 @@ function showFile(id: number): void {
   pasteIme.composing.value = false
   const dialog = pasteDialog.value
   if (dialog !== undefined && dialog.open !== true) dialog.showModal()
+}
+
+const expandDialog = ref<HTMLDialogElement>()
+const expandField = ref<HTMLTextAreaElement>()
+const expandDialogId = useId()
+const expandIme = useDialogImeGuard()
+const expandMono = ref(false)
+const draftLineCount = computed(() => text.value === "" ? 0 : text.value.split("\n").length)
+const showExpandButton = computed(() => draftLineCount.value >= 4 || text.value.length >= 240)
+
+function openExpandedEditor(): void {
+  const dialog = expandDialog.value
+  if (dialog === undefined) return
+  expandIme.composing.value = false
+  const start = field.value?.selectionStart ?? text.value.length
+  const end = field.value?.selectionEnd ?? text.value.length
+  if (dialog.open !== true) dialog.showModal()
+  void nextTick(() => {
+    const editor = expandField.value
+    if (editor === undefined) return
+    editor.focus()
+    editor.setSelectionRange(start, end)
+  })
+}
+
+function closeExpandedEditor(restoreFocus = true): void {
+  const dialog = expandDialog.value
+  const start = expandField.value?.selectionStart ?? text.value.length
+  const end = expandField.value?.selectionEnd ?? text.value.length
+  expandIme.composing.value = false
+  if (dialog?.open === true) dialog.close()
+  if (restoreFocus && composerActive) {
+    void nextTick(() => {
+      resize()
+      const element = field.value
+      if (element === undefined) return
+      element.focus()
+      element.setSelectionRange(start, end)
+    })
+  }
+}
+
+function onExpandBackdrop(event: MouseEvent): void {
+  const element = expandDialog.value
+  if (element === undefined || event.target !== element) return
+  const box = element.getBoundingClientRect()
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeExpandedEditor()
+}
+
+function onExpandKeydown(event: KeyboardEvent): void {
+  if (expandIme.active(event)) return
+  if (event.key === "Enter" && (mac ? event.metaKey : event.ctrlKey) && !event.altKey && !event.shiftKey) {
+    event.preventDefault()
+    if (!canSend.value) return
+    closeExpandedEditor(false)
+    void submit()
+  }
+}
+
+async function enterShellMode(): Promise<void> {
+  if (props.shell === undefined) return
+  if (!text.value.startsWith("!")) {
+    text.value = text.value === "" ? "! " : `! ${text.value}`
+  }
+  await nextTick()
+  resize()
+  const element = field.value
+  if (element !== undefined) {
+    element.focus()
+    element.setSelectionRange(text.value.length, text.value.length)
+  }
+}
+
+async function setShellMode(mode: ShellMode): Promise<void> {
+  if (shellCommand.value === undefined) return
+  const currentPrefix = text.value.startsWith("!!") ? "!!" : "!"
+  const nextPrefix = mode === "private" ? "!!" : "!"
+  if (currentPrefix === nextPrefix) return
+  const rest = text.value.slice(currentPrefix.length)
+  // Avoid turning `!!!cmd` into `!!cmd` (still private) when switching to record mode.
+  const effectivePrefix = mode === "record" && rest.startsWith("!") ? "! " : nextPrefix
+  const delta = effectivePrefix.length - currentPrefix.length
+  const start = Math.max(effectivePrefix.length, (field.value?.selectionStart ?? text.value.length) + delta)
+  const end = Math.max(effectivePrefix.length, (field.value?.selectionEnd ?? text.value.length) + delta)
+  text.value = `${effectivePrefix}${rest}`
+  await nextTick()
+  resize()
+  const element = field.value
+  if (element !== undefined) {
+    element.focus()
+    element.setSelectionRange(start, end)
+  }
+}
+
+async function exitShellMode(): Promise<void> {
+  if (shellCommand.value === undefined) return
+  text.value = text.value.replace(/^!+[ \t]?/, "")
+  await nextTick()
+  resize()
+  const element = field.value
+  if (element !== undefined) {
+    element.focus()
+    element.setSelectionRange(text.value.length, text.value.length)
+  }
 }
 
 function closePaste(): void {
@@ -1016,6 +1120,7 @@ watch(() => props.draftKey, () => {
   imagePreview.value?.close()
   previewId.value = undefined
   closePaste()
+  closeExpandedEditor(false)
   void nextTick(resize)
 })
 // The draft also changes from outside the field: a send, a failed send, a stop that returns queued messages.
@@ -1333,6 +1438,7 @@ onDeactivated(() => {
   if (historySearchOpen.value) closeHistorySearch(true, false)
   if (typeof document !== "undefined") document.removeEventListener("pointerdown", onHistoryOutsidePointer, true)
   if (pasteDialog.value?.open === true) closePaste()
+  if (expandDialog.value?.open === true) closeExpandedEditor(false)
   clearTimeout(pasteCopiedTimer)
   if (usageDetails.value) usageDetails.value.open = false
   usageOpen.value = false
@@ -1348,6 +1454,7 @@ onBeforeUnmount(() => {
   dismissModeToast()
   cancelResizeFrame()
   closePaste()
+  closeExpandedEditor(false)
   clearTimeout(pasteCopiedTimer)
   if (usageDetails.value) usageDetails.value.open = false
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onUsageResize)
@@ -1981,6 +2088,13 @@ function onKeydown(event: KeyboardEvent): void {
     }
     return
   }
+  if (event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "g") {
+    event.preventDefault()
+    if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
+    event.stopPropagation()
+    openExpandedEditor()
+    return
+  }
   if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
   if (historySearchOpen.value) {
     onHistorySearchKeydown(event)
@@ -2429,7 +2543,16 @@ defineExpose({
           <span class="cc-choice-hint"><kbd class="ui-kbd">Esc</kbd>{{ t("composer.keyClose") }}</span>
         </div>
       </div>
-      <p v-if="shellCommand" class="composer-shell-hint"><span class="ui-badge" data-tone="info"><SquareTerminal :size="13" aria-hidden="true" />{{ t(shellCommand.mode === "private" ? "composer.shellPrivate" : "composer.shellRecord") }}</span></p>
+      <div v-if="shellCommand" class="composer-shell-hint composer-shell-bar">
+        <span class="ui-badge" data-tone="info"><SquareTerminal :size="13" aria-hidden="true" />{{ t(shellCommand.mode === "private" ? "composer.shellPrivate" : "composer.shellRecord") }}</span>
+        <div class="composer-shell-controls">
+          <div class="ui-segmented composer-shell-switch" role="group" :aria-label="t('composer.shellModeEntry')">
+            <button type="button" :aria-pressed="shellCommand.mode === 'record'" @mousedown.prevent @click="setShellMode('record')">{{ t("composer.shellModeShare") }}</button>
+            <button type="button" :aria-pressed="shellCommand.mode === 'private'" @mousedown.prevent @click="setShellMode('private')">{{ t("composer.shellModeLocal") }}</button>
+          </div>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.shellModeExit')" v-tooltip="t('composer.shellModeExit')" @mousedown.prevent @click="exitShellMode"><X aria-hidden="true" /></button>
+        </div>
+      </div>
       <p v-else-if="tokenTarget !== undefined" class="composer-shell-hint"><span class="ui-badge" data-tone="info" :title="t('budget.hint')"><Gauge :size="13" aria-hidden="true" />{{ t("budget.composerHint", { target: formatTokens(tokenTarget) }) }}</span></p>
       <div class="composer-input-row">
         <div class="composer-field">
@@ -2470,12 +2593,13 @@ defineExpose({
       <div class="composer-controls" role="toolbar" :aria-label="t('composer.controls')">
         <div class="composer-controls-start">
           <input v-if="attachments" ref="upload" type="file" class="sr-only" tabindex="-1" :aria-label="t('composer.attachFiles')" :accept="FILE_ACCEPT" multiple @change="chooseFiles" />
-          <RowActionMenu v-if="attachments || searchFiles" :label="t('composer.add')" :icon="Plus">
+          <RowActionMenu v-if="attachments || searchFiles || shell !== undefined" :label="t('composer.add')" :icon="Plus">
             <template #trigger="{ open, expanded }">
               <button type="button" class="ui-icon-button composer-add" data-variant="ghost" data-size="md" :aria-label="t('composer.add')" aria-haspopup="dialog" :aria-expanded="expanded" v-tooltip="t('composer.add')" @click.stop="open($event.currentTarget as HTMLElement)"><Plus aria-hidden="true" /></button>
             </template>
             <button v-if="attachments" type="button" class="ui-menu-item" :disabled="sending || !!draft.reading" @click="upload?.click()"><Paperclip aria-hidden="true" />{{ t("composer.attachFiles") }}</button>
             <button v-if="searchFiles" type="button" class="ui-menu-item" @click="fileDialog?.open()"><FileSearch aria-hidden="true" />{{ t("composer.workspaceFiles") }}</button>
+            <button v-if="shell !== undefined" type="button" class="ui-menu-item" @click="enterShellMode"><SquareTerminal aria-hidden="true" /><span>{{ t("composer.shellModeEntry") }}</span><kbd class="ui-kbd ui-menu-meta">!</kbd></button>
             <hr class="ui-menu-separator">
             <button type="button" class="ui-menu-item" @click="openSlashCommands"><SquareSlash aria-hidden="true" /><span>{{ t("composer.slashCommands") }}</span><kbd class="ui-kbd ui-menu-meta">/</kbd></button>
             <button type="button" class="ui-menu-item" @click="ui.shortcutsOpen = true"><Keyboard aria-hidden="true" /><span>{{ t("composer.keyboardShortcuts") }}</span><kbd class="ui-kbd ui-menu-meta">{{ shortcutsKey }}</kbd></button>
@@ -2486,6 +2610,9 @@ defineExpose({
           </button>
         </div>
         <div class="composer-controls-end">
+          <button v-if="showExpandButton" type="button" class="ui-icon-button composer-expand-trigger" data-variant="ghost" data-size="sm" :aria-label="t('composer.expandDraft')" v-tooltip="{ text: t('composer.expandDraft'), keys: 'Ctrl+G' }" @click="openExpandedEditor">
+            <Maximize2 aria-hidden="true" />
+          </button>
           <button v-if="canClearDraft" type="button" class="ui-icon-button composer-clear-draft" data-variant="ghost" data-size="sm" :disabled="sending || draft.reading > 0" :aria-label="t('composer.clearDraft')" v-tooltip="t('composer.clearDraft')" @click="clearDraftWithUndo">
             <Eraser aria-hidden="true" />
           </button>
@@ -2543,6 +2670,36 @@ defineExpose({
       <button type="button" class="ui-button" data-variant="secondary" @click="closePaste">{{ t("common.close") }}</button>
       <button v-if="previewPaste && pasteMode === 'edit'" type="button" class="ui-button" data-variant="primary" :disabled="pasteDraft.trim() === ''" @click="savePasteEdit(previewPaste)">{{ t("common.save") }}</button>
       <button v-else-if="previewPaste" type="button" class="ui-button" data-variant="primary" @click="expandPaste(previewPaste)">{{ t("composer.expandPaste") }}</button>
+    </footer>
+  </dialog>
+  <dialog ref="expandDialog" class="ui-dialog composer-expand-dialog" data-size="lg" :aria-labelledby="expandDialogId" @cancel="expandIme.cancel($event, () => closeExpandedEditor())" @compositionstart="expandIme.onCompositionStart" @compositionend="expandIme.onCompositionEnd" @click="onExpandBackdrop" @keydown="onExpandKeydown" @keydown.esc.stop>
+    <header class="ui-dialog-header">
+      <div>
+        <h2 :id="expandDialogId" class="ui-dialog-title">{{ t("composer.expandedEditorTitle") }}</h2>
+        <p class="ui-dialog-description">{{ t("composer.expandedEditorStats", { lines: draftLineCount, chars: text.length }) }}<template v-if="draftTokens > 0"> · {{ draftTokensText }}</template></p>
+      </div>
+      <div class="composer-expand-header-actions">
+        <button type="button" class="ui-chip" :aria-pressed="expandMono" @mousedown.prevent @click="expandMono = !expandMono">{{ t("composer.expandedEditorMono") }}</button>
+        <button type="button" class="ui-icon-button ui-dialog-close" data-variant="ghost" data-size="sm" :aria-label="t('composer.expandedEditorCollapse')" @click="closeExpandedEditor()"><X aria-hidden="true" /></button>
+      </div>
+    </header>
+    <div class="composer-expand-body">
+      <textarea
+        ref="expandField"
+        v-model="text"
+        class="ui-field composer-expand-input"
+        :data-mono="expandMono ? '' : undefined"
+        rows="16"
+        :placeholder="placeholder ?? t('composer.sendMessage')"
+        :aria-label="t('composer.expandedEditorTitle')"
+        @compositionstart="expandIme.onCompositionStart"
+        @compositionend="expandIme.onCompositionEnd"
+        @blur="expandIme.composing.value = false"
+      />
+    </div>
+    <footer class="ui-dialog-footer">
+      <button type="button" class="ui-button" data-variant="secondary" @click="closeExpandedEditor()">{{ t("composer.expandedEditorCollapse") }} <kbd class="ui-kbd">Esc</kbd></button>
+      <button type="button" class="ui-button" data-variant="primary" :disabled="!canSend" @click="closeExpandedEditor(false); void submit()">{{ t(steered ? "composer.queue" : "composer.send") }} <kbd class="ui-kbd">{{ mac ? "⌘↵" : "Ctrl+↵" }}</kbd></button>
     </footer>
   </dialog>
   <WorkspaceFileDialog v-if="searchFiles" ref="fileDialog" :session-id="sessionId" :search="searchFiles" :root="dialogRoot" :show-reference-hint="false" @select="insertFile" @reference="referenceFile" />
@@ -2618,6 +2775,14 @@ defineExpose({
 .draft-mention-open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .draft-mention-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-draft-tokens { flex: none; border: 1px solid color-mix(in oklab, var(--primary) 24%, var(--border)); background: color-mix(in oklab, var(--primary) 6%, var(--card)); color: var(--muted-foreground); }
+.composer-expand-trigger { border-radius: var(--radius-pill); color: var(--muted-foreground); }
+.composer-shell-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.composer-shell-controls { display: inline-flex; align-items: center; gap: var(--space-1); }
+.composer-shell-switch > button { padding-inline: var(--space-2); font-size: var(--text-2xs); }
+.composer-expand-header-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
+.composer-expand-body { margin-top: var(--space-3); }
+.composer-expand-input { width: 100%; min-height: min(50dvh, 420px); max-height: 62dvh; resize: vertical; line-height: var(--leading-relaxed); }
+.composer-expand-input[data-mono] { font-family: var(--font-mono); font-size: var(--text-sm); }
 .composer-draft-tokens[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
 .composer-clear-draft { flex: none; color: var(--muted-foreground); }
 .draft-clear-all { gap: 5px; color: var(--muted-foreground); }

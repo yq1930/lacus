@@ -216,6 +216,7 @@ pub(super) struct Server {
     diagnostics_changed: watch::Sender<u64>,
     /// Queries hold a read guard; `retire` waits with the write guard.
     turn: tokio::sync::RwLock<()>,
+    stop_notify: tokio::sync::Notify,
     tasks: TaskTracker,
 }
 
@@ -276,6 +277,7 @@ impl Server {
             diagnostics_clock: AtomicU64::new(0),
             diagnostics_changed: watch::Sender::new(0),
             turn: tokio::sync::RwLock::new(()),
+            stop_notify: tokio::sync::Notify::new(),
             tasks: TaskTracker::new(),
         });
         server
@@ -1048,12 +1050,16 @@ impl Server {
         self.stdin.lock().await.take();
         {
             let mut child = self.child.lock().await;
-            if timeout(SHUTDOWN_GRACE, child.wait()).await.is_err() {
+            let exited = tokio::select! {
+                res = timeout(SHUTDOWN_GRACE, child.wait()) => res.is_ok(),
+                _ = self.stop_notify.notified() => false,
+            };
+            if exited {
                 #[cfg(unix)]
-                kill_process_group(self.take_pid());
-                let _ = child.kill().await;
-            } else {
                 let _ = self.take_pid();
+            } else {
+                self.kill_unreaped_child(&mut child);
+                let _ = child.kill().await;
             }
         }
         self.tasks.close();
@@ -1409,6 +1415,21 @@ impl Server {
         (pid > 0).then_some(pid)
     }
 
+    /// Sends `SIGKILL` to the child process group only if the child has not yet
+    /// been reaped (preventing PID/PGID reuse kills). Caller must hold `self.child`.
+    fn kill_unreaped_child(&self, child: &mut Child) {
+        let already_reaped = child.id().is_none() || matches!(child.try_wait(), Ok(Some(_)));
+        #[cfg(unix)]
+        if already_reaped {
+            let _ = self.take_pid();
+        } else {
+            kill_process_group(self.take_pid());
+        }
+        if !already_reaped {
+            let _ = child.start_kill();
+        }
+    }
+
     /// Marks the transport ended and stops the process; the pool replaces
     /// the server at the next call.
     fn stop(&self, reason: &str) {
@@ -1424,10 +1445,12 @@ impl Server {
         for (_, sender) in self.pending.lock().unwrap().drain() {
             let _ = sender.send(Err(Fault::Ended(fault.clone())));
         }
-        #[cfg(unix)]
-        kill_process_group(self.take_pid());
         if let Ok(mut child) = self.child.try_lock() {
-            let _ = child.start_kill();
+            self.kill_unreaped_child(&mut child);
+        } else {
+            // `shutdown()` or `end()` currently holds `self.child`; wake it so it
+            // kills the unreaped child under the lock without a PID-reuse race.
+            self.stop_notify.notify_one();
         }
     }
 
@@ -1435,15 +1458,14 @@ impl Server {
         self.stdin.lock().await.take();
         let status = match self.child.try_lock() {
             Ok(mut child) => {
-                let waited = timeout(Duration::from_millis(500), child.wait())
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                let waited = tokio::select! {
+                    res = timeout(Duration::from_millis(500), child.wait()) => res.ok().and_then(Result::ok),
+                    _ = self.stop_notify.notified() => None,
+                };
                 if waited.is_none() {
-                    #[cfg(unix)]
-                    kill_process_group(self.take_pid());
-                    let _ = child.start_kill();
+                    self.kill_unreaped_child(&mut child);
                 } else {
+                    #[cfg(unix)]
                     let _ = self.take_pid();
                 }
                 waited
@@ -1496,8 +1518,19 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        let already_reaped = {
+            let child = self.child.get_mut();
+            child.id().is_none() || matches!(child.try_wait(), Ok(Some(_)))
+        };
         #[cfg(unix)]
-        kill_process_group(self.take_pid());
+        if already_reaped {
+            let _ = self.take_pid();
+        } else {
+            kill_process_group(self.take_pid());
+        }
+        if !already_reaped {
+            let _ = self.child.get_mut().start_kill();
+        }
     }
 }
 

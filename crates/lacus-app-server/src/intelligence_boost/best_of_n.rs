@@ -796,26 +796,55 @@ impl EvaluateCandidatesHandler {
         } else {
             JUDGE_TIMEOUT
         };
-        let outcome = super::critic_tools::run_tool_enabled_audit(
+        let initial_prompt = clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET);
+        let mut active_judge_model = judge_model.clone();
+        let mut outcome = super::critic_tools::run_tool_enabled_audit(
             auxiliary,
             super::critic_tools::ToolAuditParams {
                 cwd: repo_root.to_path_buf(),
                 session_id: self.session_id.clone(),
-                model: judge_model.clone(),
-                system_prompt: judge_system,
-                initial_prompt: clip_chars(&sections.join("\n\n"), TOTAL_JUDGE_BUDGET),
+                model: active_judge_model.clone(),
+                system_prompt: judge_system.clone(),
+                initial_prompt: initial_prompt.clone(),
                 reasoning_effort: "high".to_owned(),
                 max_output_tokens: 3_072,
                 max_tool_rounds: if enable_tools { 3 } else { 0 },
                 total_timeout: judge_timeout,
                 enable_tools,
                 task_base_head: Some(base_head.to_owned()),
-                focus_files,
-                allowed_refs,
+                focus_files: focus_files.clone(),
+                allowed_refs: allowed_refs.clone(),
             },
             cancel.child_token(),
         )
         .await;
+        if outcome.is_err()
+            && active_judge_model != session_model
+            && !cancel.is_cancelled()
+            && !super::is_test_or_local_model(&session_model)
+        {
+            active_judge_model = session_model.clone();
+            outcome = super::critic_tools::run_tool_enabled_audit(
+                auxiliary,
+                super::critic_tools::ToolAuditParams {
+                    cwd: repo_root.to_path_buf(),
+                    session_id: self.session_id.clone(),
+                    model: active_judge_model.clone(),
+                    system_prompt: judge_system,
+                    initial_prompt,
+                    reasoning_effort: "high".to_owned(),
+                    max_output_tokens: 3_072,
+                    max_tool_rounds: if enable_tools { 3 } else { 0 },
+                    total_timeout: judge_timeout.min(Duration::from_secs(75)),
+                    enable_tools,
+                    task_base_head: Some(base_head.to_owned()),
+                    focus_files,
+                    allowed_refs,
+                },
+                cancel.child_token(),
+            )
+            .await;
+        }
         let mut reply = match outcome {
             Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_owned(),
             _ => return None,
@@ -833,7 +862,7 @@ impl EvaluateCandidatesHandler {
                 super::critic_tools::ToolAuditParams {
                     cwd: repo_root.to_path_buf(),
                     session_id: self.session_id.clone(),
-                    model: judge_model.clone(),
+                    model: active_judge_model.clone(),
                     system_prompt: JUDGE_SYSTEM_PROMPT.to_owned(),
                     initial_prompt: extract_prompt,
                     reasoning_effort: "low".to_owned(),
@@ -872,7 +901,10 @@ impl EvaluateCandidatesHandler {
             clipped
         };
         Some((
-            format!("{}/{}", judge_model.provider_id, judge_model.model_id),
+            format!(
+                "{}/{}",
+                active_judge_model.provider_id, active_judge_model.model_id
+            ),
             display,
             decision,
         ))
@@ -968,22 +1000,75 @@ impl EvaluateCandidatesHandler {
                 "Refused to merge winner branch `{winner}`: net diff against HEAD has 0 changed files (empty or reverted commits; no candidate branches were deleted)."
             ));
         }
+        let mut pre_head_cmd = git_workspace::git(&repo_root);
+        pre_head_cmd.args(["rev-parse", "--verify", "HEAD"]);
+        let pre_head = git_workspace::run_cancelled(pre_head_cmd, GIT_TIMEOUT, cancel)
+            .await
+            .map(|out| out.trim().to_owned())
+            .map_err(|error| format!("Could not record HEAD before merging `{winner}`: {error}"));
+        let pre_head = match pre_head {
+            Ok(head) if !head.is_empty() => head,
+            Ok(_) => {
+                return err_result(format!(
+                    "Could not record HEAD before merging `{winner}` (empty rev-parse output)."
+                ));
+            }
+            Err(msg) => return err_result(msg),
+        };
         let mut merge_cmd = git_workspace::git(&repo_root);
         merge_cmd.args(["merge", "--no-edit", "--", &winner]);
         let merge_output = git_workspace::run_cancelled(merge_cmd, GIT_TIMEOUT, cancel).await;
-        if cancel.is_cancelled() {
-            let mut abort = git_workspace::git(&repo_root);
+        async fn rollback_merge(repo: &Path, expected_head: &str) -> Result<(), String> {
+            let mut abort = git_workspace::git(repo);
             abort.args(["merge", "--abort"]);
             let _ = git_workspace::run(abort, GIT_TIMEOUT).await;
-            return err_result("Cancelled (merge cleanly aborted).");
+            let mut head_cmd = git_workspace::git(repo);
+            head_cmd.args(["rev-parse", "--verify", "HEAD"]);
+            let current_head = git_workspace::run(head_cmd, GIT_TIMEOUT)
+                .await
+                .ok()
+                .map(|s| s.trim().to_owned());
+            let mut merge_head_cmd = git_workspace::git(repo);
+            merge_head_cmd.args(["rev-parse", "--verify", "-q", "MERGE_HEAD"]);
+            let merge_in_progress = git_workspace::run(merge_head_cmd, GIT_TIMEOUT)
+                .await
+                .is_ok();
+            let mut status_cmd = git_workspace::git(repo);
+            status_cmd.args(["status", "--porcelain", "--untracked-files=no"]);
+            let tracked_clean = git_workspace::run(status_cmd, GIT_TIMEOUT)
+                .await
+                .is_ok_and(|out| out.trim().is_empty());
+            if current_head.as_deref() == Some(expected_head) && !merge_in_progress && tracked_clean
+            {
+                return Ok(());
+            }
+            let mut reset = git_workspace::git(repo);
+            reset.args(["reset", "--hard", expected_head]);
+            git_workspace::run(reset, GIT_TIMEOUT)
+                .await
+                .map(|_| ())
+                .map_err(|err| {
+                    format!(
+                        "HEAD/worktree rollback to {expected_head} (current {}) failed: {err}",
+                        current_head.as_deref().unwrap_or("unknown")
+                    )
+                })
+        }
+        if cancel.is_cancelled() {
+            return match rollback_merge(&repo_root, &pre_head).await {
+                Ok(()) => err_result("Cancelled (merge cleanly aborted)."),
+                Err(detail) => err_result(format!("Cancelled, but rollback failed: {detail}")),
+            };
         }
         if let Err(error) = merge_output {
-            let mut abort = git_workspace::git(&repo_root);
-            abort.args(["merge", "--abort"]);
-            let _ = git_workspace::run(abort, GIT_TIMEOUT).await;
-            return err_result(format!(
-                "Merging `{winner}` failed and was cleanly aborted: {error}"
-            ));
+            return match rollback_merge(&repo_root, &pre_head).await {
+                Ok(()) => err_result(format!(
+                    "Merging `{winner}` failed and was cleanly aborted: {error}"
+                )),
+                Err(detail) => err_result(format!(
+                    "Merging `{winner}` failed ({error}), and rollback failed: {detail}"
+                )),
+            };
         }
 
         let mut cleaned = Vec::new();
@@ -1285,7 +1370,7 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
     ]);
     match git_workspace::run(cmd, GIT_TIMEOUT).await {
         Ok(diff) => {
-            let safe = filter_sensitive_diff_hunks(&diff);
+            let safe = crate::secret_mask::mask_secrets(&filter_sensitive_diff_hunks(&diff));
             let trimmed = safe.trim();
             if trimmed.is_empty() {
                 return "(no committed diff)".into();

@@ -610,11 +610,12 @@ watch([queryText, () => ui.switcherOpen, searchesMessages, () => connection.phas
   onCleanup(() => { stale = true; clearTimeout(timer) })
 })
 
-watch([filePrefixText, filePrefixed, current, () => ui.switcherOpen, () => connection.phase], ([value, active, sessionId, open, phase], _, onCleanup) => {
+const canSearchSessionFiles = computed(() => current.value !== undefined && chat.views[current.value]?.methods.includes("session.files.search") === true)
+watch([filePrefixText, filePrefixed, current, canSearchSessionFiles, () => ui.switcherOpen, () => connection.phase], ([value, active, sessionId, supported, open, phase], _, onCleanup) => {
   searchedFiles.value = []
   fileSearching.value = false
   fileSearchError.value = false
-  if (!open || !active || sessionId === undefined || phase !== "connected") return
+  if (!open || !active || sessionId === undefined || !supported || phase !== "connected") return
   fileSearching.value = true
   let stale = false
   const timer = setTimeout(async () => {

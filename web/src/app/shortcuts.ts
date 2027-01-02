@@ -203,5 +203,6 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "composer", label: "shortcuts.attachFiles", command: "attachFiles" },
   { group: "composer", label: "shortcuts.recall", keys: ["up"] },
   { group: "composer", label: "shortcuts.historySearch", keys: ["ctrl+r"] },
+  { group: "composer", label: "shortcuts.expandDraft", keys: ["ctrl+g"] },
   { group: "composer", label: "shortcuts.rewind", keys: ["esc esc"] },
 ]

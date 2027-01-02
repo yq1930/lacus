@@ -8,6 +8,7 @@ import { sessionChanges } from "../../panes/changes/session-changes"
 import { formatTokens } from "../composer/usage-format"
 import { sessionContextPressure } from "../../sidebar/session-metrics"
 import { useChatStore } from "../../../stores/chat"
+import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore, workspaceName } from "../../../stores/sessions"
@@ -23,6 +24,7 @@ const props = withDefaults(defineProps<{ sessionId: string; part?: "heading" | "
 const emit = defineEmits<{ jumpError: []; openContext: [] }>()
 const { t } = useI18n()
 const chat = useChatStore()
+const files = useFilesStore()
 const git = useGitStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
@@ -44,6 +46,7 @@ const branchTooltip = computed(() => worktree.value === undefined
   ? t("session.openGitPanel")
   : `${t("session.openGitPanel")}\n${t("session.worktreeTooltip", { main: worktree.value.main, path: worktree.value.root })}`)
 const view = computed(() => chat.views[props.sessionId])
+const canFiles = computed(() => files.readable(props.sessionId))
 const layout = computed(() => panes.of(props.sessionId))
 const transcriptView = computed(() => panes.transcriptOf(props.sessionId))
 const customTranscript = computed(() => transcriptView.value === "thinking" || transcriptView.value === "verbose")
@@ -63,7 +66,25 @@ const contextPressureTooltip = computed(() => {
   })
 })
 const branchCopied = ref(false)
+const workspaceCopied = ref(false)
 let branchCopyTimer: ReturnType<typeof setTimeout> | undefined
+let workspaceCopyTimer: ReturnType<typeof setTimeout> | undefined
+
+async function copyWorkspace(event: MouseEvent): Promise<void> {
+  const dir = cwd.value
+  if (dir === "") return
+  const asCd = event.altKey
+  const value = asCd ? `cd '${dir.replace(/'/g, "'\\''")}'` : dir
+  try {
+    await copyText(value)
+    workspaceCopied.value = true
+    clearTimeout(workspaceCopyTimer)
+    workspaceCopyTimer = setTimeout(() => { workspaceCopied.value = false }, 1500)
+    toast.push({ tone: "success", title: t(asCd ? "session.copyCdCopied" : "chat.pathCopied"), description: value })
+  } catch {
+    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+  }
+}
 
 async function copyBranch(): Promise<void> {
   const value = branch.value
@@ -83,10 +104,17 @@ function clearTimers(): void {
   clearTimeout(branchCopyTimer)
   branchCopyTimer = undefined
   branchCopied.value = false
+  clearTimeout(workspaceCopyTimer)
+  workspaceCopyTimer = undefined
+  workspaceCopied.value = false
 }
 onDeactivated(clearTimers)
 onBeforeUnmount(clearTimers)
 
+function openFiles(): void {
+  if (!canFiles.value) return
+  panes.toggle(props.sessionId, "files")
+}
 function openChanges(): void { panes.toggle(props.sessionId, "changes") }
 function openTerminal(): void { panes.toggle(props.sessionId, "terminal") }
 function openGit(): void { panes.show(props.sessionId, "git") }
@@ -95,10 +123,17 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 
 <template>
   <span v-if="part === 'heading'" class="session-heading-meta">
-    <span v-if="workspace" class="session-workspace-label" v-tooltip="cwd">
+    <button v-if="workspace && canFiles" type="button" class="session-meta-pill session-workspace-pill" :aria-pressed="layout.open && layout.view === 'files'" :aria-label="t('session.openFilesPanel')" v-tooltip="`${cwd}\n${t('session.openFilesPanel')}`" @click="openFiles">
+      <Folder :size="12" aria-hidden="true" />
+      <span class="session-workspace-name">{{ workspace }}</span>
+    </button>
+    <span v-else-if="workspace" class="session-workspace-label" v-tooltip="cwd">
       <Folder :size="12" aria-hidden="true" />
       <span>{{ workspace }}</span>
     </span>
+    <button v-if="workspace" type="button" class="ui-icon-button session-workspace-copy" data-variant="ghost" data-size="xs" :aria-label="t('session.copyWorkspaceHint')" v-tooltip="t('session.copyWorkspaceHint')" @click="copyWorkspace($event)">
+      <Check v-if="workspaceCopied" aria-hidden="true" /><Copy v-else aria-hidden="true" />
+    </button>
     <button v-if="branchText" type="button" class="session-meta-pill session-branch-pill" :aria-label="t('session.openGitPanel')" v-tooltip="branchTooltip" @click="openGit">
       <GitBranch :size="12" aria-hidden="true" />
       <span class="session-branch-name">{{ branchText }}</span>
@@ -146,6 +181,11 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-workspace-label { display: inline-flex; min-width: 0; max-width: 150px; align-items: center; gap: 5px; overflow: hidden; color: var(--muted-foreground); font-size: var(--text-xs); white-space: nowrap; }
 .session-workspace-label > svg { width: 12px; height: 12px; flex: none; }
 .session-workspace-label > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.session-workspace-pill > .session-workspace-name { max-width: 140px; }
+.session-workspace-copy { flex: none; width: 20px; height: 20px; color: var(--muted-foreground); opacity: 0; transition: opacity var(--duration-fast) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.session-heading-meta:is(:hover, :focus-within) .session-workspace-copy, .session-workspace-copy:focus-visible { opacity: 1; }
+@media (hover: none) { .session-workspace-copy { opacity: 1; } }
+.session-workspace-copy > svg { width: 12px; height: 12px; }
 .session-meta-pill { display: inline-flex; height: 22px; min-width: 0; flex: none; align-items: center; justify-content: center; gap: 5px; padding: 0 var(--space-2); border: 1px solid color-mix(in oklab, var(--border) 85%, transparent); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--muted) 55%, transparent); color: var(--muted-foreground); font: inherit; font-size: var(--text-2xs); font-weight: var(--weight-medium); line-height: 1.15; text-align: center; white-space: nowrap; cursor: pointer; outline: none; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease, transform var(--duration-press) var(--ease-out); }
 .session-meta-pill:hover { border-color: color-mix(in oklab, var(--primary) 40%, var(--border)); background: color-mix(in oklab, var(--primary) 8%, var(--card)); color: var(--foreground); }
 .session-meta-pill:active { transform: scale(.97); }
@@ -176,7 +216,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-change-remove { color: var(--danger); }
 .session-terminal-button { flex: none; }
 @container session-header (max-width: 620px) {
-  .session-workspace-label, .session-change-label { display: none; }
+  .session-workspace-label, .session-workspace-pill, .session-workspace-copy, .session-change-label { display: none; }
   .session-worktree-tag { display: none; }
 }
 @container session-header (max-width: 460px) {

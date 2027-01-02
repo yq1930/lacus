@@ -238,7 +238,7 @@ async function pickFolder(): Promise<void> {
 
 async function save(): Promise<void> {
   const schedule = spec.value
-  if (!valid.value || saving.value || schedule === undefined) return
+  if (!valid.value || saving.value || conflictLatest.value !== undefined || connection.phase !== "connected" || schedule === undefined) return
   const request = generation
   const [providerId, modelId] = model.value.split("\n")
   saving.value = true
@@ -258,7 +258,7 @@ async function save(): Promise<void> {
         catch_up: catchUp.value,
         enabled: enabled.value,
       },
-      ...(editing.value === undefined ? {} : { revision: conflictLatest.value?.revision ?? editing.value.revision }),
+      ...(editing.value === undefined ? {} : { revision: editing.value.revision }),
     }, readSavedJob)
     if (request !== generation) return
     conflictLatest.value = undefined
@@ -354,7 +354,7 @@ defineExpose({ open })
       <footer class="ui-dialog-footer">
         <button v-if="conflictLatest !== undefined" type="button" class="ui-button" data-variant="secondary" :disabled="saving" @click="loadLatestConflict">{{ t("schedules.loadLatest") }}</button>
         <button type="button" class="ui-button" data-variant="secondary" @click="close()">{{ t("common.cancel") }}</button>
-        <button class="ui-button" data-variant="primary" :disabled="!valid || saving || connection.phase !== 'connected'">{{ t("common.save") }}</button>
+        <button class="ui-button" data-variant="primary" :disabled="!valid || saving || conflictLatest !== undefined || connection.phase !== 'connected'">{{ t("common.save") }}</button>
       </footer>
     </form>
   </dialog>

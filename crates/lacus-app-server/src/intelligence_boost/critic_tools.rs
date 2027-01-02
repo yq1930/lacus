@@ -1641,6 +1641,7 @@ fn tool_list_files(
     let collected =
         collect_workspace_files(&root, &start, focus_files, filter.as_deref(), deadline);
     let mut listed = Vec::new();
+    let mut matched_total = 0usize;
     for file in collected.files {
         let rel = file
             .strip_prefix(&root)
@@ -1652,13 +1653,13 @@ fn tool_list_files(
         {
             continue;
         }
-        listed.push(rel);
-        if listed.len() >= max_results {
-            break;
+        matched_total += 1;
+        if listed.len() < max_results {
+            listed.push(rel);
         }
     }
-    let incomplete =
-        listed.len() < max_results && (collected.truncated_by_cap || collected.truncated_by_time);
+    let truncated_by_limit = matched_total > listed.len();
+    let incomplete = collected.truncated_by_cap || collected.truncated_by_time;
     if listed.is_empty() {
         if incomplete {
             Ok("[INCOMPLETE LIST: workspace scan hit limit before matching; narrow path or filter]"
@@ -1666,6 +1667,21 @@ fn tool_list_files(
         } else {
             Ok("No matching files found.".into())
         }
+    } else if truncated_by_limit && incomplete {
+        Ok(format!(
+            "{}\n[RESULTS TRUNCATED: showing {}/{} matching files and workspace scan hit limit ({} candidates); narrow path or filter]",
+            listed.join("\n"),
+            listed.len(),
+            matched_total,
+            collected.total_candidates
+        ))
+    } else if truncated_by_limit {
+        Ok(format!(
+            "{}\n[RESULTS TRUNCATED: showing {}/{} matching files; narrow path or filter]",
+            listed.join("\n"),
+            listed.len(),
+            matched_total
+        ))
     } else if incomplete {
         Ok(format!(
             "{}\n[INCOMPLETE LIST: workspace scan hit limit ({} candidates); narrow path or filter]",
@@ -1820,7 +1836,7 @@ async fn tool_git_diff(
         }
         return match output {
             Ok(text) => {
-                let filtered = filter_sensitive_diff_hunks(&text);
+                let filtered = crate::secret_mask::mask_secrets(&filter_sensitive_diff_hunks(&text));
                 if filtered.trim().is_empty() {
                     (format!("No diff found for `{range}`."), false)
                 } else if scoped_rel.is_none() {

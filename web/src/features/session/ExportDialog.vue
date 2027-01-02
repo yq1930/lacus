@@ -7,7 +7,9 @@ import { useDialogImeGuard } from "../../components/dialog-ime"
 import { saveFile } from "../../desktop"
 import type { TimelineRow } from "../../projection"
 import { findingLabels } from "../../reply-words"
+import { maskSecrets } from "../../secret-mask"
 import { useChatStore } from "../../stores/chat"
+import { usePreferencesStore } from "../../stores/preferences"
 import { useToastStore } from "../../stores/toast"
 import { exportFileName, transcriptMarkdown, transcriptTurnCount, type ExportLabels, type TranscriptFormat, type TranscriptMarkdownOptions } from "./transcript-markdown"
 
@@ -21,6 +23,7 @@ const FORMATS: readonly ExportFormat[] = ["markdown", "dialogue", "json"]
 const { t } = useI18n()
 const ime = useDialogImeGuard()
 const chat = useChatStore()
+const preferences = usePreferencesStore()
 const toast = useToastStore()
 const id = useId()
 const dialog = ref<HTMLDialogElement>()
@@ -31,6 +34,7 @@ const format = ref<ExportFormat>("markdown")
 const includeTools = ref(true)
 const includeThinking = ref(false)
 const includeTimestamps = ref(false)
+const maskSensitive = ref(preferences.maskSecrets)
 const fullPreview = ref(false)
 const copied = ref(false)
 const error = ref("")
@@ -57,6 +61,7 @@ const options = computed<TranscriptMarkdownOptions>(() => ({
   includeThinking: includeThinking.value,
   includeTimestamps: includeTimestamps.value,
   format: format.value,
+  ...(maskSensitive.value ? { mask: maskSecrets } : {}),
 }))
 const markdown = computed(() => {
   const current = rows.value
@@ -74,7 +79,7 @@ const preview = computed(() => {
   return `${content.slice(0, PREVIEW_CHARS)}…`
 })
 watch(longPreview, (long) => { if (!long) fullPreview.value = false })
-watch([format, includeTools, includeThinking, includeTimestamps], () => { clearCopied() })
+watch([format, includeTools, includeThinking, includeTimestamps, maskSensitive], () => { clearCopied() })
 
 function formatLabel(option: ExportFormat): string {
   return t(option === "markdown" ? "export.formatMarkdown" : option === "dialogue" ? "export.formatDialogue" : "export.formatJson")
@@ -137,6 +142,7 @@ async function open(sessionId: string, sessionTitle: string, name = ""): Promise
   includeTools.value = true
   includeThinking.value = false
   includeTimestamps.value = false
+  maskSensitive.value = preferences.maskSecrets
   fullPreview.value = false
   clearCopied()
   fileName.value = exportFileName(name === "" ? sessionTitle : name, "markdown")
@@ -241,6 +247,10 @@ defineExpose({ open })
         <label class="ui-choice export-option">
           <button type="button" role="switch" class="ui-switch" :aria-checked="includeTimestamps" :aria-label="t('export.includeTimestamps')" :disabled="saving" @click="includeTimestamps = !includeTimestamps" />
           <span>{{ t("export.includeTimestamps") }}</span>
+        </label>
+        <label class="ui-choice export-option">
+          <button type="button" role="switch" class="ui-switch" :aria-checked="maskSensitive" :aria-label="t('export.maskSecrets')" :disabled="saving" @click="maskSensitive = !maskSensitive" />
+          <span>{{ t("export.maskSecrets") }}</span>
         </label>
       </div>
     </div>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRouter } from "vue-router"
 import { Check, Copy, ListPlus, LoaderCircle, Play } from "lucide-vue-next"
@@ -56,6 +56,8 @@ const startedState = computed(() => {
 const brief = ref<HTMLElement | null>(null)
 const expanded = ref(false)
 const clipped = ref(false)
+let active = true
+let unmounted = false
 const sizes = new ResizeObserver(() => measure())
 function measure(): void {
   const element = brief.value
@@ -63,16 +65,30 @@ function measure(): void {
 }
 watch(brief, (element, previous) => {
   if (previous) sizes.unobserve(previous)
-  if (element) sizes.observe(element)
-  measure()
+  if (element && active) sizes.observe(element)
+  if (active) measure()
 }, { flush: "post" })
 function clearTimers(): void {
   clearTimeout(copiedTimer)
   copiedTimer = undefined
   copied.value = false
 }
-onBeforeUnmount(() => { sizes.disconnect(); clearTimers() })
-onDeactivated(clearTimers)
+onActivated(() => {
+  active = true
+  if (brief.value) sizes.observe(brief.value)
+  measure()
+})
+onDeactivated(() => {
+  active = false
+  sizes.disconnect()
+  clearTimers()
+})
+onBeforeUnmount(() => {
+  unmounted = true
+  active = false
+  sizes.disconnect()
+  clearTimers()
+})
 
 async function begin(): Promise<void> {
   const source = sourceId.value
@@ -83,11 +99,12 @@ async function begin(): Promise<void> {
   try {
     const sessionId = await start(source, suggested)
     setTaskCard(card, { session: sessionId })
+    if (unmounted) return
     toast.push({ tone: "success", title: t("taskCard.started", { title: suggested.title }), action: { label: t("taskCard.open"), run: () => open(sessionId) } })
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("taskCard.startFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("taskCard.startFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    starting.value = false
+    if (!unmounted) starting.value = false
   }
 }
 

@@ -1745,9 +1745,35 @@ impl BranchFold {
             && covers_relevant_eco
             && tier.is_some()
             && any_covered_eco_satisfies;
+        let eco_after_edit = |eco: VerifyEcosystem| -> bool {
+            if modified_code_on_disk || verify_pos.0 == 0 {
+                return false;
+            }
+            if eco == VerifyEcosystem::All {
+                verify_pos > self.turn.task_last_edit_pos
+            } else {
+                verify_pos
+                    > self
+                        .turn
+                        .task_last_edit_pos_by_eco
+                        .get(&eco)
+                        .copied()
+                        .unwrap_or((0, 0))
+            }
+        };
         let after_last_edit = !modified_code_on_disk
             && verify_pos.0 > 0
             && verify_pos > self.turn.task_last_edit_pos;
+        let eco_is_relevant = |eco: VerifyEcosystem| -> bool {
+            eco == VerifyEcosystem::All
+                || self.turn.task_last_edit_pos_by_eco.is_empty()
+                || self.turn.task_last_edit_pos_by_eco.contains_key(&eco)
+                || self.turn.task_failed_ecosystems.contains(&eco)
+                || self.turn.task_test_required_ecosystems.contains(&eco)
+        };
+        let any_eco_after_edit = covered_ecos
+            .iter()
+            .any(|&eco| eco_is_relevant(eco) && eco_after_edit(eco));
         let exploratory_only = tier.is_none() && is_exploratory_read_command(command);
         if !exploratory_only {
             self.turn.last_exec_satisfied_verify = satisfies_gate;
@@ -1756,9 +1782,12 @@ impl BranchFold {
                     self.turn.task_last_non_verify_exec_seq.max(seq);
             }
         }
-        if satisfies_gate && after_last_edit {
+        if satisfies_gate && (after_last_edit || any_eco_after_edit) {
             let mut any_eco_ran_test = false;
             for &eco in &covered_ecos {
+                if !eco_after_edit(eco) {
+                    continue;
+                }
                 let eco_is_test = eco_is_test_for(eco);
                 let eco_needs_test = eco_needs_test_for(eco);
                 if eco_is_test {
@@ -1791,7 +1820,8 @@ impl BranchFold {
             if self.turn.task_test_required_ecosystems.is_empty() {
                 self.turn.task_edited_test_file = false;
             }
-            if self.turn.task_test_required_ecosystems.is_empty()
+            if after_last_edit
+                && self.turn.task_test_required_ecosystems.is_empty()
                 && (!self.turn.task_last_failed_was_test || any_eco_ran_test)
             {
                 self.turn.task_last_passing_verify_pos =
@@ -1820,14 +1850,19 @@ impl BranchFold {
                 .turn
                 .consecutive_build_failures
                 .max(self.turn.consecutive_test_failures);
-            // A passing build/test clears matching-ecosystem diagnostics and any
-            // in-flight mid-turn escalation launched during the earlier streak.
-            self.turn.task_unresolved_diagnostics.retain(|path, _| {
-                !coverage.clears_diagnostic(path)
-            });
-            self.turn.consecutive_diag_edits.retain(|path, _| {
-                !coverage.clears_diagnostic(path)
-            });
+            // A passing build/test clears matching-ecosystem diagnostics (only for
+            // ecosystems verified after their last edit) and any in-flight mid-turn
+            // escalation launched during the earlier streak.
+            let diag_verified_after_edit = |path: &str| -> bool {
+                coverage.clears_diagnostic(path)
+                    && (after_last_edit || file_verify_ecosystem(path).is_some_and(eco_after_edit))
+            };
+            self.turn
+                .task_unresolved_diagnostics
+                .retain(|path, _| !diag_verified_after_edit(path));
+            self.turn
+                .consecutive_diag_edits
+                .retain(|path, _| !diag_verified_after_edit(path));
             if self.turn.consecutive_exec_failures == 0
                 && self.turn.max_diag_edit_streak() < 3
             {
@@ -2227,6 +2262,14 @@ impl BranchFold {
                             {
                                 self.escalation_follow_ups =
                                     self.escalation_follow_ups.saturating_add(1);
+                                // Reset failure streaks once a real rescue plan is delivered so
+                                // one minor follow-up error does not immediately burn the next
+                                // 75s escalation slot; keep `task_last_exec_failed` and
+                                // `task_unresolved_diagnostics` so Stage A still requires a green check.
+                                self.turn.consecutive_build_failures = 0;
+                                self.turn.consecutive_test_failures = 0;
+                                self.turn.consecutive_exec_failures = 0;
+                                self.turn.consecutive_diag_edits.clear();
                             }
                             if data.effective_mode() == InputMode::Append {
                                 self.pending_unconsumed_escalation = Some(event.id.clone());
@@ -3192,7 +3235,7 @@ impl BranchOwner {
             &audit_cancel,
         )
         .await;
-        let model_label = format!(
+        let mut model_label = format!(
             "{}/{}",
             escalation_model.provider_id, escalation_model.model_id
         );
@@ -3221,14 +3264,14 @@ impl BranchOwner {
             }),
         );
         let rescue_prompt = build_escalation_prompt(&snapshot);
-        let rescue = critic_tools::run_tool_enabled_audit(
+        let mut rescue = critic_tools::run_tool_enabled_audit(
             auxiliary,
             critic_tools::ToolAuditParams {
                 cwd: PathBuf::from(&self.cwd),
                 session_id: self.session_id.clone(),
-                model: escalation_model,
+                model: escalation_model.clone(),
                 system_prompt: ESCALATION_SYSTEM_PROMPT.to_owned(),
-                initial_prompt: rescue_prompt,
+                initial_prompt: rescue_prompt.clone(),
                 reasoning_effort: "max".to_owned(),
                 max_output_tokens: 4_096,
                 max_tool_rounds: 3,
@@ -3241,6 +3284,37 @@ impl BranchOwner {
             audit_cancel.child_token(),
         )
         .await;
+        if rescue.is_err()
+            && escalation_model != snapshot.model
+            && !audit_cancel.is_cancelled()
+            && !self.is_audit_superseded(audit_id)
+            && self.mid_turn_still_stuck(snapshot.turn_start_seq, snapshot.trigger_seq)
+        {
+            model_label = format!(
+                "{}/{}",
+                snapshot.model.provider_id, snapshot.model.model_id
+            );
+            rescue = critic_tools::run_tool_enabled_audit(
+                auxiliary,
+                critic_tools::ToolAuditParams {
+                    cwd: PathBuf::from(&self.cwd),
+                    session_id: self.session_id.clone(),
+                    model: snapshot.model.clone(),
+                    system_prompt: ESCALATION_SYSTEM_PROMPT.to_owned(),
+                    initial_prompt: rescue_prompt,
+                    reasoning_effort: "max".to_owned(),
+                    max_output_tokens: 4_096,
+                    max_tool_rounds: 3,
+                    total_timeout: Duration::from_secs(60),
+                    enable_tools: config.tool_enabled_critic,
+                    task_base_head: snapshot.task_base_head.clone(),
+                    focus_files: snapshot.task_code_files.clone(),
+                    allowed_refs: Vec::new(),
+                },
+                audit_cancel.child_token(),
+            )
+            .await;
+        }
         let superseded = self.is_audit_superseded(audit_id);
         self.finish_audit(audit_id);
         match rescue {
@@ -3737,7 +3811,7 @@ impl BranchOwner {
                 &audit_cancel,
             )
             .await;
-            let model_label = format!(
+            let mut model_label = format!(
                 "{}/{}",
                 escalation_model.provider_id, escalation_model.model_id
             );
@@ -3760,14 +3834,14 @@ impl BranchOwner {
                 }),
             );
             let rescue_prompt = build_escalation_prompt(&snapshot);
-            let rescue = critic_tools::run_tool_enabled_audit(
+            let mut rescue = critic_tools::run_tool_enabled_audit(
                 auxiliary,
                 critic_tools::ToolAuditParams {
                     cwd: PathBuf::from(&self.cwd),
                     session_id: self.session_id.clone(),
-                    model: escalation_model,
+                    model: escalation_model.clone(),
                     system_prompt: ESCALATION_SYSTEM_PROMPT.to_owned(),
-                    initial_prompt: rescue_prompt,
+                    initial_prompt: rescue_prompt.clone(),
                     reasoning_effort: "max".to_owned(),
                     max_output_tokens: 4_096,
                     max_tool_rounds: 4,
@@ -3780,6 +3854,37 @@ impl BranchOwner {
                 audit_cancel.child_token(),
             )
             .await;
+            if rescue.is_err()
+                && escalation_model != snapshot.model
+                && !audit_cancel.is_cancelled()
+                && !self.is_audit_superseded(audit_id)
+                && !self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
+            {
+                model_label = format!(
+                    "{}/{}",
+                    snapshot.model.provider_id, snapshot.model.model_id
+                );
+                rescue = critic_tools::run_tool_enabled_audit(
+                    auxiliary,
+                    critic_tools::ToolAuditParams {
+                        cwd: PathBuf::from(&self.cwd),
+                        session_id: self.session_id.clone(),
+                        model: snapshot.model.clone(),
+                        system_prompt: ESCALATION_SYSTEM_PROMPT.to_owned(),
+                        initial_prompt: rescue_prompt,
+                        reasoning_effort: "max".to_owned(),
+                        max_output_tokens: 4_096,
+                        max_tool_rounds: 4,
+                        total_timeout: Duration::from_secs(60),
+                        enable_tools: config.tool_enabled_critic,
+                        task_base_head: snapshot.task_base_head.clone(),
+                        focus_files: snapshot.task_code_files.clone(),
+                        allowed_refs: Vec::new(),
+                    },
+                    audit_cancel.child_token(),
+                )
+                .await;
+            }
             let superseded = self.is_audit_superseded(audit_id);
             self.finish_audit(audit_id);
             if !audit_cancel.is_cancelled() && !superseded {
@@ -4123,7 +4228,7 @@ impl BranchOwner {
             self.finish_audit(audit_id);
             return;
         }
-        let model_label = format!("{}/{}", critic_model.provider_id, critic_model.model_id);
+        let mut model_label = format!("{}/{}", critic_model.provider_id, critic_model.model_id);
         let enable_tools = config.effective_tool_enabled_critic();
         let audit_prompt =
             build_critic_prompt(&snapshot, config.effective_spec_verification_gate());
@@ -4175,14 +4280,14 @@ impl BranchOwner {
                 "toolEnabled": enable_tools,
             }),
         );
-        let outcome = match critic_tools::run_tool_enabled_audit(
+        let mut audit_result = critic_tools::run_tool_enabled_audit(
             auxiliary,
             critic_tools::ToolAuditParams {
                 cwd: PathBuf::from(&self.cwd),
                 session_id: self.session_id.clone(),
                 model: critic_model.clone(),
                 system_prompt: CRITIC_SYSTEM_PROMPT.to_owned(),
-                initial_prompt: audit_prompt,
+                initial_prompt: audit_prompt.clone(),
                 reasoning_effort: critic_effort.to_owned(),
                 max_output_tokens: critic_max_tokens,
                 max_tool_rounds: critic_tool_rounds,
@@ -4194,8 +4299,39 @@ impl BranchOwner {
             },
             audit_cancel.child_token(),
         )
-        .await
+        .await;
+        if audit_result.is_err()
+            && critic_model != snapshot.model
+            && !audit_cancel.is_cancelled()
+            && !self.is_audit_superseded(audit_id)
+            && !self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
         {
+            model_label = format!(
+                "{}/{}",
+                snapshot.model.provider_id, snapshot.model.model_id
+            );
+            audit_result = critic_tools::run_tool_enabled_audit(
+                auxiliary,
+                critic_tools::ToolAuditParams {
+                    cwd: PathBuf::from(&self.cwd),
+                    session_id: self.session_id.clone(),
+                    model: snapshot.model.clone(),
+                    system_prompt: CRITIC_SYSTEM_PROMPT.to_owned(),
+                    initial_prompt: audit_prompt,
+                    reasoning_effort: critic_effort.to_owned(),
+                    max_output_tokens: critic_max_tokens,
+                    max_tool_rounds: critic_tool_rounds,
+                    total_timeout: critic_timeout.min(Duration::from_secs(75)),
+                    enable_tools,
+                    task_base_head: snapshot.task_base_head.clone(),
+                    focus_files: snapshot.task_code_files.clone(),
+                    allowed_refs: Vec::new(),
+                },
+                audit_cancel.child_token(),
+            )
+            .await;
+        }
+        let outcome = match audit_result {
             Ok(outcome) => {
                 if self.is_audit_superseded(audit_id) {
                     self.finish_audit(audit_id);
@@ -5389,12 +5525,24 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
             return true;
         }
         // vitest/jest (`Tests  5 passed (5)` / `Tests: 5 passed, 5 total`)
-        (trimmed.starts_with("tests") || trimmed.starts_with("test suites"))
+        // Never treat `Test Suites: 1 passed` as a positive test pass because a
+        // suite can report passed when all its individual tests were skipped or 0 total.
+        trimmed.starts_with("tests")
+            && !trimmed.starts_with("test suites")
             && trimmed
                 .split_once(" passed")
                 .and_then(|(before, _)| before.trim_end().split_whitespace().last())
                 .and_then(|tok| tok.parse::<u64>().ok())
                 .is_some_and(|n| n > 0)
+    });
+    let mocha_has_positive_pass = lower.lines().any(|raw_line| {
+        let clean = strip_ansi(raw_line);
+        let trimmed = clean.trim();
+        trimmed
+            .split_once(" passing")
+            .and_then(|(before, _)| before.trim_end().split_whitespace().last())
+            .and_then(|tok| tok.parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
     });
     let pytest_has_positive_pass = lower.lines().any(|raw_line| {
         let clean = strip_ansi(raw_line);
@@ -5423,13 +5571,17 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         || node_has_positive_pass
         || go_has_positive_pass
         || js_has_positive_pass
+        || mocha_has_positive_pass
         || pytest_has_positive_pass
         || unittest_has_positive_pass;
-    if lower.contains("running 0 tests") {
-        // Cargo may emit `running 0 tests` for one crate target while another
+    if lower.contains("running 0 tests")
+        || lower.contains("starting 0 tests")
+        || lower.contains("0 tests run: 0 passed")
+    {
+        // Cargo / cargo-nextest may emit 0 tests for one target while another
         // Cargo target in the same run reports passing tests, but a passing
         // pytest/vitest run in a chained command must never excuse a 0-test
-        // `cargo test` filter typo.
+        // `cargo test` / `cargo nextest` filter typo.
         return !cargo_has_positive_pass;
     }
     // Cargo test where every test was ignored (`0 passed; 0 failed; N ignored`).
@@ -5499,10 +5651,22 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
                 let trimmed = clean.trim();
                 trimmed == "0 pass"
                     || (trimmed.starts_with("tests")
-                        && (trimmed.contains(" skipped") || trimmed.contains(" todo"))
+                        && !trimmed.starts_with("test suites")
+                        && (trimmed.contains(" skipped")
+                            || trimmed.contains(" todo")
+                            || trimmed.contains("0 total"))
                         && !trimmed.contains(" passed"))
             }));
     if js_zero_or_all_skipped {
+        return true;
+    }
+    if !mocha_has_positive_pass
+        && lower.lines().any(|raw_line| {
+            let clean = strip_ansi(raw_line);
+            let trimmed = clean.trim();
+            trimmed == "0 passing" || trimmed.starts_with("0 passing ")
+        })
+    {
         return true;
     }
     let pytest_zero_or_all_skipped = !pytest_has_positive_pass
@@ -5533,6 +5697,8 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
         return false;
     }
     lower.contains("no tests found")
+        || lower.contains("no tests executed!")
+        || lower.contains("executed 0 tests")
         || lower.contains("no test matches the given testcase filter")
         || contains_zero_phrase(&lower, "total tests: 0")
         || contains_zero_phrase(&lower, "tests run: 0")
@@ -6435,7 +6601,59 @@ pub(crate) enum VerifyEcosystem {
 }
 
 pub(crate) fn file_verify_ecosystem(path: &str) -> Option<VerifyEcosystem> {
-    let ext = Path::new(path)
+    let p = Path::new(path);
+    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name == "cargo.toml" {
+            return Some(VerifyEcosystem::Rust);
+        }
+        if lower_name == "package.json"
+            || (lower_name.starts_with("tsconfig") && lower_name.ends_with(".json"))
+            || lower_name.starts_with("vite.config.")
+            || lower_name.starts_with("vitest.config.")
+            || lower_name.starts_with("jest.config.")
+        {
+            return Some(VerifyEcosystem::JsTs);
+        }
+        if matches!(
+            lower_name.as_str(),
+            "pyproject.toml" | "pytest.ini" | "setup.cfg" | "tox.ini" | "requirements.txt"
+        ) {
+            return Some(VerifyEcosystem::Python);
+        }
+        if lower_name == "go.mod" {
+            return Some(VerifyEcosystem::Go);
+        }
+        if lower_name == "pom.xml"
+            || lower_name.starts_with("build.gradle")
+            || lower_name.starts_with("settings.gradle")
+        {
+            return Some(VerifyEcosystem::Jvm);
+        }
+        if lower_name.ends_with(".csproj")
+            || lower_name.ends_with(".fsproj")
+            || lower_name.ends_with(".vbproj")
+            || lower_name == "directory.build.props"
+        {
+            return Some(VerifyEcosystem::DotNet);
+        }
+        if lower_name == "package.swift" {
+            return Some(VerifyEcosystem::Swift);
+        }
+        if lower_name == "gemfile" {
+            return Some(VerifyEcosystem::Ruby);
+        }
+        if lower_name == "composer.json" {
+            return Some(VerifyEcosystem::Php);
+        }
+        if lower_name == "build.zig.zon" {
+            return Some(VerifyEcosystem::Zig);
+        }
+        if lower_name == "mix.exs" {
+            return Some(VerifyEcosystem::Elixir);
+        }
+    }
+    let ext = p
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
@@ -6744,7 +6962,46 @@ fn collect_verify_segment_coverage(
         if depth < 2
             && let Some((inner, _, _)) = unwrap_subshell_c(seg)
         {
-            collect_verify_segment_coverage(&inner, edited_files, out, depth + 1);
+            let mut inner_out: BTreeMap<VerifyEcosystem, VerifyEcoCoverage> = BTreeMap::new();
+            collect_verify_segment_coverage(&inner, edited_files, &mut inner_out, depth + 1);
+            let inner_has_probe = inner_out
+                .values()
+                .any(|c| c.max_tier >= Some(VerifyTier::BehavioralProbe));
+            for (eco, cov) in inner_out {
+                let entry = out.entry(eco).or_default();
+                entry.max_tier = max_verify_tier(entry.max_tier, cov.max_tier);
+                entry.has_full |= cov.has_full;
+                entry.single_file_segments.extend(cov.single_file_segments);
+            }
+            if !inner_has_probe {
+                let seg_lower = seg.to_ascii_lowercase();
+                let seg_tokens: Vec<&str> = seg_lower.split_whitespace().collect();
+                if is_inline_behavioral_probe(&seg_lower, &seg_tokens, edited_files) {
+                    let mut record_probe = |eco: VerifyEcosystem| {
+                        let entry = out.entry(eco).or_default();
+                        entry.max_tier =
+                            max_verify_tier(entry.max_tier, Some(VerifyTier::BehavioralProbe));
+                        entry.has_full = true;
+                    };
+                    let mut matched_any = false;
+                    for path in edited_files {
+                        let base = Path::new(path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_ascii_lowercase);
+                        if base.as_deref().is_some_and(|b| seg_lower.contains(b))
+                            && let Some(eco) = file_verify_ecosystem(path)
+                        {
+                            record_probe(eco);
+                            matched_any = true;
+                        }
+                    }
+                    record_probe(VerifyEcosystem::Shell);
+                    if !matched_any {
+                        record_probe(VerifyEcosystem::All);
+                    }
+                }
+            }
             continue;
         }
         let Some(seg_tier) = classify_verification_command_inner(seg, edited_files, depth) else {
@@ -7748,7 +8005,9 @@ async fn discover_and_backfill_git_edits(
             diff_result
         };
         if let Ok(raw_diff) = diff_result {
-            let safe = critic_tools::filter_sensitive_diff_hunks(&raw_diff);
+            let safe = crate::secret_mask::mask_secrets(
+                &critic_tools::filter_sensitive_diff_hunks(&raw_diff),
+            );
             let trimmed = safe.trim();
             if !trimmed.is_empty() {
                 let clipped = clip_chars(trimmed, MAX_PER_FILE_DIFF_CHARS);
@@ -8354,7 +8613,15 @@ fn classify_verification_command_inner(
         if depth < 2
             && let Some((inner, _, _)) = unwrap_subshell_c(seg)
         {
-            let inner_tier = classify_verification_command_inner(&inner, edited_files, depth + 1);
+            let mut inner_tier =
+                classify_verification_command_inner(&inner, edited_files, depth + 1);
+            if inner_tier < Some(VerifyTier::BehavioralProbe) {
+                let seg_lower = seg.to_ascii_lowercase();
+                let seg_tokens: Vec<&str> = seg_lower.split_whitespace().collect();
+                if is_inline_behavioral_probe(&seg_lower, &seg_tokens, edited_files) {
+                    inner_tier = Some(VerifyTier::BehavioralProbe);
+                }
+            }
             if inner_tier == Some(VerifyTier::TestRun) {
                 return Some(VerifyTier::TestRun);
             }

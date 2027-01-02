@@ -6,6 +6,7 @@ import ChatMarkdown from "../../../components/ChatMarkdown.vue"
 import { copyText } from "../../../clipboard"
 import { QUICK_REPLY } from "../../../quick-replies"
 import { replyWords } from "../../../reply-words"
+import { useSecretMask } from "../../../secret-mask"
 import { useToastStore } from "../../../stores/toast"
 
 /**
@@ -14,6 +15,7 @@ import { useToastStore } from "../../../stores/toast"
  */
 const props = withDefaults(defineProps<{ text: string; final: boolean; messageId: string; actions?: boolean; reply?: (text: string) => Promise<void>; quote?: (text: string) => void }>(), { actions: true, reply: undefined, quote: undefined })
 const { t } = useI18n()
+const shown = useSecretMask()
 const toast = useToastStore()
 const copied = ref(false)
 provide(QUICK_REPLY, computed(() => props.reply))
@@ -29,7 +31,7 @@ onDeactivated(clearCopied)
 
 async function copy(): Promise<void> {
   try {
-    await copyText(replyWords(props.text, t))
+    await copyText(shown.value(replyWords(props.text, t)))
     copied.value = true
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copied.value = false }, 1500)
@@ -40,7 +42,7 @@ async function copy(): Promise<void> {
 
 function quoteReply(): void {
   if (props.quote === undefined) return
-  const text = replyWords(props.text, t)
+  const text = shown.value(replyWords(props.text, t))
   if (text.trim() === "") return
   props.quote(text)
 }

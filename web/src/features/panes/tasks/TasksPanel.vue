@@ -157,9 +157,9 @@ const incomplete = computed(() => branches.value.filter(([, branch]) => branch.s
 const loadingHistory = computed(() => view.value?.status === "loading" || branches.value.some(([, branch]) => branch.status === "loading"))
 const canRead = computed(() => view.value?.methods.includes("session.exec.output") === true)
 const canStop = computed(() => connection.supports("session.exec.stop") || view.value?.methods.includes("session.exec.stop") === true)
-const canRerun = computed(() => selected.value !== undefined && selected.value.label.trim() !== "")
-const canAskAiFix = computed(() => selected.value?.finish?.status === "failed")
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd ?? "")
+const canRerun = computed(() => terminals.available && connection.phase === "connected" && cwd.value !== "" && selected.value !== undefined && selected.value.label.trim() !== "")
+const canAskAiFix = computed(() => selected.value?.finish?.status === "failed")
 const anyRunning = computed(() => tasks.value.some((task) => task.finish === undefined))
 let generation = 0
 let inFlightGeneration: number | undefined
@@ -350,12 +350,12 @@ function onSearchKeydown(event: KeyboardEvent): void {
 
 async function rerun(): Promise<void> {
   const task = selected.value
-  if (task === undefined || rerunning.value || task.label.trim() === "") return
+  if (task === undefined || rerunning.value || !canRerun.value) return
   rerunning.value = true
   try {
     await sendCommandToTerminal(props.sessionId, cwd.value, task.label, { panes, terminals, toast, t })
   } finally {
-    rerunning.value = false
+    if (!unmounted) rerunning.value = false
   }
 }
 
@@ -433,7 +433,7 @@ onBeforeUnmount(() => {
         </span>
         <span class="task-toolbar-actions">
           <button v-if="detailOutput" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="copying" :aria-label="t('tasks.copyOutput')" v-tooltip="t('tasks.copyOutput')" @click="copyOutput"><Copy aria-hidden="true" /></button>
-          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="rerunning || !canRerun" :aria-label="t('tasks.rerun')" v-tooltip="t('tasks.rerun')" @click="rerun"><SquareTerminal aria-hidden="true" /></button>
+          <button v-if="terminals.available" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="rerunning || !canRerun" :aria-label="t('tasks.rerun')" v-tooltip="t('tasks.rerun')" @click="rerun"><SquareTerminal aria-hidden="true" /></button>
           <button v-if="canAskAiFix" type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('work.askAiFix')" v-tooltip="t('work.askAiFix')" @click="askAiToFix"><Wrench aria-hidden="true" /></button>
           <button v-if="!detailTask.finish && canRead" type="button" class="ui-button" data-variant="secondary" data-size="sm" :disabled="reading || connection.phase !== 'connected'" @click="retry"><RefreshCw aria-hidden="true" />{{ t("tasks.refresh") }}</button>
           <button v-if="!detailTask.finish && canStop" type="button" class="ui-button" data-variant="danger" data-size="sm" :disabled="stopping || connection.phase !== 'connected'" @click="stop"><Square aria-hidden="true" />{{ t(stopping ? "tasks.stopping" : "tasks.stop") }}</button>

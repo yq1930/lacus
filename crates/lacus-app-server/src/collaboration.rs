@@ -3673,6 +3673,7 @@ async fn outcome(
     let mut file_diagnostics: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exec_runs: Vec<String> = Vec::new();
     let mut last_edit_pos: (u64, usize) = (0, 0);
+    let mut last_unscoped_edit_pos: (u64, usize) = (0, 0);
     let mut last_pass_exec_pos: (u64, usize) = (0, 0);
     let mut last_test_pass_exec_pos: (u64, usize) = (0, 0);
     let mut last_edit_pos_by_eco: BTreeMap<
@@ -3753,6 +3754,9 @@ async fn outcome(
                                         let slot =
                                             last_edit_pos_by_eco.entry(eco).or_insert((0, 0));
                                         *slot = (*slot).max(item_pos);
+                                    } else {
+                                        last_unscoped_edit_pos =
+                                            last_unscoped_edit_pos.max(item_pos);
                                     }
                                     if crate::intelligence_boost::is_test_file_path(&norm) {
                                         needs_test_run = true;
@@ -3836,6 +3840,9 @@ async fn outcome(
                                                 .entry(eco)
                                                 .or_insert((0, 0));
                                             *slot = (*slot).max(item_pos);
+                                        } else {
+                                            last_unscoped_edit_pos =
+                                                last_unscoped_edit_pos.max(item_pos);
                                         }
                                         if crate::intelligence_boost::is_test_file_path(&norm) {
                                             needs_test_run = true;
@@ -3869,10 +3876,25 @@ async fn outcome(
                                             failed_ecos.insert(*eco);
                                         }
                                         last_verify_failed = true;
-                                        last_pass_exec_pos = (0, 0);
-                                        last_test_pass_exec_pos = (0, 0);
-                                        last_pass_exec_pos_by_eco.clear();
-                                        last_test_pass_exec_pos_by_eco.clear();
+                                        if failed_cmd_ecos.contains(
+                                            &crate::intelligence_boost::VerifyEcosystem::All,
+                                        ) {
+                                            last_pass_exec_pos = (0, 0);
+                                            last_test_pass_exec_pos = (0, 0);
+                                            last_pass_exec_pos_by_eco.clear();
+                                            last_test_pass_exec_pos_by_eco.clear();
+                                        } else {
+                                            for eco in &failed_cmd_ecos {
+                                                last_pass_exec_pos_by_eco.remove(eco);
+                                                last_test_pass_exec_pos_by_eco.remove(eco);
+                                            }
+                                            last_pass_exec_pos_by_eco.remove(
+                                                &crate::intelligence_boost::VerifyEcosystem::All,
+                                            );
+                                            last_test_pass_exec_pos_by_eco.remove(
+                                                &crate::intelligence_boost::VerifyEcosystem::All,
+                                            );
+                                        }
                                         if matches!(
                                             tier,
                                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -4043,6 +4065,8 @@ async fn outcome(
                         {
                             let slot = last_edit_pos_by_eco.entry(eco).or_insert((0, 0));
                             *slot = (*slot).max(bg_pos);
+                        } else {
+                            last_unscoped_edit_pos = last_unscoped_edit_pos.max(bg_pos);
                         }
                         if crate::intelligence_boost::is_test_file_path(&norm) {
                             needs_test_run = true;
@@ -4070,10 +4094,23 @@ async fn outcome(
                             failed_ecos.insert(*eco);
                         }
                         last_verify_failed = true;
-                        last_pass_exec_pos = (0, 0);
-                        last_test_pass_exec_pos = (0, 0);
-                        last_pass_exec_pos_by_eco.clear();
-                        last_test_pass_exec_pos_by_eco.clear();
+                        if failed_cmd_ecos
+                            .contains(&crate::intelligence_boost::VerifyEcosystem::All)
+                        {
+                            last_pass_exec_pos = (0, 0);
+                            last_test_pass_exec_pos = (0, 0);
+                            last_pass_exec_pos_by_eco.clear();
+                            last_test_pass_exec_pos_by_eco.clear();
+                        } else {
+                            for eco in &failed_cmd_ecos {
+                                last_pass_exec_pos_by_eco.remove(eco);
+                                last_test_pass_exec_pos_by_eco.remove(eco);
+                            }
+                            last_pass_exec_pos_by_eco
+                                .remove(&crate::intelligence_boost::VerifyEcosystem::All);
+                            last_test_pass_exec_pos_by_eco
+                                .remove(&crate::intelligence_boost::VerifyEcosystem::All);
+                        }
                         if matches!(
                             tier,
                             Some(crate::intelligence_boost::VerifyTier::TestRun)
@@ -4121,13 +4158,40 @@ async fn outcome(
                                 || test_required_ecos.contains(eco)
                         });
                     // Use `started_seq` (not `ExecEnded` seq) so a background test
-                    // launched before a later edit cannot falsely satisfy post-edit verification.
+                    // launched before a later edit to the same ecosystem cannot falsely
+                    // satisfy post-edit verification, while preserving valid concurrent
+                    // verification of an untouched ecosystem.
                     let started_pos = (started_seq, 0usize);
-                    if is_real_verify && started_seq > 0 && started_pos > last_edit_pos {
+                    let eco_after_edit = |eco: crate::intelligence_boost::VerifyEcosystem| -> bool {
+                        if started_seq == 0 {
+                            return false;
+                        }
+                        if eco == crate::intelligence_boost::VerifyEcosystem::All {
+                            started_pos > last_edit_pos
+                        } else {
+                            started_pos
+                                > last_edit_pos_by_eco.get(&eco).copied().unwrap_or((0, 0))
+                        }
+                    };
+                    let bg_after_global = started_seq > 0 && started_pos > last_edit_pos;
+                    let eco_is_relevant = |eco: crate::intelligence_boost::VerifyEcosystem| -> bool {
+                        eco == crate::intelligence_boost::VerifyEcosystem::All
+                            || last_edit_pos_by_eco.is_empty()
+                            || last_edit_pos_by_eco.contains_key(&eco)
+                            || failed_ecos.contains(&eco)
+                            || test_required_ecos.contains(&eco)
+                    };
+                    let bg_any_eco_after = covered_ecos
+                        .iter()
+                        .any(|&eco| eco_is_relevant(eco) && eco_after_edit(eco));
+                    if is_real_verify && (bg_after_global || bg_any_eco_after) {
                         let all_needs_test = test_required_ecos
                             .contains(&crate::intelligence_boost::VerifyEcosystem::All);
                         let mut any_eco_ran_test = false;
                         for &eco in &covered_ecos {
+                            if !eco_after_edit(eco) {
+                                continue;
+                            }
                             let eco_is_test = coverage.tier_for(eco)
                                 == Some(crate::intelligence_boost::VerifyTier::TestRun)
                                 || (coverage.is_empty() && is_test_run);
@@ -4173,14 +4237,23 @@ async fn outcome(
                             last_verify_failed = false;
                         }
                         let satisfies_tier = !needs_test_run || any_eco_ran_test;
-                        if satisfies_tier && !covered_ecos.is_empty() && covers_relevant {
+                        if bg_after_global
+                            && satisfies_tier
+                            && !covered_ecos.is_empty()
+                            && covers_relevant
+                        {
                             last_pass_exec_pos = last_pass_exec_pos.max(started_pos);
                             if any_eco_ran_test && test_required_ecos.is_empty() {
                                 last_test_pass_exec_pos =
                                     last_test_pass_exec_pos.max(started_pos);
                             }
                         }
-                        file_diagnostics.retain(|path, _| !coverage.clears_diagnostic(path));
+                        file_diagnostics.retain(|path, _| {
+                            !(coverage.clears_diagnostic(path)
+                                && (bg_after_global
+                                    || crate::intelligence_boost::file_verify_ecosystem(path)
+                                        .is_some_and(eco_after_edit)))
+                        });
                     }
                     if zero_test {
                         "PASS - 0 TESTS bg".to_owned()
@@ -4247,16 +4320,18 @@ async fn outcome(
                         .unwrap_or((0, 0));
                     eco_test_pass.max(all_test_pass) > edit_pos
                 });
+                let unscoped_verified = last_unscoped_edit_pos == (0, 0)
+                    || last_pass_exec_pos > last_unscoped_edit_pos;
+                let unscoped_tested = last_unscoped_edit_pos == (0, 0)
+                    || last_test_pass_exec_pos > last_unscoped_edit_pos;
                 let completed = matches!(outcome, CollaborationOutcome::Completed);
                 let verified_after_last_edit = completed
                     && !last_verify_failed
                     && failed_ecos.is_empty()
                     && test_required_ecos.is_empty()
-                    && (last_edit_pos == (0, 0)
-                        || (last_pass_exec_pos > last_edit_pos && all_ecos_verified));
+                    && (last_edit_pos == (0, 0) || (all_ecos_verified && unscoped_verified));
                 let tested_after_last_edit = verified_after_last_edit
-                    && (last_edit_pos == (0, 0)
-                        || (last_test_pass_exec_pos > last_edit_pos && all_ecos_tested));
+                    && (last_edit_pos == (0, 0) || (all_ecos_tested && unscoped_tested));
                 let summary = ActivitySummary {
                     edited_files: edited_files.iter().cloned().collect(),
                     unresolved_diagnostics,
