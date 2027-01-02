@@ -45,6 +45,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { ArrowDown, ArrowUp, Check, Copy, FoldVertical, Minus, Plus, Sparkles, Trash2, WrapText } from "lucide-vue-next"
 import { copyText } from "../clipboard"
+import { useSecretMask } from "../secret-mask"
 import type { DiffLine } from "../features/session/transcript/tool-display"
 import { codeToTokens } from "../vendor/shiki-web"
 
@@ -79,6 +80,9 @@ const emit = defineEmits<{
   "ask-hunk": [payload: { header: string; patch: string }]
 }>()
 const { t } = useI18n()
+const mask = useSecretMask()
+let unmounted = false
+onBeforeUnmount(() => { unmounted = true })
 
 type JumpableDiffLine = DiffLine & { newLine?: number; oldLine?: number }
 
@@ -961,7 +965,8 @@ function hunkPatch(hunk: DiffHunk): string {
 
 async function copyHunk(hunk: DiffHunk): Promise<void> {
   try {
-    await copyText(hunkPatch(hunk))
+    await copyText(mask.value(hunkPatch(hunk)))
+    if (unmounted) return
     copiedHunk.value = hunk.index
     clearTimeout(copiedHunkTimer)
     copiedHunkTimer = setTimeout(() => { copiedHunk.value = undefined }, 1500)

@@ -60,6 +60,8 @@ impl Failure {
 const RATE_LIMITED: [i64; 4] = [45009, 130101, 9499, 11232];
 /// WeCom's limit for a text message is 2048 bytes.
 const WECOM_BYTES: usize = 2000;
+/// DingTalk/Feishu safe UTF-8 byte ceiling so long replies are not rejected.
+const BOT_TEXT_BYTES: usize = 16_000;
 /// The most of a webhook's JSON reply the client reads.
 const REPLY_BYTES: usize = 64 * 1024;
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -175,10 +177,10 @@ pub(crate) async fn post(
                     .append_pair("timestamp", &timestamp)
                     .append_pair("sign", &dingtalk_sign(&timestamp, secret));
             }
-            json!({"msgtype": "text", "text": {"content": text}})
+            json!({"msgtype": "text", "text": {"content": clip(text, BOT_TEXT_BYTES)}})
         }
         Channel::Feishu => {
-            let mut body = json!({"msg_type": "text", "content": {"text": text}});
+            let mut body = json!({"msg_type": "text", "content": {"text": clip(text, BOT_TEXT_BYTES)}});
             if let Some(secret) = secret {
                 let timestamp = (now_millis() / 1000).to_string();
                 body["sign"] = feishu_sign(&timestamp, secret).into();
@@ -233,10 +235,17 @@ fn accepted(reply: &Value) -> Result<(), Failure> {
     });
     match answer {
         None | Some((0, _)) => Ok(()),
-        Some((code, message)) => Err(Failure::new(
-            RATE_LIMITED.contains(&code),
-            format!("{code} {message}").trim_end().to_owned(),
-        )),
+        Some((code, message)) => {
+            let clean: String = message
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(240)
+                .collect();
+            Err(Failure::new(
+                RATE_LIMITED.contains(&code),
+                format!("{code} {}", clean.trim()).trim_end().to_owned(),
+            ))
+        }
     }
 }
 

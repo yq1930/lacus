@@ -120,7 +120,7 @@ export type CommandArgOption = {
   immediate?: boolean
 }
 
-const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["model", "effort", "tier", "goal", "loop", "output-style", "retry", "theme"])
+const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["model", "copy", "effort", "tier", "goal", "loop", "output-style", "retry", "theme"])
 
 /** Parses `/<command> <partialArg>` when the command supports inline argument completion (single argument token only). */
 export function parseCommandArgument(text: string): { command: string; query: string } | undefined {

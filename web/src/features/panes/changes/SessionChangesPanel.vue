@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, w
 import { useI18n } from "vue-i18n"
 import { ChevronRight, Copy, FileCode, Keyboard, MessageSquare, Minus, Plus, RefreshCw, Search, Sparkles, Trash2, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { fileLink } from "../../../mentions"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -34,6 +35,7 @@ import { useDiffListKeyboard } from "./useDiffListKeyboard"
  */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
+const mask = useSecretMask()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const filesStore = useFilesStore()
@@ -959,7 +961,7 @@ function unifiedDiffText(path: string, lines: readonly DiffLine[]): string {
 
 async function copyDiff(text: string): Promise<void> {
   try {
-    await copyText(text)
+    await copyText(mask.value(text))
     toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
   } catch (cause) {
     toast.push({ tone: "danger", title: t("chat.copyFailed"), description: errorMessage(cause) })

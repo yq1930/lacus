@@ -7323,12 +7323,14 @@ fn collect_verify_segment_coverage(
         };
         let is_single_file = segment_is_single_file_syntax_checker(&normalized_lower);
         let eco = match first_base {
-            "cargo" => VerifyEcosystem::Rust,
-            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "tsc" | "vue-tsc" | "vitest" | "jest"
-            | "mocha" | "playwright" | "cypress" | "eslint" | "biome" | "node" | "tsx"
-            | "ts-node" => VerifyEcosystem::JsTs,
+            "cargo" | "rustc" | "rustdoc" => VerifyEcosystem::Rust,
+            "npm" | "pnpm" | "yarn" | "bun" | "deno" | "npx" | "pnpx" | "bunx" | "tsc"
+            | "vue-tsc" | "svelte-check" | "vitest" | "jest" | "mocha" | "playwright"
+            | "cypress" | "eslint" | "oxlint" | "biome" | "vite" | "next" | "webpack"
+            | "esbuild" | "rollup" | "node" | "tsx" | "ts-node" => VerifyEcosystem::JsTs,
             "pytest" | "python" | "python3" | "mypy" | "pyright" | "basedpyright" | "ruff"
-            | "flake8" | "pylint" | "tox" | "nox" | "uv" | "compileall" => VerifyEcosystem::Python,
+            | "flake8" | "pylint" | "tox" | "nox" | "uv" | "poetry" | "pdm" | "hatch"
+            | "pipenv" | "compileall" => VerifyEcosystem::Python,
             "go" | "golangci-lint" => VerifyEcosystem::Go,
             "mvn" | "mvnw" | "./mvnw" | "gradle" | "gradlew" | "./gradlew" => VerifyEcosystem::Jvm,
             "dotnet" => VerifyEcosystem::DotNet,

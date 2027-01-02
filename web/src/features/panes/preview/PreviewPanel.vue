@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { Camera, Check, Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, Search, ShieldCheck, Smartphone, Sparkles, Square, Tablet, Wrench } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
@@ -23,6 +24,7 @@ import BrowserView from "./BrowserView.vue"
  */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
+const mask = useSecretMask()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const previews = usePreviewsStore()
@@ -164,13 +166,14 @@ function onLogFilterKeydown(event: KeyboardEvent): void {
 
 async function copyLogs(): Promise<void> {
   try {
-    await copyText(shown.value?.logs ?? "")
+    await copyText(mask.value(shown.value?.logs ?? ""))
+    if (!active) return
     logsCopied.value = true
     clearTimeout(logsCopiedTimer)
     logsCopiedTimer = setTimeout(() => { logsCopied.value = false }, 1500)
     toast.push({ tone: "success", title: t("preview.logsCopied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (active) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 

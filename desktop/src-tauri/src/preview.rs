@@ -33,9 +33,11 @@ impl Previews {
     }
 }
 
-/// An http or https address on this computer.
+/// An http or https address on this computer without embedded credentials.
 fn local(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
         && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 

@@ -9,6 +9,9 @@ import { linkMentions, unlinkMentions, type FileMention } from "../../../mention
 import { parseTokenTarget } from "../../../budget"
 import { cacheHitRatio, estimateTextTokens, formatShare, formatTokens, formatUsd } from "./usage-format"
 import { copyText } from "../../../clipboard"
+import { replyWords } from "../../../reply-words"
+import { maskSecrets } from "../../../secret-mask"
+import { extractCodeBlocks } from "../session-commands"
 import { soloWindow } from "../../../desktop"
 import { recentlyComposing, useDialogImeGuard } from "../../../components/dialog-ime"
 import { useModelsStore } from "../../../stores/models"
@@ -1313,6 +1316,29 @@ const argOptions = computed<CommandArgOption[]>(() => {
           label: model.name || model.id,
           description: provider.name,
           active: props.model?.providerId === provider.providerId && props.model?.modelId === model.id,
+          immediate: true,
+        })
+      }
+    }
+  } else if (parsed.command === "copy" && props.sessionCommands?.copy !== undefined && props.sessionId !== undefined) {
+    const last = [...(chat.views[props.sessionId]?.rows ?? [])].reverse().find((row) => row.kind === "assistant" && row.text.trim() !== "")
+    if (last?.kind === "assistant") {
+      const markdown = replyWords(last.text, t)
+      const lineCount = markdown === "" ? 0 : markdown.replace(/\r\n?/g, "\n").split("\n").length
+      options.push({
+        value: "0",
+        label: `0 · ${t("copyPicker.fullReply")}`,
+        description: t("copyPicker.lines", { count: lineCount }, lineCount),
+        immediate: true,
+      })
+      for (const block of extractCodeBlocks(markdown)) {
+        const preview = preferences.maskSecrets ? maskSecrets(block.preview) : block.preview
+        const lang = block.language ? ` ${block.language}` : ""
+        const linesText = t("copyPicker.lines", { count: block.lines }, block.lines)
+        options.push({
+          value: String(block.index),
+          label: `${block.index} · ${t("copyPicker.codeBlock", { index: block.index })}${lang}`,
+          description: preview === "" ? linesText : `${linesText} · ${preview}`,
           immediate: true,
         })
       }

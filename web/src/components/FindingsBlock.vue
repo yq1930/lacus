@@ -3,6 +3,7 @@ import { computed, inject, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, Crosshair, LoaderCircle, MessageSquarePlus, SearchCheck, Wrench } from "lucide-vue-next"
 import { copyText } from "../clipboard"
+import { useSecretMask } from "../secret-mask"
 import { LINK_CONTEXT } from "./link-context"
 import { QUICK_REPLY } from "../quick-replies"
 import { findingHref, findingWhere, parseFindings, type Finding, type Severity } from "../review-findings"
@@ -25,6 +26,7 @@ defineOptions({ inheritAttrs: false })
 const props = defineProps<{ node: { code?: string; raw?: string; loading?: boolean }; loading?: boolean }>()
 
 const { t } = useI18n()
+const mask = useSecretMask()
 const toast = useToastStore()
 const files = useFilesStore()
 const panes = usePanesStore()
@@ -126,7 +128,7 @@ async function copyChecklist(): Promise<void> {
   if (list === undefined || list.length === 0 || picked.length === 0 || copying.value) return
   copying.value = true
   try {
-    await copyText(checklist(picked))
+    await copyText(mask.value(checklist(picked)))
     toast.push({ tone: "success", title: t("findings.checklistCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
