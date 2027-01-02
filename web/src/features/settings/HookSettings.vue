@@ -8,6 +8,7 @@ import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useSettingsText } from "../../i18n/settings-general"
 import { RpcError } from "../../rpc/client"
 import { HOOK_EVENTS, readHooksCatalog, readHooksRevision, type HookEntry, type HookEvent, type HooksCatalog } from "../../rpc/general-settings"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useSessionsStore } from "../../stores/sessions"
@@ -17,6 +18,7 @@ import { bindSettingsDirty, messageFrom, reloadSettingsOnReconnect } from "./con
 import { defaultTimeout, MOVED, NOT_OBJECT, pastedDocument, readableDocument, shapeProblem, toolEvent, userRows, withAllDisabled, withHandler, withoutHandler, type HookDraft, type HookPlace, type HookRow } from "./hooks-document"
 
 const s = useSettingsText()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
@@ -270,7 +272,7 @@ async function saveDraft(): Promise<void> {
 
 async function remove(row: HookRow): Promise<void> {
   if (unmounted || busy.value) return
-  if (await confirm.value?.open(s("Delete this hook?", "删除这个钩子？"), { confirmLabel: s("Delete", "删除"), detail: row.command }) !== true) return
+  if (await confirm.value?.open(s("Delete this hook?", "删除这个钩子？"), { confirmLabel: s("Delete", "删除"), detail: row.command === undefined ? undefined : shown.value(row.command) }) !== true) return
   if (unmounted || busy.value) return
   const document = catalog.value?.userDocument
   if (!document) return
@@ -480,7 +482,7 @@ onBeforeUnmount(() => {
               <code v-if="row.matcher" class="hook-matcher">{{ row.matcher }}</code>
               <span v-if="row.state !== 'ok'" class="ui-badge" data-tone="warning" :title="stateTitle(row.state)">{{ stateLabel(row.state) }}</span>
             </span>
-            <code class="settings-item-desc hook-command">{{ row.command ?? row.type ?? '—' }}</code>
+            <code class="settings-item-desc hook-command">{{ row.command !== undefined ? shown(row.command) : (row.type ?? '—') }}</code>
             <span class="settings-item-meta hook-meta">
               <span>{{ s('Timeout', '超时') }} {{ row.timeout ?? defaultTimeout(row.event) }} {{ s('s', '秒') }}</span>
               <span v-if="row.onFailure === 'block'">{{ s('Blocks when it fails', '失败时拦下') }}</span>
@@ -516,7 +518,7 @@ onBeforeUnmount(() => {
                 <code v-if="entry.matcher" class="hook-matcher">{{ entry.matcher }}</code>
                 <span v-if="entry.state !== 'ok'" class="ui-badge" data-tone="warning" :title="stateTitle(entry.state)">{{ stateLabel(entry.state) }}</span>
               </span>
-              <code class="settings-item-desc hook-command">{{ entry.command ?? '—' }}</code>
+              <code class="settings-item-desc hook-command">{{ entry.command !== undefined ? shown(entry.command) : '—' }}</code>
               <span class="settings-item-meta hook-meta">
                 <span>{{ s('Timeout', '超时') }} {{ entry.timeout }} {{ s('s', '秒') }}</span>
                 <span v-if="entry.onFailure === 'block'">{{ s('Blocks when it fails', '失败时拦下') }}</span>
@@ -539,7 +541,7 @@ onBeforeUnmount(() => {
                   <span class="ui-badge">{{ plugin.source.slice('plugin:'.length) }}</span>
                   <span v-if="entry.state !== 'ok'" class="ui-badge" data-tone="warning" :title="stateTitle(entry.state)">{{ stateLabel(entry.state) }}</span>
                 </span>
-                <code class="settings-item-desc hook-command">{{ entry.command ?? '—' }}</code>
+                <code class="settings-item-desc hook-command">{{ entry.command !== undefined ? shown(entry.command) : '—' }}</code>
               </div>
             </section>
             <p v-if="plugin.state === 'invalid'" class="ui-banner settings-banner" data-tone="danger">{{ plugin.source.slice('plugin:'.length) }}：{{ plugin.message }}</p>

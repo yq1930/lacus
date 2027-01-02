@@ -437,28 +437,39 @@ async function apply(): Promise<void> {
   try {
     const target = options.value.find((option) => option.key === selected.value)
     if (selected.value !== current.value && target) {
-      snapshot.value = await connection.client.call("provider.select", { ...(loadedCwd.value ? { cwd: loadedCwd.value } : {}), providerId: target.providerId, modelId: target.modelId, ...(snapshot.value ? { expectedVersion: snapshot.value.version } : {}) }, readSelectedModel)
+      const next = await connection.client.call("provider.select", { ...(loadedCwd.value ? { cwd: loadedCwd.value } : {}), providerId: target.providerId, modelId: target.modelId, ...(snapshot.value ? { expectedVersion: snapshot.value.version } : {}) }, readSelectedModel)
+      if (!mounted) return
+      snapshot.value = next
     }
     if (policy.value && memberModel.value !== currentPolicy.value) {
       const fixed = options.value.find((option) => option.key === memberModel.value)
       const next = memberModel.value === "agent" || memberModel.value === "inherit" ? { mode: memberModel.value } as const : fixed ? { mode: "fixed", model: { providerId: fixed.providerId, modelId: fixed.modelId } } as const : undefined
       if (!next) throw new Error(s('Choose an available subagent model.', '请选择可用的子代理模型。'))
       const revision = await connection.client.call("collaboration.set_model_policy", { expectedRevision: policy.value.revision, policy: next }, readRevision)
+      if (!mounted) return
       policy.value = { revision, policy: next }
     }
     if (auxiliary.value && auxiliaryModel.value !== currentAuxiliary.value) {
       const fixed = options.value.find((option) => option.key === auxiliaryModel.value)
       const document = fixed ? { model: { providerId: fixed.providerId, modelId: fixed.modelId } } : {}
-      auxiliary.value = await connection.client.call("settings.edit", { source: "auxiliary-model", scope: "user", expectedRevision: auxiliary.value.revision, document, clear: [] }, readAuxiliaryModelSettings)
+      const next = await connection.client.call("settings.edit", { source: "auxiliary-model", scope: "user", expectedRevision: auxiliary.value.revision, document, clear: [] }, readAuxiliaryModelSettings)
+      if (!mounted) return
+      auxiliary.value = next
     }
     if (reply.value && replyLanguage.value !== reply.value.language) {
-      reply.value = await connection.client.call("settings.edit", { source: "reply-language", scope: "user", expectedRevision: reply.value.revision, document: replyLanguage.value ? { language: replyLanguage.value } : {}, clear: [] }, readReplyLanguageSettings)
+      const next = await connection.client.call("settings.edit", { source: "reply-language", scope: "user", expectedRevision: reply.value.revision, document: replyLanguage.value ? { language: replyLanguage.value } : {}, clear: [] }, readReplyLanguageSettings)
+      if (!mounted) return
+      reply.value = next
     }
     if (style.value && outputStyle.value !== style.value.style) {
-      style.value = await connection.client.call("settings.edit", { source: "output-style", scope: "user", expectedRevision: style.value.revision, document: outputStyle.value ? { style: outputStyle.value } : {}, clear: [] }, readOutputStyleSettings)
+      const next = await connection.client.call("settings.edit", { source: "output-style", scope: "user", expectedRevision: style.value.revision, document: outputStyle.value ? { style: outputStyle.value } : {}, clear: [] }, readOutputStyleSettings)
+      if (!mounted) return
+      style.value = next
     }
     if (shell.value && shellPath.value !== (shell.value.executablePath ?? "")) {
-      shell.value = await connection.client.call("host.exec_shell.update", { expectedRevision: shell.value.revision, ...(shellPath.value ? { executablePath: shellPath.value } : {}) }, readExecShell)
+      const next = await connection.client.call("host.exec_shell.update", { expectedRevision: shell.value.revision, ...(shellPath.value ? { executablePath: shellPath.value } : {}) }, readExecShell)
+      if (!mounted) return
+      shell.value = next
     }
   } catch (cause) {
     if (!mounted) return

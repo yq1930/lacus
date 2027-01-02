@@ -118,8 +118,8 @@ async function copy(text: string | undefined): Promise<void> {
   if (text === undefined) return
   try {
     await copyText(text)
-    toast.push({ tone: "success", title: s("Copied", "已复制"), description: text })
-  } catch (cause) { toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
+    if (mounted) toast.push({ tone: "success", title: s("Copied", "已复制"), description: text })
+  } catch (cause) { if (mounted) toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
 }
 
 function reportValue(value: unknown): string {
@@ -156,8 +156,8 @@ function diagnosticsReport(): string {
 async function copyReport(): Promise<void> {
   try {
     await copyText(diagnosticsReport())
-    toast.push({ tone: "success", title: s("Diagnostic report copied", "已复制诊断报告") })
-  } catch (cause) { toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
+    if (mounted) toast.push({ tone: "success", title: s("Diagnostic report copied", "已复制诊断报告") })
+  } catch (cause) { if (mounted) toast.push({ tone: "danger", title: s("Copy failed", "复制失败"), description: messageFrom(cause) }) }
 }
 async function exportReport(): Promise<void> {
   try {

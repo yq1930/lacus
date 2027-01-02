@@ -679,11 +679,16 @@ impl Paths {
             break;
         }
         let remaining = args.get(index..).unwrap_or_default();
+        let quoted_remaining = remaining
+            .iter()
+            .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+            .collect::<Vec<_>>()
+            .join(" ");
         for split in &split_scripts {
             let combined = if remaining.is_empty() {
                 format!("env {split}")
             } else {
-                format!("env {split} {}", remaining.join(" "))
+                format!("env {split} {quoted_remaining}")
             };
             if let Some(reason) = self.script(&combined, &effective_dirs, depth + 1) {
                 return Some(reason);

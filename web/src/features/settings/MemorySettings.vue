@@ -9,6 +9,7 @@ import { useDialogImeGuard } from "../../components/dialog-ime"
 import { useSettingsText } from "../../i18n/settings-general"
 import { MEMORY_TYPES, readMemory, readMemoryList, readMemorySettings, type Memory, type MemoryEntry, type MemoryList, type MemorySettings, type MemoryType } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
@@ -24,6 +25,7 @@ const DESCRIPTION_MAX = 200
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
 const s = useSettingsText()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
@@ -388,7 +390,7 @@ onBeforeUnmount(() => {
           <section v-for="entry in filteredUser" :key="entry.name" class="settings-item">
             <button type="button" class="settings-item-main memory-open" :disabled="busy || projectLoading" @click="open('user', entry, cwd)">
               <span class="settings-item-title">{{ entry.name }}<span v-if="entry.type" class="ui-badge">{{ s(...typeLabels[entry.type]) }}</span></span>
-              <span v-if="entry.description" class="settings-item-desc">{{ entry.description }}</span>
+              <span v-if="entry.description" class="settings-item-desc">{{ shown(entry.description) }}</span>
             </button>
             <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || projectLoading || !connection.supports('memory.delete')" @click="remove('user', entry.name, cwd)">{{ s('Delete', '删除') }}</button>
           </section>
@@ -404,7 +406,7 @@ onBeforeUnmount(() => {
           <section v-for="entry in filteredProject" :key="entry.name" class="settings-item">
             <button type="button" class="settings-item-main memory-open" :disabled="busy || projectLoading" @click="open('project', entry, cwd)">
               <span class="settings-item-title">{{ entry.name }}<span v-if="entry.type" class="ui-badge">{{ s(...typeLabels[entry.type]) }}</span></span>
-              <span v-if="entry.description" class="settings-item-desc">{{ entry.description }}</span>
+              <span v-if="entry.description" class="settings-item-desc">{{ shown(entry.description) }}</span>
             </button>
             <button type="button" class="ui-button" data-size="md" data-variant="ghost" :disabled="busy || projectLoading || !connection.supports('memory.delete')" @click="remove('project', entry.name, cwd)">{{ s('Delete', '删除') }}</button>
           </section>
