@@ -265,7 +265,7 @@ defineExpose({ startEdit })
         <button v-if="rewindable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.rewind')" :aria-label="t('message.rewind')" @click="emit('rewind')">
           <Undo2 aria-hidden="true" />
         </button>
-        <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', text)">
+        <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', shown(text))">
           <GitBranch aria-hidden="true" />
         </button>
         <button v-if="quotable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.quote')" :aria-label="t('message.quote')" @click="emit('quote', shown(text))">

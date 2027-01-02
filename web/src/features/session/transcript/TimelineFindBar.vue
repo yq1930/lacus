@@ -59,8 +59,9 @@ function clearQuery(): void {
   input.value?.focus()
 }
 
-/** ⌘G and ⇧⌘G (Ctrl elsewhere): the next and previous match. */
+/** ⌘G / ⇧⌘G (Ctrl elsewhere) or F3 / ⇧F3: the next and previous match. */
 function isStep(event: KeyboardEvent): boolean {
+  if (event.key === "F3" && !event.metaKey && !event.ctrlKey && !event.altKey) return true
   return (mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) && !event.altKey && event.key.toLowerCase() === "g"
 }
 

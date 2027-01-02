@@ -257,8 +257,15 @@ fn no_proxy_entry_matches(host: &str, raw: &str) -> bool {
     if pattern.is_empty() {
         return false;
     }
+    if pattern.contains('/') {
+        return host.parse::<IpAddr>().ok().is_some_and(|host_ip| {
+            let eff = effective_ip(host_ip);
+            Cidr::parse(&pattern)
+                .is_some_and(|cidr| cidr.matches(host_ip) || cidr.matches(eff))
+        });
+    }
     if let (Ok(host_ip), Ok(pattern_ip)) = (host.parse::<IpAddr>(), pattern.parse::<IpAddr>()) {
-        return host_ip == pattern_ip;
+        return effective_ip(host_ip) == effective_ip(pattern_ip);
     }
     host == pattern || host.ends_with(&format!(".{pattern}"))
 }

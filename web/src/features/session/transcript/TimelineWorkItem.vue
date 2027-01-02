@@ -86,13 +86,14 @@ const fileTarget = computed<{ sessionId: string; path: string; line?: number } |
 async function openFileAt(sessionId: string, path: string, line?: number): Promise<void> {
   try {
     const opened = await files.open(sessionId, path, line === undefined ? undefined : { line })
+    if (unmounted) return
     if (!opened) {
       toast.push({ tone: "danger", title: t("terminal.fileNotInWorkspace"), description: path })
       return
     }
     panes.show(sessionId, "files")
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.openFailed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 }
 async function openFile(): Promise<void> {
@@ -127,7 +128,7 @@ async function sendToTerminal(): Promise<void> {
   try {
     await sendCommandToTerminal(target.sessionId, target.base, target.command, { panes, terminals, toast, t })
   } finally {
-    sendingCommand.value = false
+    if (!unmounted) sendingCommand.value = false
   }
 }
 
@@ -161,7 +162,7 @@ async function moveToBackground(): Promise<void> {
   try {
     await moveCommand(where.sessionId, where.branchId, call.callId)
   } finally {
-    moving.value = false
+    if (!unmounted) moving.value = false
   }
 }
 
@@ -214,13 +215,15 @@ async function copyTool(kind: "command" | "file", value: string | undefined): Pr
   try {
     await copyText(value)
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return
   }
+  if (unmounted) return
   copiedTool.value = kind
   clearTimeout(copiedToolTimer)
   copiedToolTimer = setTimeout(() => {
-    if (copiedTool.value === kind) copiedTool.value = undefined
+    copiedToolTimer = undefined
+    if (!unmounted && copiedTool.value === kind) copiedTool.value = undefined
   }, 1500)
 }
 const canAskAiFix = computed(() => isError.value && !props.live && fileSession.value !== undefined)
@@ -546,6 +549,7 @@ const filteredSections = computed(() => {
 
 const copiedId = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let unmounted = false
 function clearCopyTimers(): void {
   clearTimeout(copiedTimer)
   clearTimeout(copiedToolTimer)
@@ -554,7 +558,10 @@ function clearCopyTimers(): void {
   copiedId.value = undefined
   copiedTool.value = undefined
 }
-onBeforeUnmount(clearCopyTimers)
+onBeforeUnmount(() => {
+  unmounted = true
+  clearCopyTimers()
+})
 onDeactivated(clearCopyTimers)
 
 /** Styled spans for command output carrying ANSI SGR codes; plain text keeps the plain path. */
