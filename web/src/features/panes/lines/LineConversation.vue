@@ -3,10 +3,12 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, RotateCcw } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { maskSecrets } from "../../../secret-mask"
 import { MAIN_BRANCH, type DraftAttachments } from "../../../rpc/protocol"
 import { autoRecoveryFor, cancelAutoRecovery, clearAutoRecovery } from "../../../app/auto-recover"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
+import { usePreferencesStore } from "../../../stores/preferences"
 import { useSessionsStore } from "../../../stores/sessions"
 import { usePanesStore } from "../../../stores/panes"
 import { useToastStore } from "../../../stores/toast"
@@ -25,6 +27,7 @@ const chat = useChatStore()
 const connection = useConnectionStore()
 const ui = useUiStore()
 const panes = usePanesStore()
+const preferences = usePreferencesStore()
 const composer = ref<InstanceType<typeof ComposerPanel>>()
 const transcript = ref<InstanceType<typeof TimelineView>>()
 const root = ref<HTMLElement>()
@@ -165,8 +168,9 @@ function backToLines(): void {
 async function copyReply(): Promise<void> {
   const reply = latestReply.value
   if (reply === "") return
+  const output = preferences.maskSecrets ? maskSecrets(reply) : reply
   try {
-    await copyText(reply)
+    await copyText(output)
     toast.push({ tone: "success", title: t("lines.replyCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
@@ -176,7 +180,7 @@ async function copyReply(): Promise<void> {
 function insertReply(): void {
   const reply = latestReply.value
   if (reply === "") return
-  ui.requestComposerInsert(props.sessionId, reply)
+  ui.requestComposerInsert(props.sessionId, preferences.maskSecrets ? maskSecrets(reply) : reply)
 }
 
 function onKeydown(event: KeyboardEvent): void {

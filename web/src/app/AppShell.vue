@@ -22,10 +22,14 @@ import { useEnvironmentsStore } from "../stores/environments"
 import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
 import { usePanesStore, type DetailView, type PaneCommand } from "../stores/panes"
+import { usePreferencesStore } from "../stores/preferences"
 import { sessionName, useSessionsStore, workspaceName } from "../stores/sessions"
 import { useTerminalsStore } from "../stores/terminals"
 import { useToastStore } from "../stores/toast"
 import { useUiStore, type Pane } from "../stores/ui"
+import { copyText } from "../clipboard"
+import { replyWords } from "../reply-words"
+import { maskSecrets } from "../secret-mask"
 import { useSessionState } from "../features/sidebar/session-state"
 import { useKeepAwake } from "./keep-awake"
 import { useBackgroundRuns } from "./background-runs"
@@ -53,6 +57,7 @@ const git = useGitStore()
 const terminals = useTerminalsStore()
 const files = useFilesStore()
 const panes = usePanesStore()
+const preferences = usePreferencesStore()
 const toast = useToastStore()
 const stateOf = useSessionState()
 const root = ref<HTMLElement>()
@@ -313,9 +318,35 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     ui.requestWorkToggle(activePane.value)
     return true
   },
+  copyLastReply: (dry) => {
+    const target = route.name !== "chat-session" ? undefined : activePane.value === "split" ? splitId.value : sessionId.value
+    if (target === undefined) return false
+    const reply = [...(chat.views[target]?.rows ?? [])].reverse().find((row) => row.kind === "assistant" && row.text.trim() !== "")
+    if (reply?.kind !== "assistant") {
+      if (!dry) toast.push({ tone: "info", title: t("copy.none") })
+      return false
+    }
+    if (dry) return true
+    if (document.querySelector("dialog[open]") !== null) return false
+    const raw = replyWords(reply.text, t)
+    const text = preferences.maskSecrets ? maskSecrets(raw) : raw
+    void copyText(text).then(
+      () => { toast.push({ tone: "success", title: t("copy.done") }) },
+      () => { toast.push({ tone: "danger", title: t("chat.copyFailed") }) },
+    )
+    return true
+  },
+  openOutline: (dry) => {
+    if (route.name !== "chat-session") return false
+    if (dry) return true
+    if (document.querySelector("dialog[open]") !== null) return false
+    ui.requestOutline(activePane.value)
+    return true
+  },
   toggleDiff: (dry) => togglePane("changes", dry),
   toggleFiles: (dry) => togglePane("files", dry),
   togglePreview: (dry) => togglePane("preview", dry),
+  togglePlan: (dry) => togglePane("plan", dry),
   toggleTerminal: (dry) => togglePane("terminal", dry),
   toggleGit: (dry) => togglePane("git", dry),
   closePane,

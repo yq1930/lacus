@@ -226,6 +226,8 @@ export const useUiStore = defineStore("ui", () => {
   const errorNavRequest = ref<InterruptRequest>()
   /** ⌥⌘C / Ctrl+Alt+C: the pane whose transcript expands or collapses all work groups. */
   const workToggleRequest = ref<InterruptRequest>()
+  /** ⌥⌘J / Ctrl+Alt+J: the pane whose transcript opens the session outline dialog. */
+  const outlineRequest = ref<InterruptRequest>()
   /** A panel asking the Session's transcript to jump to one of its rows. */
   const transcriptJumpRequest = ref<TranscriptJumpRequest>()
   /** The composers on the page by pane, whose commands the command palette lists and runs. */
@@ -471,6 +473,10 @@ export const useUiStore = defineStore("ui", () => {
     workToggleRequest.value = { pane, id: ++insertSeq }
   }
 
+  function requestOutline(pane: Pane): void {
+    outlineRequest.value = { pane, id: ++insertSeq }
+  }
+
   function requestTranscriptJump(sessionId: string, target: { key?: string; sequence?: number }): void {
     transcriptJumpRequest.value = { sessionId, ...target, id: ++insertSeq }
   }
@@ -540,7 +546,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, previousSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerImage, requestComposerImage, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, workToggleRequest, requestWorkToggle, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerImage, requestComposerImage, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, workToggleRequest, requestWorkToggle, outlineRequest, requestOutline, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

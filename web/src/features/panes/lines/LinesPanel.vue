@@ -147,6 +147,7 @@ function onKeydown(event: KeyboardEvent): void {
           class="lines-tab"
           role="tab"
           :aria-selected="active === undefined"
+          :tabindex="active === undefined ? 0 : -1"
           :class="{ 'is-active': active === undefined }"
           @click="openLines"
         >
@@ -155,7 +156,7 @@ function onKeydown(event: KeyboardEvent): void {
           <span v-if="lineCount > 0" class="ui-badge" data-size="sm">{{ lineCount }}</span>
         </button>
         <div v-for="branchId in tabs" :key="branchId" class="lines-tab-wrap" :class="{ 'is-active': active === branchId }" @contextmenu.prevent="openTabMenu($event, branchId)">
-          <button type="button" class="lines-tab" role="tab" :aria-selected="active === branchId" @mousedown.middle.prevent @auxclick.middle.prevent="closeTab(branchId)" @click="activate(branchId)">
+          <button type="button" class="lines-tab" role="tab" :aria-selected="active === branchId" :tabindex="active === branchId ? 0 : -1" @mousedown.middle.prevent @auxclick.middle.prevent="closeTab(branchId)" @click="activate(branchId)">
             <GitBranch :size="14" aria-hidden="true" :class="{ 'is-running': busy(branchId) }" />
             <span class="lines-tab-title">{{ title(branchId) }}</span>
             <span class="lines-tab-id">{{ shortId(branchId) }}</span>

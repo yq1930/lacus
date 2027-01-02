@@ -603,12 +603,39 @@ impl Folder {
         }
         if shown < entries.len() {
             text.push_str(&format!(
-                "\n… {} more; use memory action \"search\" or \"list\" to inspect them.",
+                "\n… {} more; use memory action \"search\" with a keyword to inspect them.",
                 entries.len() - shown
             ));
         }
         Some(text)
     }
+}
+
+fn count_term_hits(haystack: &str, term: &str, cap: usize) -> usize {
+    if term.is_empty() || cap == 0 {
+        return 0;
+    }
+    if !(term.len() <= 3 && term.is_ascii()) {
+        return haystack.matches(term).count().min(cap);
+    }
+    let bytes = haystack.as_bytes();
+    let tlen = term.len();
+    let mut hits = 0usize;
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(term) {
+        let pos = start + rel;
+        let end = pos + tlen;
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            hits += 1;
+            if hits >= cap {
+                break;
+            }
+        }
+        start = pos + 1;
+    }
+    hits
 }
 
 fn failed(error: impl std::fmt::Display) -> String {
@@ -1098,9 +1125,9 @@ impl SessionMemory {
                 let desc = entry.description.to_lowercase();
                 let content = body.to_lowercase();
                 for (i, term) in terms.iter().enumerate() {
-                    if name.contains(term.as_str())
-                        || desc.contains(term.as_str())
-                        || content.contains(term.as_str())
+                    if count_term_hits(&name, term, 1) > 0
+                        || count_term_hits(&desc, term, 1) > 0
+                        || count_term_hits(&content, term, 1) > 0
                     {
                         doc_freqs[i] += 1;
                     }
@@ -1114,15 +1141,23 @@ impl SessionMemory {
         let mut scored: Vec<(usize, usize)> = Vec::new();
         for (idx, (name, desc, content)) in lowered_docs.iter().enumerate() {
             let mut score = 0usize;
+            let mut matched_terms = 0usize;
             for (i, term) in terms.iter().enumerate() {
                 let df = doc_freqs[i].max(1);
                 let idf = 10 + (doc_count * 10) / (df + 1);
-                let name_hits = name.matches(term.as_str()).count().min(3);
-                let desc_hits = desc.matches(term.as_str()).count().min(3);
-                let body_hits = content.matches(term.as_str()).count().min(5);
-                score += (name_hits * 8 + desc_hits * 4 + body_hits) * idf;
+                let name_hits = count_term_hits(name, term, 3);
+                let desc_hits = count_term_hits(desc, term, 3);
+                let body_hits = count_term_hits(content, term, 5);
+                let term_score = (name_hits * 8 + desc_hits * 4 + body_hits) * idf;
+                if term_score > 0 {
+                    matched_terms += 1;
+                    score += term_score;
+                }
             }
             if score > 0 {
+                if terms.len() > 1 && matched_terms > 0 {
+                    score = (score * (100 + (40 * matched_terms) / terms.len())) / 100;
+                }
                 let (entry_scope, entry, _) = &docs[idx];
                 // Boost current project memories, user feedback corrections,
                 // project constraints, and recently updated facts.
@@ -1178,7 +1213,9 @@ impl SessionMemory {
             } else {
                 let matched_idx = body.lines().position(|line| {
                     let lower = line.to_lowercase();
-                    terms.iter().any(|term| lower.contains(term.as_str()))
+                    terms
+                        .iter()
+                        .any(|term| count_term_hits(&lower, term, 1) > 0)
                 });
                 match matched_idx {
                     Some(hit) if rank < 3 => body

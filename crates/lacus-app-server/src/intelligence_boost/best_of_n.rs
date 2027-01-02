@@ -818,7 +818,9 @@ impl EvaluateCandidatesHandler {
             cancel.child_token(),
         )
         .await;
-        if outcome.is_err()
+        if outcome
+            .as_ref()
+            .map_or(true, |r| r.text.trim().is_empty())
             && active_judge_model != session_model
             && !cancel.is_cancelled()
             && !super::is_test_or_local_model(&session_model)
@@ -1770,7 +1772,47 @@ fn resolve_judge_verdict(verdict: &str, reports: &[CandidateReport]) -> Option<J
     None
 }
 
-fn parse_judge_winner(verdict: &str) -> Option<&str> {
+fn unwrap_whole_response_fence(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let first_line_end = trimmed.find('\n')?;
+    let first_line = trimmed[..first_line_end].trim();
+    let marker = if first_line.starts_with("```") {
+        '`'
+    } else if first_line.starts_with("~~~") {
+        '~'
+    } else {
+        return None;
+    };
+    let open_len = first_line.chars().take_while(|&c| c == marker).count();
+    let info = &first_line[open_len..];
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    let after_first = &trimmed[first_line_end + 1..];
+    let last_nl = after_first.rfind('\n')?;
+    let last_line = after_first[last_nl + 1..].trim();
+    let close_len = last_line.chars().take_while(|&c| c == marker).count();
+    if close_len < open_len || !last_line[close_len..].trim().is_empty() {
+        return None;
+    }
+    let inner = &after_first[..last_nl];
+    // Reject if an earlier closing fence terminates the outer block mid-reply.
+    let mut nested = false;
+    for line in inner.lines() {
+        let t = line.trim();
+        let len = t.chars().take_while(|&c| c == marker).count();
+        if len >= open_len && t[len..].trim().is_empty() {
+            nested = true;
+            break;
+        }
+    }
+    if nested {
+        return None;
+    }
+    Some(inner)
+}
+
+fn scan_judge_winner(verdict: &str) -> Option<&str> {
     let mut in_fence: Option<(char, usize)> = None;
     let mut found: Option<&str> = None;
     for line in verdict.lines() {
@@ -1837,6 +1879,11 @@ fn parse_judge_winner(verdict: &str) -> Option<&str> {
         }
     }
     found
+}
+
+fn parse_judge_winner(verdict: &str) -> Option<&str> {
+    scan_judge_winner(verdict)
+        .or_else(|| unwrap_whole_response_fence(verdict).and_then(scan_judge_winner))
 }
 
 fn tail_chars(text: &str, max: usize) -> String {

@@ -4,12 +4,14 @@ import { useI18n } from "vue-i18n"
 import { copyText } from "../../clipboard"
 import { soloWindow } from "../../desktop"
 import { replyWords } from "../../reply-words"
+import { maskSecrets } from "../../secret-mask"
 import { goalCall, goalJudge, goalObjective, parseGoalRequest, type Goal } from "../../goal"
 import { parseLoopRequest } from "../../repeat"
 import { MAIN_BRANCH, type ContextUsage, type SessionSummary } from "../../rpc/protocol"
 import { useChatStore, type SessionView } from "../../stores/chat"
 import { useConnectionStore } from "../../stores/connection"
 import { useModelsStore } from "../../stores/models"
+import { usePreferencesStore } from "../../stores/preferences"
 import { useSessionsStore } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
 import { usePanesStore } from "../../stores/panes"
@@ -18,6 +20,61 @@ import { useComposerDrafts } from "./composer/composer-drafts"
 import { formatTokens } from "./composer/usage-format"
 import { goalStatusWords } from "./goal-words"
 import { loopInterval, loopNext, loopPace } from "./loop-words"
+
+export type ReplyCodeBlock = {
+  index: number
+  language: string
+  code: string
+  lines: number
+  preview: string
+}
+
+/** Extracts top-level fenced code blocks (backtick or tilde) from Markdown text. */
+export function extractCodeBlocks(markdown: string): ReplyCodeBlock[] {
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n")
+  const blocks: ReplyCodeBlock[] = []
+  let fenceChar: "`" | "~" | undefined
+  let fenceLen = 0
+  let language = ""
+  let body: string[] = []
+  for (const line of lines) {
+    const trimmed = line.trimStart()
+    if (fenceChar === undefined) {
+      const match = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
+      if (match !== null) {
+        const marker = match[1]!
+        const ch = marker[0] as "`" | "~"
+        const rest = match[2]!.trim()
+        // Skip single-line inline spans like ```code``` on backtick fences.
+        if (ch === "`" && rest.includes("`")) continue
+        fenceChar = ch
+        fenceLen = marker.length
+        language = rest.split(/\s+/)[0] ?? ""
+        body = []
+      }
+      continue
+    }
+    const closeMatch = fenceChar === "`" ? /^`{3,}\s*$/.exec(trimmed) : /^~{3,}\s*$/.exec(trimmed)
+    if (closeMatch !== null && trimmed.trim().length >= fenceLen) {
+      const code = body.join("\n")
+      const previewLine = body.find((item) => item.trim() !== "")?.trim() ?? ""
+      blocks.push({
+        index: blocks.length + 1,
+        language,
+        code,
+        lines: body.length,
+        preview: previewLine.length > 72 ? `${previewLine.slice(0, 72)}…` : previewLine,
+      })
+      fenceChar = undefined
+      fenceLen = 0
+      language = ""
+      body = []
+      continue
+    }
+    body.push(line)
+  }
+  return blocks
+}
 
 export type Aside = { id: number; question: string; wire?: string; answer?: string; error?: string }
 const MAX_ASIDE_HISTORY = 20
@@ -42,12 +99,14 @@ export function useSessionCommands(options: {
   confirm: (message: string, options: { confirmLabel: string }) => Promise<boolean | undefined>
   askTitle: () => void
   askExport: (fileName: string) => void
+  askCopy?: (markdown: string, blocks: ReplyCodeBlock[]) => void
 }) {
-  const { sessionId, pane, view, summary, contextUsage, confirm, askTitle, askExport } = options
+  const { sessionId, pane, view, summary, contextUsage, confirm, askTitle, askExport, askCopy } = options
   const { t, locale } = useI18n()
   const chat = useChatStore()
   const connection = useConnectionStore()
   const models = useModelsStore()
+  const preferences = usePreferencesStore()
   const sessions = useSessionsStore()
   const toast = useToastStore()
   const panes = usePanesStore()
@@ -411,15 +470,38 @@ export function useSessionCommands(options: {
     toast.push({ tone: "info", title: t("status.title"), description: lines.join("\n") })
   }
 
-  /** `/copy`: the main line's last reply, as its Markdown. */
-  async function copyLastReply(): Promise<boolean> {
+  /** `/copy [block]`: copies the last reply as Markdown, a numbered code block, or opens the block picker. */
+  async function copyLastReply(words = ""): Promise<boolean> {
     const reply = [...(view.value?.rows ?? [])].reverse().find((row) => row.kind === "assistant" && row.text.trim() !== "")
     if (reply?.kind !== "assistant") {
       toast.push({ tone: "info", title: t("copy.none") })
       return true
     }
+    const markdown = replyWords(reply.text, t)
+    const blocks = extractCodeBlocks(markdown)
+    const arg = words.trim()
+    if (arg !== "" && arg !== "0" && arg.toLowerCase() !== "full") {
+      const index = Number(arg)
+      if (!Number.isInteger(index) || index < 1 || index > blocks.length) {
+        toast.push({ tone: "info", title: t("copy.blockOutOfRange", { count: blocks.length }) })
+        return false
+      }
+      const chosen = blocks[index - 1]!.code
+      try {
+        await copyText(preferences.maskSecrets ? maskSecrets(chosen) : chosen)
+        toast.push({ tone: "success", title: t("copy.blockCopied", { index }) })
+        return true
+      } catch (cause) {
+        failure(cause)
+        return false
+      }
+    }
+    if (arg === "" && blocks.length > 0 && askCopy !== undefined) {
+      askCopy(markdown, blocks)
+      return true
+    }
     try {
-      await copyText(replyWords(reply.text, t))
+      await copyText(preferences.maskSecrets ? maskSecrets(markdown) : markdown)
       toast.push({ tone: "success", title: t("copy.done") })
       return true
     } catch (cause) {

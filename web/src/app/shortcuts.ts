@@ -8,9 +8,9 @@ import type { TranslationKey } from "../i18n"
  * the keys components handle themselves.
  */
 export type ShortcutCommand =
-  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "switchPreviousSession" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode" | "toggleAllWork"
+  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "switchPreviousSession" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode" | "toggleAllWork" | "copyLastReply" | "openOutline"
   | "prevTurn" | "nextTurn" | "jumpNextError"
-  | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
+  | "toggleDiff" | "toggleFiles" | "togglePreview" | "togglePlan" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "goToSymbol"
   | "openModeMenu" | "openModelMenu" | "cycleEffort" | "attachFiles" | "switchPane" | "findInSession" | "moveToBackground"
 
@@ -43,6 +43,10 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "cycleTranscriptMode", key: "ctrl+o", code: "KeyO", matchBy: "char" },
   { command: "toggleAllWork", key: "cmd+alt+c", code: "KeyC", matchBy: "char", mac: true },
   { command: "toggleAllWork", key: "ctrl+alt+c", code: "KeyC", matchBy: "char", mac: false },
+  { command: "copyLastReply", key: "cmd+alt+y", code: "KeyY", matchBy: "char", mac: true },
+  { command: "copyLastReply", key: "ctrl+alt+y", code: "KeyY", matchBy: "char", mac: false },
+  { command: "openOutline", key: "cmd+alt+j", code: "KeyJ", matchBy: "char", mac: true },
+  { command: "openOutline", key: "ctrl+alt+j", code: "KeyJ", matchBy: "char", mac: false },
   { command: "prevTurn", key: "cmd+alt+up", code: "ArrowUp", mac: true },
   { command: "nextTurn", key: "cmd+alt+down", code: "ArrowDown", mac: true },
   { command: "prevTurn", key: "ctrl+alt+up", code: "ArrowUp", mac: false },
@@ -56,6 +60,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "toggleFiles", key: "cmd+shift+f", code: "KeyF", matchBy: "char" },
   { command: "togglePreview", key: "cmd+shift+p", code: "KeyP", matchBy: "char", when: "desktop" },
   { command: "togglePreview", key: "cmd+alt+p", code: "KeyP", matchBy: "char", when: "browser" },
+  { command: "togglePlan", key: "cmd+alt+b", code: "KeyB", matchBy: "char", mac: true },
+  { command: "togglePlan", key: "ctrl+alt+b", code: "KeyB", matchBy: "char", mac: false },
   { command: "toggleTerminal", key: "cmd+j", code: "KeyJ", matchBy: "char", when: "desktop", mac: true },
   { command: "toggleTerminal", key: "ctrl+`", code: "Backquote" },
   { command: "toggleGit", key: "ctrl+shift+g", code: "KeyG", matchBy: "char" },
@@ -171,6 +177,8 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.title", command: "showShortcuts" },
   { group: "general", label: "shortcuts.transcriptView", command: "cycleTranscriptMode" },
   { group: "general", label: "shortcuts.toggleAllWork", command: "toggleAllWork" },
+  { group: "general", label: "shortcuts.copyLastReply", command: "copyLastReply" },
+  { group: "general", label: "shortcuts.openOutline", command: "openOutline" },
   { group: "general", label: "shortcuts.prevTurn", command: "prevTurn" },
   { group: "general", label: "shortcuts.nextTurn", command: "nextTurn" },
   { group: "general", label: "shortcuts.jumpNextError", command: "jumpNextError" },
@@ -181,6 +189,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "panes", label: "shortcuts.toggleChanges", command: "toggleDiff" },
   { group: "panes", label: "shortcuts.toggleFiles", command: "toggleFiles" },
   { group: "panes", label: "shortcuts.togglePreview", command: "togglePreview" },
+  { group: "panes", label: "shortcuts.togglePlan", command: "togglePlan" },
   { group: "panes", label: "shortcuts.toggleTerminal", command: "toggleTerminal" },
   { group: "panes", label: "shortcuts.toggleGit", command: "toggleGit" },
   { group: "panes", label: "shortcuts.newTerminal", command: "newTerminal" },

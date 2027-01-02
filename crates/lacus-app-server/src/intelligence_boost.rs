@@ -2720,7 +2720,9 @@ impl BranchFold {
                             let exec_status = structured
                                 .and_then(|map| map.get("status"))
                                 .and_then(serde_json::Value::as_str);
-                            if exec_type == Some("running") || exec_status == Some("running") {
+                            if matches!(exec_type, Some("running" | "started"))
+                                || matches!(exec_status, Some("running" | "started"))
+                            {
                                 if let Some(task_id) = structured
                                     .and_then(|map| map.get("taskId"))
                                     .and_then(serde_json::Value::as_str)
@@ -2745,15 +2747,37 @@ impl BranchFold {
                                 let exit_code = structured
                                     .and_then(|map| map.get("exitCode"))
                                     .and_then(serde_json::Value::as_i64);
-                                self.record_exec_outcome(
-                                    command,
-                                    &text,
-                                    is_error,
-                                    exit_code,
-                                    item_pos,
-                                    item_pos,
-                                    "",
-                                );
+                                let first_line = text.trim_start().lines().next().unwrap_or("");
+                                let not_executed = !is_error
+                                    && exit_code.is_none()
+                                    && (first_line.contains("The command was not executed")
+                                        || first_line == "Command interrupted."
+                                        || first_line == "Background command stopped."
+                                        || first_line
+                                            .starts_with("Background command could not be terminated:")
+                                        || text.trim_end().ends_with("[Command interrupted]")
+                                        || text
+                                            .contains("[Command interrupted; the shell exited")
+                                        || text.contains(
+                                            "[Command interrupted; the shell was terminated",
+                                        ));
+                                if not_executed {
+                                    let compact_cmd: String = command.chars().take(160).collect();
+                                    push_rolling_exec(
+                                        &mut self.turn.task_exec_history,
+                                        format_exec_record("NOT EXECUTED", &compact_cmd, "", ""),
+                                    );
+                                } else {
+                                    self.record_exec_outcome(
+                                        command,
+                                        &text,
+                                        is_error,
+                                        exit_code,
+                                        item_pos,
+                                        item_pos,
+                                        "",
+                                    );
+                                }
                             }
                         }
                         "goal_update" if !is_error => {
@@ -3369,7 +3393,7 @@ impl BranchOwner {
             audit_cancel.child_token(),
         )
         .await;
-        if rescue.is_err()
+        if rescue.as_ref().map_or(true, |r| r.text.trim().is_empty())
             && escalation_model != snapshot.model
             && !audit_cancel.is_cancelled()
             && !self.is_audit_superseded(audit_id)
@@ -3850,8 +3874,7 @@ impl BranchOwner {
         // LLM call and no duplicated rescue text.
         let has_pending_rescue_for_failure = snapshot.has_unconsumed_escalation
             && (snapshot.last_exec_failed.is_some()
-                || (snapshot.max_diag_edit_streak >= 3
-                    && !snapshot.unresolved_diagnostics.is_empty()));
+                || !snapshot.unresolved_diagnostics.is_empty());
         if config.effective_auto_escalation()
             && !self.is_member
             && !snapshot.task_code_files.is_empty()
@@ -3943,7 +3966,7 @@ impl BranchOwner {
                 audit_cancel.child_token(),
             )
             .await;
-            if rescue.is_err()
+            if rescue.as_ref().map_or(true, |r| r.text.trim().is_empty())
                 && escalation_model != snapshot.model
                 && !audit_cancel.is_cancelled()
                 && !self.is_audit_superseded(audit_id)
@@ -4390,7 +4413,9 @@ impl BranchOwner {
             audit_cancel.child_token(),
         )
         .await;
-        if audit_result.is_err()
+        if audit_result
+            .as_ref()
+            .map_or(true, |r| r.text.trim().is_empty())
             && active_critic_model != snapshot.model
             && !audit_cancel.is_cancelled()
             && !self.is_audit_superseded(audit_id)

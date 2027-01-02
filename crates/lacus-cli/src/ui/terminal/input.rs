@@ -458,7 +458,8 @@ fn parse_csi(buf: &[u8]) -> Parse {
         return Parse::Incomplete;
     };
     if !(0x40..=0x7e).contains(&final_byte) {
-        return Parse::Consumed(2, Outcome::Ignored);
+        let consume = if final_byte == 0x1b { index } else { index + 1 };
+        return Parse::Consumed(consume, Outcome::Ignored);
     }
     let len = index + 1;
     let params = std::str::from_utf8(&buf[2..params_end]).unwrap_or("");

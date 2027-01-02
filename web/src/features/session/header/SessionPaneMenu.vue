@@ -49,7 +49,7 @@ const items = computed<PaneItem[]>(() => {
     ...(files.readable(props.sessionId) ? [{ view: "files" as const, icon: Files, label: t("files.title"), command: "toggleFiles" as const }] : []),
     { view: "preview", icon: AppWindow, label: t("preview.title"), command: "togglePreview" as const },
     ...(connection.supports("terminal.open") ? [{ view: "terminal" as const, icon: SquareTerminal, label: t("terminal.title"), command: "toggleTerminal" as const }] : []),
-    ...(hasPlan || shown("plan") ? [{ view: "plan" as const, icon: ListChecks, label: t("plan.panel") }] : []),
+    ...(hasPlan || shown("plan") ? [{ view: "plan" as const, icon: ListChecks, label: t("plan.panel"), command: "togglePlan" as const }] : []),
     { view: "tasks", icon: Activity, label: t("tasks.title"), ...(tasks > 0 ? { count: tasks, tone: "primary" as const } : {}) },
     ...(members.length > 0 || shown("members") ? [{ view: "members" as const, icon: Users, label: t("members.title"), ...(working > 0 ? { count: working, tone: "primary" as const } : {}) }] : []),
     ...(git.available && cwd.value !== undefined && git.places[cwd.value]?.root !== undefined ? [{ view: "git" as const, icon: GitPullRequest, label: t("git.tab"), command: "toggleGit" as const, ...(gitCount > 0 ? { count: gitCount } : {}) }] : []),

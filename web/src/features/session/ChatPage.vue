@@ -18,6 +18,7 @@ import SessionHeaderMeta from "./header/SessionHeaderMeta.vue"
 import SessionPaneMenu from "./header/SessionPaneMenu.vue"
 import SessionRenameDialog from "../sidebar/SessionRenameDialog.vue"
 import ExportDialog from "./ExportDialog.vue"
+import CopyPickerDialog from "./CopyPickerDialog.vue"
 import SessionTitleMenu from "./header/SessionTitleMenu.vue"
 import TimelineView from "./transcript/TimelineView.vue"
 import TranscriptViewMenu from "./header/TranscriptViewMenu.vue"
@@ -80,6 +81,7 @@ const router = useRouter()
 const forkConfirm = ref<InstanceType<typeof ConfirmDialog>>()
 const renameDialog = ref<InstanceType<typeof SessionRenameDialog>>()
 const exportDialog = ref<InstanceType<typeof ExportDialog>>()
+const copyPicker = ref<InstanceType<typeof CopyPickerDialog>>()
 const drafts = useComposerDrafts()
 const shellRuns = useShellRuns()
 
@@ -455,6 +457,7 @@ const { commands, failure, forkAt, aside, asideHistory, askAside } = useSessionC
   confirm: (message, options) => forkConfirm.value?.open(message, options) ?? Promise.resolve(false),
   askTitle: () => { if (summary.value !== undefined) void renameDialog.value?.open(summary.value) },
   askExport: (fileName) => { void exportDialog.value?.open(props.sessionId, title.value, fileName) },
+  askCopy: (markdown, blocks) => { void copyPicker.value?.open(markdown, blocks) },
 })
 /** Asks the main line to commit the changes of the turn that just ended. */
 async function commit(): Promise<void> {
@@ -863,6 +866,12 @@ watch(() => ui.workToggleRequest, (request) => {
   transcript.value?.toggleAllWork()
 }, { flush: "sync" })
 
+watch(() => ui.outlineRequest, (request) => {
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
+  ui.outlineRequest = undefined
+  transcript.value?.openOutline()
+}, { flush: "sync" })
+
 // A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.
 async function applyTranscriptJump(request: typeof ui.transcriptJumpRequest): Promise<void> {
   if (!active.value || request === undefined || request.sessionId !== props.sessionId || view.value?.status !== "ready" || transcript.value === undefined) return
@@ -1099,6 +1108,7 @@ async function pullLastQueued(): Promise<boolean> {
     <ConfirmDialog ref="forkConfirm" />
     <SessionRenameDialog ref="renameDialog" />
     <ExportDialog ref="exportDialog" />
+    <CopyPickerDialog ref="copyPicker" />
     <TurnChangesDialog
       v-if="fileChanges"
       ref="changesDialog"

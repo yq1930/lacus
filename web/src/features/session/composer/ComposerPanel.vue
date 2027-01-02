@@ -74,7 +74,8 @@ type SessionCommands = {
   /** Receives the words after `/btw`, a question asked beside the work. */
   btw?: (words: string) => CommandRun
   status?: () => void
-  copy?: () => CommandRun
+  /** Copies the last reply or a numbered code block from it (`/copy [block]`). */
+  copy?: (words?: string) => CommandRun
   diff?: () => void
   /** Receives the words after `/export`, a file name; empty names the file after the Session. */
   export?: (words: string) => void
@@ -1172,6 +1173,7 @@ watch(text, () => void nextTick(resize))
 /** The built-in commands, each with whether it applies here now. */
 function builtInCommands(): CommandEntry[] {
   return [
+    { category: "model", name: "model", available: props.modelSelectable && models.available && !changingModel.value },
     { category: "model", name: "models", available: props.modelSelectable && models.available && !changingModel.value },
     { category: "session", name: "branch", available: props.createBranch !== undefined },
     { category: "session", name: "compact", available: props.sessionCommands?.compact !== undefined },
@@ -1233,7 +1235,7 @@ const argDismissed = ref<string>()
 const argParsed = computed(() => (menuOpen.value || composing.value || dismissed.value ? undefined : parseCommandArgument(text.value)))
 watch(() => argParsed.value?.command, (cmd) => {
   if (argDismissed.value !== undefined && cmd !== argDismissed.value) argDismissed.value = undefined
-  if (cmd === "retry" && models.providers === undefined && models.available) void models.load()
+  if ((cmd === "retry" || cmd === "model") && models.providers === undefined && models.available) void models.load()
 }, { flush: "sync" })
 const argOptions = computed<CommandArgOption[]>(() => {
   const parsed = argParsed.value
@@ -1288,7 +1290,10 @@ const argOptions = computed<CommandArgOption[]>(() => {
       description: style.name,
       immediate: true,
     }))
-  } else if (parsed.command === "retry" && props.sessionCommands?.retry !== undefined) {
+  } else if (
+    (parsed.command === "model" && props.modelSelectable && models.available && !changingModel.value)
+    || (parsed.command === "retry" && props.sessionCommands?.retry !== undefined)
+  ) {
     const providerList = models.providers ?? []
     const idCounts = new Map<string, number>()
     for (const provider of providerList) {
@@ -1357,7 +1362,9 @@ async function applyArgOption(option: CommandArgOption, runNow: boolean): Promis
 }
 const COMMAND_SHORTCUTS: Partial<Record<string, ShortcutCommand>> = {
   diff: "toggleDiff",
+  model: "openModelMenu",
   models: "openModelMenu",
+  copy: "copyLastReply",
   permissions: "openModeMenu",
   help: "showShortcuts",
   config: "openSettings",
@@ -1779,7 +1786,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     await runCommand("cost")
     return
   }
-  for (const name of ["goal", "loop", "effort", "tier", "rename", "btw", "export", "retry"] as const) {
+  for (const name of ["goal", "loop", "effort", "tier", "rename", "btw", "copy", "export", "retry"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
@@ -1788,6 +1795,66 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     await nextTick()
     resize()
     if (await handler(words) === false) restoreCommand(target, message)
+    return
+  }
+  // `/model [query]` (or `/models [query]`) switches models inline or opens the model menu.
+  const modelWords = dismissed.value || !props.modelSelectable || !models.available || changingModel.value
+    ? undefined
+    : (commandWords(message, "model") ?? commandWords(message, "models"))
+  if (modelWords !== undefined) {
+    noteRecentCommand("model")
+    text.value = ""
+    await nextTick()
+    resize()
+    if (modelWords === "") {
+      modelMenu.value?.open()
+      return
+    }
+    const keyAtStart = props.draftKey
+    if (models.providers === undefined) await models.load().catch(() => undefined)
+    if (props.draftKey !== keyAtStart) return
+    const query = modelWords.trim().toLowerCase()
+    const allModels = (models.providers ?? []).flatMap((provider) =>
+      provider.models.map((candidate) => ({
+        providerId: provider.providerId,
+        providerName: provider.name,
+        modelId: candidate.id,
+        name: candidate.name || candidate.id,
+        qualified: `${provider.providerId}/${candidate.id}`,
+      })),
+    )
+    const exact = allModels.filter((entry) =>
+      entry.qualified.toLowerCase() === query
+      || entry.modelId.toLowerCase() === query
+      || entry.name.toLowerCase() === query,
+    )
+    const matched = exact.length > 0
+      ? exact
+      : allModels.filter((entry) =>
+          entry.qualified.toLowerCase().includes(query)
+          || entry.name.toLowerCase().includes(query)
+          || entry.providerName.toLowerCase().includes(query),
+        )
+    if (matched.length === 0) {
+      toast.push({ tone: "info", title: t("command.modelNotFound", { query: modelWords }) })
+      restoreCommand(target, message)
+      return
+    }
+    const chosen = matched.length === 1
+      ? matched[0]
+      : matched.every((entry) => entry.modelId === matched[0]!.modelId)
+        ? (matched.find((entry) => entry.providerId === props.model?.providerId) ?? matched[0])
+        : undefined
+    if (chosen === undefined) {
+      const preview = [...new Set(matched.map((entry) => entry.name))].slice(0, 5).join(", ")
+      toast.push({ tone: "info", title: t("command.modelAmbiguous", { query: modelWords, matches: preview }) })
+      restoreCommand(target, message)
+      return
+    }
+    await onModel({ providerId: chosen.providerId, modelId: chosen.modelId })
+    if (target.error === "") {
+      toast.push({ tone: "success", title: t("command.modelSwitched", { model: chosen.name }) })
+    }
     return
   }
   // `/output-style` with a style's name chooses it, as Claude Code's does; on its own it opens the page.
@@ -2102,7 +2169,7 @@ async function runCommand(name: string, palette = false): Promise<void> {
   await nextTick()
   resize()
   if (argument) field.value?.focus()
-  else if (name === "models") modelMenu.value?.open()
+  else if (name === "models" || name === "model") modelMenu.value?.open()
   else if (name === "plan") await togglePlan()
   else if (name === "lines") props.openLines?.()
   else if (name === "new" || name === "clear") {

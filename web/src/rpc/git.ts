@@ -56,12 +56,24 @@ export function readGitStatus(value: unknown): GitStatus {
   return status
 }
 
+function safeHttpUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined
+    if (parsed.username !== "" || parsed.password !== "") return undefined
+    return parsed.href
+  } catch {
+    return undefined
+  }
+}
+
 function check(value: unknown, at: string): GitCheck {
   const source = obj(value, at)
   const state = str(source, "state", at)
   const known = CHECK_STATES.find((item) => item === state) ?? fail(`${at}.state`, "a check state")
   const found: GitCheck = { name: str(source, "name", at), state: known }
-  const url = optStr(source, "url", at)
+  const url = safeHttpUrl(optStr(source, "url", at))
   if (url !== undefined) found.url = url
   return found
 }
@@ -73,7 +85,7 @@ function pullRequest(source: Json, at: string, provider: GitProvider): GitPullRe
     title: str(source, "title", at),
     state: str(source, "state", at),
     draft: bool(source, "draft", at),
-    url: str(source, "url", at),
+    url: safeHttpUrl(str(source, "url", at)) ?? "",
     base: str(source, "base", at),
     head: str(source, "head", at),
     checks: arr(source.checks, `${at}.checks`).map((item, index) => check(item, `${at}.checks[${index}]`)),
@@ -97,7 +109,7 @@ export function readJobLogs(value: unknown): GitJobLog[] {
     const where = `${at}.logs[${index}]`
     const source = obj(item, where)
     const found: GitJobLog = { name: str(source, "name", where), log: str(source, "log", where) }
-    const url = optStr(source, "url", where)
+    const url = safeHttpUrl(optStr(source, "url", where))
     const error = optStr(source, "error", where)
     if (url !== undefined) found.url = url
     if (error !== undefined) found.error = error

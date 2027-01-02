@@ -151,10 +151,11 @@ async function copyToolName(name: string): Promise<void> {
   } catch {
     return
   }
+  if (!mounted) return
   copiedTool.value = name
   clearTimeout(copiedToolTimer)
   copiedToolTimer = setTimeout(() => {
-    if (copiedTool.value === name) copiedTool.value = undefined
+    if (mounted && copiedTool.value === name) copiedTool.value = undefined
   }, 1500)
 }
 function probeSummary(probe: McpProbe): string {

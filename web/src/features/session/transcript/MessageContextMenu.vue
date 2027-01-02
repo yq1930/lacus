@@ -5,6 +5,7 @@ import { Copy, Download, GitBranch, Image as ImageIcon, Link, Pencil, Quote, Tex
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { copyText } from "../../../clipboard"
 import { replyWords } from "../../../reply-words"
+import { useSecretMask } from "../../../secret-mask"
 import { useImageActions } from "../../../image-actions"
 import type { TimelineRow } from "../../../projection"
 import { useToastStore } from "../../../stores/toast"
@@ -20,11 +21,16 @@ defineProps<{ quotable: boolean; branchable: boolean; rewindable: boolean; edita
 const emit = defineEmits<{ quote: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; edit: [message: Extract<TimelineRow, { kind: "user" }>] }>()
 const { t } = useI18n()
 const toast = useToastStore()
+const shown = useSecretMask()
 const menu = ref<InstanceType<typeof RowActionMenu>>()
 const images = useImageActions()
 const target = ref<{ row: MessageRow; selection: string; link?: string; image?: string }>()
 /** The whole message as it is copied or quoted: a reply without its quick replies (§4.16). */
-const written = computed(() => target.value === undefined ? "" : target.value.row.kind === "user" ? target.value.row.text : replyWords(target.value.row.text, t))
+const written = computed(() => {
+  if (target.value === undefined) return ""
+  const raw = target.value.row.kind === "user" ? target.value.row.text : replyWords(target.value.row.text, t)
+  return shown.value(raw)
+})
 
 function open(event: MouseEvent, row: MessageRow): void {
   const message = event.currentTarget as Element
@@ -70,7 +76,7 @@ defineExpose({ open })
       <button v-if="rewindable && target.row.kind === 'user' && target.row.midTurn !== true" type="button" class="ui-menu-item" @click="emit('rewind', target.row)"><Undo2 aria-hidden="true" />{{ t("message.rewind") }}</button>
       <template v-if="target.link">
         <hr class="ui-menu-separator">
-        <button type="button" class="ui-menu-item" @click="copy(target.link)"><Link aria-hidden="true" />{{ t("message.copyLink") }}</button>
+        <button type="button" class="ui-menu-item" @click="copy(shown(target.link))"><Link aria-hidden="true" />{{ t("message.copyLink") }}</button>
       </template>
     </template>
   </RowActionMenu>

@@ -303,7 +303,7 @@ async fn install(app: AppHandle, desktop: Arc<Desktop>, update: Update, mut guar
     };
     let mut shown = None;
     let downloaded = download(&update, |received, total| {
-        let percent = total.map(|total| (received * 100 / total.max(1)).min(100));
+        let percent = total.map(|total| (received.saturating_mul(100) / total.max(1)).min(100));
         if percent != shown {
             shown = percent;
             progress(Some(percent.unwrap_or(0)));
@@ -526,6 +526,14 @@ async fn resume(
                 restarted = true;
                 continue;
             }
+            if let Some(parsed_total) = parsed.and_then(|(_, total)| total)
+                && parsed_total > MAX_UPDATE_BYTES
+            {
+                *too_large = true;
+                return Err(
+                    format!("更新包超过 {} MiB 上限", MAX_UPDATE_BYTES / (1024 * 1024)).into(),
+                );
+            }
             if total.is_none() {
                 *total = parsed.and_then(|(_, total)| total);
             }
@@ -536,10 +544,28 @@ async fn resume(
             if resuming {
                 bytes.clear();
             }
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_UPDATE_BYTES)
+            {
+                *too_large = true;
+                return Err(
+                    format!("更新包超过 {} MiB 上限", MAX_UPDATE_BYTES / (1024 * 1024)).into(),
+                );
+            }
             *total = response.content_length();
             *etag = response_etag;
         } else {
             bytes.clear();
+            if response
+                .content_length()
+                .is_some_and(|len| len > MAX_UPDATE_BYTES)
+            {
+                *too_large = true;
+                return Err(
+                    format!("更新包超过 {} MiB 上限", MAX_UPDATE_BYTES / (1024 * 1024)).into(),
+                );
+            }
             *total = response.content_length();
             *etag = response_etag;
         }
@@ -558,9 +584,24 @@ async fn resume(
 }
 
 fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
-    let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
-    let (start, _) = range.split_once('-')?;
-    Some((start.trim().parse().ok()?, total.trim().parse().ok()))
+    let (range, total_raw) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start_raw, end_raw) = range.split_once('-')?;
+    let start: u64 = start_raw.trim().parse().ok()?;
+    let end: u64 = end_raw.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total_raw.trim() {
+        "*" => None,
+        digits => {
+            let parsed: u64 = digits.parse().ok()?;
+            if end >= parsed {
+                return None;
+            }
+            Some(parsed)
+        }
+    };
+    Some((start, total))
 }
 
 /// A dialog as a sheet on the main window: without a parent, macOS may not

@@ -257,6 +257,8 @@ export const useSessionsStore = defineStore("sessions", () => {
     ui.markRead(sessionId)
     if (ui.splitSessionId === sessionId) ui.closeSplit()
     if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+    ui.resetSessionTabs(sessionId)
+    useChatStore().forget(sessionId)
   }
 
   async function setArchived(sessionId: string, archived: boolean): Promise<void> {

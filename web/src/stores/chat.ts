@@ -475,6 +475,7 @@ export const useChatStore = defineStore("chat", () => {
       view.status = "loading"
       view.error = ""
     }
+    view.olderError = ""
     channel.queued = []
     view.approvals = []
     view.suggestion = undefined
@@ -637,6 +638,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.stale = false
     channel.failedTurn = undefined
     view.status = "closed"
+    view.olderError = ""
     view.failedTurn = undefined
     view.running = false
     view.stopping = false

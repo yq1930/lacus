@@ -311,7 +311,7 @@ const changedFiles = computed<ChangedFile[]>(() => {
   return [...found.values()].map((file) => {
     const relativePath = workspacePath(file.path, props.cwd).replace(/^(?:\.\/)+/, "")
     const base = props.cwd?.replace(/\/+$/, "")
-    const openPath = file.path.startsWith("/") || file.path.startsWith("~/") || base === undefined || base === "" ? file.path : `${base}/${file.path.replace(/^(?:\.\/)+/, "")}`
+    const openPath = file.path.startsWith("/") || file.path.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(file.path) || base === undefined || base === "" ? file.path : `${base}/${file.path.replace(/^(?:\.\/)+/, "")}`
     return { ...file, openPath, relativePath, name: relativePath.split("/").at(-1) ?? relativePath }
   })
 })

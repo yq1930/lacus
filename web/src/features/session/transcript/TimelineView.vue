@@ -125,6 +125,7 @@ const shell = ref<HTMLElement>()
 const viewport = ref<HTMLElement>()
 const list = ref<HTMLElement>()
 const findBar = ref<InstanceType<typeof TimelineFindBar>>()
+const contentsRef = ref<InstanceType<typeof TimelineContents>>()
 const messageMenu = ref<InstanceType<typeof MessageContextMenu>>()
 /** One viewer for the whole timeline: a row unmounts as the view follows new output, which would take an open dialog with it. */
 const imagePreview = ref<InstanceType<typeof ImagePreviewDialog>>()
@@ -1149,7 +1150,13 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   void jumpToMarker(next)
   return true
 }
-defineExpose({ jumpToMessage, jumpToRowKey, jumpToLatest, jumpAdjacentTurn, jumpToNextError, toggleAllWork, openFind, dismissFind })
+function openOutline(): boolean {
+  if (contentsRef.value === undefined) return false
+  void contentsRef.value.open()
+  return true
+}
+
+defineExpose({ jumpToMessage, jumpToRowKey, jumpToLatest, jumpAdjacentTurn, jumpToNextError, toggleAllWork, openOutline, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -2144,7 +2151,7 @@ onBeforeUnmount(() => {
       <div v-else-if="!running && criticActive" class="processing-row processing-critic" role="status"><Sparkles :size="14" class="is-critic-pulse" aria-hidden="true" /><span class="processing-label">{{ criticActive.phase === "escalation" ? t("timeline.escalationRunning") : criticActive.filesCount && criticActive.filesCount > 0 ? t("timeline.criticRunningFiles", { count: criticActive.filesCount }, criticActive.filesCount) : t("timeline.criticRunning") }}<template v-if="criticActive.model"> · {{ criticActive.model }}</template></span><span v-if="criticElapsed" class="processing-meta" aria-hidden="true">{{ criticElapsed }}</span><button v-if="interruptible" type="button" class="ui-button processing-skip-critic" data-variant="ghost" data-size="xs" @click="emit('skipCritic')">{{ t("timeline.skipReview") }}</button></div>
     </div>
     <nav v-if="showRail" class="timeline-rail" :data-find="findOpen || undefined" :style="{ height: `${railHeight}px` }" :aria-label="t('timeline.rail')">
-      <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />
+      <TimelineContents v-if="markers.length >= RAIL_MIN_MARKERS || contents.length > 0" ref="contentsRef" :entries="markers" :pinned="pinnedSequences" :current="currentMarker" @jump="jumpToMarker" />
       <button
         v-for="(marker, position) in displayedMarkers"
         :key="marker.key"

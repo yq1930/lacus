@@ -190,7 +190,7 @@ const commandCopyText = computed(() => {
   const call = tool.value
   if (call === undefined || display.value?.renderer !== "command") return undefined
   const command = inputString("command")
-  return command === undefined || command.trim() === "" ? undefined : command
+  return command === undefined || command.trim() === "" ? undefined : shown.value(command)
 })
 const fileCopyText = computed(() => {
   const call = tool.value
@@ -613,7 +613,7 @@ function quoteSection(section: PanelSection): void {
 
 async function copy(section: PanelSection): Promise<void> {
   const value = section.rawCopy ?? section.copy
-  const text = section.id === "output" || section.id === "live" ? stripAnsi(value) : value
+  const text = shown.value(section.id === "output" || section.id === "live" ? stripAnsi(value) : value)
   try {
     await copyText(text)
   } catch {

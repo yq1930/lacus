@@ -487,14 +487,25 @@ pub(super) async fn run_tool_enabled_audit(
                 message: "Audit synthesis timed out".into(),
             });
         }
-        _ => {
+        synth_other => {
             // Model insisted on another tool call, hit MaxTokens, or provider
-            // rejected tool schema: flatten history to plain text (no ToolUse/
-            // ToolResult parts) and run a low-effort tool-free single-shot
-            // fallback so remaining output tokens go to the concrete verdict.
+            // rejected tool schema: preserve any partial synthesis text (e.g.
+            // MaxTokens truncation) in the flattened transcript so a tool-free
+            // fallback can complete it, and if fallback fails or returns empty
+            // still return the partial MaxTokens text rather than discarding it.
+            let partial_max_tokens = match synth_other {
+                Ok(Ok(reply))
+                    if reply.stop_reason == ModelStopReason::MaxTokens
+                        && !reply.text.trim().is_empty() =>
+                {
+                    messages.push(Message::text(Role::Assistant, reply.text.clone()));
+                    Some(reply.text)
+                }
+                _ => None,
+            };
             let flat = flatten_messages_for_single_shot(&messages);
             let fallback_deadline = Instant::now() + Duration::from_secs(20);
-            let final_reply = run_single_shot(
+            match run_single_shot(
                 auxiliary,
                 &params.model,
                 &params.system_prompt,
@@ -505,12 +516,40 @@ pub(super) async fn run_tool_enabled_audit(
                 fallback_deadline,
                 cancel,
             )
-            .await?;
-            Ok(ToolAuditOutcome {
-                text: final_reply.text,
-                stop_reason: final_reply.stop_reason,
-                tool_steps,
-            })
+            .await
+            {
+                Ok(final_reply) if !final_reply.text.trim().is_empty() => Ok(ToolAuditOutcome {
+                    text: final_reply.text,
+                    stop_reason: final_reply.stop_reason,
+                    tool_steps,
+                }),
+                Ok(final_reply) => {
+                    if let Some(partial) = partial_max_tokens {
+                        Ok(ToolAuditOutcome {
+                            text: partial,
+                            stop_reason: ModelStopReason::MaxTokens,
+                            tool_steps,
+                        })
+                    } else {
+                        Ok(ToolAuditOutcome {
+                            text: final_reply.text,
+                            stop_reason: final_reply.stop_reason,
+                            tool_steps,
+                        })
+                    }
+                }
+                Err(err) => {
+                    if let Some(partial) = partial_max_tokens {
+                        Ok(ToolAuditOutcome {
+                            text: partial,
+                            stop_reason: ModelStopReason::MaxTokens,
+                            tool_steps,
+                        })
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
         }
     }
 }
@@ -1993,7 +2032,10 @@ async fn tool_git_diff(
 }
 
 fn parse_diff_git_b_path(header_line: &str) -> String {
-    if let Some((_, b_part)) = header_line.rsplit_once(" b/") {
+    let body = header_line.strip_prefix("diff --git ").unwrap_or(header_line);
+    if let Some((_, b_part)) = body.rsplit_once(" \"b/") {
+        b_part.trim().trim_end_matches('"').to_owned()
+    } else if let Some((_, b_part)) = body.rsplit_once(" b/") {
         b_part.trim().trim_matches('"').to_owned()
     } else {
         header_line.to_owned()

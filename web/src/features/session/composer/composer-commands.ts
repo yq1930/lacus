@@ -7,12 +7,12 @@ export type MenuEntry = { category: string; name: string; description?: string; 
 export type CommandEntry = { category: string; name: string; available: boolean }
 
 /** The commands whose words follow them; choosing one in the menu fills `/name ` for them. */
-export const ARGUMENT_COMMANDS: readonly string[] = ["branch", "goal", "loop", "effort", "tier", "init", "review", "security-review", "deep-review", "rename", "btw"]
+export const ARGUMENT_COMMANDS: readonly string[] = ["model", "branch", "goal", "loop", "effort", "tier", "init", "review", "security-review", "deep-review", "rename", "btw"]
 
 /** The words a built-in command takes, shown after its name in the menu. */
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
-  branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
-  "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", export: "[file]",
+  model: "[model]", branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
+  "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", copy: "[block]", export: "[file]",
   "output-style": "[style]", retry: "[model]", theme: "[mode]",
 }
 
@@ -120,7 +120,7 @@ export type CommandArgOption = {
   immediate?: boolean
 }
 
-const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["effort", "tier", "goal", "loop", "output-style", "retry", "theme"])
+const ARG_MENU_COMMANDS: ReadonlySet<string> = new Set(["model", "effort", "tier", "goal", "loop", "output-style", "retry", "theme"])
 
 /** Parses `/<command> <partialArg>` when the command supports inline argument completion (single argument token only). */
 export function parseCommandArgument(text: string): { command: string; query: string } | undefined {

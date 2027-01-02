@@ -591,7 +591,7 @@ async function openFileAt(path: string, line?: number): Promise<void> {
   const sessionId = props.sessionId
   const root = workingTree.value?.root ?? cwd.value
   if (root === undefined) return
-  const absolute = path.startsWith("/") ? path : `${root.replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`
+  const absolute = path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) ? path : `${root.replace(/\/+$/, "")}/${path.replace(/^(\.\/)+/, "")}`
   try {
     const opened = await files.open(sessionId, absolute, line === undefined ? undefined : { line }, true)
     if (!opened) {
@@ -611,7 +611,7 @@ function submitCommit(): void {
 }
 
 function onCommitKeydown(event: KeyboardEvent): void {
-  if (event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229 || recentlyComposing()) return
   if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key !== "Enter") return
   event.preventDefault()
   event.stopPropagation()
@@ -1056,6 +1056,10 @@ watch(cwd, () => {
   diffs.value = {}
   resetHistory()
   ++diffGeneration
+  if (!panelActive) {
+    dirtyWhileInactive = true
+    return
+  }
   void refresh()
 }, { immediate: true })
 watch(() => props.sessionId, () => {
@@ -1079,11 +1083,17 @@ watch(() => connection.phase, (phase) => {
       dirtyWhileInactive = true
       return
     }
+    dirtyWhileInactive = false
     void refresh()
   } else {
     ++generation
     ++prGeneration
+    ++diffGeneration
+    ++historyGeneration
+    ++commitRequest
     loading.value = false
+    commitsLoading.value = false
+    clearLoadingDiffs()
   }
 })
 watch(treeMode, (available) => {
@@ -1300,6 +1310,23 @@ async function discardHunk(row: TreeRow, hunk: { header: string; patch: string }
     if (stillCurrent(sessionId, directory, token)) pending.value = undefined
   }
 }
+function clearLoadingDiffs(): void {
+  let diffsChanged = false
+  const nextDiffs: Record<string, DiffState> = {}
+  for (const [key, entry] of Object.entries(diffs.value)) {
+    if (entry.status === "loading") diffsChanged = true
+    else nextDiffs[key] = entry
+  }
+  if (diffsChanged) diffs.value = nextDiffs
+  let commitDiffsChanged = false
+  const nextCommitDiffs: Record<string, CommitDiffState> = {}
+  for (const [hash, entry] of Object.entries(commitDiffs.value)) {
+    if (entry.status === "loading") commitDiffsChanged = true
+    else nextCommitDiffs[hash] = entry
+  }
+  if (commitDiffsChanged) commitDiffs.value = nextCommitDiffs
+}
+
 onMounted(startTimer)
 onActivated(() => {
   panelActive = true
@@ -1310,12 +1337,40 @@ onActivated(() => {
   if (dirtyWhileInactive || seenChangesDirectory !== directory || currentRevision !== seenChangesRevision) {
     dirtyWhileInactive = false
     void refresh()
+    return
+  }
+  const tree = workingTree.value
+  if (tree !== undefined) {
+    const tasks: Array<() => Promise<void>> = []
+    for (const file of tree.staged) {
+      const key = diffKey(true, file.path)
+      if (expanded.value[key] === true && diffs.value[key] === undefined) tasks.push(() => loadDiff(key, true, file.path))
+    }
+    for (const file of [...tree.unstaged, ...tree.untracked]) {
+      const key = diffKey(false, file.path)
+      if (expanded.value[key] === true && diffs.value[key] === undefined) tasks.push(() => loadDiff(key, false, file.path))
+    }
+    if (tasks.length > 0) void loadDiffsLimited(tasks)
+  }
+  if (historyOpen.value && git.logAvailable) {
+    for (const [hash, open] of Object.entries(commitExpanded.value)) {
+      if (open && commitDiffs.value[hash] === undefined) void loadCommitDiff(hash)
+    }
   }
 })
 onDeactivated(() => {
   panelActive = false
   shortcutsOpen.value = false
   stopTimer()
+  if (loading.value || commitsLoading.value) dirtyWhileInactive = true
+  ++generation
+  ++prGeneration
+  ++diffGeneration
+  ++historyGeneration
+  ++commitRequest
+  loading.value = false
+  commitsLoading.value = false
+  clearLoadingDiffs()
   clearTimeout(copiedCommitTimer)
   copiedCommitTimer = undefined
   copiedCommit.value = undefined
@@ -1614,7 +1669,7 @@ async function removeWorktree(): Promise<void> {
                   >
                     <template #after="{ index: line }">
                       <form v-if="drafting?.key === noteKey(row.key, line)" class="review-draft" @submit.prevent="saveNote">
-                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown.enter.exact="onNoteKeydown" @keydown="onNoteEscape" />
+                        <textarea ref="draftField" v-model="draftText" class="ui-field" rows="2" :placeholder="t('review.placeholder')" :aria-label="t('review.placeholder')" @keydown="onNoteKeydown($event); onNoteEscape($event)" />
                         <div class="review-draft-actions">
                           <button type="button" class="ui-button" data-variant="ghost" data-size="sm" @click="drafting = undefined">{{ t("common.cancel") }}</button>
                           <button type="submit" class="ui-button" data-variant="secondary" data-size="sm">{{ t("review.save") }}</button>
@@ -1734,10 +1789,13 @@ async function removeWorktree(): Promise<void> {
       <p v-else-if="!pullRequest.available" class="git-note">{{ pullRequest.reason === "failed" ? pullRequest.message : t(`git.unavailable.${pullRequest.reason}`) }}</p>
       <template v-else-if="pullRequest.pullRequest">
         <div class="git-pr-head">
-          <a class="git-pr-title" :href="pullRequest.pullRequest.url" target="_blank" rel="noopener noreferrer">
+          <a v-if="pullRequest.pullRequest.url" class="git-pr-title" :href="pullRequest.pullRequest.url" target="_blank" rel="noopener noreferrer">
             <span>{{ gitlab ? "!" : "#" }}{{ pullRequest.pullRequest.number }} {{ pullRequest.pullRequest.title }}</span><ExternalLink :size="12" aria-hidden="true" />
           </a>
-          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('git.copyPrLink')" v-tooltip="t('git.copyPrLink')" @click="copyPrLink(pullRequest.pullRequest.url)">
+          <span v-else class="git-pr-title">
+            <span>{{ gitlab ? "!" : "#" }}{{ pullRequest.pullRequest.number }} {{ pullRequest.pullRequest.title }}</span>
+          </span>
+          <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :disabled="!pullRequest.pullRequest.url" :aria-label="t('git.copyPrLink')" v-tooltip="t('git.copyPrLink')" @click="copyPrLink(pullRequest.pullRequest.url)">
             <Copy aria-hidden="true" />
           </button>
         </div>

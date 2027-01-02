@@ -791,10 +791,17 @@ impl Scope {
                     continue;
                 }
                 if name == "color" || name == "colour" {
+                    if arg.expands {
+                        return false;
+                    }
                     if is_rg
                         && value.is_none()
                         && args.get(index).is_some_and(|next| {
-                            matches!(next.text.as_str(), "always" | "auto" | "never" | "ansi")
+                            !next.expands
+                                && matches!(
+                                    next.text.as_str(),
+                                    "always" | "auto" | "never" | "ansi"
+                                )
                         })
                     {
                         index += 1;
@@ -802,16 +809,19 @@ impl Scope {
                     continue;
                 }
                 if matches!(name, "files" | "type-list") {
-                    if !is_rg || value.is_some() {
+                    if !is_rg || value.is_some() || arg.expands {
                         return false;
                     }
                     pattern_supplied = true;
                     continue;
                 }
                 if name == "regexp" {
+                    if arg.expands {
+                        return false;
+                    }
                     pattern_supplied = true;
                     if value.is_none() {
-                        if index >= args.len() {
+                        if args.get(index).is_none_or(|next| next.expands) {
                             return false;
                         }
                         index += 1;
@@ -819,14 +829,17 @@ impl Scope {
                     continue;
                 }
                 if SEARCH_FLAGS.contains(&name) {
-                    if value.is_some() {
+                    if value.is_some() || arg.expands {
                         return false;
                     }
                     continue;
                 }
                 if SEARCH_VALUE_FLAGS.contains(&name) {
+                    if arg.expands {
+                        return false;
+                    }
                     if value.is_none() {
-                        if index >= args.len() {
+                        if args.get(index).is_none_or(|next| next.expands) {
                             return false;
                         }
                         index += 1;
@@ -839,10 +852,13 @@ impl Scope {
                 let cluster = &arg.text[1..];
                 for (char_index, letter) in cluster.char_indices() {
                     if letter == 'e' {
+                        if arg.expands {
+                            return false;
+                        }
                         pattern_supplied = true;
                         let rest = &cluster[char_index + letter.len_utf8()..];
                         if rest.is_empty() {
-                            if index >= args.len() {
+                            if args.get(index).is_none_or(|next| next.expands) {
                                 return false;
                             }
                             index += 1;
@@ -870,16 +886,19 @@ impl Scope {
                     }
                     let value_flags = if is_rg { "gTtABCmMj" } else { "ABCm" };
                     if value_flags.contains(letter) {
+                        if arg.expands {
+                            return false;
+                        }
                         let rest = &cluster[char_index + letter.len_utf8()..];
                         if rest.is_empty() {
-                            if index >= args.len() {
+                            if args.get(index).is_none_or(|next| next.expands) {
                                 return false;
                             }
                             index += 1;
                         }
                         break;
                     }
-                    if !flags.contains(letter) {
+                    if arg.expands || !flags.contains(letter) {
                         return false;
                     }
                 }
@@ -889,7 +908,9 @@ impl Scope {
         }
         let mut positional = positional.into_iter();
         if !pattern_supplied {
-            positional.next();
+            if positional.next().is_some_and(|pattern| pattern.expands) {
+                return false;
+            }
         }
         positional.all(|arg| self.inside(dir, arg.text.as_str(), arg.expands))
     }
@@ -901,22 +922,30 @@ impl Scope {
             return false;
         };
         match program.text.as_str() {
-            "echo" | "which" | "basename" | "dirname" | "tr" | "true" | "false" => true,
-            "printf" => printf_reads(args),
-            "pwd" | "uniq" => args.iter().all(|arg| arg.starts_with('-')),
+            "echo" | "which" | "basename" | "dirname" | "tr" | "true" | "false" => args
+                .iter()
+                .all(|arg| !arg.expands || self.inside(dir, arg, true)),
+            "printf" => {
+                printf_reads(args)
+                    && args
+                        .iter()
+                        .all(|arg| !arg.expands || self.inside(dir, arg, true))
+            }
+            "pwd" | "uniq" => args.iter().all(|arg| !arg.expands && arg.starts_with('-')),
             "date" => args.iter().all(|arg| {
-                arg.starts_with('+')
-                    || arg.starts_with("-I")
-                    || arg.starts_with("--iso-8601")
-                    || arg.starts_with("--rfc-3339=")
-                    || matches!(
-                        arg.text.as_str(),
-                        "-u" | "-R" | "--utc" | "--universal" | "--rfc-email"
-                    )
+                !arg.expands
+                    && (arg.starts_with('+')
+                        || arg.starts_with("-I")
+                        || arg.starts_with("--iso-8601")
+                        || arg.starts_with("--rfc-3339=")
+                        || matches!(
+                            arg.text.as_str(),
+                            "-u" | "-R" | "--utc" | "--universal" | "--rfc-email"
+                        ))
             }),
-            "uname" => uname_flags(args),
+            "uname" => args.iter().all(|arg| !arg.expands) && uname_flags(args),
             "whoami" | "hostname" | "nproc" | "arch" => args.is_empty(),
-            "id" => id_flags(args),
+            "id" => args.iter().all(|arg| !arg.expands) && id_flags(args),
             "ls" => {
                 !short(args, &['L', 'H'])
                     && !long(
@@ -973,7 +1002,7 @@ impl Scope {
             }
             "fd" | "fdfind" => {
                 !short(args, &['x', 'X', 'L'])
-                    && !long(args, &["exec", "exec-batch", "follow"])
+                    && !long(args, &["exec", "exec-batch", "follow", "base-directory"])
                     && self.files(dir, args)
             }
             "diff" => {
@@ -993,13 +1022,22 @@ impl Scope {
                     && self.files(dir, args)
             }
             "cargo" | "rustc" | "node" | "pnpm" | "npm" | "python3" | "go" => {
-                version_query(program, args)
-                    || (program.text == "go" && matches!(args, [verb] if verb.text == "version"))
+                args.iter().all(|arg| !arg.expands)
+                    && (version_query(program, args)
+                        || (program.text == "go"
+                            && matches!(args, [verb] if verb.text == "version")))
             }
             "sed" => match args {
-                [quiet, script, files @ ..] if quiet.text == "-n" && prints_lines(script) => files
-                    .iter()
-                    .all(|file| !file.starts_with('-') && self.inside(dir, file, file.expands)),
+                [quiet, script, files @ ..]
+                    if !quiet.expands
+                        && !script.expands
+                        && quiet.text == "-n"
+                        && prints_lines(script) =>
+                {
+                    files
+                        .iter()
+                        .all(|file| !file.starts_with('-') && self.inside(dir, file, file.expands))
+                }
                 _ => false,
             },
             "git" => self.git(dir, args),
@@ -1024,13 +1062,15 @@ impl Scope {
         let mut rest = args;
         let (command, args) = loop {
             match rest {
-                [flag, path, tail @ ..] if flag.text == "-C" => match self.directory(&dir, path) {
-                    Some(next) => {
-                        dir = next;
-                        rest = tail;
+                [flag, path, tail @ ..] if flag.text == "-C" && !path.expands => {
+                    match self.directory(&dir, path) {
+                        Some(next) => {
+                            dir = next;
+                            rest = tail;
+                        }
+                        None => return false,
                     }
-                    None => return false,
-                },
+                }
                 [flag, tail @ ..]
                     if matches!(
                         flag.text.as_str(),
@@ -1069,13 +1109,16 @@ impl Scope {
                         None => (option, None),
                     };
                     if name == "pretty" {
+                        if arg.expands {
+                            return false;
+                        }
                         // `--pretty` takes an optional `=<format>` value; bare `--pretty`
                         // uses the default format and never consumes the following argument.
                         continue;
                     }
                     if name == "format" {
                         // `--format=<format>` requires an attached value in Git.
-                        if value.is_none() {
+                        if value.is_none() || arg.expands {
                             return false;
                         }
                         continue;
@@ -1084,8 +1127,11 @@ impl Scope {
                         name,
                         "grep" | "author" | "committer" | "since" | "until" | "after" | "before"
                     ) {
+                        if arg.expands {
+                            return false;
+                        }
                         if value.is_none() {
-                            if index >= args.len() {
+                            if args.get(index).is_none_or(|next| next.expands) {
                                 return false;
                             }
                             index += 1;
@@ -1100,8 +1146,11 @@ impl Scope {
                 if options && arg.text.starts_with('-') && arg.text != "-" {
                     let cluster = &arg.text[1..];
                     if cluster.starts_with('S') || cluster.starts_with('G') {
+                        if arg.expands {
+                            return false;
+                        }
                         if cluster.len() == 1 {
-                            if index >= args.len() {
+                            if args.get(index).is_none_or(|next| next.expands) {
                                 return false;
                             }
                             index += 1;
@@ -1138,7 +1187,17 @@ impl Scope {
             "reflog" => match args {
                 [verb, rest @ ..] if verb.text == "show" => shows(rest),
                 [] => shows(args),
-                [flag, ..] if flag.text.starts_with('-') => shows(args),
+                [flag, ..]
+                    if flag.text.starts_with('-')
+                        && args
+                            .iter()
+                            .take_while(|arg| arg.text != "--")
+                            .all(|arg| {
+                                !matches!(arg.text.as_str(), "expire" | "delete" | "write")
+                            }) =>
+                {
+                    shows(args)
+                }
                 _ => false,
             },
             "config" => self.git_config(&dir, args),
@@ -1147,15 +1206,19 @@ impl Scope {
                     && !long(args, &["open-files-in-pager"])
                     && self.files(&dir, args)
             }
-            "branch" => lists(args, &BRANCH_FLAGS, &BRANCH_FILTERS),
-            "tag" => lists(args, &TAG_FLAGS, &TAG_FILTERS),
+            "branch" => {
+                args.iter().all(|arg| !arg.expands) && lists(args, &BRANCH_FLAGS, &BRANCH_FILTERS)
+            }
+            "tag" => args.iter().all(|arg| !arg.expands) && lists(args, &TAG_FLAGS, &TAG_FILTERS),
             "remote" => match args {
                 [verb, rest @ ..] if verb.text == "get-url" => rest.iter().all(|arg| {
-                    !arg.starts_with('-') || matches!(arg.text.as_str(), "--push" | "--all")
+                    !arg.expands
+                        && (!arg.starts_with('-')
+                            || matches!(arg.text.as_str(), "--push" | "--all"))
                 }),
                 flags => flags
                     .iter()
-                    .all(|arg| matches!(arg.text.as_str(), "-v" | "--verbose")),
+                    .all(|arg| !arg.expands && matches!(arg.text.as_str(), "-v" | "--verbose")),
             },
             "stash" => match args {
                 [verb, rest @ ..] if verb.text == "list" || verb.text == "show" => shows(rest),
@@ -1163,7 +1226,8 @@ impl Scope {
             },
             "worktree" => match args {
                 [verb, rest @ ..] if verb.text == "list" => rest.iter().all(|arg| {
-                    matches!(arg.text.as_str(), "--porcelain" | "-v" | "--verbose" | "-z")
+                    !arg.expands
+                        && matches!(arg.text.as_str(), "--porcelain" | "-v" | "--verbose" | "-z")
                 }),
                 _ => false,
             },

@@ -3,9 +3,11 @@ import { computed, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { Copy, GitBranch, MessageSquarePlus, Search } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { maskSecrets } from "../../../secret-mask"
 import type { LineView } from "../../../lines"
 import { useChatStore } from "../../../stores/chat"
 import { usePanesStore } from "../../../stores/panes"
+import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
 import { latestAssistantReply, lineName, lineStateLabel, lineStateTone, previewLine, shortId } from "./line-state"
@@ -15,6 +17,7 @@ const { t } = useI18n()
 const chat = useChatStore()
 const ui = useUiStore()
 const panes = usePanesStore()
+const preferences = usePreferencesStore()
 const toast = useToastStore()
 
 const view = computed(() => chat.views[props.sessionId])
@@ -42,7 +45,8 @@ watch(statusCounts, (counts) => {
 })
 const replyTexts = computed(() => new Map(lines.value.map((line) => {
   const rows = view.value?.branches[line.id]?.rows ?? (line.id === "main" ? view.value?.rows ?? [] : [])
-  return [line.id, latestAssistantReply(rows)] as const
+  const raw = latestAssistantReply(rows)
+  return [line.id, preferences.maskSecrets ? maskSecrets(raw) : raw] as const
 })))
 const replyPreviews = computed(() => new Map(lines.value.map((line) => [line.id, previewLine(replyTexts.value.get(line.id) ?? "")] as const)))
 const visibleLines = computed(() => {

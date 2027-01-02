@@ -149,7 +149,7 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String,
         }
         break;
     }
-    let prefix_wrap = ["**", "__", "`"]
+    let prefix_wrap = ["***", "___", "**", "__", "*", "_", "`"]
         .into_iter()
         .find(|wrap| rest.starts_with(wrap));
     if let Some(wrap) = prefix_wrap {
@@ -163,9 +163,10 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String,
         let bare = kind.prefix().trim_end_matches(':');
         let after_bare = rest.strip_prefix(bare);
         if let Some(after_bare) = after_bare {
-            let after_colon = after_bare
+            let after_bare_ws = after_bare.trim_start_matches([' ', '\t']);
+            let after_colon = after_bare_ws
                 .strip_prefix(':')
-                .or_else(|| after_bare.strip_prefix('：'));
+                .or_else(|| after_bare_ws.strip_prefix('：'));
             if let Some(after) = after_colon {
                 let canonical = match prefix_wrap {
                     Some(wrap) => {
@@ -191,8 +192,13 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String,
             if let Some(wrap) = prefix_wrap
                 && let Some(after_wrap) = after_bare.strip_prefix(wrap)
                 && let Some(after_colon) = after_wrap
+                    .trim_start_matches([' ', '\t'])
                     .strip_prefix(':')
-                    .or_else(|| after_wrap.strip_prefix('：'))
+                    .or_else(|| {
+                        after_wrap
+                            .trim_start_matches([' ', '\t'])
+                            .strip_prefix('：')
+                    })
             {
                 let cleaned = after_colon.trim_start();
                 let canonical = if cleaned.is_empty() {
@@ -207,7 +213,41 @@ fn strip_markdown_conclusion_line(line: &str) -> Option<(ConclusionKind, String,
     None
 }
 
-pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
+fn unwrap_whole_response_fence(reply: &str) -> Option<&str> {
+    let trimmed = reply.trim();
+    let first_line_end = trimmed.find('\n')?;
+    let first_line = trimmed[..first_line_end].trim();
+    let marker = if first_line.starts_with("```") {
+        '`'
+    } else if first_line.starts_with("~~~") {
+        '~'
+    } else {
+        return None;
+    };
+    let open_len = first_line.chars().take_while(|&c| c == marker).count();
+    let info = &first_line[open_len..];
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    let after_first = &trimmed[first_line_end + 1..];
+    let last_nl = after_first.rfind('\n')?;
+    let last_line = after_first[last_nl + 1..].trim();
+    let close_len = last_line.chars().take_while(|&c| c == marker).count();
+    if close_len < open_len || !last_line[close_len..].trim().is_empty() {
+        return None;
+    }
+    let inner = &after_first[..last_nl];
+    for line in inner.lines() {
+        let t = line.trim();
+        let len = t.chars().take_while(|&c| c == marker).count();
+        if len >= open_len && t[len..].trim().is_empty() {
+            return None;
+        }
+    }
+    Some(inner)
+}
+
+fn scan_reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
     let lines: Vec<&str> = reply.split('\n').collect();
     let mut fence: Option<(char, usize)> = None;
     let mut last_top_level: Option<(usize, ConclusionKind, String)> = None;
@@ -249,6 +289,11 @@ pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
         combined.push_str(&lines[index + 1..].join("\n"));
     }
     Some((kind, truncate(&combined)))
+}
+
+pub fn reply_conclusion(reply: &str) -> Option<(ConclusionKind, String)> {
+    scan_reply_conclusion(reply)
+        .or_else(|| unwrap_whole_response_fence(reply).and_then(scan_reply_conclusion))
 }
 
 /// The conclusion a report block carries (§5). A report is a persisted

@@ -302,7 +302,7 @@ impl SessionFiles {
     /// an entry; the delete is then retried.
     pub(super) async fn remove_output(&self, session_id: &str) -> lacus_agent_runtime::Result<()> {
         let session = session_id.to_owned();
-        let own = self
+        let raw_own = self
             .0
             .db
             .path
@@ -313,6 +313,7 @@ impl SessionFiles {
                     .join(session_id)
             })
             .ok_or_else(|| error("the native store path has no directory"))?;
+        let own = resolve(&raw_own).await.unwrap_or(raw_own);
         let candidates = self
             .0
             .db
@@ -353,12 +354,25 @@ impl SessionFiles {
             .ctx
             .get::<FileStorage>()
             .ok_or_else(|| error("the Session's resource node storage is unavailable"))?;
+        let root_path = storage.root_path(self.0.root).map_err(error)?;
+        let resolved_root = resolve(&root_path)
+            .await
+            .unwrap_or_else(|| root_path.clone());
         let host = self.0.ctx.get::<HostPlatform>();
+        let resolved_exec_root = match host.as_ref() {
+            Some(host) => {
+                let exec_root = host.exec_root();
+                Some(resolve(&exec_root).await.unwrap_or(exec_root))
+            }
+            None => None,
+        };
         for candidate in candidates {
-            if let Some(host) = host
-                .as_ref()
-                .filter(|host| candidate.starts_with(host.exec_root()))
-            {
+            if let Some(host) = host.as_ref().filter(|host| {
+                candidate.starts_with(host.exec_root())
+                    || resolved_exec_root
+                        .as_ref()
+                        .is_some_and(|root| candidate.starts_with(root))
+            }) {
                 let path = candidate.clone();
                 let host = host.clone();
                 tokio::task::spawn_blocking(move || host.remove_exec_directory(&path))
@@ -368,7 +382,8 @@ impl SessionFiles {
                 continue;
             }
             let relative = candidate
-                .strip_prefix(storage.root_path(self.0.root).map_err(error)?)
+                .strip_prefix(&root_path)
+                .or_else(|_| candidate.strip_prefix(&resolved_root))
                 .map_err(|_| {
                     error(format!(
                         "output directory {} is outside the resource node's roots",

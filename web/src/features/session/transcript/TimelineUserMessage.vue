@@ -198,7 +198,7 @@ watch(field, (element) => { if (element) resizeField() }, { flush: "post" })
 
 async function copy(): Promise<void> {
   try {
-    await copyText(props.text)
+    await copyText(shown.value(props.text))
   } catch {
     if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return
@@ -268,7 +268,7 @@ defineExpose({ startEdit })
         <button v-if="branchable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.branch')" :aria-label="t('message.branch')" @click="emit('branch', text)">
           <GitBranch aria-hidden="true" />
         </button>
-        <button v-if="quotable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.quote')" :aria-label="t('message.quote')" @click="emit('quote', text)">
+        <button v-if="quotable && hasText" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.quote')" :aria-label="t('message.quote')" @click="emit('quote', shown(text))">
           <Quote aria-hidden="true" />
         </button>
       </div>

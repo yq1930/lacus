@@ -72,7 +72,7 @@ const tabs = computed<Tab[]>(() => {
     { view: "changes", icon: FileDiff, label: t("sessionChanges.title"), command: "toggleDiff", ...(changed > 0 ? { badge: changed } : {}) },
     ...(files.readable(props.sessionId) ? [{ view: "files" as const, icon: Files, label: t("files.title"), command: "toggleFiles" as const, ...(dirtyCount > 0 ? { badge: dirtyCount, tone: "warning" as const } : {}) }] : []),
     { view: "preview", icon: AppWindow, label: t("preview.title"), command: "togglePreview" },
-    { view: "plan", icon: ListChecks, label: t("plan.panel"), ...(todos.length > 0 ? { badge: `${todos.filter((todo) => todo.status === "completed").length}/${todos.length}` } : {}) },
+    { view: "plan", icon: ListChecks, label: t("plan.panel"), command: "togglePlan", ...(todos.length > 0 ? { badge: `${todos.filter((todo) => todo.status === "completed").length}/${todos.length}` } : {}) },
     { view: "tasks", icon: Activity, label: t("tasks.title"), ...(running > 0 ? { badge: running, tone: "primary" as const } : {}) },
     ...(members.length > 0 ? [{ view: "members" as const, icon: Users, label: t("members.title"), ...(working > 0 ? { badge: working, tone: "primary" as const } : {}) }] : []),
     ...(terminals.available ? [{ view: "terminal" as const, icon: SquareTerminal, label: t("terminal.title"), command: "toggleTerminal" as const }] : []),

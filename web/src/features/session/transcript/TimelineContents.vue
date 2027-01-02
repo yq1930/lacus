@@ -130,6 +130,8 @@ function close(): void {
   dialog.value?.close()
 }
 
+defineExpose({ open, close })
+
 function onClosed(): void {
   if (typeof window !== "undefined") window.removeEventListener?.("resize", close)
   ime.composing.value = false

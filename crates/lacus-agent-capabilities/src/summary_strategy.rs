@@ -2249,16 +2249,38 @@ fn build_pruned_compaction_supplement(
                 continue;
             }
         }
-        let is_running_or_failed_exec = structured_content.is_some_and(|map| {
-            map.get("type").and_then(serde_json::Value::as_str) == Some("running")
-                || map.get("status").and_then(serde_json::Value::as_str) == Some("running")
-                || map.get("background").and_then(serde_json::Value::as_bool) == Some(true)
-                || map.get("runInBackground").and_then(serde_json::Value::as_bool) == Some(true)
-                || map
-                    .get("exitCode")
-                    .and_then(serde_json::Value::as_i64)
-                    .is_some_and(|code| code != 0)
-        });
+        let raw_first_line = raw.trim_start().lines().next().unwrap_or("");
+        let text_indicates_non_passing_exec = raw_first_line
+            .starts_with("Command is still running")
+            || raw_first_line.starts_with("Command still running")
+            || raw_first_line.starts_with("Background command started.")
+            || raw_first_line.starts_with("Command started in background")
+            || raw_first_line.contains("moved the command to the background")
+            || raw_first_line.contains("The command was not executed")
+            || raw_first_line == "Command interrupted."
+            || raw_first_line == "Background command stopped."
+            || raw_first_line.starts_with("Background command could not be terminated:")
+            || raw.trim_end().ends_with("[Command interrupted]")
+            || raw.contains("[Command interrupted; the shell exited")
+            || raw.contains("[Command interrupted; the shell was terminated");
+        let is_running_or_failed_exec = text_indicates_non_passing_exec
+            || structured_content.is_some_and(|map| {
+                matches!(
+                    map.get("type").and_then(serde_json::Value::as_str),
+                    Some("running" | "started")
+                ) || matches!(
+                    map.get("status").and_then(serde_json::Value::as_str),
+                    Some("running" | "started")
+                ) || map.get("background").and_then(serde_json::Value::as_bool) == Some(true)
+                    || map
+                        .get("runInBackground")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    || map
+                        .get("exitCode")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_some_and(|code| code != 0)
+            });
         if is_error != Some(true)
             && !is_running_or_failed_exec
             && passing_verify_lines < 4
@@ -2369,17 +2391,26 @@ fn render(message: &Message) -> String {
                     "[tool call {name}] {}",
                     serde_json::Value::Object(input.clone())
                 )),
-                MessagePart::ToolResult { content, .. } => Some(match content {
-                    ToolContent::Text(text) => text.clone(),
-                    ToolContent::Blocks(blocks) => blocks
-                        .iter()
-                        .map(|block| match block {
-                            ContentBlock::Text { text } => text.clone(),
-                            ContentBlock::Image { .. } => "[image]".into(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                }),
+                MessagePart::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let body = match content {
+                        ToolContent::Text(text) => text.clone(),
+                        ToolContent::Blocks(blocks) => blocks
+                            .iter()
+                            .map(|block| match block {
+                                ContentBlock::Text { text } => text.clone(),
+                                ContentBlock::Image { .. } => "[image]".into(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    };
+                    if *is_error == Some(true) {
+                        Some(format!("[ERROR] {body}"))
+                    } else {
+                        Some(body)
+                    }
+                }
                 MessagePart::Thinking { .. } => None,
             })
             .collect(),

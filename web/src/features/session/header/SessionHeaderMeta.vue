@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onDeactivated, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, CircleAlert, Copy, FileDiff, Folder, Gauge, GitBranch, SquareTerminal } from "lucide-vue-next"
+import { Check, CircleAlert, Coins, Copy, FileDiff, Folder, Gauge, GitBranch, SquareTerminal } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
 import { sessionChanges } from "../../panes/changes/session-changes"
-import { formatTokens } from "../composer/usage-format"
+import { cacheHitRatio, formatShare, formatTokens, formatUsd } from "../composer/usage-format"
+import { reportCacheSavings, reportCost } from "../../stats/stats"
 import { sessionContextPressure } from "../../sidebar/session-metrics"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { useGitStore } from "../../../stores/git"
+import { useModelsStore } from "../../../stores/models"
 import { usePanesStore } from "../../../stores/panes"
 import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
@@ -22,10 +24,11 @@ import { useToastStore } from "../../../stores/toast"
  */
 const props = withDefaults(defineProps<{ sessionId: string; part?: "heading" | "tools" }>(), { part: "heading" })
 const emit = defineEmits<{ jumpError: []; openContext: [] }>()
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const chat = useChatStore()
 const files = useFilesStore()
 const git = useGitStore()
+const models = useModelsStore()
 const panes = usePanesStore()
 const sessions = useSessionsStore()
 const terminals = useTerminalsStore()
@@ -56,6 +59,27 @@ const added = computed(() => changes.value.reduce((sum, file) => sum + file.adde
 const removed = computed(() => changes.value.reduce((sum, file) => sum + file.removed, 0))
 const errorCount = computed(() => structuralRows.value.reduce((count, row) => count + (row.kind === "error" || (row.kind === "tool" && row.result?.isError === true) ? 1 : 0), 0))
 const contextPressure = computed(() => sessionContextPressure(view.value))
+const costSummary = computed(() => {
+  const report = view.value?.usageReport
+  if (report === undefined) return undefined
+  const cost = reportCost(report, (id) => models.priceOf(id), view.value?.model)
+  if (cost === undefined || cost <= 0) return undefined
+  const costText = formatUsd(cost, locale.value)
+  if (costText === undefined) return undefined
+  const hit = cacheHitRatio(report)
+  const savings = reportCacheSavings(report, (id) => models.priceOf(id), view.value?.model)
+  const savedText = savings !== undefined && savings > 0 ? (formatUsd(savings, locale.value) ?? "$0") : "$0"
+  const hitText = hit === undefined ? "0%" : formatShare(hit)
+  return {
+    text: costText,
+    tooltip: t("session.costTooltip", {
+      cost: costText,
+      tokens: formatTokens(report.totalTokens),
+      hit: hitText,
+      saved: savedText,
+    }),
+  }
+})
 const contextPressureTooltip = computed(() => {
   const pressure = contextPressure.value
   if (pressure === undefined) return ""
@@ -116,6 +140,7 @@ function openFiles(): void {
   panes.toggle(props.sessionId, "files")
 }
 function openChanges(): void { panes.toggle(props.sessionId, "changes") }
+function openDetails(): void { panes.toggle(props.sessionId, "details") }
 function openTerminal(): void { panes.toggle(props.sessionId, "terminal") }
 function openGit(): void { panes.show(props.sessionId, "git") }
 function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
@@ -147,6 +172,18 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
     </button>
   </span>
   <span v-else class="session-tools-meta">
+    <button
+      v-if="costSummary"
+      type="button"
+      class="session-meta-pill session-cost-pill"
+      :aria-pressed="layout.open && layout.view === 'details'"
+      :aria-label="t('session.costSummary', { cost: costSummary.text })"
+      v-tooltip="costSummary.tooltip"
+      @click="openDetails"
+    >
+      <Coins :size="12" aria-hidden="true" />
+      <span class="session-cost-value">{{ costSummary.text }}</span>
+    </button>
     <button
       v-if="contextPressure"
       type="button"
@@ -211,6 +248,7 @@ function cycleTranscript(): void { panes.cycleTranscript(props.sessionId) }
 .session-context-pill:hover { border-color: currentcolor; }
 .session-context-pill > svg { color: currentcolor; }
 .session-context-percent { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.session-cost-value { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-counts { display: inline-flex; align-items: center; gap: 4px; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .session-change-add { color: var(--success); }
 .session-change-remove { color: var(--danger); }
