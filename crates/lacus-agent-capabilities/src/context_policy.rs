@@ -164,6 +164,7 @@ pub(crate) struct CompactionStep {
     pub through: u64,
     pub trigger: CompactionTrigger,
     pub provider_budget: Option<ProviderOutputBudgetFacts>,
+    pub instructions: Option<String>,
 }
 
 /// A request's context at a fixed boundary, projected under the compaction
@@ -1320,6 +1321,7 @@ impl ContextPolicy {
                 CompactionTrigger::Threshold
             },
             provider_budget,
+            instructions: None,
         };
         self.record_budget(source, &boundary, &estimate, model.as_ref())?;
         let compacted = self
@@ -2424,6 +2426,7 @@ impl ContextPolicy {
             delta_tokens: estimate.delta,
             provider_budget: step.provider_budget.clone(),
             prior,
+            instructions: step.instructions.clone(),
         };
         let first_input = input(
             view.history.clone(),

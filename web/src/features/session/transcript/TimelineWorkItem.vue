@@ -8,7 +8,7 @@ import { recentlyComposing } from "../../../components/dialog-ime"
 import DiffLines from "../../../components/DiffLines.vue"
 import { useSecretMask } from "../../../secret-mask"
 import { toolImage } from "../../../tool-images"
-import { resolveToolDisplay, type DiffLine } from "./tool-display"
+import { diffLines, resolveToolDisplay, type DiffLine } from "./tool-display"
 import { EXPANDED_SECTIONS, hasToolDetails, inputString as toolInput, MAX_PANEL_CHARS, sectionStateKey, toolPanel, type PanelSection } from "./tool-panel"
 import { editStats, readPaths, readResultLines, searchResultMatches, type WorkItem } from "./work"
 import { COMMAND_PLACE, moveCommand, outputTail, useLiveOutput, type CommandSource } from "./live-output"
@@ -344,6 +344,28 @@ function askAiToFix(): void {
   const tailLines = tailForAi(shown.value(rawOutput))
   ui.requestComposerInsert(sessionId, t("work.askAiFixPrompt", { tool: toolLabel, output: tailLines || t("shell.noOutput") }))
 }
+const INLINE_DIFF_PREVIEW_MAX = 6
+const inlineDiffPreview = computed<{ lines: DiffLine[]; remaining: number } | undefined>(() => {
+  const call = tool.value
+  if (call === undefined || props.live || props.expanded || running.value || isError.value || call.category !== "edit") return undefined
+  const isEdit = display.value?.labelKey === "tool.edit"
+  const isWrite = display.value?.labelKey === "tool.write"
+  let rawLines: DiffLine[] = []
+  if (isEdit || (isWrite && call.result?.diff !== undefined)) {
+    rawLines = diffLines(call.input, call.result?.diff)
+  } else if (isWrite) {
+    const content = inputString("content")
+    if (content !== undefined && content !== "") {
+      rawLines = content.replace(/\r\n?/g, "\n").split("\n").map((text, index) => ({ sign: "+" as const, text, newLine: index + 1 }))
+    }
+  }
+  const changed = rawLines.filter((line) => line.sign === "+" || line.sign === "-")
+  if (changed.length === 0) return undefined
+  return {
+    lines: changed.slice(0, INLINE_DIFF_PREVIEW_MAX),
+    remaining: Math.max(0, changed.length - INLINE_DIFF_PREVIEW_MAX),
+  }
+})
 const images = computed(() => props.live ? [] : (tool.value?.result?.images ?? []).map((key) => ({ key, url: toolImage(key) })))
 const reviewReason = computed(() => tool.value?.review === undefined ? "" : localizeBackendText(t, tool.value.review.reason))
 /** The opened call's code panel: deferred until expanded so collapsed rows skip diff/JSON work during streaming. */
@@ -692,6 +714,13 @@ async function copy(section: PanelSection): Promise<void> {
       <div v-if="commandTail.length" class="timeline-command-tail" aria-hidden="true"><span v-for="(line, index) in commandTail" :key="index"><span v-if="index === 0" class="timeline-tree-branch">⎿ </span><template v-for="(spans, spansIndex) in [lineSpans(line)]" :key="spansIndex"><template v-if="spans !== undefined"><span v-for="(span, piece) in spans" :key="piece" class="ansi-tone" :data-tone="span.tone" :class="{ 'is-bold': span.bold, 'is-dim': span.dim }">{{ span.text }}</span></template><template v-else>{{ line || " " }}</template></template></span></div>
       <p v-if="errorSummary" class="timeline-work-error-summary" :title="errorSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ errorSummary }}</span></p>
       <p v-else-if="resultSummary" class="timeline-work-result-summary" :title="resultSummary" data-find><span class="timeline-tree-branch" aria-hidden="true">⎿</span><span>{{ resultSummary }}</span></p>
+      <button v-if="inlineDiffPreview && interactive" type="button" class="timeline-inline-diff" :aria-label="t('work.inlineDiffExpand')" @click="emit('toggle')">
+        <span v-for="(line, index) in inlineDiffPreview.lines" :key="index" class="timeline-inline-diff-line" :data-kind="line.sign === '+' ? 'add' : 'remove'">
+          <span class="timeline-inline-diff-sign" aria-hidden="true">{{ line.sign === "+" ? "+" : "−" }}</span>
+          <span class="timeline-inline-diff-text" data-find>{{ shown(line.text) || " " }}</span>
+        </span>
+        <span v-if="inlineDiffPreview.remaining > 0" class="timeline-inline-diff-more">{{ t("work.inlineDiffMore", { count: inlineDiffPreview.remaining }, inlineDiffPreview.remaining) }}</span>
+      </button>
       <button v-if="movable" type="button" class="timeline-command-move" :disabled="moving" v-tooltip="t('work.moveToBackgroundHint')" @click="moveToBackground">{{ t("work.moveToBackground") }}<kbd v-if="moveKeys" class="ui-kbd">{{ moveKeys }}</kbd></button>
       <p v-if="tool?.review && !live" class="timeline-work-review" :title="shown(reviewReason)">{{ t(tool.review.blocked ? "work.autoBlocked" : "work.autoApproved", { reason: shown(reviewReason) }) }}</p>
       <div v-if="images.length" class="timeline-work-images">
@@ -809,6 +838,17 @@ async function copy(section: PanelSection): Promise<void> {
 .timeline-work-result-summary > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-tree-branch { flex: none; color: color-mix(in oklab, var(--muted-foreground) 65%, transparent); font-family: var(--font-mono); user-select: none; }
 .timeline-work-error-summary > .timeline-tree-branch { color: color-mix(in oklab, var(--danger) 65%, transparent); }
+.timeline-inline-diff { display: grid; width: calc(100% - 18px); margin: 3px 0 4px 18px; padding: 4px 0; overflow: hidden; border: 1px solid color-mix(in oklab, var(--border) 82%, transparent); border-radius: var(--control-md-radius); background: var(--card); color: var(--foreground); font: var(--text-xs)/1.45 var(--font-mono); text-align: left; cursor: pointer; transition: border-color var(--duration-hover) ease, background-color var(--duration-hover) ease; }
+.timeline-inline-diff:hover { border-color: color-mix(in oklab, var(--primary) 42%, var(--border)); }
+.timeline-inline-diff:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.timeline-inline-diff-line { display: flex; min-width: 0; align-items: baseline; gap: 6px; padding: 0 8px; }
+.timeline-inline-diff-line[data-kind="add"] { background: color-mix(in oklab, var(--success) 10%, transparent); }
+.timeline-inline-diff-line[data-kind="remove"] { background: color-mix(in oklab, var(--danger) 10%, transparent); }
+.timeline-inline-diff-sign { flex: none; width: 10px; font-weight: var(--weight-medium); user-select: none; }
+.timeline-inline-diff-line[data-kind="add"] > .timeline-inline-diff-sign { color: var(--success); }
+.timeline-inline-diff-line[data-kind="remove"] > .timeline-inline-diff-sign { color: var(--danger); }
+.timeline-inline-diff-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: pre; color: color-mix(in oklab, var(--foreground) 88%, transparent); }
+.timeline-inline-diff-more { padding: 2px 8px 0 24px; color: var(--muted-foreground); font-family: var(--font-sans); font-size: var(--text-2xs); }
 .timeline-work-delegate-open { flex: none; max-width: 220px; gap: 4px; color: var(--primary-ink); font-size: var(--text-xs); }
 .timeline-work-delegate-open > .status-dot { border: 0; }
 .timeline-work-delegate-activity { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -866,7 +906,7 @@ async function copy(section: PanelSection): Promise<void> {
 .work-follow-pill:active { transform: scale(.96); }
 .work-follow-pill:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 @media (prefers-reduced-motion: reduce) {
-  .timeline-work-open, .work-follow-pill { transition: none; }
+  .timeline-work-open, .work-follow-pill, .timeline-inline-diff { transition: none; }
   .work-follow-pill:active { transform: none; }
   .tool-panel-filter, .work-follow-pill { animation: none; }
 }

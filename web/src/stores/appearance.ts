@@ -4,16 +4,19 @@ import { setAppLocale, translate } from "../i18n"
 import { onStoredElsewhere } from "./storage-sync"
 
 type Theme = "light" | "dark" | "system"
+type Surface = "neutral" | "lake"
 type Language = "" | "en" | "zh-CN"
 const key = "lacus-web.appearance.v1"
 
 export const useAppearanceStore = defineStore("appearance", () => {
   const theme = ref<Theme>("system")
+  const surface = ref<Surface>("neutral")
   const fontSize = ref(14)
   const language = ref<Language>("")
   const error = ref("")
   function restore(stored: Record<string, unknown>): void {
     if (stored.theme === "light" || stored.theme === "dark" || stored.theme === "system") theme.value = stored.theme
+    if (stored.surface === "neutral" || stored.surface === "lake") surface.value = stored.surface
     if (typeof stored.fontSize === "number" && [12, 13, 14, 15, 16, 18].includes(stored.fontSize)) fontSize.value = stored.fontSize
     if (stored.language === "" || stored.language === "en" || stored.language === "zh-CN") language.value = stored.language
   }
@@ -27,15 +30,16 @@ export const useAppearanceStore = defineStore("appearance", () => {
   const systemDark = matchMedia("(prefers-color-scheme: dark)")
   function apply(): void {
     document.documentElement.classList.toggle("dark", theme.value === "dark" || (theme.value === "system" && systemDark.matches))
+    document.documentElement.dataset.surface = surface.value
     document.documentElement.style.setProperty("--ui-font-size", String(fontSize.value))
   }
   apply()
   systemDark.addEventListener("change", apply)
-  watch([theme, fontSize, language], () => {
+  watch([theme, surface, fontSize, language], () => {
     apply()
     error.value = ""
     try {
-      const stored = JSON.stringify({ theme: theme.value, fontSize: fontSize.value, language: language.value })
+      const stored = JSON.stringify({ theme: theme.value, surface: surface.value, fontSize: fontSize.value, language: language.value })
       if (localStorage.getItem(key) !== stored) localStorage.setItem(key, stored)
     } catch { error.value = translate("appearance.storageUnavailable") }
   }, { flush: "sync" })
@@ -72,5 +76,5 @@ export const useAppearanceStore = defineStore("appearance", () => {
     stopStored()
     systemDark.removeEventListener("change", apply)
   })
-  return { theme, fontSize, language, selectLanguage, error }
+  return { theme, surface, fontSize, language, selectLanguage, error }
 })

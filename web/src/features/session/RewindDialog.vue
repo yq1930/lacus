@@ -65,6 +65,7 @@ const error = ref("")
 const search = ref("")
 const withChangesOnly = ref(false)
 const expandedFiles = ref(new Set<string>())
+const selectedPaths = ref(new Set<string>())
 let request = 0
 let activeRun = 0
 let unmounted = false
@@ -122,7 +123,25 @@ const filteredMessages = computed(() => {
 const changedMessageCount = computed(() => props.messages.filter((message) => changedSince(message) > 0).length)
 const files = computed(() => rewindFiles(changes.value ?? []))
 const commands = computed(() => rewindCommands(changes.value ?? []))
-const restorable = computed(() => files.value.filter((file) => file.status === "restorable").length)
+const restorableFiles = computed(() => files.value.filter((file) => file.status === "restorable"))
+const restorable = computed(() => restorableFiles.value.length)
+const selectedRestorableCount = computed(() => restorableFiles.value.filter((file) => selectedPaths.value.has(file.path)).length)
+const allRestorableSelected = computed(() => restorable.value > 0 && selectedRestorableCount.value === restorable.value)
+const nothingSelectedForCode = computed(() => scope.value === "code" && selectedRestorableCount.value === 0)
+function toggleFileSelected(path: string): void {
+  const next = new Set(selectedPaths.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  selectedPaths.value = next
+}
+function toggleAllRestorable(): void {
+  selectedPaths.value = allRestorableSelected.value
+    ? new Set()
+    : new Set(restorableFiles.value.map((file) => file.path))
+}
+watch(restorableFiles, (list) => {
+  selectedPaths.value = new Set(list.map((file) => file.path))
+})
 /** What this message offers: the code only where a file can be restored, the conversation only where the Session forks. */
 const scopes = computed<RewindScope[]>(() => {
   const code = props.canRestore && restorable.value > 0
@@ -138,7 +157,7 @@ const impact = computed(() => {
   const restoresCode = scope.value !== "conversation"
   return {
     turns: props.turns.filter((turn) => turn.sequence > message.cut).length,
-    files: restoresCode ? restorable.value : 0,
+    files: restoresCode ? selectedRestorableCount.value : 0,
     skipped: restoresCode ? files.value.filter((file) => file.status === "changed").length : 0,
   }
 })
@@ -214,6 +233,7 @@ function open(message?: RewindMessage): void {
 function choose(message: RewindMessage): void {
   target.value = message
   expandedFiles.value = new Set()
+  selectedPaths.value = new Set()
   error.value = ""
   const turns = props.canRestore ? turnsSince(props.turns, message) : []
   const current = ++request
@@ -250,6 +270,8 @@ function close(): void {
   loading.value = false
   ime.composing.value = false
   target.value = undefined
+  expandedFiles.value = new Set()
+  selectedPaths.value = new Set()
   search.value = ""
   withChangesOnly.value = false
   if (dialog.value?.open === true) dialog.value.close()
@@ -346,7 +368,7 @@ function onConfirmKey(event: KeyboardEvent): void {
     }
     return
   }
-  if (event.key === "Enter" && !event.shiftKey && !event.repeat && active?.closest("button:not(.rewind-scope)") === null) {
+  if (event.key === "Enter" && !event.shiftKey && !event.repeat && active?.closest("button:not(.rewind-scope), input") === null) {
     event.preventDefault()
     void run()
   }
@@ -354,13 +376,14 @@ function onConfirmKey(event: KeyboardEvent): void {
 
 async function run(): Promise<void> {
   const message = target.value
-  if (message === undefined || busy.value || loading.value || props.unavailable !== undefined || !scopes.value.includes(scope.value)) return
+  if (message === undefined || busy.value || loading.value || props.unavailable !== undefined || !scopes.value.includes(scope.value) || nothingSelectedForCode.value) return
   const req = request
   const runId = ++activeRun
   const sessionId = props.sessionId
   const chosen = scope.value
   const restoreTurns = turnsSince(props.turns, message)
   const restoreCwd = props.cwd
+  const chosenPaths = new Set(selectedPaths.value)
   busy.value = true
   error.value = ""
   try {
@@ -375,7 +398,9 @@ async function run(): Promise<void> {
       }
       if (unmounted || req !== request) return
     }
-    const outcome = chosen === "conversation" ? { restored: 0 } : await rewinding.restore(sessionId, restoreTurns, restoreCwd)
+    const outcome = chosen === "conversation" || chosenPaths.size === 0
+      ? { restored: 0 }
+      : await rewinding.restore(sessionId, restoreTurns, restoreCwd, chosenPaths)
     if (unmounted || req !== request) return
     if (forked !== undefined) {
       close()
@@ -458,10 +483,27 @@ defineExpose({ open })
             </button>
           </div>
           <section v-if="canRestore" class="rewind-files" :aria-label="t('rewind.files', { count: files.length })">
-            <p class="rewind-files-title">{{ files.length ? t("rewind.files", { count: files.length }) : t("rewind.noFiles") }}</p>
+            <div class="rewind-files-header">
+              <p class="rewind-files-title">{{ files.length ? t("rewind.files", { count: files.length }) : t("rewind.noFiles") }}</p>
+              <div v-if="scope !== 'conversation' && restorable > 1" class="rewind-files-select">
+                <span class="rewind-files-count">{{ t("rewind.selectedCount", { selected: selectedRestorableCount, total: restorable }) }}</span>
+                <button type="button" class="ui-button" data-variant="ghost" data-size="xs" :disabled="busy" @click="toggleAllRestorable">
+                  {{ t(allRestorableSelected ? "rewind.deselectAll" : "rewind.selectAll") }}
+                </button>
+              </div>
+            </div>
             <ul v-if="files.length" class="rewind-file-list">
-              <li v-for="file in files" :key="file.path" class="rewind-file-entry" :data-kept="file.status !== 'restorable' || scope === 'conversation' ? '' : undefined">
+              <li v-for="file in files" :key="file.path" class="rewind-file-entry" :data-kept="file.status !== 'restorable' || scope === 'conversation' || !selectedPaths.has(file.path) ? '' : undefined">
                 <div class="rewind-file">
+                  <input
+                    v-if="scope !== 'conversation' && file.status === 'restorable'"
+                    type="checkbox"
+                    class="rewind-file-check"
+                    :checked="selectedPaths.has(file.path)"
+                    :disabled="busy"
+                    :aria-label="shown(file.path)"
+                    @change="toggleFileSelected(file.path)"
+                  >
                   <button
                     v-if="previewFor(file.path)"
                     type="button"
@@ -524,7 +566,7 @@ defineExpose({ open })
         type="button"
         class="ui-button"
         :data-variant="scope === 'conversation' ? 'primary' : 'danger'"
-        :disabled="busy || loading || unavailable !== undefined || !scopes.length"
+        :disabled="busy || loading || unavailable !== undefined || !scopes.length || nothingSelectedForCode"
         @click="run"
       >
         {{ t("rewind.confirm") }}
@@ -582,7 +624,11 @@ defineExpose({ open })
 .rewind-scope-title { font-size: var(--text-md); }
 .rewind-scope-note { color: var(--muted-foreground); font-size: var(--text-sm); }
 .rewind-files { display: grid; gap: var(--space-2); }
+.rewind-files-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.rewind-files-select { display: inline-flex; align-items: center; gap: var(--space-2); }
+.rewind-files-count { color: var(--muted-foreground); font-family: var(--font-mono); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .rewind-files-title { margin: 0; color: var(--muted-foreground); font-size: var(--text-sm); }
+.rewind-file-check { flex: none; width: 14px; height: 14px; margin: 0; cursor: pointer; accent-color: var(--primary); }
 .rewind-file-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .rewind-file-entry { display: grid; gap: var(--space-1); }
 .rewind-file { display: flex; min-width: 0; align-items: center; gap: var(--space-2); }

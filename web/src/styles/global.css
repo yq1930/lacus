@@ -37,6 +37,7 @@
 
 :root {
   color-scheme: light;
+  accent-color: var(--primary);
   font-family: var(--font-sans);
   font-synthesis: none;
   /* Text size — the reader's choice in px (Appearance; the ui store overrides this on <html>) and the
@@ -239,6 +240,60 @@
   --shadow-dialog: 0 12px 28px -2px rgb(2 7 19 / 40%), 0 4px 8px rgb(2 7 19 / 24%);
   --series-0: #525c67; --series-1: #0e93e9; --series-2: #e76624; --series-3: #00a888;
   --series-4: #d28e05; --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef;
+}
+
+/* Studio Neutral surface (Claude Code Desktop–inspired calm warm paper & charcoal)
+   keeps Lacus Lake Blue exclusively for interactive accents, focus rings and active marks
+   so long-form prose, syntax highlighting and red/green diffs read with zero hue clash. */
+:root[data-surface="neutral"] {
+  --background: #faf9f5;
+  --foreground: #1c1b18;
+  --card: #ffffff;
+  --card-foreground: #1c1b18;
+  --muted: #f0eee7;
+  --muted-foreground: #66635b;
+  --fg-2: #434039;
+  --accent: #eae7de;
+  --accent-foreground: #1c1b18;
+  --border: #e5e2d9;
+  --border-strong: #cfc9bc;
+  --sidebar: #f3f1eb;
+  --sidebar-foreground: rgb(28 27 24 / 92%);
+  --sidebar-glow: none;
+  --hover: rgb(28 27 24 / 4.5%);
+  --press: rgb(28 27 24 / 8.5%);
+  --muted-press: #e4e1d7;
+  --shadow-xs: 0 1px 2px rgb(24 22 18 / 4%);
+  --shadow-sm: 0 1px 2px rgb(24 22 18 / 5%), 0 2px 8px rgb(24 22 18 / 6%);
+  --shadow-pop: 0 8px 24px rgb(24 22 18 / 10%), 0 2px 6px rgb(24 22 18 / 6%);
+  --shadow-dialog: 0 12px 28px -2px rgb(24 22 18 / 14%), 0 4px 8px rgb(24 22 18 / 6%);
+}
+
+:root.dark[data-surface="neutral"] {
+  --background: #171716;
+  --foreground: #ecebe4;
+  --card: #1f1f1d;
+  --card-foreground: #ecebe4;
+  --primary: #259df0;
+  --primary-ink: #5cb8f6;
+  --muted: #262623;
+  --muted-foreground: #9b9990;
+  --fg-2: #c9c7be;
+  --accent: #2c2c28;
+  --accent-foreground: #ecebe4;
+  --border: rgb(245 243 236 / 10%);
+  --border-strong: rgb(245 243 236 / 20%);
+  --sidebar: #121211;
+  --sidebar-foreground: rgb(236 235 228 / 92%);
+  --sidebar-glow: none;
+  --hover: rgb(245 243 236 / 5%);
+  --press: rgb(245 243 236 / 10%);
+  --muted-press: #30302b;
+  --control-bg: rgb(245 243 236 / 4.5%);
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 28%);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 32%), 0 2px 8px rgb(0 0 0 / 24%);
+  --shadow-pop: 0 8px 24px rgb(0 0 0 / 36%), 0 2px 6px rgb(0 0 0 / 22%), 0 0 0 1px rgb(245 243 236 / 7%);
+  --shadow-dialog: 0 12px 28px -2px rgb(0 0 0 / 44%), 0 4px 8px rgb(0 0 0 / 26%);
 }
 
 * { box-sizing: border-box; }

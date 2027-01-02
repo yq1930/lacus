@@ -11,7 +11,7 @@ export const ARGUMENT_COMMANDS: readonly string[] = ["model", "branch", "goal", 
 
 /** The words a built-in command takes, shown after its name in the menu. */
 export const COMMAND_ARGUMENTS: Readonly<Record<string, string>> = {
-  model: "[model]", branch: "<prompt>", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
+  model: "[model]", branch: "<prompt>", compact: "[focus]", goal: "[args]", loop: "[interval] <prompt>", effort: "[args]", tier: "[tier]", init: "[focus]", review: "[focus]",
   "security-review": "[focus]", "deep-review": "[focus]", rename: "[name]", btw: "<question>", copy: "[block]", export: "[file]",
   "output-style": "[style]", retry: "[model]", theme: "[mode]", boost: "[level]", permissions: "[mode]",
 }

@@ -61,9 +61,10 @@ function quoteReply(): void {
 </script>
 
 <template>
-  <article class="timeline-row" data-role="assistant">
+  <article class="timeline-row" data-role="assistant" :data-streaming="!final ? 'true' : undefined">
     <strong class="sr-only">{{ t("chat.assistant") }}</strong>
     <ChatMarkdown :content="text" :final="final" :message-id="messageId" data-find />
+    <span v-if="!final && text.trim() !== ''" class="stream-caret" aria-hidden="true" />
     <div v-if="actions" class="turn-actions">
       <button class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copy">
         <Check v-if="copied" class="is-copied" aria-hidden="true" />
@@ -78,4 +79,12 @@ function quoteReply(): void {
 
 <style scoped>
 .is-copied { color: var(--success); }
+.stream-caret { display: inline-block; width: 6px; height: 14px; margin-top: 2px; border-radius: 2px; background: var(--primary); vertical-align: middle; animation: stream-caret-pulse 1.05s var(--ease-out) infinite; }
+@keyframes stream-caret-pulse {
+  0%, 100% { opacity: 0.85; transform: scaleY(1); }
+  50% { opacity: 0.25; transform: scaleY(0.86); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stream-caret { animation: none; opacity: 0.65; }
+}
 </style>

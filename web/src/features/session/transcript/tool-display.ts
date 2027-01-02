@@ -75,6 +75,8 @@ export function resolveToolDisplay(toolName: string, input: Record<string, unkno
       documentSymbol: "tool.lspSymbols",
       diagnostics: "tool.lspDiagnostics",
       workspaceSymbol: "tool.lspWorkspaceSymbol",
+      incomingCalls: "tool.lspIncomingCalls",
+      outgoingCalls: "tool.lspOutgoingCalls",
     }
     return { renderer: "search", labelKey: LSP_LABELS[op] ?? "tool.lsp" }
   }

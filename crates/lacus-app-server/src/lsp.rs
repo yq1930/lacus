@@ -16,7 +16,9 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use server::{Answer, Diagnostic, Launch, Location, Query, Server, Symbol, WorkspaceSymbol};
+use server::{
+    Answer, CallHierarchyEdge, Diagnostic, Launch, Location, Query, Server, Symbol, WorkspaceSymbol,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -35,7 +37,7 @@ const MAX_DIAGNOSTICS: usize = 100;
 const MAX_RESULT_CHARS: usize = 16_000;
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
 
-const DESCRIPTION: &str = "Ask the workspace's language server about the code: goToDefinition, findReferences (includes the declaration), goToImplementation or hover need path plus 1-based line and UTF-16 character; documentSymbol returns a compact outline of a file; diagnostics returns current errors and warnings; workspaceSymbol searches symbols across the workspace by query (path optional to pick a server).";
+const DESCRIPTION: &str = "Ask the workspace's language server about the code: goToDefinition, findReferences (includes the declaration), goToImplementation, hover, incomingCalls (callers), or outgoingCalls (callees) need path plus 1-based line and UTF-16 character; documentSymbol returns a compact outline of a file; diagnostics returns current errors and warnings; workspaceSymbol searches symbols across the workspace by query (path optional to pick a server).";
 
 /// The `lsp` document: language servers by id. An entry replaces the
 /// built-in server with its id, and claims its extensions from every
@@ -685,10 +687,12 @@ enum Operation {
     DocumentSymbol,
     Diagnostics,
     WorkspaceSymbol,
+    IncomingCalls,
+    OutgoingCalls,
 }
 
 impl Operation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::GoToDefinition,
         Self::FindReferences,
         Self::GoToImplementation,
@@ -696,6 +700,8 @@ impl Operation {
         Self::DocumentSymbol,
         Self::Diagnostics,
         Self::WorkspaceSymbol,
+        Self::IncomingCalls,
+        Self::OutgoingCalls,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -706,6 +712,8 @@ impl Operation {
             Self::DocumentSymbol => "documentSymbol",
             Self::Diagnostics => "diagnostics",
             Self::WorkspaceSymbol => "workspaceSymbol",
+            Self::IncomingCalls => "incomingCalls",
+            Self::OutgoingCalls => "outgoingCalls",
         }
     }
     fn method(self) -> &'static str {
@@ -717,6 +725,8 @@ impl Operation {
             Self::DocumentSymbol => "textDocument/documentSymbol",
             Self::Diagnostics => "textDocument/diagnostic",
             Self::WorkspaceSymbol => "workspace/symbol",
+            Self::IncomingCalls => "callHierarchy/incomingCalls",
+            Self::OutgoingCalls => "callHierarchy/outgoingCalls",
         }
     }
     fn capability(self) -> &'static str {
@@ -728,6 +738,7 @@ impl Operation {
             Self::DocumentSymbol => "documentSymbolProvider",
             Self::Diagnostics => "diagnosticProvider",
             Self::WorkspaceSymbol => "workspaceSymbolProvider",
+            Self::IncomingCalls | Self::OutgoingCalls => "callHierarchyProvider",
         }
     }
     fn needs_position(self) -> bool {
@@ -760,7 +771,7 @@ impl Request {
             .and_then(|name| Operation::ALL.into_iter().find(|op| op.name() == name))
             .ok_or_else(|| {
                 LspError::invalid(
-                    "operation must be goToDefinition, findReferences, goToImplementation, hover, documentSymbol, diagnostics or workspaceSymbol.",
+                    "operation must be goToDefinition, findReferences, goToImplementation, hover, documentSymbol, diagnostics, workspaceSymbol, incomingCalls or outgoingCalls.",
                 )
             })?;
         let path = match input.get("path") {
@@ -2035,6 +2046,8 @@ fn render(answer: Answer, root: &Path, health: Option<String>) -> String {
             ("No matching workspace symbols.".to_owned(), true)
         }
         Answer::WorkspaceSymbols(symbols) => (workspace_symbol_listing(&symbols, root), false),
+        Answer::CallHierarchy(edges) if edges.is_empty() => ("No call hierarchy results.".to_owned(), true),
+        Answer::CallHierarchy(edges) => (call_hierarchy_listing(&edges, root), false),
     };
     let text = match health {
         Some(health) if empty => format!("{text}\n{health}"),
@@ -2118,6 +2131,48 @@ fn symbol_kind(kind: u64) -> &'static str {
         26 => "type_param",
         _ => "symbol",
     }
+}
+
+fn call_hierarchy_listing(edges: &[CallHierarchyEdge], root: &Path) -> String {
+    let mut lines: Vec<String> = edges
+        .iter()
+        .take(MAX_LOCATIONS)
+        .map(|edge| {
+            let path = shown(&edge.uri, root);
+            let detail = edge
+                .detail
+                .as_deref()
+                .map(|d| format!(" [{d}]"))
+                .unwrap_or_default();
+            let sites = if edge.call_sites.is_empty() {
+                String::new()
+            } else {
+                let formatted: Vec<String> = edge
+                    .call_sites
+                    .iter()
+                    .map(|(line, ch)| format!("L{}:{}", line.saturating_add(1), ch.saturating_add(1)))
+                    .collect();
+                format!(" (calls at {})", formatted.join(", "))
+            };
+            format!(
+                "{} {}{} — {}:{}:{}{}",
+                symbol_kind(edge.kind),
+                edge.name,
+                detail,
+                path,
+                edge.line.saturating_add(1),
+                edge.character.saturating_add(1),
+                sites
+            )
+        })
+        .collect();
+    let omitted = edges.len().saturating_sub(MAX_LOCATIONS);
+    if omitted > 0 {
+        lines.push(format!(
+            "… {omitted} more call hierarchy items omitted (limit {MAX_LOCATIONS})."
+        ));
+    }
+    lines.join("\n")
 }
 
 fn workspace_symbol_listing(symbols: &[WorkspaceSymbol], root: &Path) -> String {
@@ -2391,7 +2446,9 @@ fn input_schema() -> Value {
                     "hover",
                     "documentSymbol",
                     "diagnostics",
-                    "workspaceSymbol"
+                    "workspaceSymbol",
+                    "incomingCalls",
+                    "outgoingCalls"
                 ]
             },
             "path": {

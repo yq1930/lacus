@@ -141,6 +141,8 @@ struct Command {
     consumed: bool,
     /// The running step's cancellation.
     running: Option<CancellationToken>,
+    /// Optional operator focus supplied via `/compact <focus>`.
+    instructions: Option<String>,
 }
 #[derive(Default)]
 struct CompactionSlot {
@@ -243,6 +245,11 @@ impl AgentLoop {
     /// command's sequence, so every caller waits for the same result;
     /// otherwise it appends the command and returns its sequence.
     pub fn compact(&self) -> Result<u64> {
+        self.compact_with_instructions(None)
+    }
+    /// Like [`Self::compact`], optionally attaching user focus instructions
+    /// (from `/compact <focus>`) for the summarizer.
+    pub fn compact_with_instructions(&self, instructions: Option<String>) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
         if let Some(command) = &compaction.command {
             return Ok(command.sequence);
@@ -255,6 +262,7 @@ impl AgentLoop {
             sequence,
             consumed: false,
             running: None,
+            instructions,
         });
         Ok(sequence)
     }
@@ -389,13 +397,15 @@ impl AgentLoop {
         let cancel = self.lifecycle.child_token();
         let command = compaction.command.as_mut().expect("a waiting step");
         command.running = Some(cancel.clone());
+        let instructions = command.instructions.clone();
         let command = command.sequence;
         compaction.stop_reason = None;
         let owner = self.clone();
         self.tasks.spawn(async move {
-            let result = AssertUnwindSafe(owner.run_step(turn_id, command, through, cancel))
-                .catch_unwind()
-                .await
+            let result =
+                AssertUnwindSafe(owner.run_step(turn_id, command, through, instructions, cancel))
+                    .catch_unwind()
+                    .await
                 .map_err(|panic| {
                     AgentError::fault("Loop", lacus_agent_runtime::panic_message(panic))
                 })
@@ -412,6 +422,7 @@ impl AgentLoop {
         turn_id: Option<String>,
         command: u64,
         through: u64,
+        instructions: Option<String>,
         cancel: CancellationToken,
     ) -> Result<()> {
         let unstarted = |outcome| {
@@ -512,6 +523,7 @@ impl AgentLoop {
                     through,
                     trigger: CompactionTrigger::Manual,
                     provider_budget: None,
+                    instructions,
                 },
                 &view,
                 model,
@@ -1245,6 +1257,7 @@ impl AgentLoop {
                             sequence: event.sequence,
                             consumed: true,
                             running: None,
+                            instructions: None,
                         })
                     }
                 }

@@ -67,11 +67,18 @@ impl DynPlugin for ContextMethodsPlugin {
                         #[serde(rename_all = "camelCase")]
                         struct Params {
                             branch_id: String,
+                            #[serde(default)]
+                            instructions: Option<String>,
                         }
-                        let Params { branch_id } = params(value)?;
+                        let Params {
+                            branch_id,
+                            instructions,
+                        } = params(value)?;
                         let branch = tree.get(&branch_id)?;
                         match method.as_str() {
-                            "session.context.compact" => compact(&branch, &cancel).await,
+                            "session.context.compact" => {
+                                compact(&branch, normalize_focus(instructions), &cancel).await
+                            }
                             _ => usage(&branch, cancel).await,
                         }
                     })
@@ -94,10 +101,29 @@ impl DynPlugin for ContextMethodsPlugin {
         })
     }
 }
+fn normalize_focus(instructions: Option<String>) -> Option<String> {
+    const MAX_FOCUS_CHARS: usize = 2_000;
+    let trimmed = instructions?.trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_FOCUS_CHARS {
+        Some(trimmed)
+    } else {
+        Some(trimmed.chars().take(MAX_FOCUS_CHARS).collect())
+    }
+}
+
 /// Writes `context/compact`, or joins the outstanding command, and waits for
 /// the result that carries that command.
-async fn compact(branch: &Branch, cancel: &CancellationToken) -> Result<Value, RpcError> {
-    let command = branch.service::<AgentLoop>()?.compact()?;
+async fn compact(
+    branch: &Branch,
+    instructions: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Value, RpcError> {
+    let command = branch
+        .service::<AgentLoop>()?
+        .compact_with_instructions(instructions)?;
     let publication = branch.publication();
     let mut watch = publication.watch();
     let mut dispatch = branch.dispatch_watch();

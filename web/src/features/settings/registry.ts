@@ -80,6 +80,14 @@ export const SETTINGS: readonly Setting[] = [
     set: (value) => { if (value === "light" || value === "dark" || value === "system") useAppearanceStore().theme = value },
   },
   {
+    id: "surface", page: "appearance", control: "buttons", label: ["Canvas tone", "画布色调"],
+    description: ["Studio Neutral uses warm paper & charcoal surfaces (Claude Code style) for comfortable long reading; Lake Tint adds Lacus's signature ice-blue tint.", "静谧纸感采用暖纸白与中性炭黑画布（Claude Code 风格），长时间阅读代码与 Diff 更舒适；湖水微蓝保留 Lacus 品牌冷蓝底色。"],
+    keywords: ["surface canvas neutral paper warm lake tint claude", "画布 色调 纸感 中性 湖水 暖色"],
+    options: [{ value: "neutral", label: ["Studio Neutral", "静谧纸感"] }, { value: "lake", label: ["Lake Tint", "湖水微蓝"] }],
+    get: () => useAppearanceStore().surface,
+    set: (value) => { if (value === "neutral" || value === "lake") useAppearanceStore().surface = value },
+  },
+  {
     id: "font-size", page: "appearance", control: "buttons", label: ["UI font size", "界面字号"], description: ["Scales the entire interface, including controls and chat text.", "缩放整个界面，包括控件和聊天文本。"], keywords: ["zoom scale text", "缩放 文字 大小"],
     options: FONT_SIZES.map((size) => ({ value: size, label: [String(size), String(size)] as const })),
     get: () => useAppearanceStore().fontSize,

@@ -153,10 +153,11 @@ export function useSessionCommands(options: {
     toast.push({ tone: "danger", title: t("command.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   }
 
-  async function compact(): Promise<boolean> {
+  async function compact(words = ""): Promise<boolean> {
     const id = sessionId()
+    const focus = words.trim() || undefined
     try {
-      const result = await chat.compact(id)
+      const result = await chat.compact(id, focus)
       if (result.status === "completed") {
         toast.push({ tone: "success", title: t("command.compacted") })
         if (sessionId() === id && view.value?.methods.includes("session.context.usage")) {

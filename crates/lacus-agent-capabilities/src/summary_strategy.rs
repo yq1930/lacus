@@ -221,16 +221,23 @@ impl SummaryStrategy {
     /// The system prompt in use for a target: the factory's candidate or
     /// [`SYSTEM`], and when a target applies, the factory's length sentence
     /// or [`LENGTH_SENTENCE`] with the target in its placeholder.
-    fn system(&self, target: Option<f64>) -> String {
+    fn system(&self, target: Option<f64>, focus: Option<&str>) -> String {
         let base = self.system_prompt.as_deref().unwrap_or(SYSTEM);
-        let Some(target) = target else {
-            return base.to_owned();
+        let mut out = match target {
+            Some(target) => {
+                let template = self
+                    .length_sentence
+                    .as_ref()
+                    .map_or(LENGTH_SENTENCE, LengthSentence::as_str);
+                format!("{base} {}", LengthSentence::render(template, target))
+            }
+            None => base.to_owned(),
         };
-        let template = self
-            .length_sentence
-            .as_ref()
-            .map_or(LENGTH_SENTENCE, LengthSentence::as_str);
-        format!("{base} {}", LengthSentence::render(template, target))
+        if let Some(focus) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str("\n\nUser-specified compaction focus (prioritize preserving all facts, code details, decisions, and next steps relevant to this):\n");
+            out.push_str(focus);
+        }
+        out
     }
     async fn compact_inner(
         &self,
@@ -243,7 +250,7 @@ impl SummaryStrategy {
             .target
             .map(|rule| rule.tokens(input.model.as_ref()))
             .filter(|&tokens| tokens > 0.);
-        let system = self.system(target);
+        let system = self.system(target, input.instructions.as_deref());
         stats.reasoning = requested;
         stats.target = target;
         let Some(cut) = input.cut().cloned() else {
@@ -467,7 +474,12 @@ impl CompactionStrategy for SummaryStrategy {
 
 impl SummaryStrategy {
     /// The instruction appended to a cache-safe fork request.
-    fn fork_instruction(&self, target: Option<f64>, retain_hint: Option<&str>) -> String {
+    fn fork_instruction(
+        &self,
+        target: Option<f64>,
+        retain_hint: Option<&str>,
+        focus: Option<&str>,
+    ) -> String {
         let mut instruction = String::from(
             "You summarize a coding session into a concise, high-signal working-memory summary up to this point so execution can continue accurately without earlier messages. The most recent turns at the end of the conversation will remain verbatim in context, so focus on earlier context rather than repeating recent exchanges. Organize the summary concisely into these sections (omitting empty sections):\n\
              1. Goal & Hard Constraints: the user's current objective, explicit preferences, and latest corrections/steers (latest user instructions override earlier ones).\n\
@@ -489,6 +501,10 @@ impl SummaryStrategy {
             instruction.push(' ');
             instruction.push_str(&LengthSentence::render(template, target));
         }
+        if let Some(focus) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+            instruction.push_str("\n\nUser-specified compaction focus (prioritize preserving all facts, code details, decisions, and next steps relevant to this):\n");
+            instruction.push_str(focus);
+        }
         instruction.push_str(
             "\n\nKeep internal reasoning brief, do not call any tools, do not address the user, and output only the summary text.",
         );
@@ -509,10 +525,19 @@ impl SummaryStrategy {
         let prefix_len = request.messages.len();
         let retain_hint = retain_boundary_hint(&input.history, retain_idx);
         let supplement = build_pruned_compaction_supplement(&input.history, retain_idx, &request);
-        let mut instruction = self.fork_instruction(target, retain_hint.as_deref());
+        let active_files = recent_active_files_hint(&input.history, retain_idx);
+        let mut instruction = self.fork_instruction(
+            target,
+            retain_hint.as_deref(),
+            input.instructions.as_deref(),
+        );
         if let Some(extra) = supplement {
             instruction.push_str("\n\n");
             instruction.push_str(&extra);
+        }
+        if let Some(files) = active_files {
+            instruction.push_str("\n\n");
+            instruction.push_str(&files);
         }
         request.messages.push(Arc::new(Message::text(
             Role::User,
@@ -1679,6 +1704,73 @@ fn extract_write_declarations(content: &str) -> Vec<String> {
         }
     }
     decls
+}
+
+/// Collects up to 10 recently edited/written/read file paths from the compacted
+/// prefix so the summarizer preserves exact working-set anchors and the agent
+/// avoids redundant directory re-scans after compaction.
+fn recent_active_files_hint(
+    history: &[crate::history::HistoryEntry],
+    retain_idx: usize,
+) -> Option<String> {
+    const MAX_FILES: usize = 10;
+    let slice = &history[..retain_idx.min(history.len())];
+    let mut edited: Vec<String> = Vec::new();
+    let mut read: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+    for entry in slice.iter().rev() {
+        let MessageContent::Parts(parts) = &entry.message.content else {
+            continue;
+        };
+        for part in parts.iter().rev() {
+            let MessagePart::ToolUse { name, input, .. } = part else {
+                continue;
+            };
+            let is_edit = matches!(name.as_str(), "edit" | "write");
+            let is_read = name.as_str() == "read";
+            if !is_edit && !is_read {
+                continue;
+            }
+            let target = if is_edit { &mut edited } else { &mut read };
+            if let Some(path) = input
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                && seen.insert(path.to_owned())
+            {
+                target.push(path.to_owned());
+            }
+            if let Some(paths) = input.get("paths").and_then(serde_json::Value::as_array) {
+                for item in paths {
+                    let candidate = item
+                        .as_str()
+                        .or_else(|| item.get("path").and_then(serde_json::Value::as_str))
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty());
+                    if let Some(path) = candidate
+                        && seen.insert(path.to_owned())
+                    {
+                        target.push(path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut ordered = Vec::with_capacity(MAX_FILES);
+    for path in edited.into_iter().chain(read) {
+        ordered.push(path);
+        if ordered.len() >= MAX_FILES {
+            break;
+        }
+    }
+    if ordered.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Working-set file anchors from compacted turns (keep relevant exact paths in the summary so follow-up work avoids redundant searches):\n- {}",
+        ordered.join("\n- ")
+    ))
 }
 
 /// Re-injects compact factual details (edited diff hunk headers & failing command

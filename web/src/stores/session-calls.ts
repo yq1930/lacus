@@ -231,9 +231,14 @@ export function sessionCalls(deps: {
     await client().call("session.suggestion.respond", { sessionId, turnId, action }, readAck)
   }
 
-  /** Compacts the main line's context. */
-  async function compact(sessionId: string) {
-    return client().call("session.context.compact", { sessionId, branchId: MAIN_BRANCH }, readCompactResult)
+  /** Compacts the main line's context, optionally focusing the summary on `instructions`. */
+  async function compact(sessionId: string, instructions?: string) {
+    const focus = instructions?.trim()
+    return client().call(
+      "session.context.compact",
+      { sessionId, branchId: MAIN_BRANCH, ...(focus ? { instructions: focus } : {}) },
+      readCompactResult,
+    )
   }
 
   /** Asks a side question about the main line; the answer stays out of the conversation. */

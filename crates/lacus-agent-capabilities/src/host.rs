@@ -844,6 +844,9 @@ pub struct CompactionInput {
     /// its own counts, and the policy adds its model calls and usage to the
     /// earlier pass's.
     pub prior: Option<StrategyDiagnostics>,
+    /// Optional operator focus passed with manual `/compact <focus>`, telling
+    /// the summarizer which topics, files, or decisions to prioritize.
+    pub instructions: Option<String>,
 }
 /// A legal cut: `history[..entry]` is replaced, `history[entry..]` is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -389,7 +389,10 @@ const filterStats = computed(() => ({
   audits: settledFilterStats.value.audits + activeFilterStats.value.audits,
   workGroups: settledFilterStats.value.workGroups + activeFilterStats.value.workGroups,
 }))
-const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0 || filterStats.value.workGroups >= 2))))
+const filterBarOpen = ref(false)
+const canOfferFilterBar = computed(() => props.variant !== "panel" && filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0 || filterStats.value.workGroups >= 2))
+const showContentFilterBar = computed(() => props.variant !== "panel" && (filterBarOpen.value || contentFilter.value !== "all" || filterStats.value.errors > 0 || filterStats.value.audits > 0))
+const showQuietFilterToggle = computed(() => canOfferFilterBar.value && !showContentFilterBar.value)
 const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleWorkGroups = computed(() => {
@@ -562,6 +565,7 @@ watch(() => [props.sessionId, props.branchId] as const, () => {
   seenRowKeys.clear()
   unseenCount.value = 0
   contentFilter.value = "all"
+  filterBarOpen.value = false
   lastAdjacentJump = undefined
   lastErrorJump = undefined
   revealedWorkItem.value = undefined
@@ -1896,7 +1900,15 @@ onBeforeUnmount(() => {
           <ChevronsUpDown :size="12" aria-hidden="true" />{{ t(allWorkExpanded ? "timeline.collapseAllWork" : "timeline.expandAllWork") }}
         </button>
         <button v-if="contentFilter !== 'all'" type="button" class="ui-button timeline-filter-reset" data-variant="ghost" data-size="xs" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
+        <button v-else-if="filterBarOpen && filterStats.errors === 0 && filterStats.audits === 0" type="button" class="ui-icon-button timeline-filter-close" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="filterBarOpen = false">
+          <Minimize2 :size="12" aria-hidden="true" />
+        </button>
       </div>
+    </div>
+    <div v-else-if="showQuietFilterToggle" class="timeline-filter-toggle-anchor">
+      <button type="button" class="ui-icon-button timeline-filter-toggle" data-variant="ghost" data-size="xs" :aria-label="t('timeline.filterLabel')" v-tooltip="t('timeline.filterLabel')" @click="filterBarOpen = true">
+        <SlidersHorizontal :size="13" aria-hidden="true" />
+      </button>
     </div>
     <div ref="viewport" class="timeline app-scroll-viewport" @scroll.passive="onScroll" @wheel.passive="onWheel" @touchstart.passive="onTouchStart" @touchmove.passive="onTouchMove" @pointerdown="pressed" @keydown="onKey">
       <div v-if="count === 0 && contentFilter !== 'all'" class="timeline-empty timeline-filter-empty" role="status">
@@ -2253,6 +2265,11 @@ onBeforeUnmount(() => {
 .timeline-turn-files > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-find-anchor { position: relative; z-index: 3; height: 0; }
 .timeline-filter-anchor { position: relative; z-index: 2; display: flex; justify-content: center; padding: var(--space-1) var(--space-3) 0; pointer-events: none; }
+.timeline-filter-toggle-anchor { position: relative; z-index: 2; height: 0; pointer-events: none; }
+.timeline-filter-toggle { position: absolute; top: var(--space-2); right: var(--space-3); pointer-events: auto; color: var(--muted-foreground); opacity: 0.45; transition: opacity var(--duration-hover) ease, background-color var(--duration-hover) ease, color var(--duration-hover) ease; }
+.timeline-filter-toggle:is(:hover, :focus-visible) { opacity: 1; color: var(--foreground); }
+@media (hover: none) { .timeline-filter-toggle { opacity: 0.85; } }
+.timeline-filter-close { flex: none; color: var(--muted-foreground); }
 .timeline-filter-bar { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: color-mix(in oklab, var(--card) 92%, transparent); box-shadow: var(--shadow-xs); backdrop-filter: blur(8px); pointer-events: auto; }
 .timeline-filter-pill { height: 22px; padding: 0 8px; font-size: var(--text-2xs); gap: 4px; }
 .timeline-filter-pill .ui-badge { min-width: 16px; height: 16px; padding: 0 4px; font-size: var(--text-2xs); }

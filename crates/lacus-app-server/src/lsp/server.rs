@@ -68,6 +68,18 @@ pub(super) enum Answer {
     Diagnostics(Vec<Diagnostic>),
     DiagnosticsPending,
     WorkspaceSymbols(Vec<WorkspaceSymbol>),
+    CallHierarchy(Vec<CallHierarchyEdge>),
+}
+
+/// One caller (`incomingCalls`) or callee (`outgoingCalls`) edge.
+pub(super) struct CallHierarchyEdge {
+    pub name: String,
+    pub kind: u64,
+    pub detail: Option<String>,
+    pub uri: String,
+    pub line: u64,
+    pub character: u64,
+    pub call_sites: Vec<(u64, u64)>,
 }
 
 /// A workspace-wide symbol returned by `workspace/symbol`.
@@ -342,6 +354,36 @@ impl Server {
         }
         if operation == Operation::FindReferences {
             params["context"] = json!({ "includeDeclaration": true });
+        }
+        if matches!(operation, Operation::IncomingCalls | Operation::OutgoingCalls) {
+            let prepared = self
+                .exchange("textDocument/prepareCallHierarchy", params, deadline, cancel)
+                .await?;
+            let first_item = match prepared {
+                Value::Array(mut items) if !items.is_empty() => items.remove(0),
+                Value::Object(_) => prepared,
+                Value::Null | Value::Array(_) => return Ok(Answer::CallHierarchy(Vec::new())),
+                _ => {
+                    return Err(LspError::failed(format!(
+                        "{id} sent a malformed prepareCallHierarchy result."
+                    )));
+                }
+            };
+            let calls = self
+                .exchange(
+                    operation.method(),
+                    json!({ "item": first_item }),
+                    deadline,
+                    cancel,
+                )
+                .await?;
+            let edges = parse_call_hierarchy_edges(operation, calls).ok_or_else(|| {
+                LspError::failed(format!(
+                    "{id} sent a malformed {} result.",
+                    operation.name()
+                ))
+            })?;
+            return Ok(Answer::CallHierarchy(edges));
         }
         let outcome = self
             .exchange(operation.method(), params, deadline, cancel)
@@ -1645,10 +1687,83 @@ fn client_capabilities() -> Value {
             "implementation": { "linkSupport": true },
             "references": {},
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+            "callHierarchy": { "dynamicRegistration": false },
             "diagnostic": { "dynamicRegistration": false, "relatedDocumentSupport": false },
         },
         "experimental": { "serverStatusNotification": true },
     })
+}
+
+fn parse_call_hierarchy_edges(
+    operation: Operation,
+    payload: Value,
+) -> Option<Vec<CallHierarchyEdge>> {
+    let field = match operation {
+        Operation::IncomingCalls => "from",
+        Operation::OutgoingCalls => "to",
+        _ => return None,
+    };
+    let items = match payload {
+        Value::Null => return Some(Vec::new()),
+        Value::Array(items) => items,
+        _ => return None,
+    };
+    let mut edges = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(item) = entry.get(field) else {
+            continue;
+        };
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let kind = item.get("kind").and_then(Value::as_u64).unwrap_or(12);
+        let detail = item
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(uri) = item.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let range = item
+            .get("selectionRange")
+            .or_else(|| item.get("range"));
+        let line = range
+            .and_then(|r| r.pointer("/start/line"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let character = range
+            .and_then(|r| r.pointer("/start/character"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let call_sites = entry
+            .get("fromRanges")
+            .and_then(Value::as_array)
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter_map(|r| {
+                        Some((
+                            r.pointer("/start/line")?.as_u64()?,
+                            r.pointer("/start/character")?.as_u64()?,
+                        ))
+                    })
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        edges.push(CallHierarchyEdge {
+            name: name.to_owned(),
+            kind,
+            detail,
+            uri: uri.to_owned(),
+            line,
+            character,
+            call_sites,
+        });
+    }
+    Some(edges)
 }
 
 fn normalize(operation: Operation, payload: Value) -> Option<Answer> {

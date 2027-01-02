@@ -78,12 +78,14 @@ export function useRewind(options?: { pane?: () => Pane | undefined }) {
    * Undoes the file changes of `turns`, the latest first, each turn's restorable files as they are
    * when it comes up; stops at the first failure, as `session.files.rewind` stops in place.
    */
-  async function restore(sessionId: string, turns: readonly RewindTurn[], cwd: string | undefined): Promise<Restored> {
+  async function restore(sessionId: string, turns: readonly RewindTurn[], cwd: string | undefined, onlyPaths?: ReadonlySet<string>): Promise<Restored> {
     const done = new Set<string>()
     for (const turn of turns) {
       try {
         const found = await chat.turnChanges(sessionId, MAIN_BRANCH, turn.turnId)
-        const paths = found.files.filter((file) => file.status === "restorable").map((file) => file.path)
+        const paths = found.files
+          .filter((file) => file.status === "restorable" && (onlyPaths === undefined || onlyPaths.has(file.path)))
+          .map((file) => file.path)
         if (paths.length === 0) continue
         const result = await chat.rewindTurn(sessionId, MAIN_BRANCH, turn.turnId, paths)
         for (const path of [...result.restored, ...result.removed]) done.add(path)

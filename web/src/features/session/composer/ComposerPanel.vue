@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Archive, ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Maximize2, Paperclip, Pin, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { Archive, ArrowUp, Check, Code2, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Maximize2, Paperclip, Pin, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -46,6 +46,7 @@ import { useSettingsText } from "../../../i18n/settings-general"
 import { createComposerDraft, useComposerDrafts, type ComposerDraft, type StashedDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { estimateMentionTokens, mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
+import { extractSymbols, type FileSymbol } from "../../panes/files/file-symbols"
 import { quoteInto } from "./quote"
 import { useOutputStyleCommand } from "./output-style-command"
 import { shortcutContext, shortcutText, type ShortcutCommand } from "../../../app/shortcuts"
@@ -59,7 +60,7 @@ import { formatPriceNumber } from "./model-meta"
  */
 type CommandRun = Promise<boolean | void>
 type SessionCommands = {
-  compact?: () => CommandRun
+  compact?: (words?: string) => CommandRun
   usage?: () => CommandRun
   fork?: () => CommandRun
   /** Goes back to before an earlier message: its code, its conversation or both. */
@@ -895,8 +896,37 @@ function localMentionCandidates(query: string): FileCandidate[] {
     .slice(0, 40)
 }
 
-const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, parsedQuery: mentionParsed, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark, onAcceptSpecial: acceptSmartContext })
-const mentionQueryPath = computed(() => mentionParsed.value?.path ?? "")
+const mentionSymbolCache = new Map<string, { absolutePath: string; relativePath: string; symbols: FileSymbol[]; lineCount: number }>()
+
+async function readMentionSymbols(pathQuery: string): Promise<{ absolutePath: string; relativePath: string; symbols: FileSymbol[]; lineCount: number } | undefined> {
+  const sessionId = props.sessionId
+  if (sessionId === undefined) return undefined
+  const normalized = pathQuery.trim().replace(/^\.\//, "")
+  if (normalized === "") return undefined
+  const cacheKey = `${sessionId}\0${normalized}`
+  const cached = mentionSymbolCache.get(cacheKey)
+  if (cached !== undefined) return cached
+  let targetCandidate: FileCandidate | undefined = localMentionCandidates(normalized).find((c) => !c.dir && !c.absolutePath.startsWith(SMART_CONTEXT_PREFIX) && (c.relativePath === normalized || c.relativePath.endsWith(`/${normalized}`)))
+  if (targetCandidate === undefined && props.searchFiles !== undefined) {
+    const found = await props.searchFiles(normalized).catch(() => [])
+    targetCandidate = found.find((c) => !c.dir && c.relativePath === normalized) ?? found.find((c) => !c.dir)
+  }
+  if (targetCandidate === undefined) return undefined
+  const openCached = filesStore?.bySession?.[sessionId]?.find((f) => f.path === targetCandidate!.absolutePath)?.view
+  const text = openCached?.kind === "text"
+    ? openCached.text
+    : await chat.readFile(sessionId, targetCandidate.absolutePath).then((view) => view.kind === "text" ? view.text : undefined, () => undefined)
+  if (text === undefined || text === "") return undefined
+  const symbols = extractSymbols(text, targetCandidate.relativePath)
+  const lineCount = Math.max(1, text.split(/\r\n|\r|\n/).length)
+  const resolved = { absolutePath: targetCandidate.absolutePath, relativePath: targetCandidate.relativePath, symbols, lineCount }
+  if (mentionSymbolCache.size >= 24) mentionSymbolCache.delete(mentionSymbolCache.keys().next().value!)
+  mentionSymbolCache.set(cacheKey, resolved)
+  return resolved
+}
+
+const { candidates, active: candidateActive, open: mentionOpen, shown: mentionShown, searching: mentionSearching, parsedQuery: mentionParsed, parsedSymbolQuery: mentionSymbolParsed, update: updateMention, accept: acceptCandidate, insert: insertFile, move: moveCandidate, dismiss: dismissMention, reset: resetMention } = useMentionPicker({ field, draft, focused, search: () => shellCommand.value === undefined ? props.searchFiles : undefined, resize, local: localMentionCandidates, mark: mentionMark, onAcceptSpecial: acceptSmartContext, readSymbols: readMentionSymbols })
+const mentionQueryPath = computed(() => mentionSymbolParsed.value?.symbolQuery ?? mentionParsed.value?.path ?? "")
 const mentionRange = computed(() => mentionParsed.value?.range)
 const mentionRangeLabel = computed(() => {
   const range = mentionRange.value
@@ -1156,6 +1186,7 @@ watch(() => props.draftKey, () => {
   changingServiceTier.value = false
   changingMode.value = false
   compactingContext.value = false
+  mentionSymbolCache.clear()
   composing.value = false
   argDismissed.value = undefined
   resetMention()
@@ -1525,6 +1556,7 @@ onDeactivated(() => {
   changingServiceTier.value = false
   changingMode.value = false
   compactingContext.value = false
+  mentionSymbolCache.clear()
   composing.value = false
   focused.value = false
   lastEscape = Number.NEGATIVE_INFINITY
@@ -1832,7 +1864,7 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
     await runCommand("cost")
     return
   }
-  for (const name of ["goal", "loop", "effort", "tier", "rename", "btw", "copy", "export", "retry"] as const) {
+  for (const name of ["compact", "goal", "loop", "effort", "tier", "rename", "btw", "copy", "export", "retry"] as const) {
     const handler = props.sessionCommands?.[name]
     const words = dismissed.value || handler === undefined ? undefined : commandWords(message, name)
     if (handler === undefined || words === undefined) continue
@@ -2878,7 +2910,11 @@ defineExpose({
         </div>
       </div>
       <div v-if="mentionShown" :id="mentionMenuId" class="command-menu ui-popover" role="listbox" :aria-label="t('composer.files')">
-        <div v-if="mentionRange !== undefined" class="mention-header">
+        <div v-if="mentionSymbolParsed !== undefined" class="mention-header">
+          <span class="ui-badge mention-range-badge" data-tone="primary" data-size="sm">{{ t("composer.mentionSymbol") }}</span>
+          <span class="mention-header-path">{{ t("composer.mentionSymbolsIn", { path: mentionSymbolParsed.path }) }}</span>
+        </div>
+        <div v-else-if="mentionRange !== undefined" class="mention-header">
           <span class="ui-badge mention-range-badge" data-tone="primary" data-size="sm" data-mono :aria-label="t('composer.mentionLineRange', { range: mentionRangeLabel })">{{ mentionRangeLabel }}</span>
           <span class="mention-header-path">{{ mentionQueryPath }}</span>
         </div>
@@ -2896,7 +2932,8 @@ defineExpose({
           @click.stop="acceptCandidate(candidate)"
         >
           <span class="mention-icon" aria-hidden="true">
-            <Sparkles v-if="isSmartCandidate(candidate)" :size="14" />
+            <Code2 v-if="candidate.symbol" :size="14" />
+            <Sparkles v-else-if="isSmartCandidate(candidate)" :size="14" />
             <Folder v-else-if="candidate.dir" :size="14" />
             <FileText v-else :size="14" />
           </span>
@@ -2910,13 +2947,20 @@ defineExpose({
             @mousedown.prevent
             @click.stop="acceptCandidate(candidate)"
           >
-            <span class="mention-path"><span v-if="candidate.relativePath.includes('/')" class="mention-dir"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.slice(0, candidate.relativePath.lastIndexOf('/') + 1), mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span><span class="mention-base"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.includes('/') ? candidate.relativePath.slice(candidate.relativePath.lastIndexOf('/') + 1) : candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span></span>
-            <span v-if="smartContextDescription(candidate)" class="mention-smart-desc">{{ smartContextDescription(candidate) }}</span>
-            <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'changed' ? 'warning' : 'primary'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : candidate.badge === "changed" ? "composer.mentionChanged" : "composer.mentionContext") }}</span>
+            <template v-if="candidate.symbol">
+              <span class="mention-path"><span class="mention-base"><template v-for="(part, partIndex) in highlightParts(candidate.symbol.name, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span></span>
+              <span class="ui-badge mention-badge" data-size="sm" data-mono>L{{ candidate.symbol.startLine }}–L{{ candidate.symbol.endLine }}</span>
+              <span class="ui-badge mention-badge" data-size="sm" data-tone="primary">{{ candidate.symbol.kind }}</span>
+            </template>
+            <template v-else>
+              <span class="mention-path"><span v-if="candidate.relativePath.includes('/')" class="mention-dir"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.slice(0, candidate.relativePath.lastIndexOf('/') + 1), mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span><span class="mention-base"><template v-for="(part, partIndex) in highlightParts(candidate.relativePath.includes('/') ? candidate.relativePath.slice(candidate.relativePath.lastIndexOf('/') + 1) : candidate.relativePath, mentionQueryPath)" :key="partIndex"><mark v-if="part.hit" class="menu-match">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template><template v-if="candidate.dir">/</template></span></span>
+              <span v-if="smartContextDescription(candidate)" class="mention-smart-desc">{{ smartContextDescription(candidate) }}</span>
+              <span v-if="candidate.badge" class="ui-badge mention-badge" data-size="sm" :data-tone="candidate.badge === 'changed' ? 'warning' : 'primary'">{{ t(candidate.badge === "open" ? "composer.mentionOpen" : candidate.badge === "changed" ? "composer.mentionChanged" : "composer.mentionContext") }}</span>
+            </template>
           </button>
           <CornerDownLeft :size="12" class="menu-enter-hint mention-enter-hint" aria-hidden="true" />
         </div>
-        <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : "composer.noFiles") }}</p>
+        <p v-if="candidates.length === 0" class="mention-status" role="status">{{ t(mentionSearching ? "composer.searchingFiles" : mentionSymbolParsed !== undefined ? "composer.mentionNoSymbols" : "composer.noFiles") }}</p>
         <div v-if="candidates.length > 0" class="cc-choice-footer composer-popover-footer" aria-hidden="true">
           <span class="cc-choice-hint"><kbd class="ui-kbd">↑</kbd><kbd class="ui-kbd">↓</kbd>{{ t("quickReply.keys.navigate") }}</span>
           <span class="cc-choice-hint"><kbd class="ui-kbd">↵</kbd>{{ t("composer.keyInsert") }}</span>

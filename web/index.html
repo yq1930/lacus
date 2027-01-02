@@ -5,8 +5,8 @@
     <!-- resizes-content: Android's keyboard shrinks the layout (and 100dvh) so the composer stays above it; html/body never scroll, so the default resizes-visual would leave it covered. -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#f2fafc" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0c1522" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171716" media="(prefers-color-scheme: dark)" />
     <title>Lacus</title>
     <!-- The app icon inline (components/BrandMark.vue, still): the host serves only /assets/*,
          so an icon file at the site root would come back as index.html. -->
@@ -16,8 +16,8 @@
          tokens and AppRoot's connecting state (BrandMark animated: the icon, its bar blinking
          like a cursor), which Vue swaps in over it. -->
     <style>
-      html { background: #f2fafc; color: #0c213a; }
-      @media (prefers-color-scheme: dark) { html { background: #0c1522; color: #dbedf5; } }
+      html { background: #faf9f5; color: #1c1b18; }
+      @media (prefers-color-scheme: dark) { html { background: #171716; color: #ecebe4; } }
       .boot-splash { position: fixed; inset: 0; display: grid; place-items: center; }
       .boot-splash svg { width: 56px; height: 56px; }
       .boot-cursor { animation: boot-cursor 1.1s step-end infinite; }

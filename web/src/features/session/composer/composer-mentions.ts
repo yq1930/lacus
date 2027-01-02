@@ -1,17 +1,20 @@
 import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch, type ComputedRef, type Ref } from "vue"
 import { mentionTrigger, type FileMention, type MentionTrigger } from "../../../mentions"
 import type { FileCandidate } from "../../../rpc/protocol"
+import type { FileSymbol, FileSymbolKind } from "../../panes/files/file-symbols"
 import type { ComposerDraft } from "./composer-drafts"
 
 /** Typing pauses this long before the workspace is searched. */
 const SEARCH_DELAY_MS = 80
 
-export type MentionBadge = "open" | "changed" | "context"
-export type MentionCandidate = FileCandidate & { badge?: MentionBadge }
+export type MentionBadge = "open" | "changed" | "context" | "symbol"
+export type MentionSymbolInfo = { name: string; kind: FileSymbolKind; startLine: number; endLine: number }
+export type MentionCandidate = FileCandidate & { badge?: MentionBadge; symbol?: MentionSymbolInfo }
 export type MentionLineRange = { start: number; end: number }
 export type ParsedMentionQuery = { path: string; range?: MentionLineRange }
+export type ParsedMentionSymbolQuery = { path: string; symbolQuery: string }
 
-const MENTION_CONTINUATION = /[\p{L}\p{N}_./~\\:-]/u
+const MENTION_CONTINUATION = /[\p{L}\p{N}_./~\\:#-]/u
 
 /** Whole-word spans of an inserted mention label in the composer text. */
 export function mentionSpans(value: string, label: string): Array<{ start: number; end: number }> {
@@ -49,6 +52,17 @@ export function stripMentionsFromText(text: string, mentions: readonly FileMenti
     next = result.replace(/[ \t]+$/, "")
   }
   return next
+}
+
+/** Splits `path#symbolQuery` when the user asks to narrow a file mention to a specific symbol. */
+export function parseMentionSymbolQuery(query: string): ParsedMentionSymbolQuery | undefined {
+  const hash = query.lastIndexOf("#")
+  if (hash <= 0) return undefined
+  const path = query.slice(0, hash)
+  if (path.endsWith("/")) return undefined
+  const symbolQuery = query.slice(hash + 1)
+  if (/^L\d+(?:-L?\d+)?$/i.test(symbolQuery)) return undefined
+  return { path, symbolQuery }
 }
 
 /** Splits a trailing `:start` or `:start-end` line range off an `@` query, leaving other colons in the path. */
@@ -135,8 +149,10 @@ export function useMentionPicker(options: {
   mark?: (candidate: FileCandidate) => { rank: number; badge?: MentionBadge } | undefined
   /** Handles virtual smart-context candidates (`@diff`, `@staged`, `@terminal`, `@errors`). */
   onAcceptSpecial?: (candidate: FileCandidate, replace: (inserted: string) => void) => boolean
+  /** Resolves symbols for `@file#symbol` precision references. */
+  readSymbols?: (pathQuery: string) => Promise<{ absolutePath: string; relativePath: string; symbols: FileSymbol[]; lineCount: number } | undefined>
 }) {
-  const { field, draft, focused, search, resize, local, mark, onAcceptSpecial } = options
+  const { field, draft, focused, search, resize, local, mark, onAcceptSpecial, readSymbols } = options
   const mention = ref<MentionTrigger>()
   const dismissedKey = ref<string>()
   const candidates = ref<MentionCandidate[]>([])
@@ -147,6 +163,7 @@ export function useMentionPicker(options: {
   const key = computed(() => mention.value === undefined ? undefined : `${mention.value.start}:${mention.value.query}`)
   const query = computed(() => mention.value?.query ?? "")
   const parsedQuery = computed<ParsedMentionQuery | undefined>(() => mention.value === undefined ? undefined : parseMentionQuery(mention.value.query))
+  const parsedSymbolQuery = computed<ParsedMentionSymbolQuery | undefined>(() => mention.value === undefined ? undefined : parseMentionSymbolQuery(mention.value.query))
   const open = computed(() => focused.value && search() !== undefined && mention.value !== undefined && key.value !== dismissedKey.value)
   const shown = computed(() => open.value)
 
@@ -173,6 +190,62 @@ export function useMentionPicker(options: {
       candidates.value = []
       return
     }
+    const symbolReq = parseMentionSymbolQuery(query)
+    if (symbolReq !== undefined && readSymbols !== undefined) {
+      candidates.value = []
+      searching.value = true
+      searchTimer = setTimeout(() => {
+        readSymbols(symbolReq.path).then((resolved) => {
+          if (seq !== searchSeq) return
+          searching.value = false
+          if (resolved === undefined || resolved.symbols.length === 0) {
+            candidates.value = []
+            return
+          }
+          const needle = symbolReq.symbolQuery.trim().toLowerCase()
+          const built: MentionCandidate[] = []
+          for (let index = 0; index < resolved.symbols.length; index++) {
+            const sym = resolved.symbols[index]!
+            if (needle !== "") {
+              const lower = sym.name.toLowerCase()
+              if (!lower.includes(needle)) {
+                let at = 0
+                let ok = true
+                for (const ch of needle) {
+                  at = lower.indexOf(ch, at)
+                  if (at === -1) { ok = false; break }
+                  at++
+                }
+                if (!ok) continue
+              }
+            }
+            let endLine = resolved.lineCount
+            for (let next = index + 1; next < resolved.symbols.length; next++) {
+              const sibling = resolved.symbols[next]!
+              if (sibling.depth <= sym.depth && sibling.line > sym.line) {
+                endLine = sibling.line - 1
+                break
+              }
+            }
+            const clampedEnd = Math.max(sym.line, Math.min(endLine, resolved.lineCount))
+            built.push({
+              relativePath: resolved.relativePath,
+              absolutePath: `${resolved.absolutePath}#sym:${index}:${sym.line}`,
+              dir: false,
+              badge: "symbol",
+              symbol: { name: sym.name, kind: sym.kind, startLine: sym.line, endLine: clampedEnd },
+            })
+            if (built.length >= 40) break
+          }
+          candidates.value = built
+        }, () => {
+          if (seq !== searchSeq) return
+          searching.value = false
+          candidates.value = []
+        })
+      }, SEARCH_DELAY_MS)
+      return
+    }
     const parsed = parseMentionQuery(query)
     const preview = local === undefined ? [] : local(parsed.path)
     if (local !== undefined) candidates.value = decorate(preview)
@@ -193,7 +266,7 @@ export function useMentionPicker(options: {
   })
 
   /** Inserts the chosen file as `@path` (a space after it) or steps into a directory as `@dir/`. */
-  function accept(candidate: FileCandidate): void {
+  function accept(candidate: MentionCandidate): void {
     const element = field.value
     const trigger = mention.value
     if (element === undefined || trigger === undefined) return
@@ -217,11 +290,18 @@ export function useMentionPicker(options: {
       }
       if (onAcceptSpecial(candidate, replace)) return
     }
-    const range = candidate.dir ? undefined : parseMentionQuery(trigger.query).range
+    const baseAbsolute = candidate.symbol !== undefined
+      ? candidate.absolutePath.replace(/#sym:\d+:\d+$/, "")
+      : candidate.absolutePath
+    const range = candidate.dir
+      ? undefined
+      : candidate.symbol !== undefined
+        ? { start: candidate.symbol.startLine, end: candidate.symbol.endLine }
+        : parseMentionQuery(trigger.query).range
     const label = `@${candidate.relativePath}${candidate.dir ? "/" : rangeLabel(range)}`
     const separator = candidate.dir ? "" : " "
     target.text = `${target.text.slice(0, trigger.start)}${label}${separator}${target.text.slice(cursor)}`
-    if (!candidate.dir) target.mentions = [...target.mentions, { label, path: rangePath(candidate.absolutePath, range) }]
+    if (!candidate.dir) target.mentions = [...target.mentions, { label, path: rangePath(baseAbsolute, range) }]
     const caret = trigger.start + label.length + separator.length
     void nextTick(() => {
       element.setSelectionRange(caret, caret)
@@ -257,7 +337,7 @@ export function useMentionPicker(options: {
   onDeactivated(cancelSearch)
 
   return {
-    candidates, active, open, shown, searching, update, accept, insert, query, parsedQuery,
+    candidates, active, open, shown, searching, update, accept, insert, query, parsedQuery, parsedSymbolQuery,
     move: (step: 1 | -1) => { if (candidates.value.length > 0) active.value = (active.value + step + candidates.value.length) % candidates.value.length },
     /** Escape closes the picker for this mention until the caret moves to another. */
     dismiss: () => { dismissedKey.value = key.value },

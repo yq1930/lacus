@@ -11,7 +11,7 @@ export type MentionTrigger = { start: number; query: string }
 export type FileMention = { label: string; path: string }
 
 const BOUNDARY = /[\s,;:!?，。！？、()[\]{}<>]/
-const QUERY_CHAR = /[\p{L}\p{N}_./~\\:-]/u
+const QUERY_CHAR = /[\p{L}\p{N}_./~\\:#-]/u
 
 /** The `@` the caret is in: an `@` at the start or after a boundary, then path characters up to the caret. */
 export function mentionTrigger(text: string, cursor: number): MentionTrigger | undefined {
