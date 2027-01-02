@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronDown, Repeat, Square } from "lucide-vue-next"
 import type { Loop } from "../../repeat"
+import { useSecretMask } from "../../secret-mask"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
 import { loopClock, loopNext, loopPace } from "./loop-words"
@@ -16,10 +17,12 @@ import { loopDue } from "../../repeat"
  */
 const props = defineProps<{ sessionId: string; loop: Loop; running: boolean; writable: boolean }>()
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const toast = useToastStore()
 const expanded = ref(false)
 const pending = ref(false)
+let unmounted = false
 // The next run's countdown moves on its own.
 const now = ref(Date.now())
 let clock: ReturnType<typeof setInterval> | undefined
@@ -36,7 +39,14 @@ function stopClock(): void {
 onMounted(startClock)
 onActivated(startClock)
 onDeactivated(stopClock)
-onBeforeUnmount(stopClock)
+onBeforeUnmount(() => {
+  unmounted = true
+  stopClock()
+})
+watch(() => props.sessionId, () => {
+  expanded.value = false
+  pending.value = false
+})
 
 const pace = computed(() => loopPace(props.loop, t))
 const next = computed(() => loopNext(props.loop, props.running, now.value, locale.value, t))
@@ -47,17 +57,21 @@ const countdown = computed(() => {
   const remaining = Math.max(0, due - now.value)
   return { remaining, percent: Math.min(100, Math.max(0, remaining / total * 100)) }
 })
-const hint = computed(() => props.loop.wake?.reason === undefined ? props.loop.prompt : `${props.loop.prompt}\n${t("loop.reason", { reason: props.loop.wake.reason })}`)
+const hint = computed(() => {
+  const prompt = shown.value(props.loop.prompt)
+  return props.loop.wake?.reason === undefined ? prompt : `${prompt}\n${t("loop.reason", { reason: shown.value(props.loop.wake.reason) })}`
+})
 
 async function stop(): Promise<void> {
   if (pending.value) return
+  const sessionId = props.sessionId
   pending.value = true
   try {
-    await chat.writeLoop(props.sessionId, { call: "clear" })
+    await chat.writeLoop(sessionId, { call: "clear" })
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("loop.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("loop.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    pending.value = false
+    if (!unmounted && props.sessionId === sessionId) pending.value = false
   }
 }
 </script>
@@ -68,7 +82,7 @@ async function stop(): Promise<void> {
       <Repeat class="loop-icon" :size="14" aria-hidden="true" />
       <span class="loop-title">{{ t("loop.bar") }}</span>
       <span class="ui-badge" data-size="sm" data-tone="primary">{{ pace }}</span>
-      <span v-if="!expanded" class="loop-prompt">{{ loop.prompt }}</span>
+      <span v-if="!expanded" class="loop-prompt">{{ shown(loop.prompt) }}</span>
       <span class="loop-next">{{ t("loop.runs", { count: loop.runs }) }} · {{ next }}</span>
       <ChevronDown class="loop-chevron" :data-open="expanded ? '' : undefined" :size="14" aria-hidden="true" />
     </button>
@@ -78,8 +92,8 @@ async function stop(): Promise<void> {
       </button>
     </div>
     <div v-if="expanded" class="loop-full">
-      <p class="loop-full-prompt">{{ loop.prompt }}</p>
-      <p v-if="loop.wake?.reason" class="loop-note">{{ t("loop.reason", { reason: loop.wake.reason }) }}</p>
+      <p class="loop-full-prompt">{{ shown(loop.prompt) }}</p>
+      <p v-if="loop.wake?.reason" class="loop-note">{{ t("loop.reason", { reason: shown(loop.wake.reason) }) }}</p>
       <p class="loop-note">{{ t("loop.expires", { time: loopClock(loop.expiresAt, now, locale) }) }}</p>
     </div>
     <div v-if="countdown" class="ui-progress loop-countdown" role="progressbar" :aria-label="t('loop.countdown')" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="Math.round(countdown.percent)">

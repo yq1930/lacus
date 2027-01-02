@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { ChevronDown, Copy, Pause, Play, Target, X } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
 import type { Goal, GoalCall } from "../../goal"
+import { useSecretMask } from "../../secret-mask"
 import { useChatStore } from "../../stores/chat"
 import { useToastStore } from "../../stores/toast"
 import { goalStatusWords } from "./goal-words"
@@ -16,43 +17,52 @@ import { goalStatusWords } from "./goal-words"
  */
 const props = defineProps<{ sessionId: string; goal: Goal; writable: boolean }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const toast = useToastStore()
 const expanded = ref(false)
 const pending = ref(false)
+let unmounted = false
 const status = computed(() => goalStatusWords(props.goal.status, t))
 const tone = computed(() => props.goal.status.kind === "active" ? "primary" : props.goal.status.kind === "blocked" ? "warning" : undefined)
 
+watch(() => props.sessionId, () => {
+  expanded.value = false
+  pending.value = false
+})
+onBeforeUnmount(() => { unmounted = true })
+
 async function copyGoal(): Promise<void> {
   try {
-    await copyText(props.goal.objective)
-    toast.push({ tone: "success", title: t("goal.copied") })
+    await copyText(shown.value(props.goal.objective))
+    if (!unmounted) toast.push({ tone: "success", title: t("goal.copied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
 async function write(call: GoalCall): Promise<void> {
   if (pending.value) return
+  const sessionId = props.sessionId
   pending.value = true
   try {
-    await chat.writeGoal(props.sessionId, call, undefined)
+    await chat.writeGoal(sessionId, call, undefined)
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("goal.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("goal.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    pending.value = false
+    if (!unmounted && props.sessionId === sessionId) pending.value = false
   }
 }
 </script>
 
 <template>
   <section class="goal-bar" :data-status="goal.status.kind" :aria-label="t('goal.bar')">
-    <button type="button" class="goal-summary" :aria-expanded="expanded" :title="expanded ? undefined : goal.objective" v-tooltip="expanded ? t('goal.collapse') : t('goal.expand')" @click="expanded = !expanded">
+    <button type="button" class="goal-summary" :aria-expanded="expanded" :title="expanded ? undefined : shown(goal.objective)" v-tooltip="expanded ? t('goal.collapse') : t('goal.expand')" @click="expanded = !expanded">
       <Target class="goal-icon" :size="14" aria-hidden="true" />
       <span class="goal-title">{{ t("goal.bar") }}</span>
       <span class="ui-badge" data-size="sm" :data-tone="tone">{{ status }}</span>
       <span v-if="goal.evaluator" class="ui-badge" data-size="sm" data-tone="info" :title="t('goal.evaluatorHint')">{{ t("goal.evaluator") }}</span>
-      <span v-if="!expanded" class="goal-objective">{{ goal.objective }}</span>
+      <span v-if="!expanded" class="goal-objective">{{ shown(goal.objective) }}</span>
       <ChevronDown class="goal-chevron" :data-open="expanded ? '' : undefined" :size="14" aria-hidden="true" />
     </button>
     <div class="goal-actions">
@@ -67,7 +77,7 @@ async function write(call: GoalCall): Promise<void> {
         <X aria-hidden="true" />{{ t("goal.clear") }}
       </button>
     </div>
-    <p v-if="expanded" class="goal-full">{{ goal.objective }}</p>
+    <p v-if="expanded" class="goal-full">{{ shown(goal.objective) }}</p>
   </section>
 </template>
 

@@ -8,6 +8,7 @@ import type { TranslationKey } from "../../../i18n"
 import { RpcError } from "../../../rpc/client"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import type { FileChange, RewindResult, TurnChanges } from "../../../rpc/protocol"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useFilesStore } from "../../../stores/files"
 import { usePanesStore } from "../../../stores/panes"
@@ -29,6 +30,7 @@ const props = defineProps<{
   cwd?: string
 }>()
 const { t } = useI18n()
+const maskText = useSecretMask()
 const chat = useChatStore()
 const files = useFilesStore()
 const panes = usePanesStore()
@@ -267,7 +269,7 @@ defineExpose({ open })
               </button>
               <FilePlus v-if="file.change === 'created'" aria-hidden="true" />
               <FileText v-else aria-hidden="true" />
-              <span class="changes-path" :title="file.path">{{ shown(file.path) }}</span>
+              <span class="changes-path" :title="maskText(file.path)">{{ maskText(shown(file.path)) }}</span>
               <span v-if="previewFor(file.path)" class="changes-diff-counts" aria-hidden="true">
                 <span class="is-added">+{{ previewFor(file.path)!.added }}</span>
                 <span class="is-removed">−{{ previewFor(file.path)!.removed }}</span>
@@ -286,7 +288,7 @@ defineExpose({ open })
         </ul>
         <div v-if="changes.commands.length" class="changes-commands">
           <p>{{ t("changes.commands") }}</p>
-          <code v-for="(command, index) in changes.commands" :key="index">{{ command.command }}</code>
+          <code v-for="(command, index) in changes.commands" :key="index" :title="maskText(command.command)">{{ maskText(command.command) }}</code>
         </div>
         <p v-if="!changes.ended" class="changes-hint" role="status">{{ t("changes.running") }}</p>
       </template>

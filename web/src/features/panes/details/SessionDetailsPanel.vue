@@ -7,6 +7,7 @@ import { copyText } from "../../../clipboard"
 import type { BoostLevelSetting } from "../../../rpc/general-settings"
 import type { ModelId, UsagePrice } from "../../../rpc/protocol"
 import { readSessionStats } from "../../../rpc/read"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useFilesStore } from "../../../stores/files"
@@ -31,6 +32,7 @@ import { sessionChanges, workspacePath } from "../changes/session-changes"
  */
 const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const files = useFilesStore()
@@ -467,10 +469,10 @@ onBeforeUnmount(() => {
             :key="item.key"
             type="button"
             class="details-heavy-row"
-            :title="item.label"
+            :title="shown(item.label)"
             @click="jumpToHeavy(item)"
           >
-            <span class="details-heavy-label">{{ item.label }}</span>
+            <span class="details-heavy-label">{{ shown(item.label) }}</span>
             <span class="details-heavy-tokens">{{ formatTokens(item.tokens) }}</span>
           </button>
           <p v-if="view?.hasOlder" class="details-loaded-note">{{ t("usage.loadedWindowNote") }}</p>

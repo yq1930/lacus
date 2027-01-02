@@ -490,16 +490,14 @@ pub(super) async fn run_tool_enabled_audit(
         synth_other => {
             // Model insisted on another tool call, hit MaxTokens, or provider
             // rejected tool schema: preserve any partial synthesis text (e.g.
-            // MaxTokens truncation) in the flattened transcript so a tool-free
-            // fallback can complete it, and if fallback fails or returns empty
-            // still return the partial MaxTokens text rather than discarding it.
-            let partial_max_tokens = match synth_other {
-                Ok(Ok(reply))
-                    if reply.stop_reason == ModelStopReason::MaxTokens
-                        && !reply.text.trim().is_empty() =>
-                {
+            // MaxTokens truncation or text emitted alongside a stray tool call)
+            // in the flattened transcript so a tool-free fallback can complete
+            // it, and if fallback fails or returns empty still return the
+            // partial text rather than discarding the entire audit.
+            let partial_synth = match synth_other {
+                Ok(Ok(reply)) if !reply.text.trim().is_empty() => {
                     messages.push(Message::text(Role::Assistant, reply.text.clone()));
-                    Some(reply.text)
+                    Some((reply.text, reply.stop_reason))
                 }
                 _ => None,
             };
@@ -524,10 +522,10 @@ pub(super) async fn run_tool_enabled_audit(
                     tool_steps,
                 }),
                 Ok(final_reply) => {
-                    if let Some(partial) = partial_max_tokens {
+                    if let Some((partial, stop_reason)) = partial_synth {
                         Ok(ToolAuditOutcome {
                             text: partial,
-                            stop_reason: ModelStopReason::MaxTokens,
+                            stop_reason,
                             tool_steps,
                         })
                     } else {
@@ -539,10 +537,10 @@ pub(super) async fn run_tool_enabled_audit(
                     }
                 }
                 Err(err) => {
-                    if let Some(partial) = partial_max_tokens {
+                    if let Some((partial, stop_reason)) = partial_synth {
                         Ok(ToolAuditOutcome {
                             text: partial,
-                            stop_reason: ModelStopReason::MaxTokens,
+                            stop_reason,
                             tool_steps,
                         })
                     } else {
@@ -1017,10 +1015,14 @@ fn resolve_contained_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
 
 pub(super) fn is_sensitive_path(path: &Path) -> bool {
     for component in path.components() {
-        if let std::path::Component::Normal(segment) = component
-            && segment.to_string_lossy().eq_ignore_ascii_case(".git")
-        {
-            return true;
+        if let std::path::Component::Normal(segment) = component {
+            let s = segment.to_string_lossy();
+            if s.eq_ignore_ascii_case(".git")
+                || s.eq_ignore_ascii_case(".ssh")
+                || s.eq_ignore_ascii_case(".aws")
+            {
+                return true;
+            }
         }
     }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1029,6 +1031,10 @@ pub(super) fn is_sensitive_path(path: &Path) -> bool {
     let lower = name.to_ascii_lowercase();
     lower == ".env"
         || lower.starts_with(".env.")
+        || lower == ".npmrc"
+        || lower == ".pypirc"
+        || lower == ".netrc"
+        || lower == ".htpasswd"
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
@@ -1036,6 +1042,9 @@ pub(super) fn is_sensitive_path(path: &Path) -> bool {
         || lower.ends_with(".kdbx")
         || lower == "id_rsa"
         || lower == "id_ed25519"
+        || lower == "id_ed25519_sk"
+        || lower == "id_ecdsa"
+        || lower == "id_dsa"
         || lower == "credentials.json"
         || lower.contains("privatekey")
         || lower.contains("private_key")
@@ -1055,19 +1064,30 @@ pub(super) fn is_sensitive_path(path: &Path) -> bool {
 /// pathspec globs (which `GIT_LITERAL_PATHSPECS=1` disables).
 pub(super) fn filter_sensitive_diff_hunks(diff: &str) -> String {
     let mut output = String::with_capacity(diff.len());
+    let mut header_buf = String::new();
     let mut skipping = false;
     let mut in_file_header = false;
     let mut redacted_count = 0usize;
     for line in diff.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            if !skipping && !header_buf.is_empty() {
+                output.push_str(&header_buf);
+            }
+            header_buf.clear();
             in_file_header = true;
             skipping = diff_header_is_sensitive(rest);
             if skipping {
                 redacted_count += 1;
                 continue;
             }
+            header_buf.push_str(line);
+            continue;
         } else if line.starts_with("@@ ") {
             in_file_header = false;
+            if !skipping && !header_buf.is_empty() {
+                output.push_str(&header_buf);
+                header_buf.clear();
+            }
         } else if !skipping
             && in_file_header
             && let Some(raw_path) = line
@@ -1078,13 +1098,21 @@ pub(super) fn filter_sensitive_diff_hunks(diff: &str) -> String {
                 .map(|s| s.trim_end_matches(['\r', '\n']).trim_matches('"'))
             && is_sensitive_path(Path::new(raw_path))
         {
+            header_buf.clear();
             skipping = true;
             redacted_count += 1;
             continue;
         }
         if !skipping {
-            output.push_str(line);
+            if in_file_header {
+                header_buf.push_str(line);
+            } else {
+                output.push_str(line);
+            }
         }
+    }
+    if !skipping && !header_buf.is_empty() {
+        output.push_str(&header_buf);
     }
     if redacted_count > 0 {
         if !output.is_empty() && !output.ends_with('\n') {

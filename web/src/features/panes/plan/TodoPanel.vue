@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { ChevronDown, Circle, CircleCheck, LoaderCircle, MessageSquarePlus } from "lucide-vue-next"
 import type { TranslationKey } from "../../../i18n"
 import type { TodoItem } from "../../../rpc/protocol"
+import { useSecretMask } from "../../../secret-mask"
 import { useUiStore } from "../../../stores/ui"
 
 /**
@@ -13,6 +14,7 @@ import { useUiStore } from "../../../stores/ui"
 type TodoFilter = "all" | "in_progress" | "pending" | "completed"
 const props = defineProps<{ todos: TodoItem[]; sessionId?: string }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const ui = useUiStore()
 const done = computed(() => props.todos.filter((todo) => todo.status === "completed").length)
 const percent = computed(() => props.todos.length === 0 ? 0 : Math.round(done.value / props.todos.length * 100))
@@ -46,7 +48,7 @@ watch(() => props.sessionId, () => {
 
 function askAbout(todo: TodoItem): void {
   if (props.sessionId === undefined) return
-  ui.requestComposerInsert(props.sessionId, t("todo.askAiPrompt", { step: todo.content }))
+  ui.requestComposerInsert(props.sessionId, t("todo.askAiPrompt", { step: shown.value(todo.content) }))
 }
 </script>
 
@@ -59,7 +61,7 @@ function askAbout(todo: TodoItem): void {
         <span :style="{ '--value': `${percent}%` }" />
       </span>
       <span class="ui-badge todo-percent" data-size="sm">{{ percent }}%</span>
-      <span v-if="!expanded && current" class="todo-current">{{ current.content }}</span>
+      <span v-if="!expanded && current" class="todo-current">{{ shown(current.content) }}</span>
       <ChevronDown class="todo-chevron" :data-open="expanded ? '' : undefined" :size="14" aria-hidden="true" />
     </button>
     <template v-if="expanded">
@@ -72,8 +74,8 @@ function askAbout(todo: TodoItem): void {
           <LoaderCircle v-else-if="todo.status === 'in_progress'" :size="14" class="is-spinning" aria-hidden="true" />
           <Circle v-else :size="14" aria-hidden="true" />
           <span class="todo-item-body">
-            <span>{{ todo.content }}</span>
-            <span v-if="todo.verify" class="ui-badge todo-verify" data-size="sm" data-mono>{{ todo.verify }}</span>
+            <span>{{ shown(todo.content) }}</span>
+            <span v-if="todo.verify" class="ui-badge todo-verify" data-size="sm" data-mono :title="shown(todo.verify)">{{ shown(todo.verify) }}</span>
           </span>
           <button v-if="sessionId !== undefined" type="button" class="ui-icon-button todo-ask" data-variant="ghost" data-size="xs" :aria-label="t('todo.askAi')" v-tooltip="t('todo.askAi')" @click.stop="askAbout(todo)">
             <MessageSquarePlus aria-hidden="true" />

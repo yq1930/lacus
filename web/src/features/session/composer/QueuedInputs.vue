@@ -6,6 +6,7 @@ import { shortcutContext } from "../../../app/shortcuts"
 import { useDialogImeGuard } from "../../../components/dialog-ime"
 import type { QueuedInput } from "../../../rpc/protocol"
 import { isLoadedSkillBlock } from "../../../rpc/read-events"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
 import { useComposerDrafts } from "./composer-drafts"
@@ -14,6 +15,7 @@ import { restoreQueued } from "./queued-draft"
 const props = defineProps<{ sessionId: string; items: readonly QueuedInput[]; running: boolean; editable: boolean }>()
 const emit = defineEmits<{ pulled: [] }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const chat = useChatStore()
 const toast = useToastStore()
@@ -401,10 +403,10 @@ onBeforeUnmount(() => {
             class="queued-text"
             :class="{ 'is-expanded': expandedId === item.id }"
             :aria-expanded="expandedId === item.id"
-            :title="expandedId === item.id ? (editable ? t('queue.dblclickEdit') : undefined) : (item.text.trim() === '' ? t('message.image') : item.text)"
+            :title="expandedId === item.id ? (editable ? t('queue.dblclickEdit') : undefined) : (item.text.trim() === '' ? t('message.image') : shown(item.text))"
             @click="onItemTextClick(item.id, $event)"
             @dblclick.stop="onItemTextDblClick(item, $event)"
-          >{{ item.text.trim() === "" ? t("message.image") : item.text }}</button>
+          >{{ item.text.trim() === "" ? t("message.image") : shown(item.text) }}</button>
           <span v-if="expandedId === item.id" class="ui-badge queued-expand-meta" data-size="sm" data-mono>{{ t("queue.messageMeta", itemMeta(item)) }}</span>
           <span v-if="attachmentCount(item) > 0" class="ui-badge queue-attachments" data-size="sm" :title="t('queue.attachments', { count: attachmentCount(item) }, attachmentCount(item))"><Paperclip :size="11" aria-hidden="true" />{{ attachmentCount(item) }}</span>
           <span v-for="skill in item.skills" :key="skill" class="queued-skill">{{ t("message.skillLoaded", { name: skill }) }}</span>
