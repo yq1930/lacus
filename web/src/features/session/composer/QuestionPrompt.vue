@@ -378,6 +378,7 @@ function onStepsKeydown(event: KeyboardEvent): void {
   event.stopPropagation()
   goTo(nextIdx)
   void nextTick(() => {
+    if (unmounted) return
     const tabs = [...(card.value?.querySelectorAll<HTMLButtonElement>(".question-step") ?? [])]
     tabs[nextIdx]?.focus({ preventScroll: true })
   })

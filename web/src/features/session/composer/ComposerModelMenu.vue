@@ -475,6 +475,7 @@ function updateSubmenuPlacement(): void {
 
 async function focusSubmenuOption(kind: SubmenuKind): Promise<void> {
   await nextTick()
+  if (unmounted || details.value?.open !== true || openSubmenu.value !== kind) return
   updateSubmenuPlacement()
   const panel = content.value?.querySelector<HTMLElement>(`[data-submenu-panel="${kind}"]`)
   if (panel === null || panel === undefined) return
@@ -504,7 +505,9 @@ function closeSubmenu(kind?: SubmenuKind, restoreFocus = false): void {
   openSubmenu.value = null
   if (!restoreFocus || closing === null) return
   const target = closing === "tier" ? tierRow.value : closing === "boost" ? boostRow.value : effortRow.value
-  void nextTick(() => target?.focus())
+  void nextTick(() => {
+    if (!unmounted && details.value?.open === true) target?.focus()
+  })
 }
 
 function toggleSubmenu(kind: SubmenuKind): void {
@@ -538,11 +541,19 @@ function onSubmenuKey(event: KeyboardEvent, kind: SubmenuKind): void {
     closeSubmenu(kind, true)
     return
   }
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Home" || event.key === "End") {
     event.preventDefault?.()
     const panel = event.currentTarget as HTMLElement
     const items = Array.from(panel.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]'))
     if (items.length === 0) return
+    if (event.key === "Home") {
+      items[0]?.focus()
+      return
+    }
+    if (event.key === "End") {
+      items[items.length - 1]?.focus()
+      return
+    }
     const index = items.indexOf(document.activeElement as HTMLElement)
     const step = event.key === "ArrowDown" ? 1 : -1
     items[(index + step + items.length) % items.length]?.focus()
@@ -559,6 +570,7 @@ async function toggleMore(): Promise<void> {
   moreOpen.value = !moreOpen.value
   if (!moreOpen.value) return
   await nextTick()
+  if (unmounted || !moreOpen.value || details.value?.open !== true) return
   if (showSearch.value) {
     const firstMore = content.value?.querySelector<HTMLElement>(".model-more-list [data-model-option]")
     if (firstMore) {

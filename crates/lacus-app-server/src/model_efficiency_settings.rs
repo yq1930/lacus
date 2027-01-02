@@ -182,17 +182,26 @@ pub(crate) fn apply_explicit_effort(model: &mut ModelSelection, effort: &str) {
     let Some(protocol) = crate::provider::provider_protocol(model.metadata.as_ref()) else {
         return;
     };
+    let normalized = effort.trim().to_ascii_lowercase();
+    let canonical = if normalized == "off" {
+        "none"
+    } else {
+        normalized.as_str()
+    };
+    if canonical.is_empty() {
+        return;
+    }
     let base = model.config.clone().unwrap_or_default();
-    if let Ok(config) = reasoning_config(&base, snapshot, protocol, effort) {
+    if let Ok(config) = reasoning_config(&base, snapshot, protocol, canonical) {
         model.config = Some(config);
         return;
     }
-    if let Some(target_rank) = effort_rank(effort) {
+    if let Some(target_rank) = effort_rank(canonical) {
         let offered = reasoning.effort_options.as_deref().unwrap_or(&[]);
         if let Some((nearest, _)) = offered
             .iter()
             .filter_map(|opt| effort_rank(opt).map(|rank| (opt.as_str(), rank)))
-            .min_by_key(|(_, rank)| rank.abs_diff(target_rank))
+            .min_by_key(|(_, rank)| (rank.abs_diff(target_rank), std::cmp::Reverse(*rank)))
             && let Ok(config) = reasoning_config(&base, snapshot, protocol, nearest)
         {
             model.config = Some(config);
@@ -201,8 +210,8 @@ pub(crate) fn apply_explicit_effort(model: &mut ModelSelection, effort: &str) {
 }
 
 fn effort_rank(effort: &str) -> Option<u8> {
-    match effort {
-        "none" => Some(0),
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" => Some(0),
         "minimal" => Some(1),
         "low" => Some(2),
         "medium" => Some(3),

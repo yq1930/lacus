@@ -394,9 +394,9 @@ async function copyAction(value: string | undefined): Promise<void> {
   if (value === undefined || value === "") return
   try {
     await copyText(shown.value(value))
-    toast?.push({ tone: "success", title: t("prompt.copied") })
+    if (!unmounted) toast?.push({ tone: "success", title: t("prompt.copied") })
   } catch {
-    toast?.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast?.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
@@ -612,7 +612,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
     <template v-if="!isMember || member">
     <div v-if="display.renderer === 'command'" class="approval-command-shell" :class="{ 'is-long-command': longCommand, 'is-expanded': longCommand && commandExpanded }">
       <div class="approval-command">
-        <div><span class="approval-muted">$</span> {{ text("command") }}</div>
+        <div><span class="approval-muted">$</span> {{ shown(text("command") ?? "") }}</div>
         <div v-if="text('cwd')" class="approval-muted">  cwd: {{ text("cwd") }}</div>
       </div>
       <div class="approval-command-actions">
@@ -648,7 +648,7 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
       <DiffLines v-if="edit.length" :lines="edit" :lang="filePath ? fileLanguage(filePath) : undefined" numbered view-switch />
       <DiffLines v-else-if="showingWriteDiff" :lines="writeDiff" :lang="filePath ? fileLanguage(filePath) : undefined" numbered view-switch />
       <div v-else-if="content !== undefined" class="approval-panel-body">
-        <div v-for="(line, index) in content.split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
+        <div v-for="(line, index) in shown(content).split('\n')" :key="index" class="approval-code-line"><span class="approval-line-number">{{ index + 1 }}</span>{{ line }}</div>
       </div>
     </div>
     <div v-else-if="display.renderer === 'search' || display.renderer === 'web'" class="approval-panel">
@@ -671,10 +671,10 @@ watch(() => props.keyboard, () => props.keyboard === false ? detach() : attach()
           <Copy aria-hidden="true" />
         </button>
       </div>
-      <pre class="approval-panel-body">{{ JSON.stringify(input, null, 2) }}</pre>
+      <pre class="approval-panel-body">{{ shown(JSON.stringify(input, null, 2)) }}</pre>
     </div>
     <div v-if="display.renderer !== 'generic' && extra.length" class="approval-panel">
-      <div class="approval-panel-body approval-muted"><div v-for="line in extra" :key="line.key">{{ line.key }}: {{ line.value }}</div></div>
+      <div class="approval-panel-body approval-muted"><div v-for="line in extra" :key="line.key">{{ line.key }}: {{ shown(line.value) }}</div></div>
     </div>
     </template>
 
