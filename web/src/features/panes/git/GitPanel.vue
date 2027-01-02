@@ -1025,7 +1025,8 @@ function onTreeFilterKeydown(event: KeyboardEvent): void {
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
     const place = `${note.file}${note.line === undefined ? "" : `:${note.line}`}${note.removed ? t("review.removedLine") : ""}`
-    const code = note.code.trim() === "" ? "" : `\n   > ${note.code.trim()}`
+    const snippet = shown.value(note.code.trim())
+    const code = snippet === "" ? "" : `\n   > ${snippet}`
     return `${index + 1}. ${place} —— ${note.note}${code}`
   })
   return `${t("review.intro")}\n\n${items.join("\n")}`
@@ -1168,7 +1169,7 @@ function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | 
 }
 
 function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
-  const patch = clipPromptDiff(hunkFilePatch(row, hunk))
+  const patch = clipPromptDiff(shown.value(hunkFilePatch(row, hunk)))
   const fence = diffFenceFor(patch)
   ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path)}\n${t("diff.askHunkPrompt")}\n\n${fence}diff\n${patch}\n${fence}`)
 }
@@ -1210,13 +1211,14 @@ async function reviewWorkingTree(): Promise<void> {
     const truncatedNotice = `\n${t("diff.promptTruncated")}`
     for (const outcome of settled) {
       if (outcome.status !== "fulfilled" || outcome.value.text === "") continue
+      const safeText = shown.value(outcome.value.text)
       const sep = parts.length > 0 ? 2 : 0
       const header = `### ${outcome.value.path}\n`
-      const fence = diffFenceFor(outcome.value.text)
+      const fence = diffFenceFor(safeText)
       const wrapperLen = sep + header.length + fence.length + 5 + fence.length + 1
       if (remaining <= wrapperLen) break
       const bodyBudget = remaining - wrapperLen
-      let body = outcome.value.text
+      let body = safeText
       let truncated = false
       if (body.length > bodyBudget) {
         if (bodyBudget <= truncatedNotice.length) break
@@ -1270,7 +1272,7 @@ async function askAiReviewFile(row: TreeRow, staged: boolean): Promise<void> {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
   }
-  const clipped = clipPromptDiff(text)
+  const clipped = clipPromptDiff(shown.value(text))
   const fence = diffFenceFor(clipped)
   ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fence}diff\n${clipped}\n${fence}`)
 }

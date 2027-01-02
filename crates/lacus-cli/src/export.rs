@@ -7,7 +7,7 @@ use crate::{
 };
 use lacus_agent_types::{
     BranchCreateData, BranchCreateFailedData, ContentBlock, InputBlock, InputMessageData, TextData,
-    ToolResultData, ToolUseData,
+    ToolCallData, ToolResultData, ToolUseData,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -228,6 +228,19 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
                 )?;
                 let input = serde_json::to_string_pretty(&data.call.input)?;
                 self.fence(&input, "json")?;
+            }
+            (Some("step"), Some("tool-call")) => {
+                self.text_request = None;
+                let data = ToolCallData::deserialize(data)?;
+                for call in data.calls {
+                    write!(
+                        self.out,
+                        "\n\n### Tool call: {} ({})\n",
+                        call.name, call.id
+                    )?;
+                    let input = serde_json::to_string_pretty(&call.input)?;
+                    self.fence(&input, "json")?;
+                }
             }
             (Some("step"), Some("tool-result")) => {
                 self.text_request = None;

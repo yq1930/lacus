@@ -396,7 +396,7 @@ function hunkActionsFor(group: TreeGroup, row: TreeRow): ("stage" | "unstage" | 
 
 function askAiHunk(row: TreeRow, hunk: { header: string; patch: string }): void {
   const base = tree.value?.root
-  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askHunkPrompt")}\n\n${fencedBlock(clipPromptDiff(hunkFilePatch(row.file, hunk)), "diff")}`)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askHunkPrompt")}\n\n${fencedBlock(clipPromptDiff(mask.value(hunkFilePatch(row.file, hunk))), "diff")}`)
 }
 
 function askAiReviewTurn(file: { path: string; edits: readonly FileEdit[] }): void {
@@ -406,7 +406,7 @@ function askAiReviewTurn(file: { path: string; edits: readonly FileEdit[] }): vo
     return
   }
   const patch = `${unifiedHeader(file.path)}${body}`
-  ui.requestComposerInsert(props.sessionId, `${mentionFor(file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(patch), "diff")}`)
+  ui.requestComposerInsert(props.sessionId, `${mentionFor(file.path)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(mask.value(patch)), "diff")}`)
 }
 
 async function askAiReviewTree(row: TreeRow, staged: boolean): Promise<void> {
@@ -429,7 +429,7 @@ async function askAiReviewTree(row: TreeRow, staged: boolean): Promise<void> {
     toast.push({ tone: "info", title: t("git.noDiff") })
     return
   }
-  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(text), "diff")}`)
+  ui.requestComposerInsert(sessionId, `${mentionFor(row.file.path, base)}\n${t("diff.askFileReviewPrompt")}\n\n${fencedBlock(clipPromptDiff(mask.value(text)), "diff")}`)
 }
 
 async function applyHunk(row: TreeRow, mode: "stage" | "unstage", hunk: { header: string; patch: string }): Promise<void> {
@@ -962,9 +962,9 @@ function unifiedDiffText(path: string, lines: readonly DiffLine[]): string {
 async function copyDiff(text: string): Promise<void> {
   try {
     await copyText(mask.value(text))
-    toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
+    if (!unmounted) toast.push({ tone: "success", title: t("sessionChanges.diffCopied") })
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("chat.copyFailed"), description: errorMessage(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed"), description: errorMessage(cause) })
   }
 }
 
@@ -1181,7 +1181,8 @@ function onFilterKeydown(event: KeyboardEvent): void {
 function reviewMessage(): string {
   const items = notes.value.map((note, index) => {
     const place = `${note.file}${note.line === undefined ? "" : `:${note.line}`}${note.removed ? t("review.removedLine") : ""}`
-    const code = note.code.trim() === "" ? "" : `\n   > ${note.code.trim()}`
+    const snippet = mask.value(note.code.trim())
+    const code = snippet === "" ? "" : `\n   > ${snippet}`
     return `${index + 1}. ${place} —— ${note.note}${code}`
   })
   return `${t("review.intro")}\n\n${items.join("\n")}`

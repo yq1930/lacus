@@ -293,11 +293,11 @@ async function copyOutput(): Promise<void> {
   copying.value = true
   try {
     await copyText(mask.value(text))
-    toast.push({ tone: "success", title: t("tasks.outputCopied") })
+    if (!unmounted) toast.push({ tone: "success", title: t("tasks.outputCopied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   } finally {
-    copying.value = false
+    if (!unmounted) copying.value = false
   }
 }
 
@@ -307,11 +307,11 @@ async function copyCommand(): Promise<void> {
   copyingCommand.value = true
   try {
     await copyText(mask.value(command))
-    toast.push({ tone: "success", title: t("tasks.commandCopied") })
+    if (!unmounted) toast.push({ tone: "success", title: t("tasks.commandCopied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   } finally {
-    copyingCommand.value = false
+    if (!unmounted) copyingCommand.value = false
   }
 }
 
@@ -342,7 +342,7 @@ function onSearchKeydown(event: KeyboardEvent): void {
     }
     return
   }
-  if (event.key === "Enter") {
+  if (event.key === "Enter" || (event.key === "F3" && !event.metaKey && !event.ctrlKey && !event.altKey)) {
     if (outputMatches.value.length > 0) {
       event.preventDefault?.()
       stepMatch(event.shiftKey ? -1 : 1)
@@ -371,7 +371,7 @@ function fixOutput(text: string): string {
 function askAiToFix(): void {
   const task = selected.value
   if (task === undefined || task.finish?.status !== "failed") return
-  ui.requestComposerInsert(props.sessionId, t("work.askAiFixPrompt", { tool: task.label, output: fixOutput(detailOutput.value) || "(no output)" }))
+  ui.requestComposerInsert(props.sessionId, t("work.askAiFixPrompt", { tool: mask.value(task.label), output: mask.value(fixOutput(detailOutput.value)) || "(no output)" }))
 }
 
 onMounted(retryHistory)
