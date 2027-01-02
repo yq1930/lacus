@@ -8,6 +8,7 @@ import UiSelect, { type UiSelectOption } from "../../components/UiSelect.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { closeQuickEntry, quickEntryReady } from "../../desktop"
 import type { ModelId } from "../../rpc/protocol"
+import { useSecretMask } from "../../secret-mask"
 import { useModelsStore } from "../../stores/models"
 import { usePreferencesStore } from "../../stores/preferences"
 import { useSessionsStore } from "../../stores/sessions"
@@ -23,6 +24,7 @@ import { folderModel, useStartSession } from "../session/start-session"
  * window, Esc puts the box away and keeps the draft for next time.
  */
 const { t } = useI18n()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const sessions = useSessionsStore()
 const models = useModelsStore()
@@ -202,7 +204,7 @@ async function send(open: boolean): Promise<void> {
       closeQuickEntry(sessionId)
       return
     }
-    startedTitle.value = Array.from(text.split("\n")[0]!).slice(0, 80).join("")
+    startedTitle.value = shown.value(Array.from(text.split("\n")[0]!).slice(0, 80).join(""))
     phase.value = "done"
     clearTimeout(doneTimer)
     doneTimer = window.setTimeout(() => {
@@ -214,7 +216,7 @@ async function send(open: boolean): Promise<void> {
   } catch (cause) {
     if (!mounted) return
     phase.value = "idle"
-    failure.value = t("quick.failed", { reason: cause instanceof Error ? cause.message : String(cause) })
+    failure.value = shown.value(t("quick.failed", { reason: cause instanceof Error ? cause.message : String(cause) }))
     await nextTick()
     if (!mounted) return
     field.value?.focus()

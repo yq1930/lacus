@@ -16,11 +16,11 @@ export type ClassifiedError = {
   hintKey?: TranslationKey
 }
 
-const CONTEXT_LIMIT_RE = /context[_ -]?(?:length|window)|maximum context|too many tokens|prompt is too long|input (?:is too long|exceeds)|token limit|request too large|\b413\b/i
-const AUTH_RE = /\b401\b|\b402\b|\b403\b|unauthorized|invalid[_ -]?api[_ -]?key|authentication failed|incorrect api key|invalid[_ -]?token|permission[_ -]?denied|insufficient[_ -]?(?:quota|balance|credit)|quota[_ -]?exceeded|credit[_ -]?exhausted|billing/i
-const RATE_LIMIT_RE = /rate[_ -]?limit|too many requests|\b429\b|tokens per minute|requests per minute/i
-const OVERLOADED_RE = /overloaded|\b500\b|\b502\b|\b503\b|\b504\b|\b52[0-79]\b|bad gateway|gateway timeout|internal server error|service unavailable|temporarily unavailable|server(?: is)? busy|high demand|capacity/i
-const STREAM_INTERRUPTED_RE = /strict stream: the stream ended without|error decoding response body|failed to read response body|the stream delivered nothing for|unexpected eof|incomplete message|premature end/i
+const CONTEXT_LIMIT_RE = /context[_ -]?(?:length|window)|maximum context|too many tokens|prompt is too long|input (?:is too long|exceeds)|token limit|request too large|payload too large|(?:^|(?:http|status|code|error)[\s:=(\[]*)413\b/i
+const AUTH_RE = /(?:^|(?:http|status|code|error)[\s:=(\[]*)40[123]\b|\b401\s+unauthorized|\b402\s+payment|\b403\s+forbidden|unauthorized|invalid[_ -]?api[_ -]?key|authentication failed|incorrect api key|invalid[_ -]?token|permission[_ -]?denied|insufficient[_ -]?(?:quota|balance|credit)|quota[_ -]?exceeded|credit[_ -]?exhausted|billing/i
+const RATE_LIMIT_RE = /rate[_ -]?limit|too many requests|(?:^|(?:http|status|code|error)[\s:=(\[]*)429\b|\b429\s+too many|tokens per minute|requests per minute/i
+const OVERLOADED_RE = /overloaded|(?:^|(?:http|status|code|error)[\s:=(\[]*)(?:50[0234]|52[0-79])\b|\b500\s+internal|\b502\s+bad|\b503\s+service|\b504\s+gateway|\b529\s+overloaded|bad gateway|gateway timeout|internal server error|service unavailable|temporarily unavailable|server(?: is)? busy|high demand|capacity/i
+const STREAM_INTERRUPTED_RE = /strict stream: the stream ended without|model stream ended without a stop|without message_stop|error decoding response body|failed to read response body|the stream delivered nothing for|unexpected eof|incomplete message|incomplete chunked|chunked encoding|premature end|stream closed|connection closed|upstream[_ ]error/i
 const NETWORK_RE = /\b(?:econnrefused|econnreset|etimedout|enotfound|fetch failed|network error|connection reset|socket hang up|broken pipe|timed out|timeout|tls|ssl|dns)\b/i
 
 /** Whether a classified failure is transient or self-healable via automatic retry/compaction. */

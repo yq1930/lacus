@@ -12,7 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 /// Kinds macOS runs, installs or follows when opened; these are only shown in Finder.
-const RUNNABLE: [&str; 17] = [
+const RUNNABLE: [&str; 20] = [
     "app",
     "action",
     "applescript",
@@ -21,11 +21,14 @@ const RUNNABLE: [&str; 17] = [
     "fileloc",
     "inetloc",
     "jar",
+    "jnlp",
+    "mobileconfig",
     "mpkg",
     "pkg",
     "prefpane",
     "saver",
     "scpt",
+    "scptd",
     "terminal",
     "tool",
     "webloc",

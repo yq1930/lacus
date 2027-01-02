@@ -29,6 +29,7 @@ import { sessionContextPressure, sessionEstimatedCost } from "../features/sideba
 import { onStoredElsewhere } from "../stores/storage-sync"
 import { useDialogImeGuard } from "../components/dialog-ime"
 import { fuzzyMatch, fuzzySegments } from "../fuzzy-match"
+import { useSecretMask } from "../secret-mask"
 
 /**
  * ⌘K: the switcher and command palette. It finds Sessions, message text, folders and schedules, and
@@ -81,6 +82,7 @@ function readRecentCommands(): string[] {
   }
 }
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const route = useRoute()
 const router = useRouter()
 const sessions = useSessionsStore()
@@ -236,7 +238,7 @@ function oneLine(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : ""
 }
 function previewText(text: string): string {
-  return oneLine(text).slice(0, 160)
+  return shown.value(oneLine(text)).slice(0, 160)
 }
 const turnSearchEntries = computed<TurnSearchEntry[]>(() => {
   if (!ui.switcherOpen) return []
@@ -425,9 +427,9 @@ function sessionRow({ session, workspace }: { session: SessionSummary; workspace
   return {
     key: hit === undefined ? session.sessionId : `message:${session.sessionId}:${hit.sequence}`,
     icon: hit === undefined ? CodeXml : MessageSquare,
-    label: sessionName(session),
+    label: shown.value(sessionName(session)),
     secondary: workspace,
-    snippet: hit?.snippet,
+    snippet: hit === undefined ? undefined : shown.value(hit.snippet),
     sessionId: session.sessionId,
     state: stateOf(session),
     ...(branch === undefined ? {} : { branch }),

@@ -93,6 +93,7 @@ const branchCopied = ref(false)
 const workspaceCopied = ref(false)
 let branchCopyTimer: ReturnType<typeof setTimeout> | undefined
 let workspaceCopyTimer: ReturnType<typeof setTimeout> | undefined
+let unmounted = false
 
 async function copyWorkspace(event: MouseEvent): Promise<void> {
   const dir = cwd.value
@@ -101,12 +102,13 @@ async function copyWorkspace(event: MouseEvent): Promise<void> {
   const value = asCd ? `cd '${dir.replace(/'/g, "'\\''")}'` : dir
   try {
     await copyText(value)
+    if (unmounted) return
     workspaceCopied.value = true
     clearTimeout(workspaceCopyTimer)
-    workspaceCopyTimer = setTimeout(() => { workspaceCopied.value = false }, 1500)
+    workspaceCopyTimer = setTimeout(() => { if (!unmounted) workspaceCopied.value = false }, 1500)
     toast.push({ tone: "success", title: t(asCd ? "session.copyCdCopied" : "chat.pathCopied"), description: value })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
@@ -115,12 +117,13 @@ async function copyBranch(): Promise<void> {
   if (value === undefined) return
   try {
     await copyText(value)
+    if (unmounted) return
     branchCopied.value = true
     clearTimeout(branchCopyTimer)
-    branchCopyTimer = setTimeout(() => { branchCopied.value = false }, 1500)
+    branchCopyTimer = setTimeout(() => { if (!unmounted) branchCopied.value = false }, 1500)
     toast.push({ tone: "success", title: t("git.branchCopied"), description: value })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
@@ -133,7 +136,10 @@ function clearTimers(): void {
   workspaceCopied.value = false
 }
 onDeactivated(clearTimers)
-onBeforeUnmount(clearTimers)
+onBeforeUnmount(() => {
+  unmounted = true
+  clearTimers()
+})
 
 function openFiles(): void {
   if (!canFiles.value) return
