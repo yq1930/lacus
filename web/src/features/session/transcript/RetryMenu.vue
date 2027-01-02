@@ -32,6 +32,7 @@ const restorable = ref<number>()
 const restoreCode = ref(false)
 const busy = ref(false)
 let reading = 0
+let unmounted = false
 /** Where the button was when the menu opened, which the menu keeps to as what it holds loads. */
 let anchor: DOMRect | undefined
 
@@ -183,13 +184,17 @@ async function run(model: ModelChoice | undefined): Promise<void> {
   try {
     await props.retry.run(props.promptKey, model, restoreCode.value)
   } catch (cause) {
-    toast.push({ tone: "danger", title: t("retry.failed"), description: cause instanceof Error ? cause.message : String(cause) })
+    if (!unmounted) toast.push({ tone: "danger", title: t("retry.failed"), description: cause instanceof Error ? cause.message : String(cause) })
   } finally {
-    busy.value = false
+    if (!unmounted) busy.value = false
   }
 }
 
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  ++reading
+  close()
+})
 onDeactivated(close)
 </script>
 

@@ -180,12 +180,17 @@ fn parse(input: &JsonObject) -> Result<Input, ToolResult> {
     let Some(Value::String(new_text)) = field(input, "newText") else {
         return Err(invalid_input("edit requires a string newText."));
     };
+    let replace_all = match field(input, "replaceAll") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(invalid_input("replaceAll must be a boolean.")),
+    };
     Ok(Input {
         path: path.clone(),
         ops: vec![EditOp {
             old_text: old_text.clone(),
             new_text: new_text.clone(),
-            replace_all: field(input, "replaceAll") == Some(&Value::Bool(true)),
+            replace_all,
         }],
         batch: false,
     })

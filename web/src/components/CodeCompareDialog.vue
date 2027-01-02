@@ -11,6 +11,7 @@ import { useFilesStore } from "../stores/files"
 import { usePanesStore } from "../stores/panes"
 import { useToastStore } from "../stores/toast"
 import { useUiStore } from "../stores/ui"
+import { useSecretMask } from "../secret-mask"
 import DiffLines from "./DiffLines.vue"
 
 /**
@@ -27,6 +28,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const files = useFilesStore()
 const panes = usePanesStore()
 const toast = useToastStore()
@@ -202,7 +204,7 @@ function close(): void {
 
 async function copyPatch(): Promise<void> {
   try {
-    await copyText(patch.value)
+    await copyText(shown.value(patch.value))
     if (finished) return
     copied.value = true
     clearTimeout(copiedTimer)

@@ -9,6 +9,7 @@ import { useFilesStore } from "../stores/files"
 import { useGitStore } from "../stores/git"
 import { shortcutContext } from "../app/shortcuts"
 import { fuzzyMatch, fuzzySegments } from "../fuzzy-match"
+import { useSecretMask } from "../secret-mask"
 
 /**
  * Finds a file of the workspace by name. With `grep`, a query that starts with
@@ -30,6 +31,7 @@ const emit = defineEmits<{
   reference: [file: { relativePath: string; absolutePath?: string; line?: number }]
 }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const files = useFilesStore()
 const git = useGitStore()
@@ -152,15 +154,15 @@ async function load(): Promise<void> {
   try {
     if (text !== undefined) {
       const result = text === "" ? undefined : await props.grep!(text)
-      if (request === sequence) found.value = result
+      if (!unmounted && request === sequence) found.value = result
     } else {
       const result = await props.search(nameQuery.value)
-      if (request === sequence) candidates.value = result
+      if (!unmounted && request === sequence) candidates.value = result
     }
   } catch (cause) {
-    if (request === sequence) error.value = cause instanceof Error ? cause.message : String(cause)
+    if (!unmounted && request === sequence) error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    if (request === sequence) loading.value = false
+    if (!unmounted && request === sequence) loading.value = false
   }
 }
 function changeMark(candidate: FileCandidate): string | undefined {
@@ -331,10 +333,11 @@ function referenceActive(): void {
 
 /** A matched line around its first match of the searched text, as the search's smart case finds it. */
 function parts(text: string): { before: string; hit: string; after: string } {
+  const masked = shown.value(text)
   const wanted = contents.value ?? ""
   const caseless = wanted === wanted.toLowerCase()
-  const at = caseless ? text.toLowerCase().indexOf(wanted) : text.indexOf(wanted)
-  const line = text.trimEnd()
+  const at = caseless ? masked.toLowerCase().indexOf(wanted) : masked.indexOf(wanted)
+  const line = masked.trimEnd()
   if (at < 0 || wanted === "") return { before: line, hit: "", after: "" }
   const start = Math.max(0, at - 40)
   return { before: `${start > 0 ? "…" : ""}${line.slice(start, at).trimStart()}`, hit: line.slice(at, at + wanted.length), after: line.slice(at + wanted.length) }

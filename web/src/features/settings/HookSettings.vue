@@ -390,7 +390,7 @@ const PRESETS = computed<Array<{ key: string; label: string; hint: string; draft
     key: "tests",
     label: s("Run tests on turn stop", "回合结束时跑测试"),
     hint: s("Stop · block when tests fail", "Stop · 测试失败时拦下"),
-    draft: { event: "Stop", matcher: "", command: "npm test", timeout: "", onFailure: "block", async: false },
+    draft: { event: "Stop", matcher: "", command: "npm test || { echo \"Tests failed\" >&2; exit 2; }", timeout: "", onFailure: "block", async: false },
   },
   {
     key: "guard",
