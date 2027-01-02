@@ -202,7 +202,7 @@ async function send(open: boolean): Promise<void> {
       closeQuickEntry(sessionId)
       return
     }
-    startedTitle.value = text.split("\n")[0]!.slice(0, 80)
+    startedTitle.value = Array.from(text.split("\n")[0]!).slice(0, 80).join("")
     phase.value = "done"
     clearTimeout(doneTimer)
     doneTimer = window.setTimeout(() => {
@@ -257,8 +257,8 @@ async function onOpened(): Promise<void> {
     effort.value = undefined
   }
   seedFolder()
-  void sessions.refresh().then(() => { if (mounted) seedFolder() })
-  void models.load().then(resolveModel)
+  void sessions.refresh().then(() => { if (mounted) seedFolder() }, () => undefined)
+  void models.load().then(resolveModel, () => undefined)
   await nextTick()
   const element = field.value
   if (element === null) return

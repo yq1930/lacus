@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onDeactivate
 import { useI18n } from "vue-i18n"
 import { ArrowLeft, ChevronRight, Copy, FilePlus, FileText, FolderOpen, Search } from "lucide-vue-next"
 import { copyText } from "../../clipboard"
+import { useSecretMask } from "../../secret-mask"
 import { useDialogImeGuard } from "../../components/dialog-ime"
 import { isBackdropClick } from "../../components/dialog-backdrop"
 import type { TranslationKey } from "../../i18n"
@@ -39,6 +40,7 @@ const props = defineProps<{
   backgroundTasks: number
 }>()
 const { t, locale } = useI18n()
+const maskText = useSecretMask()
 const ime = useDialogImeGuard()
 const chat = useChatStore()
 const fileStore = useFilesStore()
@@ -151,7 +153,7 @@ function shown(path: string): string {
 
 /** The message as the list and the quote show it: its words, or that it carried only pictures. */
 function words(message: RewindMessage): string {
-  return message.text.trim() === "" ? t("message.image") : message.text
+  return message.text.trim() === "" ? t("message.image") : maskText.value(message.text)
 }
 
 function changedSince(message: RewindMessage): number {

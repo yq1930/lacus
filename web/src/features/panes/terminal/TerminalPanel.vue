@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n"
 import { Copy, Eraser, Folder, MessageSquarePlus, Pencil, Plus, RotateCcw, Search, Sparkles, SquareTerminal, TriangleAlert, X } from "lucide-vue-next"
 import { withKeys } from "../../../app/shortcuts"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import type { TerminalSummary } from "../../../rpc/terminal"
@@ -19,6 +20,7 @@ import TerminalView from "./TerminalView.vue"
 /** The detail panel's terminals of a Session: one tab per shell, each opened in its workspace. */
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const terminals = useTerminalsStore()
@@ -357,7 +359,7 @@ async function copyOutput(): Promise<void> {
     return
   }
   try {
-    await copyText(output)
+    await copyText(shown.value(output))
     toast.push({ tone: "success", title: t("terminal.outputCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

@@ -5,6 +5,7 @@ import { ArrowUp, Check, ChevronLeft, ChevronRight, Copy, CornerDownLeft, GitBra
 import { copyText } from "../../clipboard"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
 import { useDialogImeGuard } from "../../components/dialog-ime"
+import { useSecretMask } from "../../secret-mask"
 
 /**
  * The `/btw` answer above the composer: supports multi-turn history navigation,
@@ -31,6 +32,7 @@ const emit = defineEmits<{
   convertToBranch: []
 }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const ime = useDialogImeGuard()
 const root = ref<HTMLElement>()
 const followUpField = ref<HTMLInputElement>()
@@ -80,7 +82,7 @@ function onFollowUpKeydown(event: KeyboardEvent): void {
 async function copyAnswer(): Promise<void> {
   if (props.answer === undefined) return
   try {
-    await copyText(props.answer)
+    await copyText(shown.value(props.answer))
     if (unmounted) return
     copied.value = true
     clearTimeout(copyTimer)

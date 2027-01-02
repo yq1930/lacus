@@ -1191,6 +1191,7 @@ async function pullLastQueued(): Promise<boolean> {
       :shell-runs="shellRuns.of(sessionId)"
       :reply="quickReply"
       @fork="forkAt"
+      @pick-copy="(markdown, blocks) => copyPicker?.open(markdown, blocks)"
       @rewind="(message) => rewindDialog?.open({ key: message.key, text: message.text, images: message.images ?? [], at: message.at, cut: message.cut })"
       @changes="changesDialog?.open($event)"
       @review="commands?.review('')"

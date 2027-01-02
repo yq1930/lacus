@@ -21,12 +21,19 @@ pub fn redact(text: &str, key: Option<&str>) -> String {
     let Some(key) = key.filter(|k| !k.is_empty()) else {
         return text.to_owned();
     };
-    let encoded = encode_uri_component(key);
-    text.replace(key, "[redacted]")
-        .replace(&encoded, "[redacted]")
+    let encoded_upper = encode_uri_component(key, true);
+    let encoded_lower = encode_uri_component(key, false);
+    let redacted = text
+        .replace(key, "[redacted]")
+        .replace(&encoded_upper, "[redacted]");
+    if encoded_lower != encoded_upper {
+        redacted.replace(&encoded_lower, "[redacted]")
+    } else {
+        redacted
+    }
 }
 
-fn encode_uri_component(input: &str) -> String {
+fn encode_uri_component(input: &str, upper_hex: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric()
@@ -36,8 +43,10 @@ fn encode_uri_component(input: &str) -> String {
             )
         {
             out.push(byte as char);
-        } else {
+        } else if upper_hex {
             out.push_str(&format!("%{byte:02X}"));
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
         }
     }
     out

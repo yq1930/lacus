@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onDeactivated, ref, wa
 import { useI18n } from "vue-i18n"
 import { Check, Copy, ListChecks, MessageSquarePlus } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
@@ -22,6 +23,7 @@ type PlanState = "awaiting" | "approved" | "revised"
 type PlanVersion = { key: string; text: string; state: PlanState }
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const toast = useToastStore()
 const ui = useUiStore()
@@ -108,7 +110,7 @@ async function copyPlan(): Promise<void> {
   const text = plan.value?.text
   if (text === undefined) return
   try {
-    await copyText(text)
+    await copyText(shown.value(text))
     toast.push({ tone: "success", title: t("plan.copied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

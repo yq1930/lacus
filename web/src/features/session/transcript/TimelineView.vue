@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, MessageSquarePlus, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleCheck, CircleX, Code2, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, MessageSquarePlus, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -48,6 +48,7 @@ import { budgetNoticeWords } from "../budget-words"
 import type { AutoRecoveryState } from "../../../app/auto-recover"
 import { classifyError } from "./error-classify"
 import type { MessageEditing, TurnRetry } from "../rewind"
+import { extractCodeBlocks, type ReplyCodeBlock } from "../session-commands"
 
 /**
  * `quotable`: the composer is shown, so a message can be quoted into it.
@@ -118,7 +119,7 @@ const props = defineProps<{
   shellRuns?: readonly ShellRun[]
   reply?: (text: string) => Promise<void>
 }>()
-const emit = defineEmits<{ quote: [text: string]; askAside: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; cancelAutoRecovery: []; openProviders: []; skipCritic: [] }>()
+const emit = defineEmits<{ quote: [text: string]; askAside: [text: string]; branch: [text: string, cut: number]; rewind: [message: Extract<TimelineRow, { kind: "user" }>]; openLine: [branchId: string]; openMember: [requestId: string]; changes: [turnId: string]; review: []; commit: []; fork: [at: number]; pickCopy: [markdown: string, blocks: ReplyCodeBlock[]]; stopShell: [runId: string]; dismissShell: [runId: string]; retry: []; compactAndRetry: []; cancelAutoRecovery: []; openProviders: []; skipCritic: [] }>()
 const { t, locale } = useI18n()
 const toast = useToastStore()
 const shell = ref<HTMLElement>()
@@ -262,11 +263,12 @@ async function copySelectedText(): Promise<void> {
   const pill = quotePill.value
   if (pill === undefined) return
   try {
-    await copyText(pill.text)
+    await copyText(shown(pill.text))
+    if (unmounted) return
     toast.push({ tone: "success", title: t("timeline.copied") })
     hideQuotePill()
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 /** The user messages on the list now, by row key, so the message menu's Edit opens the editor in that row. */
@@ -718,12 +720,13 @@ async function copyAuditRow(row: IntelligenceAuditRow): Promise<void> {
     : shown(row.body)
   try {
     await copyText(content)
+    if (unmounted) return
     copiedAudit.value = row.key
     clearTimeout(copiedAuditTimer)
     copiedAuditTimer = setTimeout(() => { copiedAudit.value = undefined }, 1500)
     toast.push({ tone: "success", title: t("timeline.audit.copied") })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 
@@ -1381,13 +1384,22 @@ const copiedTurn = ref<string>()
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
 async function copyReply(key: string, text: string): Promise<void> {
   try {
-    await copyText(replyWords(text, t))
+    await copyText(shown(replyWords(text, t)))
+    if (unmounted) return
     copiedTurn.value = key
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copiedTurn.value = undefined }, 1500)
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
+}
+function hasReplyCodeBlocks(text: string): boolean {
+  return extractCodeBlocks(replyWords(text, t)).length > 0
+}
+function openTurnCopyPicker(text: string): void {
+  const markdown = replyWords(text, t)
+  const blocks = extractCodeBlocks(markdown)
+  if (blocks.length > 0) emit("pickCopy", markdown, blocks)
 }
 /** Opens a changed file from a work group's chip in the file panel, where the pane may show it. */
 async function openWorkFile(path: string): Promise<void> {
@@ -2094,6 +2106,9 @@ onBeforeUnmount(() => {
                   <button v-if="footer.reply !== undefined" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyMarkdown')" :aria-label="t('message.copyMarkdown')" @click="copyReply(entry.row.key, footer.reply)">
                     <Check v-if="copiedTurn === entry.row.key" class="is-copied" aria-hidden="true" />
                     <Copy v-else aria-hidden="true" />
+                  </button>
+                  <button v-if="footer.reply !== undefined && variant !== 'panel' && hasReplyCodeBlocks(footer.reply)" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('message.copyCodeBlocks')" :aria-label="t('message.copyCodeBlocks')" @click="openTurnCopyPicker(footer.reply)">
+                    <Code2 aria-hidden="true" />
                   </button>
                   <button v-if="forkable" class="ui-icon-button" data-variant="ghost" data-size="sm" type="button" v-tooltip="t('timeline.forkHere')" :aria-label="t('timeline.forkHere')" @click="emit('fork', entry.row.sequence)">
                     <GitFork aria-hidden="true" />

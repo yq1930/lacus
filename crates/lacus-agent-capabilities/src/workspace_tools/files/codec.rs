@@ -210,7 +210,17 @@ pub(super) fn decode_chunk(
 
 /// Decodes the full raw bytes with the binding `read` established.
 pub(super) fn decode_text(bytes: &[u8], binding: &TextFileBinding) -> Result<String, CodecError> {
-    let body = bytes.get(bom_bytes(binding.bom).len()..).unwrap_or(&[]);
+    let bom = bom_bytes(binding.bom);
+    let body = if bom.is_empty() {
+        bytes
+    } else {
+        bytes.strip_prefix(bom).ok_or_else(|| {
+            CodecError::new(
+                "text_encoding_required",
+                "File bytes no longer match the BOM established by read.",
+            )
+        })?
+    };
     let mut decoder = encoding_rs_of(&binding.encoding).new_decoder_without_bom_handling();
     let mut text = String::new();
     decode_chunk(&mut decoder, body, true, &mut text).map_err(|()| match &binding.encoding {

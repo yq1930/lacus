@@ -63,7 +63,8 @@ const queryText = computed(() => query.value.trim().toLocaleLowerCase())
 const shownEntries = computed(() => {
   const wanted = queryText.value
   if (wanted === "") return baseEntries.value
-  return baseEntries.value.filter((entry) => [entry.prompt, entry.reply].some((value) => value?.toLocaleLowerCase().includes(wanted)))
+  const mask = shown.value
+  return baseEntries.value.filter((entry) => [entry.prompt, entry.reply].some((value) => value !== undefined && mask(value).toLocaleLowerCase().includes(wanted)))
 })
 const showQuickFilter = computed(() => turns.value.length >= 8)
 const currentTurn = computed(() => {

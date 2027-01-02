@@ -234,7 +234,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   }
   // A page on this computer, such as a dev server's, opens in the preview pane.
   const local = /^https?:\/\//i.test(href) ? localUrl(href) : undefined
-  if (local !== undefined && link?.value?.filePane === true && !event.metaKey) {
+  if (local !== undefined && link?.value?.filePane === true && !event.metaKey && !event.ctrlKey) {
     event.preventDefault()
     const sessionId = link.value.sessionId
     try {
@@ -252,7 +252,7 @@ async function onLinkClick(event: MouseEvent): Promise<void> {
   const context = link?.value
   const sessionId = context?.sessionId
   const absolute = /^[/~]/.test(path) || isAbsolutePath(path) ? path : context === undefined ? undefined : `${context.base.replace(/\/+$/, "")}/${path}`
-  if (absolute !== undefined && context?.filePane === true && sessionId !== undefined && !event.metaKey && files.readable(sessionId)) {
+  if (absolute !== undefined && context?.filePane === true && sessionId !== undefined && !event.metaKey && !event.ctrlKey && files.readable(sessionId)) {
     try {
       const opened = await files.open(sessionId, absolute, markdownLinkLines(href))
       if (unmounted || link?.value?.sessionId !== sessionId) return

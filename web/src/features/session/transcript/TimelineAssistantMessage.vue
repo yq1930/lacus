@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, provide, ref } from "vue"
+import { computed, onActivated, onBeforeUnmount, onDeactivated, provide, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Check, Copy, TextQuote } from "lucide-vue-next"
 import ChatMarkdown from "../../../components/ChatMarkdown.vue"
@@ -20,23 +20,35 @@ const toast = useToastStore()
 const copied = ref(false)
 provide(QUICK_REPLY, computed(() => props.reply))
 let copiedTimer: ReturnType<typeof setTimeout> | undefined
+let active = true
 
 function clearCopied(): void {
   clearTimeout(copiedTimer)
   copiedTimer = undefined
   copied.value = false
 }
-onBeforeUnmount(clearCopied)
-onDeactivated(clearCopied)
+onActivated(() => {
+  active = true
+})
+onBeforeUnmount(() => {
+  active = false
+  clearCopied()
+})
+onDeactivated(() => {
+  active = false
+  clearCopied()
+})
 
 async function copy(): Promise<void> {
+  const id = props.messageId
   try {
     await copyText(shown.value(replyWords(props.text, t)))
+    if (!active || props.messageId !== id) return
     copied.value = true
     clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => { copied.value = false }, 1500)
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (active) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 

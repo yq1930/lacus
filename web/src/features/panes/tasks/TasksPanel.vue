@@ -3,6 +3,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { useI18n } from "vue-i18n"
 import { ArrowDown, ChevronDown, ChevronUp, Copy, RefreshCw, Search, Square, SquareTerminal, Terminal, Wrench } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
 import { recentlyComposing } from "../../../components/dialog-ime"
 import { sendCommandToTerminal } from "../../../components/markdown-code"
@@ -22,6 +23,7 @@ import { purposeText } from "../lines/line-state"
 /** The detail panel's background commands of a Session across its lines; a running one shows its live output. */
 const props = defineProps<{ sessionId: string }>()
 const { t, locale } = useI18n()
+const mask = useSecretMask()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const panes = usePanesStore()
@@ -290,7 +292,7 @@ async function copyOutput(): Promise<void> {
   if (text === "" || copying.value) return
   copying.value = true
   try {
-    await copyText(text)
+    await copyText(mask.value(text))
     toast.push({ tone: "success", title: t("tasks.outputCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })
@@ -304,7 +306,7 @@ async function copyCommand(): Promise<void> {
   if (command.trim() === "" || copyingCommand.value) return
   copyingCommand.value = true
   try {
-    await copyText(command)
+    await copyText(mask.value(command))
     toast.push({ tone: "success", title: t("tasks.commandCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

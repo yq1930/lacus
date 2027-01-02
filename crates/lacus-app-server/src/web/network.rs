@@ -279,13 +279,28 @@ fn strip_no_proxy_port(raw: &str) -> &str {
     raw
 }
 
-/// Whether `host` is covered by an `allowPrivateHosts` entry (exact hostname
-/// or CIDR for a literal address).
+/// Parses a bare IP literal (`127.0.0.1`, `::1`, `[::1]`) for `allowPrivateHosts`.
+fn parse_private_ip_literal(entry: &str) -> Option<IpAddr> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return None;
+    }
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    bare.parse::<IpAddr>().ok()
+}
+
+/// Whether `host` is covered by an `allowPrivateHosts` entry (exact hostname,
+/// bare IP literal, or CIDR for a literal address).
 pub fn listed_private_host(host: &str, entries: &[String]) -> bool {
+    let host_ip = host.parse::<IpAddr>().ok();
     entries.iter().any(|entry| {
         if entry.contains('/') {
-            host.parse::<IpAddr>()
-                .is_ok_and(|ip| Cidr::parse(entry).is_some_and(|cidr| cidr.matches(ip)))
+            host_ip.is_some_and(|ip| Cidr::parse(entry).is_some_and(|cidr| cidr.matches(ip)))
+        } else if let Some(entry_ip) = parse_private_ip_literal(entry) {
+            host_ip.is_some_and(|ip| effective_ip(ip) == effective_ip(entry_ip))
         } else {
             domain(entry).as_deref() == Some(host)
         }
@@ -413,6 +428,11 @@ impl Policy {
                     ranges.push(cidr);
                 } else {
                     invalid = true;
+                }
+            } else if let Some(ip) = parse_private_ip_literal(entry) {
+                match effective_ip(ip) {
+                    IpAddr::V4(v4) => ranges.push(Cidr::V4(u32::from(v4), 32)),
+                    IpAddr::V6(v6) => ranges.push(Cidr::V6(u128::from(v6), 128)),
                 }
             } else if let Some(valid) = domain(entry) {
                 hosts.insert(valid);

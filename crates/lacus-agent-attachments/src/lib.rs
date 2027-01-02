@@ -198,7 +198,11 @@ impl DynPlugin for AttachmentsPlugin {
                                 if !bytes.starts_with(b"%PDF-") {
                                     return Err(invalid("Attachment is not a PDF"));
                                 }
-                                ("attachment.pdf".to_owned(), bytes)
+                                let resolved_name = match name.take() {
+                                    Some(given) => with_bounded_extension(given, "pdf"),
+                                    None => "attachment.pdf".to_owned(),
+                                };
+                                (resolved_name, bytes)
                             }
                             (None, None, Some(encoded)) => {
                                 if encoded.len() > MAX_BYTES.div_ceil(3) * 4 {

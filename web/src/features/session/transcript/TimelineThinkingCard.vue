@@ -160,7 +160,7 @@ function clearCopiedTimer(): void {
 async function copy(): Promise<void> {
   const id = props.item.id
   try {
-    await copyText(props.item.content.trim())
+    await copyText(shown.value(props.item.content.trim()))
   } catch {
     if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
     return

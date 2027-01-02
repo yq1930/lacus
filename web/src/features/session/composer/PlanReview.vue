@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactiv
 import { useI18n } from "vue-i18n"
 import { ArrowUp, ChevronRight, Copy, CornerDownLeft, Maximize2, Minimize2, PanelRightOpen } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { shortcutContext } from "../../../app/shortcuts"
 import { MAIN_BRANCH, type PendingPlan } from "../../../rpc/protocol"
 import { RpcError } from "../../../rpc/client"
@@ -30,6 +31,7 @@ const DiffLines = defineAsyncComponent(() => import("../../../components/DiffLin
 /** `keyboard`: this pane owns the keyboard, so the card takes focus as it replaces the composer. */
 const props = defineProps<{ sessionId: string; review: PendingPlan; keyboard?: boolean }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const card = ref<HTMLElement>()
 const planBody = ref<HTMLElement>()
 const feedbackField = ref<HTMLTextAreaElement>()
@@ -117,7 +119,7 @@ function jumpToHeading(symbol: FileSymbol, index: number): void {
 
 async function copyPlan(): Promise<void> {
   try {
-    await copyText(props.review.plan)
+    await copyText(shown.value(props.review.plan))
     toast.push({ tone: "success", title: t("plan.copied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

@@ -3,6 +3,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useI18n } from "vue-i18n"
 import { ChevronLeft, Copy, GitBranch, LoaderCircle, MessageSquarePlus, Square } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore, type SessionMember } from "../../../stores/chat"
 import { useConnectionStore } from "../../../stores/connection"
 import { useModelsStore } from "../../../stores/models"
@@ -21,6 +22,7 @@ import { useMemberStop } from "./stop-members"
 const props = defineProps<{ member: SessionMember; sessionId?: string }>()
 const emit = defineEmits<{ back: [] }>()
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const connection = useConnectionStore()
 const models = useModelsStore()
@@ -68,7 +70,7 @@ function loadOlder(): Promise<boolean> {
 async function copyReport(): Promise<void> {
   if (report.value === "") return
   try {
-    await copyText(report.value)
+    await copyText(shown.value(report.value))
     toast.push({ tone: "success", title: t("members.reportCopied") })
   } catch {
     toast.push({ tone: "danger", title: t("chat.copyFailed") })

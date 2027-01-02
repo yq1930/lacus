@@ -4938,7 +4938,26 @@ fn build_escalation_prompt(snapshot: &TurnAuditSnapshot) -> String {
         .saturating_sub(fixed_chars + 128)
         .clamp(3_000, 10_000);
     if !snapshot.file_diffs.is_empty() {
-        let slice: Vec<&(String, String)> = snapshot.file_diffs.iter().take(8).collect();
+        let diag_paths: BTreeSet<&str> = snapshot
+            .unresolved_diagnostics
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect();
+        let current_set: BTreeSet<&str> = snapshot
+            .code_files_edited
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut ordered: Vec<&(String, String)> = snapshot.file_diffs.iter().collect();
+        ordered.sort_by_key(|(path, _)| {
+            (
+                !diag_paths.contains(path.as_str()),
+                !is_executable_code_path(path),
+                !current_set.contains(path.as_str()),
+                path.as_str(),
+            )
+        });
+        let slice: Vec<&(String, String)> = ordered.into_iter().take(8).collect();
         let diff_lens: Vec<usize> = slice.iter().map(|(_, d)| d.chars().count()).collect();
         let headers_overhead: usize = slice
             .iter()
@@ -6447,7 +6466,7 @@ fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
         (!prior.is_empty()).then(|| clip_chars(&prior, 2_400))
     };
 
-    let update_code_fence = |fence_char: &mut Option<char>, raw_trimmed: &str| -> bool {
+    let update_code_fence = |fence: &mut Option<(char, usize)>, raw_trimmed: &str| -> bool {
         let marker = if raw_trimmed.starts_with("```") {
             Some('`')
         } else if raw_trimmed.starts_with("~~~") {
@@ -6459,18 +6478,25 @@ fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
             return false;
         };
         let rest = raw_trimmed.trim_start_matches(ch);
-        match *fence_char {
+        let len = raw_trimmed.len() - rest.len();
+        match *fence {
             None => {
                 // Single-line inline code span like ```VERDICT: PASS``` opens and
                 // closes on the same line; skip it without leaving the fence open.
-                let closing = if ch == '`' { "```" } else { "~~~" };
-                if !rest.contains(closing) {
-                    *fence_char = Some(ch);
+                let is_inline = if ch == '`' {
+                    rest.contains('`')
+                } else {
+                    rest.contains(&"~".repeat(len))
+                };
+                if !is_inline {
+                    *fence = Some((ch, len));
                 }
                 true
             }
-            Some(open_ch) if open_ch == ch && rest.trim().is_empty() => {
-                *fence_char = None;
+            Some((open_ch, open_len))
+                if open_ch == ch && len >= open_len && rest.trim().is_empty() =>
+            {
+                *fence = None;
                 true
             }
             Some(_) => true,
@@ -6483,7 +6509,7 @@ fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
     // later inline `VERDICT: PASS` mentions inside the findings cannot flip it.
     let mut explicit_verdict: Option<CriticVerdict> = None;
     let mut locked_revise = false;
-    let mut fence_char: Option<char> = None;
+    let mut fence_char: Option<(char, usize)> = None;
     for (idx, line) in lines.iter().enumerate() {
         let raw_trimmed = line.trim_start();
         if update_code_fence(&mut fence_char, raw_trimmed) || fence_char.is_some() {
