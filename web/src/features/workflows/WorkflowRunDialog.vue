@@ -5,6 +5,7 @@ import { useI18n } from "vue-i18n"
 import { ChevronRight, X } from "lucide-vue-next"
 import ChatMarkdown from "../../components/ChatMarkdown.vue"
 import { readStoppedRun, runActive, type WorkflowRun } from "../../rpc/workflow"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { workspaceName } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
@@ -16,6 +17,7 @@ import { RUN_TONE, STAGE_TONE } from "./workflow-state"
 const props = defineProps<{ runs: WorkflowRun[] }>()
 const emit = defineEmits<{ changed: [] }>()
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const connection = useConnectionStore()
 const toast = useToastStore()
 const id = useId()
@@ -92,7 +94,7 @@ defineExpose({ open })
         <span v-if="duration">{{ duration }}</span>
       </p>
       <dl v-if="params.length > 0" class="run-params">
-        <template v-for="[name, value] in params" :key="name"><dt>{{ name }}</dt><dd>{{ value }}</dd></template>
+        <template v-for="[name, value] in params" :key="name"><dt>{{ name }}</dt><dd>{{ shown(String(value)) }}</dd></template>
       </dl>
       <ol class="run-stages">
         <li v-for="stage in run.stages" :key="stage.id" class="run-stage">
@@ -101,14 +103,14 @@ defineExpose({ open })
             <strong>{{ stage.id }}</strong>
             <RouterLink v-if="stage.sessionId" class="run-session" :to="{ name: 'chat-session', params: { sessionId: stage.sessionId } }" @click="close">{{ t("workflows.openSession") }}</RouterLink>
           </div>
-          <p v-if="stage.reason" class="run-reason" :data-tone="stage.state === 'failed' || stage.state === 'lost' ? 'danger' : undefined">{{ stage.reason }}</p>
+          <p v-if="stage.reason" class="run-reason" :data-tone="stage.state === 'failed' || stage.state === 'lost' ? 'danger' : undefined">{{ shown(stage.reason) }}</p>
           <div v-if="stage.result" class="run-result"><ChatMarkdown :content="stage.result" :final="true" :message-id="`workflow-${run.runId}-${stage.id}`" /></div>
         </li>
       </ol>
       <details v-if="run.log.length > 0" class="run-log ui-disclosure">
         <summary><ChevronRight class="ui-disclosure-icon" aria-hidden="true" />{{ t("workflows.log") }}</summary>
         <ol>
-          <li v-for="(entry, index) in run.log" :key="index"><time :datetime="entry.at">{{ new Date(entry.at).toLocaleTimeString(locale, { hour12: false }) }}</time>{{ entry.message }}</li>
+          <li v-for="(entry, index) in run.log" :key="index"><time :datetime="entry.at">{{ new Date(entry.at).toLocaleTimeString(locale, { hour12: false }) }}</time>{{ shown(entry.message) }}</li>
         </ol>
       </details>
     </div>

@@ -7,6 +7,7 @@ import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import RowActionMenu from "../../components/RowActionMenu.vue"
 import { readAck } from "../../rpc/read"
 import { readSavedJob, readScheduleJobs, readScheduleRun, type ScheduleJob, type ScheduleSpec } from "../../rpc/schedule"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
@@ -19,6 +20,7 @@ import { formatElapsedSeconds } from "../session/transcript/timeline-time"
 
 /** Scheduled tasks: prompts the Scheduler sends to a Session on their schedule (Scheduler A.3). */
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const route = useRoute()
 const connection = useConnectionStore()
 const toast = useToastStore()
@@ -195,7 +197,10 @@ async function runNow(job: ScheduleJob): Promise<void> {
     await act(job, async () => {
       const run = await connection.client.call("schedule.run_now", { job_id: job.id }, readScheduleRun)
       if (unmounted) return
-      if (run.state === "skipped" || run.state === "missed") toast.push({ tone: "info", title: t("schedules.skipped"), description: runDetail(run, t) })
+      if (run.state === "skipped" || run.state === "missed") {
+        const detail = runDetail(run, t)
+        toast.push({ tone: "info", title: t("schedules.skipped"), description: detail === undefined ? undefined : shown.value(detail) })
+      }
       else toast.push({ tone: "success", title: t("schedules.started"), description: job.name })
     })
   } finally {
@@ -283,7 +288,7 @@ onBeforeUnmount(() => {
             <span class="schedule-meta">
               <span>{{ describe(job.schedule) }}</span>
               <span :title="job.cwd">{{ workspaceName(job.cwd) }}</span>
-              <span v-if="job.scheduleError" class="schedule-problem">{{ job.scheduleError }}</span>
+              <span v-if="job.scheduleError" class="schedule-problem">{{ shown(job.scheduleError) }}</span>
               <span v-else-if="!job.enabled">{{ t("schedules.paused") }}</span>
               <span v-else-if="job.nextWindow">{{ t("schedules.next", { time: formatWhen(new Date(job.nextWindow), locale) }) }}</span>
             </span>

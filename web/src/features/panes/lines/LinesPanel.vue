@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue"
+import { computed, nextTick, onBeforeUnmount, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { Ban, Copy, GitBranch, ListTree, Plus, X } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import RowActionMenu from "../../../components/RowActionMenu.vue"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
+import { useSecretMask } from "../../../secret-mask"
 import { useChatStore } from "../../../stores/chat"
 import { useToastStore } from "../../../stores/toast"
 import { usePanesStore } from "../../../stores/panes"
@@ -15,6 +16,7 @@ import { lineName, lineStateTone, shortId } from "./line-state"
 
 const props = defineProps<{ sessionId: string }>()
 const { t } = useI18n()
+const shown = useSecretMask()
 const chat = useChatStore()
 const ui = useUiStore()
 const panes = usePanesStore()
@@ -22,6 +24,8 @@ const toast = useToastStore()
 const tablist = ref<HTMLElement>()
 const tabMenu = ref<InstanceType<typeof RowActionMenu>>()
 const menuTarget = ref<{ branchId: string }>()
+let unmounted = false
+onBeforeUnmount(() => { unmounted = true })
 
 const view = computed(() => chat.views[props.sessionId])
 const tabs = computed(() => panes.lineTabs[props.sessionId] ?? [])
@@ -33,7 +37,7 @@ function line(branchId: string) {
 }
 
 function title(branchId: string): string {
-  return lineName(t, line(branchId), branchId)
+  return shown.value(lineName(t, line(branchId), branchId))
 }
 
 function tone(branchId: string): "primary" | "warning" | "danger" | undefined {
@@ -75,9 +79,9 @@ function closeOtherTabs(branchId: string): void {
 async function copyBranchId(branchId: string): Promise<void> {
   try {
     await copyText(branchId)
-    toast.push({ tone: "success", title: t("lines.branchIdCopied"), description: shortId(branchId) })
+    if (!unmounted) toast.push({ tone: "success", title: t("lines.branchIdCopied"), description: shortId(branchId) })
   } catch {
-    toast.push({ tone: "danger", title: t("chat.copyFailed") })
+    if (!unmounted) toast.push({ tone: "danger", title: t("chat.copyFailed") })
   }
 }
 

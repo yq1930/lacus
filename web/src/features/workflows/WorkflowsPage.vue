@@ -8,6 +8,7 @@ import { RpcError } from "../../rpc/client"
 import { readPlugins } from "../../rpc/general-settings"
 import { readAck } from "../../rpc/read"
 import { readInstalledRuntime, readRuntimes, readWorkflowListing, readWorkflowRuns, readWorkflowSettings, runActive, withProjectEnabled, type RuntimeEntry, type WorkflowDefinition, type WorkflowListing, type WorkflowRun } from "../../rpc/workflow"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { useSessionsStore, workspaceName } from "../../stores/sessions"
 import { useToastStore } from "../../stores/toast"
@@ -22,6 +23,7 @@ type Phase = "loading" | "missing" | "off" | "failed" | "runtime" | "starting" |
 
 /** Workflows: definitions a workspace sees, their runs, and the Node runtime they need (Workflow A.3, RuntimeManager §5). */
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const route = useRoute()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
@@ -251,13 +253,13 @@ onBeforeUnmount(() => {
       <UiSelect v-if="phase === 'ready' && workspaceOptions.length > 0" v-model="cwd" :options="workspaceOptions" size="sm" class="workflows-workspace" :aria-label="t('workflows.workspace')" :disabled="busy !== undefined" />
     </header>
     <div class="workflows-body app-scroll-viewport">
-      <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ error }}</p>
+      <p v-if="error" class="ui-banner" data-tone="danger" role="alert">{{ shown(error) }}</p>
       <div v-if="phase === 'missing' || phase === 'off'" class="workflows-empty">
         <Workflow :size="28" aria-hidden="true" />
         <p>{{ phase === "missing" ? t("workflows.missing") : t("workflows.off") }}</p>
         <RouterLink class="ui-button" data-variant="secondary" data-size="sm" :to="{ name: 'settings-plugins' }">{{ t("workflows.pluginSettings") }}</RouterLink>
       </div>
-      <p v-else-if="phase === 'failed'" class="ui-banner" data-tone="danger" role="alert">{{ t("workflows.failed", { error: pluginError }) }}</p>
+      <p v-else-if="phase === 'failed'" class="ui-banner" data-tone="danger" role="alert">{{ t("workflows.failed", { error: shown(pluginError) }) }}</p>
       <p v-else-if="phase === 'starting'" class="workflows-waiting"><LoaderCircle class="is-spinning" :size="16" aria-hidden="true" />{{ t("workflows.starting") }}</p>
       <section v-else-if="phase === 'runtime' && runtime" class="ui-card workflows-runtime" aria-labelledby="workflows-runtime-title">
         <h2 id="workflows-runtime-title">{{ t("workflows.runtime.title", { version: runtime.version ?? "" }) }}</h2>

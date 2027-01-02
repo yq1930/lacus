@@ -11,9 +11,12 @@ type Rule = { pattern: RegExp; group: number; assignment?: true }
 const RULES: readonly Rule[] = [
   { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----([\s\S]*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/dg, group: 1 },
   { pattern: /\bsk-[A-Za-z0-9_-]{16,}/dg, group: 0 },
+  { pattern: /\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}/dg, group: 0 },
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{20,}/dg, group: 0 },
   { pattern: /\bgithub_pat_[A-Za-z0-9_]{20,}/dg, group: 0 },
   { pattern: /\bglpat-[A-Za-z0-9_-]{20,}/dg, group: 0 },
+  { pattern: /\b(?:hf|npm|gsk)_[A-Za-z0-9]{20,}/dg, group: 0 },
+  { pattern: /\b(?:pypi|pplx|tvly)-[A-Za-z0-9_-]{20,}/dg, group: 0 },
   { pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/dg, group: 0 },
   { pattern: /\bxox[abposr]-[A-Za-z0-9-]{10,}/dg, group: 0 },
   { pattern: /\bAIza[A-Za-z0-9_-]{35}/dg, group: 0 },
@@ -23,8 +26,8 @@ const RULES: readonly Rule[] = [
   { pattern: /\b[A-Za-z0-9_.-]*?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)[A-Za-z0-9_-]*["']?\s*(?::=|[:=])\s*(["'`]?)([^\s"'`,;&<>(){}[\]]+)/dgi, group: 2, assignment: true },
 ]
 
-/** Fast pre-check covering all secret patterns so normal prose/code skips running all 12 rules. */
-const LIKELY_SECRET = /-----BEGIN |sk-|gh[pousr]_|github_pat_|glpat-|AKIA|ASIA|xox[abposr]-|AIza|eyJ|bearer\s|:\/\/[^\s:/@]+:|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?/i
+/** Fast pre-check covering all secret patterns so normal prose/code skips running all rules. */
+const LIKELY_SECRET = /-----BEGIN |sk-|[sr]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|(?:hf|npm|gsk)_|(?:pypi|pplx|tvly)-|AKIA|ASIA|xox[abposr]-|AIza|eyJ|bearer\s|:\/\/[^\s:/@]+:|password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?/i
 
 /**
  * `text` with each secret masked: keys and tokens of known formats, values
