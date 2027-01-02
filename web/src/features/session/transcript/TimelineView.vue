@@ -2,7 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, shallowRef, watch, type ComponentPublicInstance } from "vue"
 import { useI18n } from "vue-i18n"
 import { useVirtualizer } from "@tanstack/vue-virtual"
-import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, MessageSquarePlus, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
+import { ArrowDown, Ban, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleCheck, CircleX, Copy, FileDiff, GitBranch, GitFork, LoaderCircle, MessageSquarePlus, Minimize2, Pin, Play, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, Square, TextQuote, Volume2, Wrench } from "lucide-vue-next"
 import type { TimelineRow, TranscriptRows } from "../../../projection"
 import { MAIN_BRANCH, type CriticProgress, type ModelId, type ModelRetry, type RetryCause, type SessionChapter, type SessionPrompt, type UsageTotals } from "../../../rpc/protocol"
 import { copyText } from "../../../clipboard"
@@ -34,6 +34,7 @@ import { usePreferencesStore } from "../../../stores/preferences"
 import { useToastStore } from "../../../stores/toast"
 import { RAIL_MIN_MARKERS, railMarkers, timelineMarkers, type RailMarker, type TimelineMarker } from "../../../timeline-markers"
 import { useComposerDrafts } from "../composer/composer-drafts"
+import { withKeys } from "../../../app/shortcuts"
 import { readAloudSupported, speak, speakableText, stopSpeaking } from "./read-aloud"
 import { formatElapsedSeconds, formatTimelineTimestamp, formatTurnTime, TIMELINE_NOW } from "./timeline-time"
 import { COMMAND_PLACE } from "./live-output"
@@ -363,16 +364,18 @@ const settledRows = computed(() => props.transcript?.settled ?? emptyRows)
 const settled = computed(() => groupRows(settledRows.value, view.value))
 const activeRows = computed(() => props.transcript?.active ?? props.rows ?? emptyRows)
 const active = computed(() => groupRows(activeRows.value, view.value))
-function countFilterStats(list: typeof settled.value): { edits: number; errors: number; audits: number } {
+function countFilterStats(list: typeof settled.value): { edits: number; errors: number; audits: number; workGroups: number } {
   let edits = 0
   let errors = 0
   let audits = 0
+  let workGroups = 0
   for (const entry of list) {
+    if (entry.kind === "work") workGroups++
     if (matchesContentFilter(entry, "edits")) edits++
     if (matchesContentFilter(entry, "errors")) errors++
     if (matchesContentFilter(entry, "audits")) audits++
   }
-  return { edits, errors, audits }
+  return { edits, errors, audits, workGroups }
 }
 const settledFilterStats = computed(() => countFilterStats(settled.value))
 const activeFilterStats = computed(() => countFilterStats(active.value))
@@ -381,10 +384,42 @@ const filterStats = computed(() => ({
   edits: settledFilterStats.value.edits + activeFilterStats.value.edits,
   errors: settledFilterStats.value.errors + activeFilterStats.value.errors,
   audits: settledFilterStats.value.audits + activeFilterStats.value.audits,
+  workGroups: settledFilterStats.value.workGroups + activeFilterStats.value.workGroups,
 }))
-const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0))))
+const showContentFilterBar = computed(() => props.variant !== "panel" && (contentFilter.value !== "all" || filterStats.value.audits > 0 || (filterStats.value.total >= 4 && (filterStats.value.edits > 0 || filterStats.value.errors > 0 || filterStats.value.workGroups >= 2))))
 const visibleSettled = computed(() => contentFilter.value === "all" ? settled.value : settled.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
 const visibleActive = computed(() => contentFilter.value === "all" ? active.value : active.value.filter((entry) => matchesContentFilter(entry, contentFilter.value)))
+const visibleWorkGroups = computed(() => {
+  const result: Array<{ entry: Extract<DisplayRow, { kind: "work" }>; index: number }> = []
+  const settledLen = visibleSettled.value.length
+  for (let i = 0; i < settledLen; i++) {
+    const entry = visibleSettled.value[i]!
+    if (entry.kind === "work") result.push({ entry, index: i })
+  }
+  for (let i = 0; i < visibleActive.value.length; i++) {
+    const entry = visibleActive.value[i]!
+    if (entry.kind === "work") result.push({ entry, index: settledLen + i })
+  }
+  return result
+})
+const hasWorkGroups = computed(() => visibleWorkGroups.value.length > 0)
+const allWorkExpanded = computed(() => hasWorkGroups.value && visibleWorkGroups.value.every(({ entry, index }) => {
+  const current = expandedGroups.value[entry.key]
+  return current !== undefined ? current : isWorkGroupLive(entry, index)
+}))
+
+function toggleAllWork(): boolean {
+  const groups = visibleWorkGroups.value
+  if (groups.length === 0) return false
+  const expand = !allWorkExpanded.value
+  const nextGroups = { ...expandedGroups.value }
+  for (const { entry } of groups) {
+    nextGroups[entry.key] = expand
+    find.release(entry.key)
+  }
+  expandedGroups.value = nextGroups
+  return true
+}
 
 function clipErrorTail(raw: string, maxLines = 12, maxChars = 700): string {
   const clean = stripAnsi(shown(raw)).replace(/\r\n?/g, "\n").trim()
@@ -1114,7 +1149,7 @@ function jumpAdjacentTurn(direction: -1 | 1): boolean {
   void jumpToMarker(next)
   return true
 }
-defineExpose({ jumpToMessage, jumpToRowKey, jumpToLatest, jumpAdjacentTurn, jumpToNextError, openFind, dismissFind })
+defineExpose({ jumpToMessage, jumpToRowKey, jumpToLatest, jumpAdjacentTurn, jumpToNextError, toggleAllWork, openFind, dismissFind })
 
 /** Jumps to a rail marker's message, loading the history back to it first when it is not loaded. */
 async function jumpToMarker(marker: RailMarker): Promise<void> {
@@ -1837,6 +1872,9 @@ onBeforeUnmount(() => {
         <button v-if="filterStats.audits > 0 || contentFilter === 'audits'" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="contentFilter === 'audits'" @click="contentFilter = 'audits'">{{ t("timeline.filterAudits") }}<span class="ui-badge" data-size="sm" data-tone="primary" data-mono>{{ filterStats.audits }}</span></button>
         <button v-if="contentFilter === 'errors' && filterStats.errors > 0" type="button" class="ui-button timeline-filter-diagnose" data-variant="secondary" data-size="xs" @click="sendVisibleErrorsToAgent">
           <Wrench :size="12" aria-hidden="true" />{{ t("timeline.sendErrorsToAgent") }}
+        </button>
+        <button v-if="hasWorkGroups" type="button" class="ui-chip timeline-filter-pill" :aria-pressed="allWorkExpanded" v-tooltip="withKeys(t(allWorkExpanded ? 'timeline.collapseAllWork' : 'timeline.expandAllWork'), 'toggleAllWork')" @click="toggleAllWork">
+          <ChevronsUpDown :size="12" aria-hidden="true" />{{ t(allWorkExpanded ? "timeline.collapseAllWork" : "timeline.expandAllWork") }}
         </button>
         <button v-if="contentFilter !== 'all'" type="button" class="ui-button timeline-filter-reset" data-variant="ghost" data-size="xs" @click="contentFilter = 'all'">{{ t("timeline.filterReset") }}</button>
       </div>

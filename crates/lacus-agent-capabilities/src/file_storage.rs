@@ -1474,19 +1474,25 @@ mod native {
         if unsafe { libc::kill(pid, 0) } != 0 {
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
-                Some(libc::ESRCH | libc::EPERM) => Ok(false),
+                Some(libc::ESRCH) => Ok(false),
+                Some(libc::EPERM) => Ok(true),
                 _ => Err(error),
             };
         }
         match process_started_at(pid) {
             Ok(started) => Ok(started <= created_at),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(true),
             Err(error)
-                if error.raw_os_error() == Some(libc::ESRCH)
+                if error.raw_os_error() == Some(libc::EPERM)
                     || matches!(
                         error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
                     ) =>
+            {
+                Ok(true)
+            }
+            Err(error)
+                if error.raw_os_error() == Some(libc::ESRCH)
+                    || error.kind() == io::ErrorKind::NotFound =>
             {
                 Ok(false)
             }

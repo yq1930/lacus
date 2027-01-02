@@ -13,6 +13,14 @@ export type ComposerDraft = {
   sending: boolean
   error: string
 }
+export type StashedDraft = {
+  text: string
+  mentions: FileMention[]
+  images: Array<{ id: number; url: string; block: ImageBlock }>
+  pastes: Array<{ id: number; text: string }>
+  files: Array<DraftFile & { id: number }>
+  at: number
+}
 type StoredDraft = {
   text: string
   mentions: FileMention[]
@@ -29,6 +37,7 @@ type Store = {
   deleted: Set<string>
   hydrating: Set<string>
   present: Record<string, boolean>
+  stashed: Record<string, StashedDraft | undefined>
   timer?: ReturnType<typeof setTimeout>
   scope: ReturnType<typeof effectScope>
 }
@@ -409,6 +418,7 @@ function createStore(app: App): Store {
     deleted: new Set(),
     hydrating: new Set(),
     present,
+    stashed: reactive<Record<string, StashedDraft | undefined>>({}),
     scope: effectScope(true),
   }
   const flushPending = (): void => {
@@ -460,8 +470,25 @@ export function useComposerDrafts() {
     store = createStore(app)
     applications.set(app, store)
   }
-  const { drafts, kept, persisted, present } = store
+  const { drafts, kept, persisted, present, stashed } = store
   return {
+    stashOf(key: string): StashedDraft | undefined {
+      return stashed[key]
+    },
+    setStash(key: string, value: StashedDraft | undefined): void {
+      if (value === undefined) {
+        delete stashed[key]
+        return
+      }
+      stashed[key] = {
+        text: value.text,
+        mentions: value.mentions.map((mention) => ({ ...mention })),
+        images: value.images.map((image) => ({ ...image })),
+        pastes: value.pastes.map((paste) => ({ ...paste })),
+        files: value.files.map((file) => ({ ...file })),
+        at: value.at,
+      }
+    },
     get(key: string): ComposerDraft {
       let draft = drafts.get(key)
       if (!draft) {
@@ -518,6 +545,10 @@ export function useComposerDrafts() {
         delete present[key]
         store!.deleted.add(key)
         removed = true
+      }
+      for (const key of Object.keys(stashed)) {
+        if (!key.startsWith(prefix)) continue
+        delete stashed[key]
       }
       if (removed) writeStored(store!)
     },

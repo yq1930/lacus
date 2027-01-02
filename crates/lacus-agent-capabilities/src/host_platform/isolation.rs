@@ -10,14 +10,10 @@ pub(super) const BWRAP_UNAVAILABLE: &str = "bubblewrap (bwrap) is not installed 
 /// `PATH`. The availability report and preparation share this resolution.
 #[cfg(not(target_os = "macos"))]
 pub(super) fn bubblewrap(env: &[(OsString, OsString)]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     super::path_entries(env)
         .into_iter()
         .map(|path| path.join("bwrap"))
-        .find(|path| {
-            std::fs::metadata(path)
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|path| super::unix::executable(path))
 }
 
 /// Resolves the system roots once at the sandbox boundary, each with its

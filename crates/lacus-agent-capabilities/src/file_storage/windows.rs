@@ -1009,7 +1009,7 @@ pub(super) fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool>
         let error = io::Error::last_os_error();
         return match error.raw_os_error().map(|error| error as u32) {
             Some(ERROR_INVALID_PARAMETER) => Ok(false),
-            Some(ERROR_ACCESS_DENIED) => Ok(false),
+            Some(ERROR_ACCESS_DENIED) => Ok(true),
             _ => Err(error),
         };
     }

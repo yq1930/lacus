@@ -709,7 +709,8 @@ impl Permission {
             });
             let decision = match decide(&policy, name, risk) {
                 Decision::Ask { .. }
-                    if !has_explicit_cwd
+                    if name == "exec"
+                        && !has_explicit_cwd
                         && !command.contains(COMMAND_SEPARATORS)
                         && rules.iter().any(|rule| {
                             rule.decision == CommandRuleDecision::Allow && matches(rule, command)
@@ -848,7 +849,7 @@ impl Permission {
         let Some(serde_json::Value::String(command)) = call.input.get("command") else {
             return Ok(Vec::new());
         };
-        if Risk::of(risk) != Risk::Execute {
+        if call.name != "exec" || Risk::of(risk) != Risk::Execute {
             return Ok(Vec::new());
         }
         let allows: Vec<CommandRule> = match self.rules.0.rules(cancel.clone()).await {

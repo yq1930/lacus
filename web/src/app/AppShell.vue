@@ -306,6 +306,13 @@ const commands: Record<ShortcutCommand, (dry?: boolean) => boolean> = {
     return true
   },
   cycleTranscriptMode: cycleTranscript,
+  toggleAllWork: (dry) => {
+    if (route.name !== "chat-session") return false
+    if (dry) return true
+    if (document.querySelector("dialog[open]") !== null) return false
+    ui.requestWorkToggle(activePane.value)
+    return true
+  },
   toggleDiff: (dry) => togglePane("changes", dry),
   toggleFiles: (dry) => togglePane("files", dry),
   togglePreview: (dry) => togglePane("preview", dry),

@@ -1363,6 +1363,8 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
     let mut cmd = git_workspace::git(root);
     cmd.args([
         "diff",
+        "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
         &format!("{base}...{branch}"),
         "--",
@@ -1427,19 +1429,19 @@ async fn git_branch_diff(root: &Path, base: &str, branch: &str) -> String {
             let remaining = MAX_CANDIDATE_DIFF_CHARS
                 .saturating_sub(out.chars().count())
                 .saturating_sub(reserve_footer);
-            let per_section_cap = if sections.is_empty() {
-                remaining
-            } else {
-                (remaining / sections.len()).max(1_600)
-            };
+            let section_lens: Vec<usize> = sections
+                .iter()
+                .map(|(_, _, body)| body.trim().chars().count())
+                .collect();
+            let allocs = super::allocate_diff_budgets(&section_lens, remaining, 1_600);
             let mut used = 0usize;
             let mut omitted_files = Vec::new();
-            for (_, path, body) in sections {
-                if used >= remaining {
+            for ((_, path, body), target_alloc) in sections.into_iter().zip(allocs) {
+                if used >= remaining || target_alloc == 0 {
                     omitted_files.push(path);
                     continue;
                 }
-                let budget = (remaining - used).min(per_section_cap);
+                let budget = (remaining - used).min(target_alloc);
                 let chunk = clip_chars(body.trim(), budget);
                 used += chunk.chars().count() + 2;
                 out.push_str(&chunk);

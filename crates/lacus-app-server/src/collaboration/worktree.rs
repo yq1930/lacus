@@ -108,8 +108,10 @@ impl MemberWorktrees {
                 .await
                 .map_err(|error| error.to_string())?;
         }
+        let safety = crate::git_workspace::worktree_checkout_safety_args(&root).await;
         let mut command = git(&root);
         command
+            .args(&safety)
             .args(["worktree", "add", "-b", &branch, "--"])
             .arg(&path)
             .arg(&base);
@@ -203,6 +205,15 @@ impl MemberWorktrees {
         Some((branch, detached, root))
     }
 
+    /// Whether `member` lives in a managed worktree whose directory has been
+    /// removed and would need `git worktree add` to recreate.
+    pub async fn needs_restore(&self, member: &Path, leader: &Path) -> bool {
+        let Some(root) = self.root_of(member, leader).await else {
+            return false;
+        };
+        !tokio::fs::try_exists(&root).await.unwrap_or(false)
+    }
+
     /// Makes the member worktree `member` worked in again when it was
     /// removed: on its old branch when Git kept it, else on that branch made
     /// anew from the HEAD of the worktree `leader` is in. `None` when the
@@ -238,8 +249,9 @@ impl MemberWorktrees {
         exists.args(["rev-parse", "--verify", "--quiet"]);
         exists.arg(format!("refs/heads/{branch}"));
         let kept = run(exists, GIT_TIMEOUT).await.is_ok();
+        let safety = crate::git_workspace::worktree_checkout_safety_args(&leader_root).await;
         let mut command = git(&leader_root);
-        command.args(["worktree", "add"]);
+        command.args(&safety).args(["worktree", "add"]);
         if kept {
             command.arg("--").arg(&root).arg(&branch);
         } else {

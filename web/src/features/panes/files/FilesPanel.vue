@@ -282,9 +282,10 @@ function refreshAfterRun(): void {
 function recoverAfterReconnect(): void {
   if (files.bySession[props.sessionId] === undefined) {
     void files.restore(props.sessionId)
+    return
   }
-  if (current.value?.error !== undefined) {
-    void files.reload(props.sessionId, current.value.path)
+  for (const file of files.bySession[props.sessionId] ?? []) {
+    if (file.error !== undefined) void files.reload(props.sessionId, file.path)
   }
 }
 watch(() => connection.phase, (phase, before) => {

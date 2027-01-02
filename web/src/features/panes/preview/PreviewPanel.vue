@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { Check, Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, Search, ShieldCheck, Smartphone, Sparkles, Square, Tablet, Wrench } from "lucide-vue-next"
+import { Camera, Check, Copy, ExternalLink, Globe, LayoutList, LoaderCircle, Monitor, Play, RefreshCw, RotateCw, ScrollText, Search, ShieldCheck, Smartphone, Sparkles, Square, Tablet, Wrench } from "lucide-vue-next"
 import { copyText } from "../../../clipboard"
 import { MAIN_BRANCH } from "../../../rpc/protocol"
 import { useChatStore } from "../../../stores/chat"
@@ -48,6 +48,7 @@ const configs = computed(() => previews.configs[props.sessionId])
 const cwd = computed(() => sessions.byId.get(props.sessionId)?.cwd)
 const startable = computed(() => connection.supports("terminal.open") && cwd.value !== undefined)
 const browserAvailable = computed(() => connection.supports("browser.view"))
+const browserView = ref<InstanceType<typeof BrowserView>>()
 /** The address of the page the model's browser shows, while it shows one. */
 const browserUrl = ref<string>()
 /** The model's browser's newest frame size and whether it is live. */
@@ -349,6 +350,25 @@ function openBrowserExternal(): void {
   window.open(url, "_blank", "noopener,noreferrer")
 }
 
+function attachBrowserScreenshot(): void {
+  const frame = browserView.value?.captureFrame()
+  if (frame === undefined) {
+    toast.push({ tone: "danger", title: t("preview.screenshotFailed") })
+    return
+  }
+  try {
+    const raw = atob(frame.data.trim())
+    if (raw.length === 0) throw new Error("empty frame")
+    const bytes = new Uint8Array(raw.length)
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+    const file = new File([bytes], `browser-${Date.now()}.jpg`, { type: frame.mediaType })
+    ui.requestComposerImage(props.sessionId, file)
+    toast.push({ tone: "success", title: t("preview.screenshotAttached") })
+  } catch {
+    toast.push({ tone: "danger", title: t("preview.screenshotFailed") })
+  }
+}
+
 function syncStageSize(): void {
   const element = surface.value
   if (element !== undefined && deviceMode.value !== "full") {
@@ -491,6 +511,7 @@ watch(() => shown.value?.logs, async () => {
         <span class="preview-artifact preview-browser"><Globe aria-hidden="true" />{{ t("preview.browser") }}</span>
         <span v-if="browserUrl" class="preview-browser-url" :title="browserUrl">{{ browserUrl }}</span>
         <span class="ui-badge preview-browser-badge" data-tone="primary" data-mono>{{ browserHudText }}</span>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserHud.live" :aria-label="t('preview.attachScreenshot')" v-tooltip="t('preview.attachScreenshot')" @click="attachBrowserScreenshot"><Camera aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!browserUrl" :aria-label="t('preview.copyAddress')" v-tooltip="t('preview.copyAddress')" @click="copyBrowserUrl"><Copy aria-hidden="true" /></button>
         <button type="button" class="ui-icon-button" data-variant="ghost" data-size="sm" :disabled="!isSafeHttpUrl(browserUrl)" :aria-label="t('preview.openExternal')" v-tooltip="t('preview.openExternal')" @click="openBrowserExternal"><ExternalLink aria-hidden="true" /></button>
       </template>
@@ -517,7 +538,7 @@ watch(() => shown.value?.logs, async () => {
       </template>
     </form>
     <div class="preview-body">
-      <BrowserView v-if="preview.browser" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" @hud="browserHud = $event" />
+      <BrowserView v-if="preview.browser" ref="browserView" :key="sessionId" :session-id="sessionId" @page="browserUrl = $event" @hud="browserHud = $event" />
       <div v-else-if="preview.artifact || preview.url" ref="surface" class="preview-surface" :data-device="deviceMode === 'full' ? undefined : deviceMode">
         <div class="preview-device" :style="deviceStyle">
           <iframe v-if="preview.artifact" ref="artifactFrame" :key="`artifact#${preview.reload}`" class="preview-frame" :src="ARTIFACT_PAGE" :title="t(`preview.${preview.artifact.kind}`)" sandbox="allow-scripts" @load="requestArtifactHandshake" />

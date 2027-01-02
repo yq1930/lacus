@@ -1540,6 +1540,7 @@ impl TimelineTree {
                 },
             );
         }
+        self.end_notify.notify_waiters();
         if let Err(error) = recorded {
             errors.push(AgentError::Storage(format!(
                 "ending line {id}: its result could not be recorded: {error}"

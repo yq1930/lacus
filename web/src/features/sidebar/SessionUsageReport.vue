@@ -82,6 +82,7 @@ function message(cause: unknown): string {
 }
 
 async function load(): Promise<void> {
+  if (connection.phase !== "connected") return
   const reading = ++reportReading
   loading.value = true
   const sessionId = props.sessionId
@@ -117,6 +118,7 @@ let memberReading = 0
 
 /** Reads each member Session's report; one that cannot be read keeps its row without figures. */
 async function loadMembers(): Promise<void> {
+  if (connection.phase !== "connected") return
   const reading = ++memberReading
   const targets = memberSessions.value
   const settled = await Promise.allSettled(targets.map((target) => chat.usageReport(target.sessionId)))
@@ -132,6 +134,13 @@ watch(() => props.sessionId, () => {
 }, { immediate: true })
 // A member that joins or finishes has calls to add.
 watch(() => (view.value?.members ?? []).map((member) => `${member.sessionId ?? ""}:${member.finish?.at ?? ""}`).join(), (now, before) => { if (now !== before) void loadMembers() })
+watch(() => connection.phase, (phase, before) => {
+  if (phase !== "connected" || before === "connected") return
+  if (report.value === undefined || error.value !== "") void load()
+  if (memberSessions.value.length > 0 && (members.value.length !== memberSessions.value.length || members.value.some((member) => member.report === undefined))) {
+    void loadMembers()
+  }
+})
 
 /** The Session's figures with its members' added. */
 const totals = computed<UsageTotals | undefined>(() => report.value === undefined ? undefined : members.value.reduce<UsageTotals>((sum, member) => member.report === undefined ? sum : addUsage(sum, member.report), report.value))

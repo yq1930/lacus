@@ -38,6 +38,7 @@ let seq = 0
 let instance: string | undefined
 /** The page's viewport in CSS pixels, from the newest frame. */
 let viewport = { width: 1280, height: 800 }
+let latestFrame: { data: string; width: number; height: number } | undefined
 let sends = Promise.resolve()
 let failing = false
 let wheel = { x: 0, y: 0, deltaX: 0, deltaY: 0 }
@@ -108,9 +109,12 @@ async function pump(): Promise<void> {
       const next = await connection.client.call("browser.view", { sessionId: props.sessionId, after: seq, waitMs: 20_000 }, readBrowserView, 30_000)
       if (stopped()) return
       seq = next.seq
-      if (!next.open) src.value = undefined
-      else if (next.frame !== undefined) {
-        src.value = `data:image/jpeg;base64,${next.frame.data}`
+      if (!next.open) {
+        src.value = undefined
+        latestFrame = undefined
+      } else if (next.frame !== undefined && next.frame.data.trim() !== "") {
+        latestFrame = { data: next.frame.data.trim(), width: next.frame.width, height: next.frame.height }
+        src.value = `data:image/jpeg;base64,${latestFrame.data}`
         viewport = { width: next.frame.width, height: next.frame.height }
         frameSize.value = { width: next.frame.width, height: next.frame.height }
       }
@@ -199,6 +203,11 @@ function typed(event: Event): void {
 function isLive(): boolean {
   return !paused && !disposed && view.value?.open === true && src.value !== undefined
 }
+function captureFrame(): { data: string; mediaType: "image/jpeg"; width: number; height: number } | undefined {
+  if (!isLive() || latestFrame === undefined || latestFrame.data.trim() === "") return undefined
+  return { ...latestFrame, mediaType: "image/jpeg" }
+}
+defineExpose({ captureFrame })
 function emitHud(): void {
   emit("hud", { width: frameSize.value.width, height: frameSize.value.height, live: isLive() })
 }
@@ -226,6 +235,7 @@ onActivated(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  latestFrame = undefined
   ++pumpGeneration
   stopConnected?.()
   stopConnected = undefined

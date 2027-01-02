@@ -715,9 +715,79 @@ impl HistoryRenderer {
         if resume_unread(&context) {
             return self.replayed(timeline, through).await;
         }
-        match (self.render)(&context) {
+        match self.render_with_timeline(timeline, through, &context).await {
             Ok(history) => Ok((context, history)),
             Err(_) if context.checkpoint.is_some() => self.replayed(timeline, through).await,
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn render_with_timeline(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        context: &ContextHistory,
+    ) -> lacus_agent_runtime::Result<Vec<HistoryEntry>> {
+        match (self.render)(context) {
+            Ok(history) => Ok(history),
+            Err(error)
+                if error == COMPACTION_CUT_OUTSIDE
+                    && std::ptr::fn_addr_eq(
+                        self.render,
+                        project_context_history as fn(&ContextHistory) -> Result<Vec<HistoryEntry>, String>,
+                    ) =>
+            {
+                let Some(ContextCompactionData {
+                    outcome: ContextCompactionResult::Completed { retain_from, .. },
+                    ..
+                }) = context_compaction(context)
+                else {
+                    return Err(AgentError::fault("History", error));
+                };
+                let through = timeline.bound(through)?;
+                let segments = timeline.segments(through)?;
+                let include_tail = through > timeline.sequence();
+                let Some(cut) = timeline
+                    .query(chain_by_id_tail(retain_from, include_tail))
+                    .await?
+                    .positions
+                    .into_iter()
+                    .next()
+                else {
+                    return Err(AgentError::fault("History", error));
+                };
+                let Some(boundary) = segments
+                    .iter()
+                    .position(|(branch, end)| *branch == cut.branch_id && cut.sequence <= *end)
+                else {
+                    return Err(AgentError::fault("History", error));
+                };
+                let rank = |branch: &str| segments.iter().position(|(name, _)| name == branch);
+                if let Some(checkpoint) = &context.checkpoint {
+                    let Some(resume_boundary) = segments.iter().position(|(branch, end)| {
+                        *branch == checkpoint.resume.branch_id
+                            && checkpoint.resume.sequence <= *end
+                    }) else {
+                        return Err(AgentError::fault("History", error));
+                    };
+                    if (boundary, cut.sequence) < (resume_boundary, checkpoint.resume.sequence) {
+                        return Err(AgentError::fault("History", error));
+                    }
+                }
+                let cut_at = (Some(boundary), cut.sequence);
+                let mut history =
+                    replay(&context.events, initial_state(context), &context.positions)
+                        .map_err(|err| AgentError::fault("History", err))?
+                        .history;
+                let kept = history
+                    .iter()
+                    .position(|entry| {
+                        (rank(&entry.position.branch_id), entry.position.sequence) >= cut_at
+                    })
+                    .unwrap_or(history.len());
+                history.drain(..kept);
+                Ok(history)
+            }
             Err(error) => Err(AgentError::fault("History", error)),
         }
     }
@@ -749,8 +819,7 @@ impl HistoryRenderer {
         through: u64,
     ) -> lacus_agent_runtime::Result<(ContextHistory, Vec<HistoryEntry>)> {
         let context = self.replay_context(timeline, through).await?;
-        let history =
-            (self.render)(&context).map_err(|error| AgentError::fault("History", error))?;
+        let history = self.render_with_timeline(timeline, through, &context).await?;
         Ok((context, history))
     }
 
@@ -1561,6 +1630,8 @@ pub(crate) fn context_compaction(context: &ContextHistory) -> Option<&ContextCom
         })
 }
 
+const COMPACTION_CUT_OUTSIDE: &str = "Compaction cut is outside the fixed context history.";
+
 /// Position of the first entry a cut keeps: the first entry placed by
 /// `retain_from` or a later event of the fixed context. A cut before the
 /// replayed suffix keeps every entry when the resumed state records it.
@@ -1577,7 +1648,7 @@ pub(crate) fn retained_entry(
         return if initial_state(context).is_some_and(|state| state.retain_from == retain_from) {
             Ok(0)
         } else {
-            Err("Compaction cut is outside the fixed context history.".into())
+            Err(COMPACTION_CUT_OUTSIDE.into())
         };
     };
     let order: HashMap<&str, usize> = context

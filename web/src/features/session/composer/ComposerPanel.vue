@@ -2,7 +2,7 @@
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Maximize2, Paperclip, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
+import { Archive, ArrowUp, Check, Copy, CornerDownLeft, CornerDownRight, Eraser, FileSearch, FileText, Folder, Gauge, History, Keyboard, LoaderCircle, Maximize2, Paperclip, Pin, Plus, Search, Sparkles, Square, SquareSlash, SquareTerminal, X } from "lucide-vue-next"
 import type { ContextUsage, DraftAttachments, FileCandidate, ModelId, PermissionPreset, PermissionPolicy, UsageReport } from "../../../rpc/protocol"
 import type { ShellMode } from "../../../rpc/shell"
 import { linkMentions, unlinkMentions, type FileMention } from "../../../mentions"
@@ -23,7 +23,7 @@ import { useSessionsStore, workspaceName } from "../../../stores/sessions"
 import { useTerminalsStore } from "../../../stores/terminals"
 import { useToastStore } from "../../../stores/toast"
 import { useUiStore } from "../../../stores/ui"
-import { globalPromptHistory, recordPromptHistory } from "./prompt-history"
+import { globalPromptHistory, normalizePlainPromptKey, normalizePromptKey, recordPromptHistory, togglePinnedPrompt } from "./prompt-history"
 import { fuzzyMatch } from "../../../fuzzy-match"
 import SessionUsageReport from "../../sidebar/SessionUsageReport.vue"
 import { clampPopoverX } from "../../../components/popover-clamp"
@@ -38,7 +38,7 @@ import { carriesFiles } from "./file-drop"
 import { ARGUMENT_COMMANDS, COMMAND_ARGUMENTS, COMMAND_SKILLS, SETTINGS_COMMANDS, commandWords, fencedBlock, highlightParts, parseCommandArgument, promptCommand, readRecentCommands, rememberRecentCommand, skillMessage, useCommandMenu, type CommandArgOption, type CommandEntry, type MenuEntry } from "./composer-commands"
 import { builtInStyles } from "../../settings/output-styles"
 import { useSettingsText } from "../../../i18n/settings-general"
-import { createComposerDraft, useComposerDrafts, type ComposerDraft } from "./composer-drafts"
+import { createComposerDraft, useComposerDrafts, type ComposerDraft, type StashedDraft } from "./composer-drafts"
 import { useHistoryRecall } from "./composer-history"
 import { estimateMentionTokens, mentionSpans, parseMentionQuery, stripMentionsFromText, useMentionPicker } from "./composer-mentions"
 import { quoteInto } from "./quote"
@@ -902,6 +902,7 @@ const mentionMenuId = useId()
 const historyMenuId = useId()
 const historySearchOpen = ref(false)
 const historyScope = ref<"session" | "all">("session")
+const historyPinnedOnly = ref(false)
 const historySearchQuery = ref("")
 const historySearchIndex = ref(0)
 const historySearchInput = ref<HTMLInputElement>()
@@ -909,7 +910,20 @@ const historySearchPopover = ref<HTMLElement>()
 const historyComposing = ref(false)
 let savedHistoryDraft: { text: string; mentions: FileMention[]; start: number; end: number } | undefined
 
-type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number; workspace?: string }
+type HistoryEntry = { key: string; raw: string; text: string; mentions: FileMention[]; lines: number; order: number; workspace?: string; pinned?: boolean }
+const pinnedPromptSet = computed(() => {
+  const keys = new Set<string>()
+  for (const item of globalPromptHistory.value) {
+    if (item.pinned !== true) continue
+    const exact = normalizePromptKey(item.text)
+    if (exact !== "") keys.add(exact)
+    const plain = normalizePlainPromptKey(item.text)
+    if (plain !== "") keys.add(plain)
+  }
+  return keys
+})
+const hasPinnedPrompts = computed(() => pinnedPromptSet.value.size > 0)
+watch(hasPinnedPrompts, (has) => { if (!has) historyPinnedOnly.value = false })
 const sessionHistoryEntries = computed<HistoryEntry[]>(() => {
   const rawList = props.history ?? []
   const seen = new Set<string>()
@@ -932,14 +946,19 @@ const sessionHistoryEntries = computed<HistoryEntry[]>(() => {
   return entries
 })
 const globalHistoryEntries = computed<HistoryEntry[]>(() => {
-  const seen = new Set<string>()
+  const seen = new Map<string, number>()
   const entries: HistoryEntry[] = []
   for (let index = 0; index < globalPromptHistory.value.length; index++) {
     const item = globalPromptHistory.value[index]!
     const unlinked = unlinkMentions(item.text)
     const normalized = unlinked.text.trim()
-    if (normalized === "" || seen.has(normalized)) continue
-    seen.add(normalized)
+    if (normalized === "") continue
+    const existingIndex = seen.get(normalized)
+    if (existingIndex !== undefined) {
+      if (item.pinned === true) entries[existingIndex]!.pinned = true
+      continue
+    }
+    seen.set(normalized, entries.length)
     entries.push({
       key: `g:${index}:${item.at}:${normalized.slice(0, 32)}`,
       raw: item.text,
@@ -948,6 +967,7 @@ const globalHistoryEntries = computed<HistoryEntry[]>(() => {
       lines: lineCount(unlinked.text),
       order: entries.length + 1,
       ...(item.workspace ? { workspace: item.workspace } : {}),
+      ...(item.pinned === true ? { pinned: true } : {}),
     })
   }
   return entries
@@ -963,13 +983,34 @@ const historyHighlightPattern = computed<RegExp | null>(() => {
 })
 const filteredHistory = computed(() => {
   const terms = historyTerms.value
-  if (terms.length === 0) return dedupedHistory.value
-  return dedupedHistory.value.filter((entry) => {
-    const lower = `${entry.text} ${entry.workspace ?? ""}`.toLocaleLowerCase()
-    return terms.every((term) => lower.includes(term))
-  })
+  const pinned = pinnedPromptSet.value
+  const base = dedupedHistory.value.map((entry) => ({
+    ...entry,
+    pinned: entry.pinned === true
+      || pinned.has(normalizePromptKey(entry.raw))
+      || pinned.has(normalizePlainPromptKey(entry.text)),
+  }))
+  const scoped = historyPinnedOnly.value ? base.filter((entry) => entry.pinned) : base
+  const matched = terms.length === 0
+    ? scoped
+    : scoped.filter((entry) => {
+        const lower = `${entry.text} ${entry.workspace ?? ""}`.toLocaleLowerCase()
+        return terms.every((term) => lower.includes(term))
+      })
+  return [...matched].sort((left, right) => Number(right.pinned) - Number(left.pinned))
 })
-watch([historySearchQuery, historyScope], () => { historySearchIndex.value = 0 })
+watch([historySearchQuery, historyScope, historyPinnedOnly], () => { historySearchIndex.value = 0 })
+watch(() => filteredHistory.value.length, (len) => {
+  if (historySearchIndex.value >= len) historySearchIndex.value = Math.max(0, len - 1)
+})
+
+function toggleHistoryPin(entry: HistoryEntry): void {
+  const sentCwd = props.sessionId === undefined ? undefined : sessions.byId.get(props.sessionId)?.cwd
+  togglePinnedPrompt(entry.raw, {
+    ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+    ...(sentCwd ? { workspace: workspaceName(sentCwd) } : {}),
+  })
+}
 watch([historySearchIndex, historySearchOpen], () => {
   if (!historySearchOpen.value) return
   void nextTick(() => {
@@ -1004,6 +1045,7 @@ function openHistorySearch(): void {
     end: element?.selectionEnd ?? draft.value.text.length,
   }
   historySearchQuery.value = ""
+  historyPinnedOnly.value = false
   historySearchIndex.value = 0
   historyComposing.value = false
   historySearchOpen.value = true
@@ -1116,6 +1158,7 @@ watch(() => props.draftKey, () => {
     historySearchOpen.value = false
     savedHistoryDraft = undefined
   }
+  historyPinnedOnly.value = false
   fileDialog.value?.close()
   imagePreview.value?.close()
   previewId.value = undefined
@@ -1523,6 +1566,98 @@ function snapshotDraft(target: ComposerDraft): DraftSnapshot {
   }
 }
 
+const localStash = ref<StashedDraft>()
+function readStash(key: string | undefined): StashedDraft | undefined {
+  return key === undefined ? localStash.value : drafts.stashOf(key)
+}
+function writeStash(key: string | undefined, value: StashedDraft | undefined): void {
+  if (key === undefined) {
+    localStash.value = value
+    return
+  }
+  drafts.setStash(key, value)
+}
+const hasStashableDraft = computed(() => text.value.trim() !== "" || !noAttachments.value)
+const stashed = computed(() => readStash(props.draftKey))
+const stashAttachmentCount = computed(() => {
+  const saved = stashed.value
+  if (saved === undefined) return 0
+  return saved.images.length + saved.pastes.length + saved.files.length + saved.mentions.length
+})
+const stashPreview = computed(() => {
+  const saved = stashed.value
+  if (saved === undefined) return ""
+  const oneLine = saved.text.replace(/\s+/g, " ").trim()
+  if (oneLine !== "") return oneLine
+  const count = stashAttachmentCount.value
+  return count > 0 ? t("composer.stashAttachments", { count }, count) : ""
+})
+
+function applyStashedToDraft(target: ComposerDraft, saved: StashedDraft): void {
+  let maxId = target.nextId
+  for (const image of saved.images) if (image.id > maxId) maxId = image.id
+  for (const paste of saved.pastes) if (paste.id > maxId) maxId = paste.id
+  for (const file of saved.files) if (file.id > maxId) maxId = file.id
+  target.text = saved.text
+  target.mentions = saved.mentions.map((mention) => ({ ...mention }))
+  target.images = saved.images.map((image) => ({ ...image }))
+  target.pastes = saved.pastes.map((paste) => ({ ...paste }))
+  target.files = saved.files.map((file) => ({ ...file }))
+  target.nextId = maxId
+}
+
+function stashOrPopDraft(): void {
+  if (sending.value || draft.value.reading > 0) return
+  const target = draft.value
+  const key = props.draftKey
+  const saved = readStash(key)
+  const hasCurrent = hasStashableDraft.value
+  if (!hasCurrent && saved === undefined) return
+  smartContextSeq++
+  if (hasCurrent && saved === undefined) {
+    writeStash(key, { ...snapshotDraft(target), at: Date.now() })
+    target.text = ""
+    target.mentions = []
+    target.images = []
+    target.pastes = []
+    target.files = []
+    forgetRecall()
+    void nextTick(() => {
+      resize()
+      field.value?.focus()
+    })
+    return
+  }
+  if (!hasCurrent && saved !== undefined) {
+    applyStashedToDraft(target, saved)
+    writeStash(key, undefined)
+    forgetRecall()
+    void nextTick(() => {
+      resize()
+      const end = target.text.length
+      field.value?.focus()
+      field.value?.setSelectionRange(end, end)
+    })
+    return
+  }
+  if (hasCurrent && saved !== undefined) {
+    const current = { ...snapshotDraft(target), at: Date.now() }
+    applyStashedToDraft(target, saved)
+    writeStash(key, current)
+    forgetRecall()
+    void nextTick(() => {
+      resize()
+      const end = target.text.length
+      field.value?.focus()
+      field.value?.setSelectionRange(end, end)
+    })
+  }
+}
+
+function discardStash(): void {
+  writeStash(props.draftKey, undefined)
+}
+
 /** Puts a cleared draft's attachments back ahead of any added since, without dropping the new ones. */
 function restoreAttachments(target: ComposerDraft, snapshot: DraftSnapshot): void {
   const mentions = [...snapshot.mentions]
@@ -1745,6 +1880,23 @@ async function submit(mode: "queue" | "steer" = "queue"): Promise<void> {
       target.images = target.images.filter((image) => !sentImages.includes(image))
       target.pastes = target.pastes.filter((paste) => !sentPastes.includes(paste))
       target.files = target.files.filter((file) => !sentFiles.includes(file))
+      if (composerActive
+        && props.draftKey === draftKey
+        && !historySearchOpen.value
+        && target.reading === 0
+        && target.text === ""
+        && target.mentions.length === 0
+        && target.images.length === 0
+        && target.pastes.length === 0
+        && target.files.length === 0) {
+        const saved = readStash(draftKey)
+        if (saved !== undefined) {
+          applyStashedToDraft(target, saved)
+          writeStash(draftKey, undefined)
+          toast.push({ tone: "info", title: t("composer.stashRestored") })
+          void nextTick(resize)
+        }
+      }
     }
     if (props.draftKey === draftKey) forgetRecall()
   } catch (cause) {
@@ -2095,6 +2247,15 @@ function onKeydown(event: KeyboardEvent): void {
     openExpandedEditor()
     return
   }
+  if (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.code === "KeyS") {
+    if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
+    if (hasStashableDraft.value || stashed.value !== undefined) {
+      event.preventDefault()
+      event.stopPropagation()
+      stashOrPopDraft()
+    }
+    return
+  }
   if (event.isComposing || composing.value || event.keyCode === 229 || pasteIme.recentlyComposing()) return
   if (historySearchOpen.value) {
     onHistorySearchKeydown(event)
@@ -2337,6 +2498,14 @@ defineExpose({
   <section class="composer-panel" :data-variant="variant ?? 'main'" :aria-label="t('chat.composer')">
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>
     <div class="composer-surface" :data-shell="shellCommand ? '' : undefined" :data-mode="variant !== 'panel' ? workMode : undefined" @click.self="field?.focus()" @dragover="onDragOver" @drop="onDrop">
+      <div v-if="stashed" class="draft-stash-bar" role="region" :aria-label="t('composer.stashLabel')">
+        <Archive :size="13" aria-hidden="true" />
+        <span class="draft-stash-label">{{ t("composer.stashLabel") }}</span>
+        <span class="draft-stash-preview" :title="stashed.text || stashPreview">{{ stashPreview }}</span>
+        <span v-if="stashAttachmentCount > 0 && stashed.text.trim() !== ''" class="ui-badge" data-size="sm" data-mono>{{ t("composer.stashAttachments", { count: stashAttachmentCount }, stashAttachmentCount) }}</span>
+        <button type="button" class="ui-button draft-stash-action" data-variant="ghost" data-size="xs" :disabled="sending || draft.reading > 0" @mousedown.prevent @click="stashOrPopDraft">{{ t(!hasStashableDraft ? "composer.stashRestore" : "composer.stashSwap") }} <kbd class="ui-kbd">{{ mac ? "⌥S" : "Alt+S" }}</kbd></button>
+        <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('composer.stashDiscard')" v-tooltip="t('composer.stashDiscard')" @mousedown.prevent @click="discardStash"><X aria-hidden="true" /></button>
+      </div>
       <div v-if="images.length > 0 || pastes.length > 0 || files.length > 0 || activeMentions.length > 0" class="draft-attachments">
         <span v-for="image in images" :key="image.id" class="draft-chip">
           <button type="button" class="draft-thumb-trigger" :aria-label="t('composer.previewImage')" aria-haspopup="dialog" v-tooltip="t('composer.previewImage')" @click="showImage(image.id)">
@@ -2396,38 +2565,61 @@ defineExpose({
               @compositionend="historyComposing = false"
             >
           </div>
+          <button v-if="hasPinnedPrompts" type="button" class="ui-chip history-pinned-filter" :aria-pressed="historyPinnedOnly" @mousedown.prevent @click="historyPinnedOnly = !historyPinnedOnly"><Pin :size="12" aria-hidden="true" />{{ t("composer.historyPinnedOnly") }}</button>
           <div v-if="sessionHistoryEntries.length > 0 && globalHistoryEntries.length > 0" class="ui-segmented history-scope-toggle" role="group" :aria-label="t('composer.historySearch')">
             <button type="button" :aria-pressed="historyScope === 'session'" @mousedown.prevent @click="historyScope = 'session'">{{ t("composer.historyScopeSession") }}</button>
             <button type="button" :aria-pressed="historyScope === 'all'" @mousedown.prevent @click="historyScope = 'all'">{{ t("composer.historyScopeAll") }}</button>
           </div>
           <button type="button" class="ui-icon-button" data-variant="ghost" data-size="xs" :aria-label="t('common.close')" @click="closeHistorySearch(true)"><X aria-hidden="true" /></button>
         </div>
-        <div :id="`${historyMenuId}-list`" class="history-search-list" role="listbox" :aria-label="t('composer.historySearch')">
-          <button
+        <div :id="`${historyMenuId}-list`" class="history-search-list" role="grid" :aria-label="t('composer.historySearch')">
+          <div
             v-for="(entry, index) in filteredHistory"
             :id="`${historyMenuId}-${index}`"
             :key="entry.key"
-            type="button"
-            role="option"
-            class="ui-menu-item history-search-item"
+            class="history-search-row"
+            role="row"
             :aria-selected="index === historySearchIndex"
             :data-highlighted="index === historySearchIndex ? '' : undefined"
-            @mousedown.prevent
             @mouseenter="historySearchIndex = index"
-            @click.stop="applyHistoryEntry(entry, false)"
           >
-            <span class="history-search-text">
-              <template v-for="(part, partIndex) in historyHighlightParts(entry.text)" :key="partIndex">
-                <mark v-if="part.hit" class="history-search-hit">{{ part.text }}</mark>
-                <template v-else>{{ part.text }}</template>
-              </template>
-            </span>
-            <span class="history-search-meta">
-              <span v-if="historyScope === 'all' && entry.workspace" class="ui-badge history-search-workspace" data-size="sm">{{ entry.workspace }}</span>
-              <span class="ui-badge" data-size="sm" data-mono>#{{ entry.order }}</span>
-              <span v-if="entry.lines > 1" class="ui-badge" data-size="sm" data-mono>{{ t("composer.historySearchLines", { count: entry.lines }) }}</span>
-            </span>
-          </button>
+            <div class="history-search-cell" role="gridcell">
+              <button
+                type="button"
+                class="ui-menu-item history-search-item"
+                :data-highlighted="index === historySearchIndex ? '' : undefined"
+                @mousedown.prevent
+                @click.stop="applyHistoryEntry(entry, false)"
+              >
+                <span class="history-search-text">
+                  <template v-for="(part, partIndex) in historyHighlightParts(entry.text)" :key="partIndex">
+                    <mark v-if="part.hit" class="history-search-hit">{{ part.text }}</mark>
+                    <template v-else>{{ part.text }}</template>
+                  </template>
+                </span>
+                <span class="history-search-meta">
+                  <span v-if="historyScope === 'all' && entry.workspace" class="ui-badge history-search-workspace" data-size="sm">{{ entry.workspace }}</span>
+                  <span class="ui-badge" data-size="sm" data-mono>#{{ entry.order }}</span>
+                  <span v-if="entry.lines > 1" class="ui-badge" data-size="sm" data-mono>{{ t("composer.historySearchLines", { count: entry.lines }) }}</span>
+                </span>
+              </button>
+            </div>
+            <div class="history-pin-cell" role="gridcell">
+              <button
+                type="button"
+                class="ui-icon-button history-pin-btn"
+                data-variant="ghost"
+                data-size="xs"
+                :aria-pressed="entry.pinned === true"
+                :aria-label="t(entry.pinned ? 'composer.historyUnpin' : 'composer.historyPin')"
+                v-tooltip="t(entry.pinned ? 'composer.historyUnpin' : 'composer.historyPin')"
+                @mousedown.prevent
+                @click.stop="toggleHistoryPin(entry)"
+              >
+                <Pin :size="12" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
           <p v-if="filteredHistory.length === 0" class="mention-status" role="status">{{ t("composer.historySearchEmpty") }}</p>
         </div>
         <div class="cc-choice-footer composer-popover-footer" aria-hidden="true">
@@ -2613,6 +2805,9 @@ defineExpose({
           <button v-if="showExpandButton" type="button" class="ui-icon-button composer-expand-trigger" data-variant="ghost" data-size="sm" :aria-label="t('composer.expandDraft')" v-tooltip="{ text: t('composer.expandDraft'), keys: 'Ctrl+G' }" @click="openExpandedEditor">
             <Maximize2 aria-hidden="true" />
           </button>
+          <button v-if="hasStashableDraft" type="button" class="ui-icon-button composer-stash-trigger" data-variant="ghost" data-size="sm" :disabled="sending || draft.reading > 0" :aria-label="t('composer.stashDraft')" v-tooltip="{ text: t('composer.stashDraft'), keys: mac ? '⌥S' : 'Alt+S' }" @click="stashOrPopDraft">
+            <Archive aria-hidden="true" />
+          </button>
           <button v-if="canClearDraft" type="button" class="ui-icon-button composer-clear-draft" data-variant="ghost" data-size="sm" :disabled="sending || draft.reading > 0" :aria-label="t('composer.clearDraft')" v-tooltip="t('composer.clearDraft')" @click="clearDraftWithUndo">
             <Eraser aria-hidden="true" />
           </button>
@@ -2784,7 +2979,22 @@ defineExpose({
 .composer-expand-input { width: 100%; min-height: min(50dvh, 420px); max-height: 62dvh; resize: vertical; line-height: var(--leading-relaxed); }
 .composer-expand-input[data-mono] { font-family: var(--font-mono); font-size: var(--text-sm); }
 .composer-draft-tokens[data-tone="warning"] { border-color: color-mix(in oklab, var(--warning) 40%, var(--border)); background: var(--warning-soft); color: color-mix(in oklab, var(--warning) 72%, var(--foreground)); }
-.composer-clear-draft { flex: none; color: var(--muted-foreground); }
+.composer-clear-draft, .composer-stash-trigger { flex: none; color: var(--muted-foreground); }
+.draft-stash-bar { display: flex; min-width: 0; align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); padding: 4px var(--space-2); border: 1px dashed color-mix(in oklab, var(--primary) 34%, var(--border)); border-radius: var(--control-sm-radius); background: color-mix(in oklab, var(--primary) 5%, var(--muted)); color: var(--muted-foreground); font-size: var(--text-xs); }
+.draft-stash-bar > svg { flex: none; color: var(--primary-ink); }
+.draft-stash-label { flex: none; color: var(--foreground); font-weight: var(--weight-medium); white-space: nowrap; }
+.draft-stash-preview { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-stash-action { flex: none; gap: 4px; }
+.history-pinned-filter { flex: none; gap: 4px; height: 24px; padding-inline: 8px; font-size: var(--text-xs); }
+.history-search-row { display: flex; min-width: 0; align-items: flex-start; gap: 2px; border-radius: var(--control-md-radius); }
+.history-search-cell { display: flex; min-width: 0; flex: 1; }
+.history-pin-cell { display: flex; flex: none; }
+.history-search-row:hover, .history-search-row[data-highlighted] { background: var(--hover); }
+.history-search-row .history-search-item { flex: 1; }
+.history-search-row .history-search-item:is(:hover, [data-highlighted]) { background: transparent; }
+.history-pin-btn { flex: none; margin-top: 4px; margin-right: 4px; color: var(--muted-foreground); opacity: 0.45; transition: opacity var(--duration-hover) ease, color var(--duration-hover) ease; }
+.history-search-row:hover .history-pin-btn, .history-search-row[data-highlighted] .history-pin-btn, .history-pin-btn[aria-pressed="true"], .history-pin-btn:focus-visible { opacity: 1; }
+.history-pin-btn[aria-pressed="true"] { color: var(--primary-ink); }
 .draft-clear-all { gap: 5px; color: var(--muted-foreground); }
 .draft-clear-count { color: var(--primary-ink); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .composer-compact-chip { flex: none; }

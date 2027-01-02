@@ -8,7 +8,7 @@ import type { TranslationKey } from "../i18n"
  * the keys components handle themselves.
  */
 export type ShortcutCommand =
-  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "switchPreviousSession" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode"
+  | "showShortcuts" | "toggleSidebar" | "newSession" | "searchSessions" | "switchPreviousSession" | "nextAttentionSession" | "openAttentionDock" | "openSettings" | "cycleTranscriptMode" | "toggleAllWork"
   | "prevTurn" | "nextTurn" | "jumpNextError"
   | "toggleDiff" | "toggleFiles" | "togglePreview" | "toggleTerminal" | "toggleGit" | "closePane" | "toggleExpandPane"
   | "newTerminal" | "nextTerminal" | "prevTerminal" | "toggleFileList" | "goToFile" | "goToSymbol"
@@ -41,6 +41,8 @@ export const SHORTCUTS: readonly Binding[] = [
   { command: "findInSession", key: "cmd+f", code: "KeyF", matchBy: "char" },
   { command: "openSettings", key: "cmd+,", code: "Comma", matchBy: "char", when: "desktop" },
   { command: "cycleTranscriptMode", key: "ctrl+o", code: "KeyO", matchBy: "char" },
+  { command: "toggleAllWork", key: "cmd+alt+c", code: "KeyC", matchBy: "char", mac: true },
+  { command: "toggleAllWork", key: "ctrl+alt+c", code: "KeyC", matchBy: "char", mac: false },
   { command: "prevTurn", key: "cmd+alt+up", code: "ArrowUp", mac: true },
   { command: "nextTurn", key: "cmd+alt+down", code: "ArrowDown", mac: true },
   { command: "prevTurn", key: "ctrl+alt+up", code: "ArrowUp", mac: false },
@@ -168,6 +170,7 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "general", label: "shortcuts.searchSettings", keys: ["cmd+f"] },
   { group: "general", label: "shortcuts.title", command: "showShortcuts" },
   { group: "general", label: "shortcuts.transcriptView", command: "cycleTranscriptMode" },
+  { group: "general", label: "shortcuts.toggleAllWork", command: "toggleAllWork" },
   { group: "general", label: "shortcuts.prevTurn", command: "prevTurn" },
   { group: "general", label: "shortcuts.nextTurn", command: "nextTurn" },
   { group: "general", label: "shortcuts.jumpNextError", command: "jumpNextError" },
@@ -204,5 +207,6 @@ export const SHORTCUT_HELP: readonly ShortcutHelp[] = [
   { group: "composer", label: "shortcuts.recall", keys: ["up"] },
   { group: "composer", label: "shortcuts.historySearch", keys: ["ctrl+r"] },
   { group: "composer", label: "shortcuts.expandDraft", keys: ["ctrl+g"] },
+  { group: "composer", label: "shortcuts.stashDraft", keys: ["alt+s"] },
   { group: "composer", label: "shortcuts.rewind", keys: ["esc esc"] },
 ]

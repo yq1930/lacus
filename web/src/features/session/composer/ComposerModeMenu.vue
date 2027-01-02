@@ -14,6 +14,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Check, ChevronDown, Eye, Hand, ListChecks, PencilLine, ShieldCheck, Zap } from "lucide-vue-next"
 import ConfirmDialog from "../../../components/ConfirmDialog.vue"
+import { recentlyComposing } from "../../../components/dialog-ime"
 import { moveInMenu } from "../../../components/menu-keys"
 import { clampPopoverX } from "../../../components/popover-clamp"
 import { withKeys } from "../../../app/shortcuts"
@@ -48,15 +49,32 @@ const detachResize = () => {
   resizeAttached = false
   if (typeof window !== "undefined") window.removeEventListener?.("resize", onResize)
 }
-onMounted(attachResize)
-onActivated(attachResize)
+let active = true
+let unmounted = false
+let chooseSeq = 0
+let toggleSeq = 0
+onMounted(() => {
+  active = true
+  attachResize()
+})
+onActivated(() => {
+  active = true
+  attachResize()
+})
 onDeactivated(() => {
+  active = false
+  ++chooseSeq
+  ++toggleSeq
   detachResize()
   clearPulse()
   shiftX.value = 0
   if (details.value) details.value.open = false
 })
 onBeforeUnmount(() => {
+  active = false
+  unmounted = true
+  ++chooseSeq
+  ++toggleSeq
   detachResize()
   clearPulse()
 })
@@ -75,19 +93,22 @@ const cycles = computed(() => props.modes.filter((mode) => CYCLE_MODES.includes(
 
 /** The confirmation lives inside the menu, so the menu closes only once it is answered. */
 async function choose(mode: WorkMode): Promise<void> {
-  if (props.disabled) return
+  if (props.disabled || !props.modes.includes(mode)) return
+  const seq = ++chooseSeq
   const confirmed = mode === props.current || mode !== "full-access" || await confirm.value?.open(t("composer.mode.fullAccessConfirm"))
+  if (unmounted || !active || seq !== chooseSeq) return
   // Focus on an item would be lost as the menu hides; it goes back to the trigger instead.
-  const active = content.value?.ownerDocument?.activeElement
-  const inside = active != null && content.value?.contains(active) === true
+  const activeEl = content.value?.ownerDocument?.activeElement
+  const inside = activeEl != null && content.value?.contains(activeEl) === true
   shiftX.value = 0
   if (details.value) details.value.open = false
   if (inside) details.value?.querySelector("summary")?.focus()
-  if (confirmed && mode !== props.current) emit("select", mode)
+  if (confirmed && !props.disabled && props.modes.includes(mode) && mode !== props.current) emit("select", mode)
 }
 
 /** An opened menu takes focus on the current mode, so its keys reach the menu. */
 async function onToggle(): Promise<void> {
+  const seq = ++toggleSeq
   if (props.disabled) {
     if (details.value) details.value.open = false
     shiftX.value = 0
@@ -98,6 +119,7 @@ async function onToggle(): Promise<void> {
     return
   }
   await nextTick()
+  if (unmounted || !active || seq !== toggleSeq || details.value?.open !== true) return
   shiftX.value = clampPopoverX(content.value)
   if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return
   const items = content.value
@@ -107,7 +129,7 @@ async function onToggle(): Promise<void> {
 
 /** As in Claude Code, a number key picks the mode at that place; Escape closes the menu. */
 function onKey(event: KeyboardEvent): void {
-  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey) return
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || recentlyComposing() || event.metaKey || event.ctrlKey || event.altKey) return
   if (event.key === "Escape") {
     event.preventDefault()
     event.stopPropagation()

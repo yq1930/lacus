@@ -253,21 +253,34 @@ function setMode(next: "name" | "content"): void {
   }
   void nextTick(() => field.value?.focus())
 }
+let openSeq = 0
+let unmounted = false
 async function open(): Promise<void> {
+  const seq = ++openSeq
   resetting = true
   mode.value = "name"
   query.value = ""
   lastSearchKey = effectiveSearchKey.value
   resetResults()
   if (dialog.value?.isConnected !== true) await nextTick()
+  if (unmounted || seq !== openSeq) return
   if (dialog.value?.isConnected === true && !dialog.value.open) dialog.value.showModal()
   await nextTick()
+  if (unmounted || seq !== openSeq) return
   resetting = false
   clearTimeout(timer)
   field.value?.focus()
   void load()
 }
-function close(): void { ++sequence; clearTimeout(timer); loading.value = false; dialog.value?.close() }
+function close(): void {
+  ++openSeq
+  resetting = false
+  ime.composing.value = false
+  ++sequence
+  clearTimeout(timer)
+  loading.value = false
+  dialog.value?.close()
+}
 function onBackdropClick(event: MouseEvent): void {
   const element = dialog.value
   if (element === undefined || event.target !== element) return
@@ -326,7 +339,10 @@ function parts(text: string): { before: string; hit: string; after: string } {
   const start = Math.max(0, at - 40)
   return { before: `${start > 0 ? "…" : ""}${line.slice(start, at).trimStart()}`, hit: line.slice(at, at + wanted.length), after: line.slice(at + wanted.length) }
 }
-onBeforeUnmount(close)
+onBeforeUnmount(() => {
+  unmounted = true
+  close()
+})
 onDeactivated(close)
 defineExpose({ open, close })
 </script>
@@ -338,7 +354,7 @@ defineExpose({ open, close })
       <button type="button" role="tab" :aria-selected="searchMode === 'name'" :aria-controls="`${id}-results`" @click="setMode('name')">{{ t("files.tabNames") }}</button>
       <button type="button" role="tab" :aria-selected="searchMode === 'content'" :aria-controls="`${id}-results`" @click="setMode('content')">{{ t("files.tabContents") }}</button>
     </div>
-    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" role="combobox" :aria-controls="`${id}-results`" aria-expanded="true" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" /></div>
+    <div class="file-search ui-field-wrap"><Search aria-hidden="true" /><input ref="field" v-model="query" class="ui-field" role="combobox" :aria-controls="`${id}-results`" aria-expanded="true" :placeholder="searchMode === 'content' ? t('files.searchContentsPlaceholder') : grep ? t('files.findPlaceholder') : t('composer.searchFiles')" :aria-label="searchMode === 'content' ? t('files.searchContentsPlaceholder') : t('composer.searchFiles')" :aria-activedescendant="activeDescendant" @keydown="onKeydown" @blur="ime.composing.value = false" /></div>
     <div :id="`${id}-results`" class="file-results" role="listbox">
       <section v-if="showRecent && recentFiles.length > 0" class="recent-files" :aria-label="t('files.recentFiles')">
         <h3 class="recent-files-title">{{ t("files.recentFiles") }}</h3>

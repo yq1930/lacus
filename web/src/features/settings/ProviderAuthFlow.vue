@@ -63,10 +63,15 @@ async function poll(clearError = true): Promise<void> {
       attempt.value = undefined
       callback.value = ""
       if (status === "completed") {
+        busy.value = true
         error.value = ""
-        await useModelsStore().load(true)
-        if (!mounted || generation !== epoch) return
-        emit("finished")
+        try {
+          await useModelsStore().load(true)
+          if (!mounted || generation !== epoch) return
+          emit("finished")
+        } finally {
+          if (mounted && generation === epoch) busy.value = false
+        }
       } else error.value = t(status)
     }
   } catch (cause) {
@@ -113,14 +118,16 @@ async function finish(): Promise<void> {
   const epoch = ++generation
   try {
     await connection.client.call(`${namespace.value}.login.browser.complete`, { ...target.value, attemptId: current.attemptId, callbackUrl: callback.value.trim() }, readAck)
-    if (mounted && epoch === generation) timer = setTimeout(() => void poll(), 100)
+    if (mounted && epoch === generation) {
+      callback.value = ""
+      timer = setTimeout(() => void poll(), 100)
+    }
   } catch (cause) {
     if (mounted && epoch === generation) {
       error.value = messageFrom(cause)
       if (attempt.value !== undefined) timer = setTimeout(() => void poll(false), 1500)
     }
   } finally {
-    callback.value = ""
     if (mounted && epoch === generation) busy.value = false
   }
 }

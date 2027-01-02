@@ -212,6 +212,13 @@ impl Collaboration {
         if leader.is_closing() {
             return Err(Refusal::Closed.into());
         }
+        if matches!(isolation, Some(CollaborationIsolation::Worktree))
+            && matches!(permission.preset, PermissionPreset::ReadOnly)
+        {
+            return Err(member_create_failed(
+                "worktree isolation is not allowed in read-only mode".into(),
+            ));
+        }
         let startup = adopted
             .as_ref()
             .and_then(|model| model.metadata.as_ref())
@@ -2165,9 +2172,20 @@ impl CollaborationSession {
                 };
                 let mut message = self.message_input(&sender, data.content.clone(), mode);
                 if self.role == CollaborationRole::Leader {
-                    match self.restore_worktree(&peer).await {
+                    match self
+                        .restore_worktree(branch_id, permission.as_ref(), &peer)
+                        .await
+                    {
                         Ok(Some(made)) => message.blocks.push(worktree_block(&made)),
                         Ok(None) => {}
+                        Err(failure)
+                            if failure
+                                .detail
+                                .as_deref()
+                                .is_some_and(|d| d.contains("read-only")) =>
+                        {
+                            return Err(failure);
+                        }
                         Err(failure) => tracing::warn!(
                             detail = ?failure.detail,
                             "A member's worktree could not be made again"
@@ -2373,7 +2391,10 @@ impl CollaborationSession {
             );
         }
         if !new {
-            match self.restore_worktree(&peer).await {
+            match self
+                .restore_worktree(branch_id, permission.as_ref(), &peer)
+                .await
+            {
                 Ok(worktree) => peer.worktree = worktree,
                 Err(error) => {
                     self.state.lock().unwrap().requests.remove(&member);
@@ -2458,12 +2479,49 @@ impl CollaborationSession {
 
     /// A member's own worktree made again when it was removed (§8), so the
     /// member has its directory back before it works.
-    async fn restore_worktree(&self, peer: &Peer) -> Result<Option<worktree::Made>, Failure> {
+    async fn restore_worktree(
+        &self,
+        branch_id: &str,
+        permission: Option<&PermissionPolicy>,
+        peer: &Peer,
+    ) -> Result<Option<worktree::Made>, Failure> {
         let (Some(worktrees), Some(leader)) = (&self.collaboration.worktrees, self.cwd()) else {
             return Ok(None);
         };
+        let member_cwd = Path::new(&peer.session.config().cwd);
+        if !worktrees.needs_restore(member_cwd, &leader).await {
+            return Ok(None);
+        }
+        let leader_read_only = permission
+            .is_some_and(|p| matches!(p.preset, PermissionPreset::ReadOnly))
+            || self
+                .collaboration
+                .index
+                .session(&self.session_id)
+                .and_then(|(_, session)| {
+                    session
+                        .get::<lacus_agent_capabilities::permission::PermissionState>(branch_id)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|state| matches!(state.policy.preset, PermissionPreset::ReadOnly));
+        let member_read_only = peer
+            .session
+            .get::<lacus_agent_capabilities::permission::PermissionState>("main")
+            .ok()
+            .flatten()
+            .is_some_and(|state| matches!(state.policy.preset, PermissionPreset::ReadOnly))
+            || matches!(
+                peer.session.config().permission_policy.preset,
+                PermissionPreset::ReadOnly
+            );
+        if leader_read_only || member_read_only {
+            return Err(member_create_failed(
+                "worktree isolation is not allowed in read-only mode".into(),
+            ));
+        }
         worktrees
-            .restore(Path::new(&peer.session.config().cwd), &leader)
+            .restore(member_cwd, &leader)
             .await
             .map_err(|error| {
                 member_create_failed(format!("its worktree could not be made again: {error}"))

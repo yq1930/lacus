@@ -39,6 +39,9 @@ export type ReviewNote = {
 /** Text a panel asks the Session's main composer to take. */
 export type ComposerInsert = { sessionId: string; text: string; id: number }
 
+/** An image file a panel asks the Session's main composer to attach (e.g. live browser screenshot). */
+export type ComposerImageRequest = { sessionId: string; file: File; id: number }
+
 /** A menu of a pane's composer, or its file chooser, that the keyboard asked to open. */
 export type ComposerMenuRequest = { pane: Pane; menu: "mode" | "model" | "attach" | "cycleEffort"; id: number }
 
@@ -211,6 +214,7 @@ export const useUiStore = defineStore("ui", () => {
   /** Review comments per Session, for this page load only. */
   const reviewNotes = ref<Record<string, ReviewNote[]>>({})
   const composerInsert = ref<ComposerInsert>()
+  const composerImage = shallowRef<ComposerImageRequest>()
   let insertSeq = 0
   const composerMenu = ref<ComposerMenuRequest>()
   const interruptRequest = ref<InterruptRequest>()
@@ -220,6 +224,8 @@ export const useUiStore = defineStore("ui", () => {
   const turnNavRequest = ref<TurnNavRequest>()
   /** F8 / ⌥E: the pane whose transcript jumps to the next error. */
   const errorNavRequest = ref<InterruptRequest>()
+  /** ⌥⌘C / Ctrl+Alt+C: the pane whose transcript expands or collapses all work groups. */
+  const workToggleRequest = ref<InterruptRequest>()
   /** A panel asking the Session's transcript to jump to one of its rows. */
   const transcriptJumpRequest = ref<TranscriptJumpRequest>()
   /** The composers on the page by pane, whose commands the command palette lists and runs. */
@@ -437,6 +443,10 @@ export const useUiStore = defineStore("ui", () => {
     composerInsert.value = { sessionId, text, id: ++insertSeq }
   }
 
+  function requestComposerImage(sessionId: string, file: File): void {
+    composerImage.value = { sessionId, file, id: ++insertSeq }
+  }
+
   function requestComposerMenu(pane: Pane, menu: ComposerMenuRequest["menu"]): void {
     composerMenu.value = { pane, menu, id: ++insertSeq }
   }
@@ -455,6 +465,10 @@ export const useUiStore = defineStore("ui", () => {
 
   function requestErrorNav(pane: Pane): void {
     errorNavRequest.value = { pane, id: ++insertSeq }
+  }
+
+  function requestWorkToggle(pane: Pane): void {
+    workToggleRequest.value = { pane, id: ++insertSeq }
   }
 
   function requestTranscriptJump(sessionId: string, target: { key?: string; sequence?: number }): void {
@@ -526,7 +540,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarGroupBy, sidebarSortBy, workspaceOrder, sidebarItems, setSidebarItem, sidebarShowEmpty, sidebarShowMembers,
     sessionGroups, sessionGroupOf, moveToSessionGroup, createSessionGroup, renameSessionGroup, deleteSessionGroup,
     viewingSessionId, previousSessionId, unread, viewSession, markUnread, setUnread, markRead, markAllRead, splitSessionId, splitAvailable, visibleSplitSessionId, activePane, openSplit, closeSplit,
-    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
+    reviewNotes, addReviewNote, removeReviewNote, clearReviewNotes, composerInsert, requestComposerInsert, composerImage, requestComposerImage, composerMenu, requestComposerMenu, interruptRequest, requestInterrupt, findRequest, requestFind, turnNavRequest, requestTurnNav, errorNavRequest, requestErrorNav, workToggleRequest, requestWorkToggle, transcriptJumpRequest, requestTranscriptJump, shortcutsOpen, switcherOpen, attentionDockOpen, statsTab,
     composers, registerComposer, newSessionText, requestNewSessionText,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,

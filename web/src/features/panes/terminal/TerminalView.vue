@@ -58,11 +58,11 @@ let exited = false
 
 /** The app shortcuts the shell runs; keystrokes matching them pass through xterm untouched. */
 const SHELL_SHORTCUTS: ReadonlySet<ShortcutCommand> = new Set([
-  "newSession", "showShortcuts", "searchSessions", "toggleSidebar", "toggleTerminal", "togglePreview",
-  "toggleGit", "goToFile", "toggleDiff", "toggleFiles", "closePane", "toggleExpandPane", "switchPane",
+  "newSession", "showShortcuts", "searchSessions", "switchPreviousSession", "toggleSidebar", "toggleTerminal", "togglePreview",
+  "toggleGit", "goToFile", "toggleFileList", "goToSymbol", "toggleDiff", "toggleFiles", "closePane", "toggleExpandPane", "switchPane",
   "nextTerminal", "prevTerminal", "newTerminal", "nextAttentionSession", "openAttentionDock", "openSettings",
   "findInSession", "openModelMenu", "openModeMenu", "prevTurn", "nextTurn", "jumpNextError",
-  "cycleEffort", "cycleTranscriptMode",
+  "cycleEffort", "cycleTranscriptMode", "toggleAllWork",
 ])
 const shortcutKeys = shortcutContext()
 const selectionKeys = shortcutKeys.mac ? "⌘⇧L" : "Ctrl+Shift+L"

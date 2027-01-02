@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
-import { Check, GitBranch, Laptop, Paperclip } from "lucide-vue-next"
+import { Check, GitBranch, Laptop, Paperclip, Pin } from "lucide-vue-next"
 import BrandMark from "../../components/BrandMark.vue"
 import ComposerPanel from "./composer/ComposerPanel.vue"
 import { carriesFiles } from "./composer/file-drop"
@@ -10,6 +10,8 @@ import EnvironmentDialog from "./EnvironmentDialog.vue"
 import EnvironmentMenu from "./EnvironmentMenu.vue"
 import SshHostDialog from "./SshHostDialog.vue"
 import { newSessionPreset, rememberNewSessionPreset } from "./new-session-preset"
+import { pinnedPrompts } from "./composer/prompt-history"
+import { unlinkMentions } from "../../mentions"
 import { canChooseWorkspace, classifyDroppedItems, readDroppedFile, type DesktopDropEvent } from "../../desktop"
 import { readSkills } from "../../rpc/general-settings"
 import { RpcError } from "../../rpc/client"
@@ -201,12 +203,22 @@ watch(recentWorkspaces, (workspaces) => {
 function workspaceBranch(dir: string): string | undefined {
   return git.places[dir]?.branch
 }
-const starters = computed(() => [
-  { key: "review", label: t("newThread.starter.review"), prompt: t("newThread.starter.reviewPrompt") },
-  { key: "plan", label: t("newThread.starter.plan"), prompt: t("newThread.starter.planPrompt") },
-  { key: "bug", label: t("newThread.starter.bug"), prompt: t("newThread.starter.bugPrompt") },
-  { key: "architecture", label: t("newThread.starter.architecture"), prompt: t("newThread.starter.architecturePrompt") },
-])
+const starters = computed(() => {
+  const pinned = pinnedPrompts.value.slice(0, 3).map((item, idx) => {
+    const plain = unlinkMentions(item.text).text
+    const oneLine = plain.replace(/\s+/g, " ").trim()
+    const chars = Array.from(oneLine)
+    const label = chars.length > 32 ? `${chars.slice(0, 32).join("")}…` : oneLine
+    return { key: `pinned:${idx}:${item.at}`, label, prompt: plain, pinned: true }
+  })
+  return [
+    ...pinned,
+    { key: "review", label: t("newThread.starter.review"), prompt: t("newThread.starter.reviewPrompt"), pinned: false },
+    { key: "plan", label: t("newThread.starter.plan"), prompt: t("newThread.starter.planPrompt"), pinned: false },
+    { key: "bug", label: t("newThread.starter.bug"), prompt: t("newThread.starter.bugPrompt"), pinned: false },
+    { key: "architecture", label: t("newThread.starter.architecture"), prompt: t("newThread.starter.architecturePrompt"), pinned: false },
+  ]
+})
 function startWith(prompt: string): void {
   void composer.value?.insert(prompt)
 }
@@ -382,7 +394,7 @@ function modelFailure(cause: unknown): unknown {
           </ComposerPanel>
         </div>
         <div class="new-session-starters" role="group" :aria-label="t('newThread.quickStart')">
-          <button v-for="starter in starters" :key="starter.key" type="button" class="ui-chip new-session-starter" @click="startWith(starter.prompt)">{{ starter.label }}</button>
+          <button v-for="starter in starters" :key="starter.key" type="button" class="ui-chip new-session-starter" :data-pinned="starter.pinned || undefined" :title="starter.pinned ? starter.prompt : undefined" @click="startWith(starter.prompt)"><Pin v-if="starter.pinned" :size="12" aria-hidden="true" />{{ starter.label }}</button>
         </div>
         <div v-if="recentWorkspaces.length > 1" class="new-session-workspaces" role="group" :aria-label="t('sidebar.workspaces')">
           <button v-for="workspace in recentWorkspaces" :key="workspace.cwd" type="button" class="ui-chip new-session-workspace-pill" :aria-pressed="workspace.cwd === cwd" :title="workspace.cwd" @click="choose(workspace.cwd)">

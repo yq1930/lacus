@@ -1353,6 +1353,7 @@ fn collect_git_ls_files(
     let rel = start.strip_prefix(root).ok()?;
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(root)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1824,7 +1825,7 @@ async fn tool_git_diff(
             String::new()
         };
         let mut command = git_workspace::git(&root);
-        command.args(["diff", "--no-color", &range, "--"]);
+        command.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", &range, "--"]);
         if let Some(rel) = &scoped_rel {
             command.arg(rel);
         } else {
@@ -1864,7 +1865,7 @@ async fn tool_git_diff(
     };
 
     let mut command = git_workspace::git(&root);
-    command.args(["diff", base_ref, "--no-color", "--"]);
+    command.args(["diff", base_ref, "--no-ext-diff", "--no-textconv", "--no-color", "--"]);
     if let Some(rel) = &scoped_rel {
         command.arg(rel);
     } else {
@@ -1881,7 +1882,7 @@ async fn tool_git_diff(
             // include both staged (`--cached`) and unstaged diffs so newly
             // staged files are never invisible to Critic.
             let mut staged_cmd = git_workspace::git(&root);
-            staged_cmd.args(["diff", "--cached", "--no-color", "--"]);
+            staged_cmd.args(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--"]);
             if let Some(rel) = &scoped_rel {
                 staged_cmd.arg(rel);
             } else {
@@ -1891,7 +1892,7 @@ async fn tool_git_diff(
                 .await
                 .unwrap_or_default();
             let mut fallback = git_workspace::git(&root);
-            fallback.args(["diff", "--no-color", "--"]);
+            fallback.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--"]);
             if let Some(rel) = &scoped_rel {
                 fallback.arg(rel);
             } else {
@@ -2112,19 +2113,19 @@ pub(super) fn prioritize_and_clip_git_diff(
     let remaining = max_chars
         .saturating_sub(out.chars().count())
         .saturating_sub(reserve_footer);
-    let per_section_cap = if sections.is_empty() {
-        remaining
-    } else {
-        (remaining / sections.len()).max(1_600)
-    };
+    let section_lens: Vec<usize> = sections
+        .iter()
+        .map(|(_, _, body)| body.trim().chars().count())
+        .collect();
+    let allocs = super::allocate_diff_budgets(&section_lens, remaining, 1_600);
     let mut used = 0usize;
     let mut omitted_files = Vec::new();
-    for (_, path, body) in sections {
-        if used >= remaining {
+    for ((_, path, body), target_alloc) in sections.into_iter().zip(allocs) {
+        if used >= remaining || target_alloc == 0 {
             omitted_files.push(path);
             continue;
         }
-        let budget = (remaining - used).min(per_section_cap);
+        let budget = (remaining - used).min(target_alloc);
         let chunk = clip_chars(body.trim(), budget);
         used += chunk.chars().count() + 2;
         out.push_str(&chunk);

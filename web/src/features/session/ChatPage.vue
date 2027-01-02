@@ -411,6 +411,7 @@ onActivated(() => {
   attachNativeDrop()
   attachComposer()
   applyComposerInsert(ui.composerInsert)
+  applyComposerImage(ui.composerImage)
   void applyTranscriptJump(ui.transcriptJumpRequest)
   if (view.value?.status === "ready" && !view.value.running && view.value.methods.includes("session.context.usage")) {
     void readContext().catch(() => {})
@@ -493,6 +494,14 @@ function applyComposerInsert(request: typeof ui.composerInsert): void {
   draft.text = draft.text === "" ? text : `${draft.text}\n\n${text}`
 }
 watch(() => ui.composerInsert, (request) => { applyComposerInsert(request) })
+
+function applyComposerImage(request: typeof ui.composerImage): void {
+  if (!active.value || request === undefined || request.sessionId !== props.sessionId || composer.value === undefined) return
+  ui.composerImage = undefined
+  composer.value.attach([request.file])
+  void nextTick(() => composer.value?.focus())
+}
+watch(() => [ui.composerImage, composer.value, active.value] as const, ([request]) => { applyComposerImage(request) }, { flush: "post" })
 
 // A shortcut opens a menu of the composer in the pane the operator is in; within the key press,
 // which a file chooser needs.
@@ -846,6 +855,12 @@ watch(() => ui.errorNavRequest, (request) => {
   if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
   ui.errorNavRequest = undefined
   transcript.value?.jumpToNextError()
+}, { flush: "sync" })
+
+watch(() => ui.workToggleRequest, (request) => {
+  if (!active.value || request === undefined || request.pane !== (props.pane ?? "main")) return
+  ui.workToggleRequest = undefined
+  transcript.value?.toggleAllWork()
 }, { flush: "sync" })
 
 // A panel's "jump to row" request scrolls this Session's transcript, loading older history when needed.

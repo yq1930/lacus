@@ -2744,7 +2744,17 @@ impl ContextPolicy {
         if request.is_ok() {
             let saved = async {
                 let snapshot = match view.context.full() {
-                    Some(context) => Some(self.history.snapshot(context, retain_from, &fact)?),
+                    Some(context) => match self.history.snapshot(context, retain_from, &fact) {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(_) => {
+                            let checkpoint = self
+                                .history
+                                .stream_checkpoint(&self.timeline, view.through, retain_from, 256)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                            Some(self.history.snapshot_from_checkpoint(&checkpoint, &fact)?)
+                        }
+                    },
                     None => {
                         let checkpoint = self
                             .history

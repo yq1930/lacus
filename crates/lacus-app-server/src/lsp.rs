@@ -188,9 +188,9 @@ fn built_in() -> Vec<(&'static str, ServerConfig)> {
                 &[],
                 &[(".rs", "rust")],
                 Some(json!({
-                    "cargo": { "buildScripts": { "enable": true } },
-                    "procMacro": { "enable": true },
-                    "checkOnSave": true,
+                    "cargo": { "buildScripts": { "enable": false } },
+                    "procMacro": { "enable": false },
+                    "checkOnSave": false,
                     "files": { "watcher": "server" },
                 })),
             ),

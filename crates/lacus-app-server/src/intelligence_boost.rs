@@ -1121,6 +1121,7 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                             let mut inherited_approved_plan: Option<Option<String>> = None;
                             let mut inherited_incomplete_todos: Option<Vec<String>> = None;
                             let mut inherited_todo_verify_checks: Option<Vec<String>> = None;
+                            let mut inherited_prompts_rev: Vec<String> = Vec::new();
                             let mut cursor: Option<String> = None;
                             const PLAN_PAGE: u64 = 128;
                             const MAX_ANCESTOR_PAGES: usize = 8;
@@ -1176,6 +1177,26 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     let EventKind::InputMessage(data) = &event.kind else {
                                         continue;
                                     };
+                                    if inherited_prompts_rev.len() < MAX_RECENT_OPERATOR_PROMPTS {
+                                        if let Some(user) = &data.user {
+                                            let summary = extract_user_input_summary(user);
+                                            if !summary.is_empty() {
+                                                inherited_prompts_rev.push(summary);
+                                            }
+                                        } else if owner.is_member {
+                                            for block in &data.blocks {
+                                                let InputBlock::Raw { text, .. } = block;
+                                                if text.starts_with("<lacus-agent-message ") {
+                                                    let summary =
+                                                        extract_agent_message_summary(text);
+                                                    if !summary.is_empty() {
+                                                        inherited_prompts_rev.push(summary);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     for block in data.blocks.iter().rev() {
                                         let InputBlock::Raw { text, key, retire } = block;
                                         if inherited_plan_mode.is_none()
@@ -1211,6 +1232,8 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                         if inherited_plan_mode.is_some()
                                             && inherited_approved_plan.is_some()
                                             && inherited_incomplete_todos.is_some()
+                                            && inherited_prompts_rev.len()
+                                                >= MAX_RECENT_OPERATOR_PROMPTS
                                         {
                                             break 'plan_scan;
                                         }
@@ -1243,6 +1266,14 @@ impl DynPlugin for IntelligenceBoostBranchPlugin {
                                     inherited_incomplete_todos.unwrap_or_default();
                                 state.todo_verify_checks =
                                     inherited_todo_verify_checks.unwrap_or_default();
+                                for prompt in inherited_prompts_rev.into_iter().rev() {
+                                    if state.recent_operator_prompts.len()
+                                        >= MAX_RECENT_OPERATOR_PROMPTS
+                                    {
+                                        state.recent_operator_prompts.pop_front();
+                                    }
+                                    state.recent_operator_prompts.push_back(prompt);
+                                }
                                 for event in &reply.events {
                                     state.apply(event);
                                 }
@@ -1613,6 +1644,7 @@ impl BranchFold {
                 modified_code_on_disk = true;
                 self.turn.code_files_edited.insert(norm.clone());
                 self.turn.task_code_files.insert(norm.clone());
+                self.turn.task_unresolved_edit_failures.remove(&norm);
                 self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(event_pos);
                 if let Some(eco) = file_verify_ecosystem(&norm) {
                     let slot = self
@@ -1911,12 +1943,29 @@ impl BranchFold {
             }
         } else if tier.is_none()
             && !exploratory_only
-            && self.turn.consecutive_build_failures == 0
+            && !hides_failure
+            && self.turn.task_failed_ecosystems.is_empty()
+            && self.turn.task_test_required_ecosystems.is_empty()
             && self.turn.consecutive_test_failures == 0
         {
-            // A subsequent passing non-verify command clears an earlier
-            // non-verify failure when no build/test failure streak is active.
-            self.turn.task_last_exec_failed = None;
+            let cleaned_cmd = strip_shell_comments(&strip_heredoc_bodies(command));
+            let only_setup_or_cleanup = split_shell_segments_with_connectors(&cleaned_cmd)
+                .into_iter()
+                .all(|(seg, _)| {
+                    let s = seg.trim();
+                    s.is_empty() || is_shell_setup_or_cleanup_command(s)
+                });
+            if !only_setup_or_cleanup {
+                // A subsequent passing non-verify command (excluding trivial setup/cleanup
+                // like `cd`, `echo`, `rm`) clears an earlier non-verify failure when no
+                // ecosystem-specific build/test failure is active.
+                self.turn.task_last_exec_failed = None;
+                self.turn.consecutive_build_failures = 0;
+                self.turn.consecutive_exec_failures = 0;
+                if self.turn.max_diag_edit_streak() < 3 {
+                    self.cancel_mid_turn_audit();
+                }
+            }
         }
         let status = if zero_test {
             format!("PASS - 0 TESTS{background_tag}")
@@ -2780,8 +2829,13 @@ impl BranchFold {
                             data.outcome,
                             lacus_agent_types::CollaborationOutcome::Completed
                         );
+                        let member_edited_test = activity
+                            .edited_files
+                            .iter()
+                            .any(|raw| is_test_file_path(&normalize_task_path(raw, &self.cwd)));
                         let leader_needs_tests = self.turn.task_edited_test_file
-                            || self.turn.task_last_failed_was_test;
+                            || self.turn.task_last_failed_was_test
+                            || member_edited_test;
                         let had_prior_edits = !self.turn.task_code_files.is_empty();
                         let invalidate_verify = !member_completed
                             || !activity.verified_after_last_edit
@@ -2792,17 +2846,47 @@ impl BranchFold {
                         {
                             self.turn.last_exec_satisfied_verify = false;
                         }
+                        let mut recorded_code = false;
+                        let mut touched_ecos: BTreeSet<VerifyEcosystem> = BTreeSet::new();
                         for raw_path in &activity.edited_files {
+                            let norm = normalize_task_path(raw_path, &self.cwd);
+                            if is_code_or_config_path(&norm) {
+                                recorded_code = true;
+                                if let Some(eco) = file_verify_ecosystem(&norm) {
+                                    touched_ecos.insert(eco);
+                                }
+                            }
                             self.record_external_code_edit(
                                 raw_path,
                                 (event.sequence, usize::MAX),
                                 invalidate_verify,
                             );
                             if !activity.tested_after_last_edit {
-                                let norm = normalize_task_path(raw_path, &self.cwd);
                                 if is_executable_code_path(&norm) {
                                     self.turn.task_had_passing_test_run = false;
                                 }
+                            }
+                        }
+                        if !invalidate_verify && member_completed && recorded_code {
+                            let verify_pos = (event.sequence, usize::MAX);
+                            self.turn.task_last_passing_verify_pos =
+                                self.turn.task_last_passing_verify_pos.max(verify_pos);
+                            for eco in touched_ecos {
+                                let slot = self
+                                    .turn
+                                    .task_last_passing_verify_pos_by_eco
+                                    .entry(eco)
+                                    .or_insert((0, 0));
+                                *slot = (*slot).max(verify_pos);
+                            }
+                            if activity.tested_after_last_edit {
+                                self.turn.task_had_passing_test_run = true;
+                                self.turn.task_edited_test_file = false;
+                                self.turn.task_test_required_ecosystems.clear();
+                                self.turn.task_last_failed_was_test = false;
+                            }
+                            if activity.unresolved_diagnostics.is_empty() {
+                                self.turn.last_exec_satisfied_verify = true;
                             }
                         }
                         if !activity.unresolved_diagnostics.is_empty() {
@@ -2915,6 +2999,7 @@ impl BranchFold {
         if is_code_or_config_path(&norm) {
             self.turn.code_files_edited.insert(norm.clone());
             self.turn.task_code_files.insert(norm.clone());
+            self.turn.task_unresolved_edit_failures.remove(&norm);
             if invalidate_verify {
                 self.turn.task_last_edit_pos = self.turn.task_last_edit_pos.max(pos);
                 if let Some(eco) = file_verify_ecosystem(&norm) {
@@ -2932,12 +3017,12 @@ impl BranchFold {
                 if is_executable_code_path(&norm) {
                     self.turn.task_had_passing_test_run = false;
                 }
-            }
-            if is_test_file_path(&norm) {
-                self.turn.task_edited_test_file = true;
-                self.turn
-                    .task_test_required_ecosystems
-                    .insert(file_verify_ecosystem(&norm).unwrap_or(VerifyEcosystem::All));
+                if is_test_file_path(&norm) {
+                    self.turn.task_edited_test_file = true;
+                    self.turn
+                        .task_test_required_ecosystems
+                        .insert(file_verify_ecosystem(&norm).unwrap_or(VerifyEcosystem::All));
+                }
             }
         }
     }
@@ -3547,6 +3632,7 @@ impl BranchOwner {
                     // so a subsequent turn after Stage A verification never hands
                     // stale or reverted diffs to Stage B Critic.
                     for path in &all_touched {
+                        state.turn.task_unresolved_edit_failures.remove(path);
                         if let Some((_, refreshed_diff)) =
                             snapshot.file_diffs.iter().find(|(p, _)| p == path)
                         {
@@ -3564,6 +3650,9 @@ impl BranchOwner {
                             state.turn.task_file_diffs.remove(path);
                         }
                     }
+                    snapshot
+                        .unresolved_edit_failures
+                        .retain(|(p, _, _)| !all_touched.contains(p));
                     let all_pass_seq = state
                         .turn
                         .task_last_passing_verify_pos_by_eco
@@ -4280,12 +4369,13 @@ impl BranchOwner {
                 "toolEnabled": enable_tools,
             }),
         );
+        let mut active_critic_model = critic_model.clone();
         let mut audit_result = critic_tools::run_tool_enabled_audit(
             auxiliary,
             critic_tools::ToolAuditParams {
                 cwd: PathBuf::from(&self.cwd),
                 session_id: self.session_id.clone(),
-                model: critic_model.clone(),
+                model: active_critic_model.clone(),
                 system_prompt: CRITIC_SYSTEM_PROMPT.to_owned(),
                 initial_prompt: audit_prompt.clone(),
                 reasoning_effort: critic_effort.to_owned(),
@@ -4301,21 +4391,22 @@ impl BranchOwner {
         )
         .await;
         if audit_result.is_err()
-            && critic_model != snapshot.model
+            && active_critic_model != snapshot.model
             && !audit_cancel.is_cancelled()
             && !self.is_audit_superseded(audit_id)
             && !self.branch_moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
         {
+            active_critic_model = snapshot.model.clone();
             model_label = format!(
                 "{}/{}",
-                snapshot.model.provider_id, snapshot.model.model_id
+                active_critic_model.provider_id, active_critic_model.model_id
             );
             audit_result = critic_tools::run_tool_enabled_audit(
                 auxiliary,
                 critic_tools::ToolAuditParams {
                     cwd: PathBuf::from(&self.cwd),
                     session_id: self.session_id.clone(),
-                    model: snapshot.model.clone(),
+                    model: active_critic_model.clone(),
                     system_prompt: CRITIC_SYSTEM_PROMPT.to_owned(),
                     initial_prompt: audit_prompt,
                     reasoning_effort: critic_effort.to_owned(),
@@ -4403,7 +4494,7 @@ impl BranchOwner {
                 Duration::from_secs(15),
                 auxiliary
                     .0
-                    .complete(critic_model, norm_req, norm_cancel.clone()),
+                    .complete(active_critic_model, norm_req, norm_cancel.clone()),
             )
             .await
             {
@@ -4731,17 +4822,32 @@ fn build_critic_prompt(snapshot: &TurnAuditSnapshot, include_spec_checklist: boo
                 path.as_str(),
             )
         });
-        let per_file = (diff_budget / ordered.len().max(1)).max(900);
+        let diff_lens: Vec<usize> = ordered
+            .iter()
+            .map(|(_, diff)| diff.chars().count())
+            .collect();
+        let headers_overhead: usize = ordered
+            .iter()
+            .map(|(path, _)| path.chars().count() + 8)
+            .sum();
+        let body_budget = diff_budget.saturating_sub(headers_overhead.min(diff_budget / 2));
+        let allocs = allocate_diff_budgets(&diff_lens, body_budget, 900);
         let mut diff_blocks = Vec::with_capacity(ordered.len());
         let mut remaining = diff_budget;
-        for (path, diff) in ordered {
-            if remaining < 240 {
+        for (((path, diff), diff_len), target_alloc) in ordered
+            .into_iter()
+            .zip(diff_lens.into_iter())
+            .zip(allocs.into_iter())
+        {
+            let starved = diff_len > 0
+                && (target_alloc == 0 || (target_alloc < diff_len && target_alloc < 240));
+            if remaining < 240 || starved {
                 diff_blocks.push(format!("### {path}\n(omitted: critic diff budget reached)"));
                 continue;
             }
-            let alloc = per_file.min(remaining);
+            let alloc = target_alloc.min(remaining);
             let body = clip_chars(diff, alloc);
-            remaining = remaining.saturating_sub(body.chars().count() + path.len() + 8);
+            remaining = remaining.saturating_sub(body.chars().count() + path.chars().count() + 8);
             diff_blocks.push(format!("### {path}\n{body}"));
         }
         sections.push(format!(
@@ -4807,15 +4913,28 @@ fn build_escalation_prompt(snapshot: &TurnAuditSnapshot) -> String {
         .saturating_sub(fixed_chars + 128)
         .clamp(3_000, 10_000);
     if !snapshot.file_diffs.is_empty() {
-        let per_file = (diff_budget / snapshot.file_diffs.len().min(8).max(1)).max(800);
+        let slice: Vec<&(String, String)> = snapshot.file_diffs.iter().take(8).collect();
+        let diff_lens: Vec<usize> = slice.iter().map(|(_, d)| d.chars().count()).collect();
+        let headers_overhead: usize = slice
+            .iter()
+            .map(|(p, _)| p.chars().count() + 8)
+            .sum();
+        let body_budget = diff_budget.saturating_sub(headers_overhead.min(diff_budget / 2));
+        let allocs = allocate_diff_budgets(&diff_lens, body_budget, 800);
         let mut diffs = Vec::new();
         let mut remaining = diff_budget;
-        for (path, diff) in snapshot.file_diffs.iter().take(8) {
-            if remaining < 240 {
+        for (((path, diff), diff_len), target_alloc) in slice
+            .into_iter()
+            .zip(diff_lens.into_iter())
+            .zip(allocs.into_iter())
+        {
+            let starved = diff_len > 0
+                && (target_alloc == 0 || (target_alloc < diff_len && target_alloc < 240));
+            if remaining < 240 || starved {
                 break;
             }
-            let body = clip_chars(diff, per_file.min(remaining));
-            remaining = remaining.saturating_sub(body.chars().count() + path.len() + 8);
+            let body = clip_chars(diff, target_alloc.min(remaining));
+            remaining = remaining.saturating_sub(body.chars().count() + path.chars().count() + 8);
             diffs.push(format!("### {path}\n{body}"));
         }
         if !diffs.is_empty() {
@@ -6189,6 +6308,54 @@ enum CriticVerdict {
 }
 
 fn parse_critic_verdict(raw: &str) -> CriticVerdict {
+    parse_critic_verdict_inner(raw, true)
+}
+
+fn unwrap_whole_response_fence(trimmed: &str) -> Option<&str> {
+    let first_nl = trimmed.find('\n')?;
+    let first_line = trimmed[..first_nl].trim();
+    let fence_ch = if first_line.starts_with("```") {
+        '`'
+    } else if first_line.starts_with("~~~") {
+        '~'
+    } else {
+        return None;
+    };
+    let outer_len = first_line.chars().take_while(|&c| c == fence_ch).count();
+    let rest_after_first = &trimmed[first_nl + 1..];
+    let last_nl = rest_after_first.rfind('\n')?;
+    let last_line = rest_after_first[last_nl + 1..].trim();
+    let last_len = last_line.chars().take_while(|&c| c == fence_ch).count();
+    if last_len < outer_len || !last_line[last_len..].trim().is_empty() {
+        return None;
+    }
+    let inner = &rest_after_first[..last_nl];
+    // Ensure the outer fence was not closed early inside the response and that
+    // no inner fence of equal-or-greater length remains unclosed.
+    let mut nested = false;
+    for line in inner.lines() {
+        let t = line.trim();
+        let run = t.chars().take_while(|&c| c == fence_ch).count();
+        if run >= outer_len {
+            let suffix = t[run..].trim();
+            if suffix.is_empty() {
+                if nested {
+                    nested = false;
+                } else {
+                    return None;
+                }
+            } else {
+                nested = true;
+            }
+        }
+    }
+    if nested {
+        return None;
+    }
+    (!inner.trim().is_empty()).then_some(inner)
+}
+
+fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return CriticVerdict::Unparsed;
@@ -6204,7 +6371,24 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
         "VERDICT: FAIL",
         "VERDICT:FAIL",
     ];
-    let clean_line = |line: &str| -> String {
+    let clean_verdict_line = |line: &str| -> String {
+        let mut cleaned = line
+            .replace(['*', '_', '`'], "")
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '+' | '•' | ' ' | '\t'))
+            .trim_end_matches(|c: char| matches!(c, '#' | ' ' | '\t'))
+            .replace('：', ":");
+        let upper = cleaned.to_ascii_uppercase();
+        if upper.starts_with("FINAL VERDICT:") || upper.starts_with("FINAL VERDICT :") {
+            cleaned = cleaned["FINAL ".len()..].trim_start().to_owned();
+        }
+        if cleaned.to_ascii_uppercase().starts_with("VERDICT :") {
+            let rest = cleaned["VERDICT :".len()..].trim_start();
+            cleaned = format!("VERDICT: {rest}");
+        }
+        cleaned
+    };
+    let clean_bare_line = |line: &str| -> String {
         line.replace(['*', '_', '`'], "")
             .trim()
             .trim_matches(|c: char| matches!(c, '#' | '>' | ' ' | '\t'))
@@ -6283,7 +6467,7 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
         if raw_trimmed.starts_with('>') {
             continue;
         }
-        let cleaned = clean_line(line);
+        let cleaned = clean_verdict_line(line);
         if cleaned.is_empty() {
             continue;
         }
@@ -6327,7 +6511,7 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
         if raw_trimmed.starts_with('>') {
             continue;
         }
-        let cleaned = clean_line(line);
+        let cleaned = clean_bare_line(line);
         let upper = cleaned.to_ascii_uppercase();
         if upper == "PASS" {
             return CriticVerdict::Pass;
@@ -6339,11 +6523,56 @@ fn parse_critic_verdict(raw: &str) -> CriticVerdict {
             };
         }
     }
+    if allow_unwrap && let Some(unwrapped) = unwrap_whole_response_fence(trimmed) {
+        return parse_critic_verdict_inner(unwrapped, false);
+    }
     tracing::debug!(
         preview = %clip_chars(trimmed, 200),
         "IntelligenceBoost critic reply lacked a recognizable VERDICT line"
     );
     CriticVerdict::Unparsed
+}
+
+/// Allocates character budgets across multiple diff sections via water-filling
+/// so small diffs do not waste unused quota while larger diffs get clipped.
+/// When `total_budget / n < min_floor`, preserves priority order so top files
+/// remain readable rather than slicing every file into useless fragments.
+pub(crate) fn allocate_diff_budgets(
+    lengths: &[usize],
+    total_budget: usize,
+    min_floor: usize,
+) -> Vec<usize> {
+    let n = lengths.len();
+    if n == 0 || total_budget == 0 {
+        return vec![0; n];
+    }
+    if total_budget / n >= min_floor {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| lengths[i]);
+        let mut budgets = vec![0usize; n];
+        let mut remaining = total_budget;
+        for (pos, &idx) in order.iter().enumerate() {
+            let left = n - pos;
+            let share = remaining / left;
+            let alloc = lengths[idx].min(share);
+            budgets[idx] = alloc;
+            remaining = remaining.saturating_sub(alloc);
+        }
+        return budgets;
+    }
+    let mut budgets = vec![0usize; n];
+    let mut remaining = total_budget;
+    for (pos, &len) in lengths.iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let left = n - pos;
+        let share = (remaining / left).max(min_floor).min(remaining);
+        let alloc = len.min(share);
+        budgets[pos] = alloc;
+        remaining = remaining.saturating_sub(alloc);
+    }
+    budgets
 }
 
 fn clip_chars(text: &str, max: usize) -> String {
@@ -6524,6 +6753,19 @@ fn extract_post_edit_diagnostic(text: &str) -> Option<String> {
 }
 
 pub(crate) fn is_code_or_config_path(path: &str) -> bool {
+    if file_verify_ecosystem(path).is_some() {
+        return true;
+    }
+    if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+        let lower_name = name.to_ascii_lowercase();
+        if matches!(
+            lower_name.as_str(),
+            "makefile" | "gnumakefile" | "dockerfile" | "justfile" | "cmakelists.txt"
+        ) || lower_name.starts_with("dockerfile.")
+        {
+            return true;
+        }
+    }
     let lower = path.to_ascii_lowercase();
     let Some((_, ext)) = lower.rsplit_once('.') else {
         return false;
@@ -6573,6 +6815,12 @@ pub(crate) fn is_code_or_config_path(path: &str) -> bool {
             | "css"
             | "scss"
             | "html"
+            | "mk"
+            | "cmake"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "prisma"
     )
 }
 
@@ -7026,7 +7274,8 @@ fn collect_verify_segment_coverage(
         let eco = match first_base {
             "cargo" => VerifyEcosystem::Rust,
             "npm" | "pnpm" | "yarn" | "bun" | "deno" | "tsc" | "vue-tsc" | "vitest" | "jest"
-            | "eslint" | "biome" | "node" | "tsx" | "ts-node" => VerifyEcosystem::JsTs,
+            | "mocha" | "playwright" | "cypress" | "eslint" | "biome" | "node" | "tsx"
+            | "ts-node" => VerifyEcosystem::JsTs,
             "pytest" | "python" | "python3" | "mypy" | "pyright" | "basedpyright" | "ruff"
             | "flake8" | "pylint" | "tox" | "nox" | "uv" | "compileall" => VerifyEcosystem::Python,
             "go" | "golangci-lint" => VerifyEcosystem::Go,
@@ -7973,19 +8222,19 @@ async fn discover_and_backfill_git_edits(
     let base_ref = explicit_base.unwrap_or("HEAD");
     for rel in paths_to_diff {
         let mut diff_cmd = crate::git_workspace::git(cwd);
-        diff_cmd.args(["diff", base_ref, "--no-color", "--", &rel]);
+        diff_cmd.args(["diff", base_ref, "--no-ext-diff", "--no-textconv", "--no-color", "--", &rel]);
         let diff_result =
             crate::git_workspace::run_cancelled(diff_cmd, Duration::from_secs(2), cancel).await;
         let diff_result = if diff_result.is_err() && explicit_base.is_none() {
             // Unborn HEAD (brand-new repo with staged/unstaged files before the
             // first commit): fall back to `--cached` + working-tree diff.
             let mut cached_cmd = crate::git_workspace::git(cwd);
-            cached_cmd.args(["diff", "--cached", "--no-color", "--", &rel]);
+            cached_cmd.args(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--", &rel]);
             let cached =
                 crate::git_workspace::run_cancelled(cached_cmd, Duration::from_secs(2), cancel)
                     .await;
             let mut work_cmd = crate::git_workspace::git(cwd);
-            work_cmd.args(["diff", "--no-color", "--", &rel]);
+            work_cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--", &rel]);
             let work =
                 crate::git_workspace::run_cancelled(work_cmd, Duration::from_secs(2), cancel).await;
             match (cached, work) {
@@ -8474,6 +8723,9 @@ fn classify_verification_command_inner(
         "deno test",
         "vitest",
         "jest",
+        "mocha",
+        "playwright test",
+        "cypress run",
         "pytest",
         "uv run pytest",
         "python -m unittest",
@@ -8874,6 +9126,126 @@ fn classify_verification_command_inner(
             }
         }
 
+        // Handle `make` / `gmake` with flags (`make -j4 test`, `make -C dir check`, `make lint`).
+        // Parse original-case tokens so `-w` (`--print-directory`) vs `-W <file>` and
+        // `-i` (`--ignore-errors`) vs `-I <dir>` are distinguished accurately, and reject
+        // dry-run / non-executing / ignore-error flags (`-n`, `-q`, `-t`, `-i`).
+        if matches!(tokens.first().copied(), Some("make" | "gmake")) {
+            let raw_tokens: Vec<&str> = seg.split_whitespace().collect();
+            let mut i = 1;
+            let mut saw_test = false;
+            let mut saw_build = false;
+            let mut non_verifying_flag = false;
+            while i < raw_tokens.len() {
+                let raw_tok = raw_tokens[i];
+                if matches!(
+                    raw_tok,
+                    "-C" | "--directory"
+                        | "-f"
+                        | "--file"
+                        | "--makefile"
+                        | "-I"
+                        | "--include-dir"
+                        | "-o"
+                        | "--old-file"
+                        | "--assume-old"
+                        | "-W"
+                        | "--what-if"
+                        | "--new-file"
+                        | "--assume-new"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if raw_tok == "-j" || raw_tok == "--jobs" {
+                    if raw_tokens
+                        .get(i + 1)
+                        .is_some_and(|next| next.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if matches!(
+                    raw_tok,
+                    "--just-print"
+                        | "--dry-run"
+                        | "--recon"
+                        | "--question"
+                        | "--touch"
+                        | "--ignore-errors"
+                ) {
+                    non_verifying_flag = true;
+                    break;
+                }
+                if raw_tok.starts_with('-') && !raw_tok.starts_with("--") {
+                    let cluster = &raw_tok[1..];
+                    // If the cluster starts with a value-taking option (`-Cdir`, `-fmk`, `-Idir`,
+                    // `-ofile`, `-Wfile`), the remainder is its argument value, not option flags.
+                    let takes_inline_arg = cluster
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| matches!(b, b'C' | b'f' | b'I' | b'o' | b'W' | b'j' | b'l'));
+                    if !takes_inline_arg
+                        && cluster
+                            .bytes()
+                            .any(|b| matches!(b, b'n' | b'q' | b't' | b'i'))
+                    {
+                        non_verifying_flag = true;
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if raw_tok.starts_with("--") || raw_tok.contains('=') {
+                    i += 1;
+                    continue;
+                }
+                let tok = raw_tok.to_ascii_lowercase();
+                if tok == "test"
+                    || tok == "tests"
+                    || tok.starts_with("test-")
+                    || tok.starts_with("test_")
+                    || tok.ends_with("-test")
+                    || tok.ends_with("_test")
+                    || matches!(tok.as_str(), "unittest" | "e2e" | "check-test")
+                {
+                    saw_test = true;
+                } else if matches!(
+                    tok.as_str(),
+                    "build"
+                        | "check"
+                        | "lint"
+                        | "typecheck"
+                        | "type-check"
+                        | "compile"
+                        | "verify"
+                        | "vet"
+                        | "fmt-check"
+                        | "format-check"
+                ) || tok.starts_with("build-")
+                    || tok.starts_with("lint-")
+                    || tok.starts_with("check-")
+                {
+                    saw_build = true;
+                }
+                i += 1;
+            }
+            if non_verifying_flag {
+                continue;
+            }
+            if saw_test && !listing_only_test {
+                return Some(VerifyTier::TestRun);
+            }
+            if saw_build {
+                best = best.max(Some(VerifyTier::BuildOrLint));
+                continue;
+            }
+            continue;
+        }
+
         // Handle task runners (`just`, `turbo`, `nx`, `mix`).
         if let Some(runner @ ("just" | "turbo" | "nx" | "mix")) = tokens.first().copied() {
             let mut i = 1;
@@ -8932,7 +9304,8 @@ fn classify_verification_command_inner(
         // `yarn workspace <pkg> <script>`, `bun run <script>`).
         if let Some(mgr @ ("pnpm" | "npm" | "yarn" | "bun")) = tokens.first().copied() {
             let mut i = 1;
-            let mut subcmd: Option<&str> = None;
+            let mut via_run = false;
+            let mut subcmd: Option<(usize, &str)> = None;
             while i < tokens.len() {
                 let tok = tokens[i];
                 if matches!(
@@ -8947,14 +9320,22 @@ fn classify_verification_command_inner(
                     i += 1;
                     continue;
                 }
-                if matches!(tok, "run" | "exec" | "dlx") {
+                if tok == "run" {
+                    via_run = true;
                     i += 1;
                     continue;
                 }
-                subcmd = Some(tok);
+                if matches!(tok, "exec" | "dlx") {
+                    i += 1;
+                    continue;
+                }
+                subcmd = Some((i, tok));
                 break;
             }
-            if let Some(sub) = subcmd {
+            if let Some((sub_idx, sub)) = subcmd {
+                let rest = &tokens[sub_idx + 1..];
+                let is_playwright_test = sub == "playwright" && (via_run || rest.contains(&"test"));
+                let is_cypress_run = sub == "cypress" && (via_run || rest.contains(&"run"));
                 if sub == "test"
                     || sub == "tests"
                     || sub.starts_with("test:")
@@ -8963,7 +9344,9 @@ fn classify_verification_command_inner(
                     || sub.ends_with(":test")
                     || sub.ends_with("-test")
                     || sub.ends_with("_test")
-                    || matches!(sub, "vitest" | "jest" | "spec" | "e2e")
+                    || matches!(sub, "vitest" | "jest" | "mocha" | "spec" | "e2e")
+                    || is_playwright_test
+                    || is_cypress_run
                 {
                     if listing_only_test {
                         continue;
@@ -8979,6 +9362,8 @@ fn classify_verification_command_inner(
                     "build"
                         | "typecheck"
                         | "type-check"
+                        | "check-types"
+                        | "verify"
                         | "lint"
                         | "check"
                         | "tsc"
@@ -8988,6 +9373,9 @@ fn classify_verification_command_inner(
                 ) || sub.starts_with("build:")
                     || sub.starts_with("lint:")
                     || sub.starts_with("check:")
+                    || sub.starts_with("typecheck:")
+                    || sub.starts_with("type-check:")
+                    || sub.starts_with("verify:")
                 {
                     best = best.max(Some(VerifyTier::BuildOrLint));
                     continue;

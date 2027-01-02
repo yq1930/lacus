@@ -207,6 +207,7 @@ pub(crate) fn git(cwd: &Path) -> Command {
     command
         .arg("-C")
         .arg(cwd)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -216,6 +217,59 @@ pub(crate) fn git(cwd: &Path) -> Command {
         .stdin(Stdio::null())
         .kill_on_drop(true);
     command
+}
+
+/// Returns `-c key=value` overrides that disable repository hooks, recursive
+/// submodules, and configured `filter.*` drivers during `git worktree add` so
+/// checking out an untrusted repository cannot execute arbitrary host commands.
+pub(crate) async fn worktree_checkout_safety_args(root: &Path) -> Vec<String> {
+    let hooks_null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut args = vec![
+        "-c".to_owned(),
+        format!("core.hooksPath={hooks_null}"),
+        "-c".to_owned(),
+        "submodule.recurse=false".to_owned(),
+        "-c".to_owned(),
+        "filter.lfs.smudge=".to_owned(),
+        "-c".to_owned(),
+        "filter.lfs.process=".to_owned(),
+        "-c".to_owned(),
+        "filter.lfs.required=false".to_owned(),
+    ];
+    let mut query = git(root);
+    query.args([
+        "config",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        "^filter\\.",
+    ]);
+    if let Ok(output) = run(query, GIT_TIMEOUT).await {
+        let mut drivers = std::collections::BTreeSet::new();
+        for line in output.lines() {
+            let key = line.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(rest) = key.strip_prefix("filter.")
+                && let Some((driver, field)) = rest.rsplit_once('.')
+                && !driver.is_empty()
+                && matches!(
+                    field.to_ascii_lowercase().as_str(),
+                    "smudge" | "process" | "clean"
+                )
+            {
+                args.push("-c".to_owned());
+                args.push(format!("{key}="));
+                drivers.insert(driver.to_owned());
+            }
+        }
+        for driver in drivers {
+            args.push("-c".to_owned());
+            args.push(format!("filter.{driver}.required=false"));
+        }
+    }
+    args
 }
 
 /// The command's stdout, or why it failed: stderr, or the spawn error.
@@ -1439,7 +1493,15 @@ impl GitWorkspace {
         let status_command = command;
 
         let mut command = git(dir);
-        command.args(["-c", "core.quotepath=false", "diff", "--numstat", "-z"]);
+        command.args([
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+        ]);
         let unstaged_command = command;
 
         let mut command = git(dir);
@@ -1448,6 +1510,8 @@ impl GitWorkspace {
             "core.quotepath=false",
             "diff",
             "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
             "--numstat",
             "-z",
         ]);
@@ -1540,6 +1604,8 @@ impl GitWorkspace {
                     "core.quotepath=false",
                     "diff",
                     "--cached",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--",
                 ])
@@ -1550,7 +1616,15 @@ impl GitWorkspace {
         } else {
             let mut command = git(dir);
             command
-                .args(["-c", "core.quotepath=false", "diff", "--no-color", "--"])
+                .args([
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                ])
                 .arg(&relative);
             let tracked = run_bounded(command, GIT_TIMEOUT, MAX_DIFF_BYTES, Some(cancel))
                 .await
@@ -1573,6 +1647,8 @@ impl GitWorkspace {
                             "core.quotepath=false",
                             "diff",
                             "--no-index",
+                            "--no-ext-diff",
+                            "--no-textconv",
                             "--no-color",
                             "--",
                             "/dev/null",
@@ -1792,7 +1868,7 @@ impl GitWorkspace {
         };
         let dir = Path::new(&root);
         let mut check = git(dir);
-        check.args(["diff", "--cached", "--quiet"]);
+        check.args(["diff", "--cached", "--no-ext-diff", "--no-textconv", "--quiet"]);
         let checked = run_bounded_input(check, GIT_TIMEOUT, 64 * 1024, None, None, false)
             .await
             .map_err(git_failed)?;
@@ -2057,6 +2133,8 @@ impl GitWorkspace {
             "--first-parent",
             "--patch",
             "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             &commit,
             "--",
@@ -2260,8 +2338,10 @@ impl GitWorkspace {
         tokio::fs::create_dir_all(path.parent().expect("worktree group"))
             .await
             .map_err(|error| git_failed(Failure::Failed(error.to_string())))?;
+        let safety = worktree_checkout_safety_args(Path::new(&root)).await;
         let mut command = git(Path::new(&root));
         command
+            .args(&safety)
             .args(["worktree", "add", "-b", branch, "--"])
             .arg(&path);
         run(command, WORKTREE_TIMEOUT).await.map_err(git_failed)?;

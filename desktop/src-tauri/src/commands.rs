@@ -428,15 +428,18 @@ fn existing(path: &str) -> Option<PathBuf> {
     None
 }
 
+/// Whether `path` has an extension macOS runs, installs or follows when opened.
+pub(crate) fn is_runnable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| RUNNABLE.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
 /// A regular file that is not executable and not of a kind that runs.
 pub(crate) fn openable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    let runnable = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| RUNNABLE.contains(&extension.to_ascii_lowercase().as_str()));
-    meta.is_file() && meta.permissions().mode() & 0o111 == 0 && !runnable
+    meta.is_file() && meta.permissions().mode() & 0o111 == 0 && !is_runnable(path)
 }
