@@ -4,6 +4,7 @@ import { RouterLink } from "vue-router"
 import { useI18n } from "vue-i18n"
 import { Archive, ArchiveRestore, Folder, LoaderCircle, Trash2, TriangleAlert } from "lucide-vue-next"
 import type { SessionSummary } from "../../rpc/protocol"
+import { useSecretMask } from "../../secret-mask"
 import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { sessionName, useSessionsStore, workspaceName } from "../../stores/sessions"
@@ -21,15 +22,16 @@ const props = defineProps<{ session: SessionSummary; archived: boolean; selectin
 const emit = defineEmits<{ toggle: [selected: boolean, shiftKey: boolean]; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string]; restore: [session: SessionSummary]; remove: [session: SessionSummary] }>()
 const shiftPressed = ref(false)
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const connection = useConnectionStore()
 const sessions = useSessionsStore()
 const git = useGitStore()
 const stateOf = useSessionState()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
 const state = computed(() => props.archived ? "idle" : stateOf(props.session))
-const name = computed(() => sessionName(props.session))
+const name = computed(() => shown.value(sessionName(props.session)))
 /** The first message, under a title of its own. */
-const detail = computed(() => props.session.title !== undefined && props.session.preview !== undefined && props.session.preview !== props.session.title ? props.session.preview : undefined)
+const detail = computed(() => props.session.title !== undefined && props.session.preview !== undefined && props.session.preview !== props.session.title ? shown.value(props.session.preview) : undefined)
 /** Filed as the sidebar files it: a linked worktree under its repository, a scratch directory under no folder. */
 const folder = computed(() => sessions.isScratch(props.session.cwd) ? "" : git.linkedMain(props.session.cwd) ?? props.session.cwd)
 const branch = computed(() => git.linkedMain(props.session.cwd) === undefined ? undefined : git.places[props.session.cwd]?.branch)
@@ -66,7 +68,7 @@ function archive(event?: MouseEvent): void {
 
 <template>
   <li class="sessions-row" :data-selected="selected || undefined" :data-locked="(selecting && locked) || undefined" :data-archived="archived || undefined" @contextmenu="context">
-    <component :is="target" class="sessions-open" v-bind="link" :title="selecting && locked ? t('sessions.locked') : session.title ?? session.preview" @mousedown="onRowPointerDown">
+    <component :is="target" class="sessions-open" v-bind="link" :title="selecting && locked ? t('sessions.locked') : ((session.title ?? session.preview) === undefined ? undefined : shown(session.title ?? session.preview!))" @mousedown="onRowPointerDown">
       <input v-if="selecting" type="checkbox" class="ui-check sessions-check" :checked="selected" :disabled="locked" :aria-label="t('sessions.pick', { name })" @change="onCheckChange">
       <span class="sessions-state" aria-hidden="true">
         <LoaderCircle v-if="state === 'running'" class="is-spinning" :size="14" />

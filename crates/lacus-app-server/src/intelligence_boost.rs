@@ -6470,25 +6470,44 @@ fn unwrap_whole_response_fence(trimmed: &str) -> Option<&str> {
     }
     let inner = &rest_after_first[..last_nl];
     // Ensure the outer fence was not closed early inside the response and that
-    // no inner fence of equal-or-greater length remains unclosed.
-    let mut nested = false;
+    // no inner fence remains unclosed, while ignoring single-line inline code
+    // spans such as ```` ```VERDICT: PASS``` ````.
+    let mut nested: Option<(char, usize)> = None;
     for line in inner.lines() {
         let t = line.trim();
+        if let Some((n_ch, n_len)) = nested {
+            let run = t.chars().take_while(|&c| c == n_ch).count();
+            if run >= n_len && t[run..].trim().is_empty() {
+                nested = None;
+            }
+            continue;
+        }
         let run = t.chars().take_while(|&c| c == fence_ch).count();
-        if run >= outer_len {
+        if run >= 3 {
             let suffix = t[run..].trim();
-            if suffix.is_empty() {
-                if nested {
-                    nested = false;
-                } else {
-                    return None;
+            if suffix.is_empty() && run >= outer_len {
+                return None;
+            }
+            if !(fence_ch == '`' && suffix.contains('`')) {
+                nested = Some((fence_ch, run));
+            }
+            continue;
+        }
+        for other in ['`', '~'] {
+            if other == fence_ch {
+                continue;
+            }
+            let other_run = t.chars().take_while(|&c| c == other).count();
+            if other_run >= 3 {
+                let suffix = t[other_run..].trim();
+                if !(other == '`' && suffix.contains('`')) {
+                    nested = Some((other, other_run));
                 }
-            } else {
-                nested = true;
+                break;
             }
         }
     }
-    if nested {
+    if nested.is_some() {
         return None;
     }
     (!inner.trim().is_empty()).then_some(inner)
@@ -6605,7 +6624,13 @@ fn parse_critic_verdict_inner(raw: &str, allow_unwrap: bool) -> CriticVerdict {
             continue;
         }
         let upper = cleaned.to_ascii_uppercase();
-        if upper.starts_with("VERDICT: PASS") || upper.starts_with("VERDICT:PASS") {
+        if upper.starts_with("VERDICT: PASS")
+            || upper.starts_with("VERDICT:PASS")
+            || upper.starts_with("VERDICT: APPROVE")
+            || upper.starts_with("VERDICT:APPROVE")
+            || upper.starts_with("VERDICT: LGTM")
+            || upper.starts_with("VERDICT:LGTM")
+        {
             if !locked_revise {
                 explicit_verdict = Some(CriticVerdict::Pass);
             }

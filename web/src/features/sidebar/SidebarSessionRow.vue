@@ -10,6 +10,7 @@ import { useConnectionStore } from "../../stores/connection"
 import { useGitStore } from "../../stores/git"
 import { sessionName, useSessionsStore } from "../../stores/sessions"
 import type { SessionSummary } from "../../rpc/protocol"
+import { useSecretMask } from "../../secret-mask"
 import SessionRowMenu from "./SessionRowMenu.vue"
 import { useSessionState } from "./session-state"
 import type { SessionAction } from "./session-actions"
@@ -29,6 +30,7 @@ import { sessionContextPressure, sessionEstimatedCost } from "./session-metrics"
 const props = defineProps<{ session: SessionSummary; workspace?: string; activeSessionId?: string; busy?: boolean; query?: string; located?: boolean }>()
 const emit = defineEmits<{ navigate: []; action: [kind: SessionAction, session: SessionSummary]; copy: [path: string] }>()
 const { t, locale } = useI18n()
+const shown = useSecretMask()
 const stateOf = useSessionState()
 const drafts = useComposerDrafts()
 const menu = ref<InstanceType<typeof SessionRowMenu>>()
@@ -42,7 +44,7 @@ const contextTitle = computed(() => pressure.value === undefined ? undefined : `
 const cost = computed(() => sessionEstimatedCost(view.value, (model) => models.priceOf(model)))
 const costLabel = computed(() => cost.value !== undefined && cost.value >= 0.10 ? formatUsd(cost.value, locale.value) : undefined)
 const hasDraft = computed(() => drafts.hasDraft(`session:${props.session.sessionId}:main`))
-const name = computed(() => sessionName(props.session))
+const name = computed(() => shown.value(sessionName(props.session)))
 const titleSegments = computed<HighlightSegment[]>(() => {
   const text = name.value
   const needle = props.query?.trim() ?? ""
@@ -58,7 +60,7 @@ const sessions = useSessionsStore()
 /** The Session that started this member, by its title, where it is known. */
 const leader = computed(() => {
   const parent = props.session.parentSessionId === undefined ? undefined : sessions.byId.get(props.session.parentSessionId)
-  return parent === undefined ? undefined : sessionName(parent)
+  return parent === undefined ? undefined : shown.value(sessionName(parent))
 })
 const now = useMinuteClock()
 const when = computed(() => formatRelativeTimeShort(new Date(props.session.updatedAt), now.value))
@@ -108,7 +110,7 @@ function archive(event?: MouseEvent): void {
       :to="{ name: 'chat-session', params: { sessionId: session.sessionId } }"
       :data-open="session.sessionId === activeSessionId ? 'true' : undefined"
       :aria-current="session.sessionId === activeSessionId ? 'page' : undefined"
-      :title="session.title ?? session.preview"
+      :title="(session.title ?? session.preview) === undefined ? undefined : shown(session.title ?? session.preview!)"
       @click="emit('navigate')"
     >
       <strong><template v-for="(segment, index) in titleSegments" :key="index"><mark v-if="segment.hit" class="session-title-hit">{{ segment.text }}</mark><template v-else>{{ segment.text }}</template></template></strong>
