@@ -217,8 +217,8 @@ async function applyIsolation(next: Isolation): Promise<void> {
     return
   }
   if (unmounted || busy.value) return
-  if (unmounted || execution.value?.revision !== current.revision) {
-    if (!unmounted) isolation.value = execution.value ? isolationOf(execution.value) : before
+  if (execution.value?.revision !== current.revision) {
+    isolation.value = execution.value ? isolationOf(execution.value) : before
     return
   }
   busy.value = true

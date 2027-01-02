@@ -5901,10 +5901,13 @@ pub(crate) fn is_zero_test_false_pass(command: &str, output: &str) -> bool {
     // within a chained command (`cargo test && pytest -m skipped`).
     let js_zero_or_all_skipped = !js_has_positive_pass
         && (lower.contains("no test files found")
+            || lower.contains("no tests found, exiting")
             || lower.lines().any(|raw_line| {
                 let clean = strip_ansi(raw_line);
                 let trimmed = clean.trim();
-                trimmed == "0 pass"
+                trimmed == "no tests found"
+                    || trimmed.starts_with("no tests found,")
+                    || trimmed == "0 pass"
                     || (trimmed.starts_with("tests")
                         && !trimmed.starts_with("test suites")
                         && (trimmed.contains(" skipped")
@@ -8037,7 +8040,7 @@ async fn resolve_git_dirty_fingerprints(
 /// (e.g. "Now I'll edit `src/auth.rs`:") instead of actually invoking the tool.
 fn looks_like_dangling_intent(reply: &str, no_code_edits_yet: bool) -> bool {
     let trimmed = reply.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 600 {
+    if trimmed.is_empty() || trimmed.chars().count() > 1200 {
         return false;
     }
     if trimmed.contains('?') || trimmed.contains('？') {

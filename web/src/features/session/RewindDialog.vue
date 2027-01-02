@@ -477,7 +477,7 @@ defineExpose({ open })
                   </button>
                   <FilePlus v-if="file.created" aria-hidden="true" />
                   <FileText v-else aria-hidden="true" />
-                  <span class="rewind-path" :title="file.path">{{ shown(file.path) }}</span>
+                  <span class="rewind-path" :title="shown(file.path)">{{ shown(file.path) }}</span>
                   <span v-if="previewFor(file.path)" class="rewind-diff-counts" aria-hidden="true">
                     <span v-if="previewFor(file.path)!.added > 0" class="is-added">+{{ previewFor(file.path)!.added }}</span>
                     <span v-if="previewFor(file.path)!.removed > 0" class="is-removed">−{{ previewFor(file.path)!.removed }}</span>
@@ -496,7 +496,7 @@ defineExpose({ open })
             </ul>
             <div v-if="commands.length" class="rewind-commands">
               <p>{{ t("changes.commands") }}</p>
-              <code v-for="command in commands.slice(0, 6)" :key="command">{{ command }}</code>
+              <code v-for="(command, index) in commands.slice(0, 6)" :key="`${index}:${command}`">{{ shown(command) }}</code>
               <span v-if="commands.length > 6">…</span>
             </div>
           </section>

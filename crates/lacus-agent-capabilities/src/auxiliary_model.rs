@@ -191,7 +191,7 @@ fn quiet(
     let snapshot = request.capability_snapshot.as_ref();
     let effort_cascade: Vec<&str> = match requested_effort.map(str::trim).filter(|s| !s.is_empty())
     {
-        Some("max") => vec!["max", "high", "medium", "low"],
+        Some("max") => vec!["max", "xhigh", "ultra", "high", "medium", "low"],
         Some("high") => vec!["high", "medium", "low"],
         Some("medium") => vec!["medium", "low"],
         Some("low") => vec!["low", "none"],
@@ -202,7 +202,7 @@ fn quiet(
     };
     let explicit_high_reasoning = matches!(
         requested_effort.map(str::trim),
-        Some("max" | "high" | "medium")
+        Some("max" | "xhigh" | "ultra" | "high" | "medium")
     );
     let lowered = match (connection, snapshot) {
         (ModelConnection::Http(http), Some(snapshot)) if snapshot.capabilities.reasoning => {

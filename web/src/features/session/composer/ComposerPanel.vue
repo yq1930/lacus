@@ -1409,6 +1409,7 @@ const COMMAND_SHORTCUTS: Partial<Record<string, ShortcutCommand>> = {
   diff: "toggleDiff",
   model: "openModelMenu",
   models: "openModelMenu",
+  effort: "cycleEffort",
   copy: "copyLastReply",
   permissions: "openModeMenu",
   help: "showShortcuts",

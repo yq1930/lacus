@@ -237,12 +237,43 @@ fn unwrap_whole_response_fence(reply: &str) -> Option<&str> {
         return None;
     }
     let inner = &after_first[..last_nl];
+    let mut nested: Option<(char, usize)> = None;
     for line in inner.lines() {
         let t = line.trim();
-        let len = t.chars().take_while(|&c| c == marker).count();
-        if len >= open_len && t[len..].trim().is_empty() {
-            return None;
+        if let Some((n_marker, n_len)) = nested {
+            let len = t.chars().take_while(|&c| c == n_marker).count();
+            if len >= n_len && t[len..].trim().is_empty() {
+                nested = None;
+            }
+            continue;
         }
+        let len = t.chars().take_while(|&c| c == marker).count();
+        if len >= 3 {
+            let after = t[len..].trim();
+            if after.is_empty() && len >= open_len {
+                return None;
+            }
+            if !(marker == '`' && after.contains('`')) {
+                nested = Some((marker, len));
+            }
+            continue;
+        }
+        for other in ['`', '~'] {
+            if other == marker {
+                continue;
+            }
+            let other_len = t.chars().take_while(|&c| c == other).count();
+            if other_len >= 3 {
+                let after = t[other_len..].trim();
+                if !(other == '`' && after.contains('`')) {
+                    nested = Some((other, other_len));
+                }
+                break;
+            }
+        }
+    }
+    if nested.is_some() {
+        return None;
     }
     Some(inner)
 }
