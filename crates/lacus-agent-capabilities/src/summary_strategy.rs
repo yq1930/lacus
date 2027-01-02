@@ -587,35 +587,37 @@ impl SummaryStrategy {
         } else {
             (*stats.apply_reasoning(base_request, &resolved.connection)).clone()
         };
-        let fork_cap = if fork_uses_heavy_reasoning(&request) {
-            16_384.0
-        } else {
-            8192.0
-        };
+        let heavy_reasoning = fork_uses_heavy_reasoning(&request);
+        let fork_cap = if heavy_reasoning { 16_384.0 } else { 8192.0 };
+        let min_fork_output = if heavy_reasoning { 4_096.0 } else { 2_048.0 };
         cap_side_max_tokens(&mut request, fork_cap);
         // Check against the fork's actual bounded output budget rather than
         // the full conversation output allowance so recovery compactions
         // still reuse the warm KV prefix instead of falling back to uncached fold().
-        let fork_output = request
+        let mut fork_output = request
             .config
             .as_ref()
             .and_then(|config| config.max_tokens)
             .unwrap_or(fork_cap)
             .min(input.model.output_tokens());
-        if let Some(config) = request.config.as_mut()
-            && config.max_tokens.is_none_or(|current| current > fork_output)
-        {
-            config.max_tokens = Some(fork_output);
-            crate::context_policy::clamp_thinking_budget_to_max_tokens(config, fork_output);
+        if let Some(budget) = input.provider_budget.as_ref() {
+            if budget.allowed_max_tokens < min_fork_output {
+                return Ok(None);
+            }
+            fork_output = fork_output.min(budget.allowed_max_tokens.floor());
         }
-        let request = Arc::new(request);
-        if input
+        let clamped_for_budget = input
             .provider_budget
             .as_ref()
-            .is_some_and(|b| b.allowed_max_tokens < fork_output)
-        {
-            return Ok(None);
+            .is_some_and(|budget| budget.allowed_max_tokens < fork_cap);
+        if clamped_for_budget || request.config.is_some() {
+            let config = request.config.get_or_insert_with(Default::default);
+            if config.max_tokens.is_none_or(|current| current > fork_output) {
+                config.max_tokens = Some(fork_output);
+                crate::context_policy::clamp_thinking_budget_to_max_tokens(config, fork_output);
+            }
         }
+        let request = Arc::new(request);
         if input.model.count_tokens(&request) > input.model.context_window() - fork_output {
             return Ok(None);
         }

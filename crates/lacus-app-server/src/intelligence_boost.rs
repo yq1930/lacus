@@ -4000,10 +4000,15 @@ impl BranchOwner {
             let superseded = self.is_audit_superseded(audit_id);
             self.finish_audit(audit_id);
             if !audit_cancel.is_cancelled() && !superseded {
-                self.state.lock().unwrap().last_escalation_fingerprint = snapshot
-                    .escalation_fingerprint
-                    .clone()
-                    .or_else(|| snapshot.last_exec_failed.clone());
+                let mut state = self.state.lock().unwrap();
+                if state.turn_start_seq == snapshot.turn_start_seq
+                    && !state.moved_on(snapshot.turn_start_seq, snapshot.trigger_seq)
+                {
+                    state.last_escalation_fingerprint = snapshot
+                        .escalation_fingerprint
+                        .clone()
+                        .or_else(|| snapshot.last_exec_failed.clone());
+                }
             }
             match rescue {
                 Ok(outcome)
@@ -5089,7 +5094,7 @@ fn claims_verification_passed(reply: &str) -> bool {
             false
         })
     };
-    for clause in reply.split(['\n', '.', ';', '!', '?', '。', '；', '！', '？']) {
+    for clause in reply.split(['\n', '.', ';', '!', '?', ',', '。', '；', '！', '？', '，']) {
         let trimmed = clause.trim();
         if trimmed.is_empty() {
             continue;

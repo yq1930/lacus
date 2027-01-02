@@ -239,6 +239,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     ui.markRead(sessionId)
     if (ui.splitSessionId === sessionId) ui.closeSplit()
     if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+    if (ui.previousSessionId === sessionId) ui.previousSessionId = undefined
     ui.resetSessionTabs(sessionId)
     useChatStore().forget(sessionId)
   }
@@ -257,6 +258,7 @@ export const useSessionsStore = defineStore("sessions", () => {
     ui.markRead(sessionId)
     if (ui.splitSessionId === sessionId) ui.closeSplit()
     if (ui.lastSessionId === sessionId) ui.lastSessionId = undefined
+    if (ui.previousSessionId === sessionId) ui.previousSessionId = undefined
     ui.resetSessionTabs(sessionId)
     useChatStore().forget(sessionId)
   }

@@ -637,9 +637,23 @@ export const useChatStore = defineStore("chat", () => {
     channel.states.clear()
     channel.stale = false
     channel.failedTurn = undefined
+    channel.completedTurn = undefined
+    channel.suggested = undefined
+    channel.throttleNoted = false
+    channel.asked.clear()
     view.status = "closed"
     view.olderError = ""
     view.failedTurn = undefined
+    view.completedTurn = undefined
+    view.lastTurnEnd = undefined
+    view.turnStartedAt = undefined
+    view.activeTurnUsage = undefined
+    view.activeTurnSteps = undefined
+    view.goal = undefined
+    view.loop = undefined
+    view.budget = undefined
+    view.planning = false
+    view.approvedPlan = undefined
     view.running = false
     view.stopping = false
     view.sessionRunning = false
